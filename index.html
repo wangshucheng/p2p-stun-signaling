@@ -114,6 +114,13 @@
   #roomCanvas { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; background: #0a0f15; touch-action: none; }
   .room-pad { gap: 6px; margin-top: 8px; }
   .room-pad button { flex: 1; padding: 8px 4px; user-select: none; -webkit-user-select: none; touch-action: none; }
+  .room-list { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; }
+  .room-item { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; }
+  .room-item.mine { border-color: var(--accent-2); }
+  .room-item .rid { font-family: var(--mono); color: var(--text); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .room-item .rmeta { color: var(--muted); white-space: nowrap; }
+  .room-item button { padding: 4px 10px; font-size: 12px; }
+  .room-empty { color: var(--muted); font-size: 12px; }
   a { color: var(--accent-2); }
 </style>
 </head>
@@ -142,11 +149,20 @@
           <button id="apiBtn">应用</button>
         </div>
         <div class="hint">
-          静态站点本身不含信令后端：把这里填成运行 server.js 的那台机器地址，或用 ?api=地址 直接带进来；留空则按当前站点同源请求。
+          静态站点本身不含信令后端：把这里填成运行 server.js 的那台机器地址，或用 ?api=地址 直接带进来；留空则按当前站点同源请求，若同源没有信令接口会自动切换到 https://37m9qaoacddhv2uo9b5.traesite.cn。
         </div>
         <div class="hint">
           复制房间号给对方：双方先后加入同一房间，先加入的一方发起 offer，后加入的一方应答。
         </div>
+      </div>
+
+      <div class="card">
+        <h2>房间列表</h2>
+        <div class="room-list" id="roomList"><div class="room-empty">加载中…</div></div>
+        <div class="row" style="margin-top:10px">
+          <button id="roomRefresh" type="button">刷新列表</button>
+        </div>
+        <div class="hint">列出当前有人在等待的房间，每 5 秒自动刷新；点击“加入”会填入房间号并立即加入，已满 2 人的房间不可加入。</div>
       </div>
 
       <div class="card">
@@ -264,6 +280,9 @@
   var POLL_WAIT_MS = 8000;
   // Direct P2P gets this long to come up before the signaling relay carries data.
   var RELAY_FALLBACK_MS = 6000;
+  // When the page is copied to a pure static host there is no /api backend there;
+  // same-origin probes fail and the page falls back to this deployed origin.
+  var DEFAULT_SIGNAL_ORIGIN = 'https://37m9qaoacddhv2uo9b5.traesite.cn';
 
   var state = {
     room: '',
@@ -386,6 +405,55 @@
 
   function randomRoom() {
     return 'p2p-' + Math.random().toString(36).slice(2, 8);
+  }
+
+  /* ---------- room list ---------- */
+
+  var roomList = { busy: false, loaded: false, timer: null };
+
+  function renderRooms(rooms) {
+    var box = $('roomList');
+    if (!box) return;
+    if (!rooms.length) {
+      box.innerHTML = '<div class="room-empty">暂无等待中的房间</div>';
+      return;
+    }
+    var html = '';
+    rooms.forEach(function (r) {
+      var max = r.maxPeers || 2;
+      var mine = state.running && state.room === r.room;
+      var full = r.peers >= max;
+      var meta = r.peers + '/' + max + (full ? ' 已满' : ' 等待中');
+      var btn;
+      if (mine) btn = '<button type="button" disabled>当前</button>';
+      else if (full) btn = '<button type="button" disabled>已满</button>';
+      else btn = '<button type="button" data-room="' + escapeHtml(r.room) + '">加入</button>';
+      html += '<div class="room-item' + (mine ? ' mine' : '') + '">' +
+        '<span class="rid">' + escapeHtml(r.room) + '</span>' +
+        '<span class="rmeta">' + escapeHtml(meta) + '</span>' + btn + '</div>';
+    });
+    box.innerHTML = html;
+  }
+
+  function refreshRooms() {
+    if (roomList.busy) return Promise.resolve();
+    roomList.busy = true;
+    return api('/api/rooms').then(function (r) {
+      roomList.busy = false;
+      if (!r.data || !r.data.ok) {
+        throw new Error(r.data && r.data.error ? r.data.error.message : ('HTTP ' + r.status));
+      }
+      roomList.loaded = true;
+      renderRooms(r.data.rooms || []);
+    }).catch(function (err) {
+      roomList.busy = false;
+      if (!roomList.loaded) {
+        var box = $('roomList');
+        if (box) {
+          box.innerHTML = '<div class="room-empty">' + escapeHtml('房间列表不可用：' + (err && err.message ? err.message : err)) + '</div>';
+        }
+      }
+    });
   }
 
   /* ---------- signaling ---------- */
@@ -1056,6 +1124,7 @@
       pollLoop();
       if (state.remotePeerId) updatePeers(peers);
       else updateRpsControls();
+      refreshRooms();
     }).catch(function (err) {
       $('joinBtn').disabled = false;
       if (isRecovery) {
@@ -1125,6 +1194,7 @@
     log('已离开房间');
     stop();
     setStatus('未连接', '');
+    refreshRooms();
   }
 
   function reset(isAuto) {
@@ -2097,24 +2167,11 @@
       log('地址变更，重新加入房间…');
       rejoinNow();
     }
+    refreshRooms();
+    loadIceConfig();
   }
 
-  function init() {
-    var params = new URLSearchParams(location.search);
-    $('room').value = params.get('room') || randomRoom();
-
-    var savedBase = '';
-    try { savedBase = localStorage.getItem('p2p-api-base') || ''; } catch (e) { savedBase = ''; }
-    var urlBase = (params.get('api') || '').trim();
-    state.apiBase = normalizeApiBase(urlBase || savedBase);
-    $('apiBase').value = state.apiBase;
-    if (state.apiBase) {
-      log('信令服务地址：' + state.apiBase, 'g');
-      if (location.protocol === 'https:' && /^http:\/\//i.test(state.apiBase)) {
-        log('警告：HTTPS 页面请求 http:// 明文地址会被浏览器混合内容策略拦截，请改用 HTTPS 地址或直接打开本机的 http://IP:8080 页面', 'e');
-      }
-    }
-
+  function loadIceConfig() {
     api('/api/ice').then(function (r) {
       if (r.data && r.data.ok) {
         state.iceServers = r.data.iceServers || [];
@@ -2133,6 +2190,51 @@
       log('读取 ICE 配置失败：' + (err && err.message ? err.message : err), 'e');
       $('stunList').innerHTML = '<div style="color:var(--warn)">信令服务不可达，STUN/TURN 配置读取失败</div>';
     });
+  }
+
+  // Pure static hosts answer /api with an HTML/XML error page, not JSON. Probe
+  // same-origin first; if it is not a signaling backend, point state.apiBase at
+  // the deployed origin, remember it and retry the room list and ICE config.
+  function resolveBackend() {
+    if (state.apiBase || location.origin === DEFAULT_SIGNAL_ORIGIN) {
+      refreshRooms();
+      loadIceConfig();
+      return;
+    }
+    fetch('/api/ice').then(function (res) {
+      return res.text().then(function (text) {
+        var parsed = null;
+        try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+        if (!res.ok || !parsed || !parsed.ok) throw new Error('no backend');
+      });
+    }).then(function () {
+      refreshRooms();
+      loadIceConfig();
+    }).catch(function () {
+      state.apiBase = DEFAULT_SIGNAL_ORIGIN;
+      $('apiBase').value = DEFAULT_SIGNAL_ORIGIN;
+      try { localStorage.setItem('p2p-api-base', DEFAULT_SIGNAL_ORIGIN); } catch (e) { /* ignore */ }
+      log('当前站点没有信令后端，已自动切换到 ' + DEFAULT_SIGNAL_ORIGIN, 'g');
+      refreshRooms();
+      loadIceConfig();
+    });
+  }
+
+  function init() {
+    var params = new URLSearchParams(location.search);
+    $('room').value = params.get('room') || randomRoom();
+
+    var savedBase = '';
+    try { savedBase = localStorage.getItem('p2p-api-base') || ''; } catch (e) { savedBase = ''; }
+    var urlBase = (params.get('api') || '').trim();
+    state.apiBase = normalizeApiBase(urlBase || savedBase);
+    $('apiBase').value = state.apiBase;
+    if (state.apiBase) {
+      log('信令服务地址：' + state.apiBase, 'g');
+      if (location.protocol === 'https:' && /^http:\/\//i.test(state.apiBase)) {
+        log('警告：HTTPS 页面请求 http:// 明文地址会被浏览器混合内容策略拦截，请改用 HTTPS 地址或直接打开本机的 http://IP:8080 页面', 'e');
+      }
+    }
 
     $('joinBtn').addEventListener('click', join);
     $('apiBtn').addEventListener('click', applyApiBase);
@@ -2160,6 +2262,20 @@
     $('ttDrop').addEventListener('click', ttHardDrop);
     document.addEventListener('keydown', ttKeyDown);
     $('room').addEventListener('keydown', function (e) { if (e.key === 'Enter' && !state.running) join(); });
+    $('roomRefresh').addEventListener('click', function () { refreshRooms(); });
+    $('roomList').addEventListener('click', function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest('button[data-room]') : null;
+      if (!btn) return;
+      var rid = btn.getAttribute('data-room');
+      if (!rid) return;
+      $('room').value = rid;
+      join();
+    });
+    resolveBackend();
+    roomList.timer = setInterval(function () {
+      if (document.hidden) return;
+      refreshRooms();
+    }, 5000);
 
     renderCandidateChips();
     renderRemoteChips();

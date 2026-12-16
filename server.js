@@ -276,6 +276,23 @@ function handleLeave(body) {
   return { status: 200, payload: { ok: true } };
 }
 
+function listRooms() {
+  const items = [];
+  for (const [roomId, room] of rooms) {
+    if (room.peers.size === 0) continue;
+    items.push({
+      room: roomId,
+      peers: room.peers.size,
+      maxPeers: MAX_PEERS,
+      full: room.peers.size >= MAX_PEERS,
+      createdAt: room.createdAt,
+      updatedAt: room.updatedAt,
+    });
+  }
+  items.sort((a, b) => b.updatedAt - a.updatedAt);
+  return items.slice(0, 100);
+}
+
 function sendHtml(req, res) {
   fs.readFile(INDEX_HTML, (err, buf) => {
     if (err) {
@@ -336,6 +353,9 @@ const server = http.createServer(async (req, res) => {
     if (route === '/api/leave' && req.method === 'POST') {
       const result = handleLeave(await readJsonBody(req));
       return json(res, result.status, result.payload);
+    }
+    if (route === '/api/rooms' && req.method === 'GET') {
+      return json(res, 200, { ok: true, rooms: listRooms(), maxPeers: MAX_PEERS });
     }
     return fail(res, 404, 'NOT_FOUND', 'unknown route: ' + route);
   } catch (err) {
