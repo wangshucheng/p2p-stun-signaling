@@ -1,0 +1,123 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function deepMerge(base, extra) {
+  if (!isPlainObject(extra)) return extra === undefined ? base : extra;
+  const out = isPlainObject(base) ? { ...base } : {};
+  for (const [k, v] of Object.entries(extra)) {
+    if (isPlainObject(v) && isPlainObject(out[k])) out[k] = deepMerge(out[k], v);
+    else if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function toInt(value, name, { min = -Infinity, max = Infinity } = {}) {
+  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`config: ${name} must be an integer in [${min}, ${max}], got ${JSON.stringify(value)}`);
+  }
+  return n;
+}
+
+function toBool(value) {
+  if (typeof value === 'boolean') return value;
+  return ['1', 'true', 'yes', 'on'].includes(String(value).trim().toLowerCase());
+}
+
+function toList(value) {
+  if (Array.isArray(value)) return value.map((s) => String(s).trim()).filter(Boolean);
+  return String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+/** Apply P2P_* environment variable overrides to a raw config object (mutates a copy). */
+export function applyEnv(cfg, env) {
+  const out = structuredClone(cfg);
+  const has = (k) => env[k] !== undefined && env[k] !== '';
+  const num = (k, set, opts) => { if (has(k)) set(toInt(env[k], k, opts)); };
+
+  if (has('P2P_HOST')) out.server.host = String(env.P2P_HOST);
+  num('P2P_PORT', (v) => { out.server.port = v; }, { min: 0, max: 65535 });
+  if (has('P2P_SECRET')) out.server.secret = String(env.P2P_SECRET);
+  num('P2P_TOKEN_TTL_SEC', (v) => { out.server.tokenTtlSec = v; }, { min: 60, max: 31536000 });
+  if (has('P2P_TRUST_PROXY')) out.server.trustProxy = toBool(env.P2P_TRUST_PROXY);
+  if (has('P2P_CORS_ORIGINS')) out.server.cors.allowedOrigins = toList(env.P2P_CORS_ORIGINS);
+  if (has('P2P_CSP_CONNECT_SRC')) out.server.csp.connectSrc = toList(env.P2P_CSP_CONNECT_SRC);
+  if (has('P2P_STUN_URLS')) out.ice.stunUrls = toList(env.P2P_STUN_URLS);
+  if (has('P2P_TURN_URLS')) out.ice.turn.urls = toList(env.P2P_TURN_URLS);
+  if (has('P2P_TURN_SECRET')) out.ice.turn.secret = String(env.P2P_TURN_SECRET);
+  if (has('P2P_TURN_USERNAME')) out.ice.turn.staticUsername = String(env.P2P_TURN_USERNAME);
+  if (has('P2P_TURN_CREDENTIAL')) out.ice.turn.staticCredential = String(env.P2P_TURN_CREDENTIAL);
+  num('P2P_TURN_TTL_SEC', (v) => { out.ice.turn.ttlSec = v; }, { min: 60, max: 86400 });
+  if (has('P2P_RATE_LIMIT')) out.rateLimit.enabled = toBool(env.P2P_RATE_LIMIT);
+  num('P2P_MAX_PEERS', (v) => { out.limits.maxPeersPerRoom = v; out.limits.defaultMaxPeers = Math.min(out.limits.defaultMaxPeers, v); }, { min: 2, max: 8 });
+  num('P2P_MAX_ROOMS', (v) => { out.limits.maxRooms = v; }, { min: 1, max: 100000 });
+  num('P2P_MAX_BODY_BYTES', (v) => { out.limits.maxBodyBytes = v; }, { min: 256, max: 1048576 });
+  if (has('P2P_LOG_LEVEL')) out.log.level = String(env.P2P_LOG_LEVEL);
+  if (has('P2P_LOG_JSON')) out.log.json = toBool(env.P2P_LOG_JSON);
+  num('P2P_STUN_PORT', (v) => { out.stun.port = v; }, { min: 0, max: 65535 });
+  if (has('P2P_STUN_HOST')) out.stun.host = String(env.P2P_STUN_HOST);
+  num('P2P_STUN_FAMILY', (v) => { out.stun.family = v === 6 ? 6 : 4; }, { min: 4, max: 6 });
+  num('P2P_STUN_RATE', (v) => { out.stun.maxPerSecPerIp = v; }, { min: 0, max: 100000 });
+  return out;
+}
+
+export function validateConfig(cfg) {
+  const fail = (m) => { throw new Error('config: ' + m); };
+  const s = cfg.server;
+  if (!s || typeof s !== 'object') fail('server section missing');
+  if (typeof s.secret !== 'string') fail('server.secret must be a string');
+  toInt(s.port, 'server.port', { min: 0, max: 65535 });
+  toInt(s.tokenTtlSec, 'server.tokenTtlSec', { min: 60, max: 31536000 });
+  if (!Array.isArray(s.cors?.allowedOrigins)) fail('server.cors.allowedOrigins must be an array');
+  const l = cfg.limits;
+  if (!l) fail('limits section missing');
+  toInt(l.maxBodyBytes, 'limits.maxBodyBytes', { min: 256, max: 1048576 });
+  toInt(l.maxPeersPerRoom, 'limits.maxPeersPerRoom', { min: 2, max: 8 });
+  toInt(l.defaultMaxPeers, 'limits.defaultMaxPeers', { min: 2, max: l.maxPeersPerRoom });
+  toInt(l.maxRooms, 'limits.maxRooms', { min: 1, max: 100000 });
+  toInt(l.maxHistory, 'limits.maxHistory', { min: 10, max: 10000 });
+  toInt(l.maxWaitMs, 'limits.maxWaitMs', { min: 100, max: 60000 });
+  toInt(l.peerStaleMs, 'limits.peerStaleMs', { min: 5000, max: 600000 });
+  toInt(l.sweepIntervalMs, 'limits.sweepIntervalMs', { min: 500, max: 600000 });
+  toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
+  if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
+  for (const name of ['ip', 'roomCreate', 'join', 'poll', 'signal', 'ice']) {
+    const b = cfg.rateLimit[name];
+    if (!b) fail(`rateLimit.${name} missing`);
+    toInt(b.capacity, `rateLimit.${name}.capacity`, { min: 1 });
+    if (!(Number(b.refillPerSec) > 0)) fail(`rateLimit.${name}.refillPerSec must be > 0`);
+  }
+  if (!cfg.ice || !Array.isArray(cfg.ice.stunUrls)) fail('ice.stunUrls must be an array');
+  if (!cfg.ice.turn || !Array.isArray(cfg.ice.turn.urls)) fail('ice.turn.urls must be an array');
+  if (!cfg.stun) fail('stun section missing');
+  if (!cfg.log) fail('log section missing');
+  return cfg;
+}
+
+/**
+ * Load configuration: config/default.json <- config/local.json <- P2P_CONFIG file <- P2P_* env vars.
+ */
+export function loadConfig({ env = process.env, cwd = PROJECT_ROOT } = {}) {
+  const defaultsPath = path.join(PROJECT_ROOT, 'config', 'default.json');
+  let cfg = JSON.parse(fs.readFileSync(defaultsPath, 'utf8'));
+  const localPath = path.join(cwd, 'config', 'local.json');
+  if (fs.existsSync(localPath)) cfg = deepMerge(cfg, JSON.parse(fs.readFileSync(localPath, 'utf8')));
+  if (env.P2P_CONFIG) {
+    const p = path.resolve(cwd, env.P2P_CONFIG);
+    cfg = deepMerge(cfg, JSON.parse(fs.readFileSync(p, 'utf8')));
+  }
+  cfg = applyEnv(cfg, env);
+  validateConfig(cfg);
+  return cfg;
+}
+
+export function resolveProjectPath(cwd, p) {
+  return path.isAbsolute(p) ? p : path.resolve(cwd || PROJECT_ROOT, p);
+}

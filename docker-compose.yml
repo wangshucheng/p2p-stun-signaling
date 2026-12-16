@@ -1,0 +1,33 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      P2P_HOST: 0.0.0.0
+      P2P_PORT: 8000
+      P2P_SECRET: ${P2P_SECRET:?set P2P_SECRET in .env (openssl rand -hex 32)}
+      P2P_TRUST_PROXY: "0"
+      P2P_TURN_URLS: ${P2P_TURN_URLS:-turn:127.0.0.1:3478?transport=udp,turn:127.0.0.1:3478?transport=tcp}
+      P2P_TURN_SECRET: ${TURN_SECRET:-replace-with-turn-static-auth-secret}
+      P2P_TURN_TTL_SEC: "3600"
+      P2P_LOG_LEVEL: info
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      -n --fingerprint --lt-cred-mech --use-auth-secret
+      --static-auth-secret=${TURN_SECRET:-replace-with-turn-static-auth-secret}
+      --realm=pummel.local
+      --listening-port=3478
+      --min-port=49160 --max-port=49200
+      --no-cli --no-multicast-peers
+      --log-file=stdout

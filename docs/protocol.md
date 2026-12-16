@@ -1,0 +1,129 @@
+# 协议文档
+
+所有 JSON 接口响应形如 `{ok: true, ...}` 或 `{ok: false, error: {code, message}}`。错误码同时体现在 HTTP 状态码上。
+
+## 1. 认证
+
+- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join` 外，其余接口需要 `Authorization: Bearer <token>`。
+- `POST /api/leave` 额外接受 `Content-Type: text/plain` 的 JSON 体并把 `token` 放在 body 中（便于 `navigator.sendBeacon`）。
+- 令牌格式：`v1.<base64url(payload)>.<base64url(hmacSha256(secret, "v1." + payloadB64))>`。
+  - payload：`{sub: peerId, room: roomId, playerId, name, iat, exp}`（秒）。
+  - 有效期 `server.tokenTtlSec`（默认 43200s）。
+  - 鉴权时校验签名、过期、房间与 peer 仍在线、`peer.playerId === payload.playerId`；失败：`401 UNAUTHORIZED` 或 `404 PEER_GONE`。
+
+## 2. REST 接口
+
+| 方法与路径 | 限流桶 | 请求体 | 成功响应 |
+| --- | --- | --- | --- |
+| `GET /api/health` | ip | — | `200 {ok, app:"pummel-p2p", version, uptimeSec, rooms}` |
+| `GET /api/config` | ip | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes}` |
+| `GET /api/rooms` | ip | — | `200 {ok, rooms: RoomSummary[], maxPeers}`（仅公开房间，按 `updatedAt` 降序，最多 `maxRoomsListed`） |
+| `POST /api/rooms` | roomCreate | `{name, playerId, roomName?, password?, public?, maxPeers?}` | `201 {ok, room, peerId, token, peers, hostPeerId, seq, expiresIn}` |
+| `POST /api/rooms/:id/join` | join | `{name, playerId, password?}` | `200 {ok, room, peerId, token, peers, hostPeerId, seq, expiresIn}` |
+| `GET /api/rooms/:id` | ip | — | `200 {ok, room, peers, hostPeerId}` |
+| `PATCH /api/rooms/:id` | ip | Bearer + `{name?, isPublic?, phase?}` | `200 {ok, room}`（仅房主，`403 NOT_HOST`） |
+| `POST /api/rooms/:id/kick` | ip | Bearer + `{peerId}` | `200 {ok}`（仅房主；目标封禁 `limits.banMs`） |
+| `GET /api/poll?since=&wait=` | poll | Bearer | `200 {ok, messages, peers, hostPeerId, seq, truncated}` |
+| `POST /api/signal` | signal | Bearer + `{type, to?, data?}` | `200 {ok, seq, broadcast}` |
+| `POST /api/leave` | ip | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
+| `GET /api/ice` | ice | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
+
+**校验规则**
+
+- `playerId`：`/^[A-Za-z0-9_-]{6,48}$/`，非法 `400 INVALID_PLAYER_ID`。
+- `roomId`：服务端规范化为大写，`/^[A-Z0-9_-]{4,32}$/`；不存在 `404 ROOM_NOT_FOUND`。
+- 房间密码：错误 `403 BAD_PASSWORD`；被封禁 `403 BANNED`；满员 `409 ROOM_FULL`。
+- `name` 清洗控制字符与 `<>`，按 `limits.nameMaxLen` 截断。
+- 请求体超过 `limits.maxBodyBytes` → `413 BODY_TOO_LARGE`；`Content-Type` 非 `application/json` → `415 UNSUPPORTED_MEDIA_TYPE`；非 JSON 对象 → `400 BAD_REQUEST`。
+- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。
+
+**RoomSummary**：`{id, name, phase, peers, maxPeers, full, hasPassword, createdAt, updatedAt}`（不含令牌、密码哈希、封禁表）。
+
+**Peer（公开视图）**：`{peerId, name, playerId, isHost, joinedAt}`。
+
+### 长轮询语义（/api/poll）
+
+- `since` 缺省：游标 = 当前 `room.seq`（只收新消息）；`since >= 0` 显式给出：返回 `seq > since` 的消息。
+- 过滤规则：不回显自己发出的消息（`from !== me`）；`to` 为空（广播）或等于自己才可见。
+- `wait`：0 立即返回；否则挂起直到有新消息、超时（钳制到 `maxWaitMs`）或同 peer 发起新 poll。
+- `truncated`：`cursor > 0 && 历史最旧 seq > cursor + 1` 时为 true，表示中间消息已被历史容量淘汰，客户端应做全量对齐。
+
+### 信令类型（/api/signal 的 type）
+
+`offer` / `answer` / `candidate` / `reset` / `relay` / `bye`。`to` 为空表示广播；`to === from` → `400 INVALID_TARGET`；目标不在房间 → `409 PEER_NOT_FOUND`。`data` 序列化后不得超过 `maxBodyBytes`（`413 DATA_TOO_LARGE`）。
+
+## 3. 系统消息（poll 的 messages[] 项）
+
+结构：`{seq, from, to, type, data, ts}`；`from === null` 为系统发送。
+
+| type | data | 说明 |
+| --- | --- | --- |
+| `peer-joined` | `{peerId, name, playerId, isHost}` | 新成员加入 |
+| `peer-left` | `{peerId, name, playerId, reason}` | `reason`: `left` / `kicked` / `timeout` |
+| `host-changed` | `{hostPeerId, oldHostPeerId}` | 房主离开后的继任选举结果（最早加入者优先，`joinedAt` 相同按 `peerId` 字典序） |
+| `kicked` | `{peerId}` | 定向给被踢者；被踢者应退出 |
+
+## 4. 应用层（PartyMesh 传输的业务消息）
+
+消息既可通过 DataChannel 发送，也可作为 `relay` 信令的 `data` 传输，JSON 结构一致，用 `k` 区分：
+
+| k | 方向 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| `sync` | 房主→全员 | `{state, events[], mg}` | 完整权威状态快照 + 本批次事件（`eid` 递增）+ 当前小游戏 `{id, index, snapshot}` 或 `null` |
+| `mgsync` | 房主→全员 | `{mg: {id, index, snapshot}}` | 小游戏期间的 20Hz 轻量快照 |
+| `intent` | 访客→房主 | `{op: 'roll'\|'useItem'\|'shopBuy', itemId?, targetId?}` | 操作请求；房主按 `GameCore` 规则校验 |
+| `mgInput` | 访客→房主 | `{mgIndex, input: {left, right, up, down, action}}` | 小游戏输入（约 20Hz；索引不匹配则丢弃） |
+| `chat` | 访客→房主 | `{text}` | 访客提交聊天；房主补全 `from/name` 后广播 |
+| `chat` | 房主→全员 | `{from, name, text}` | 聊天广播（同时回显给发送者的本地列表） |
+| `error` | 房主→访客 | `{message}` | 操作被拒绝（非法回合、金币不足等） |
+
+`state` 即 `GameCore.state` 的 JSON 深拷贝，包含：`phase`、`settings`、`board`、`players[]`、`currentSeat`、`round`、`turn{phase, itemUsed, extraRoll, extraRollUsed}`、`traps`、`pendingMinigame`、`minigame`、`minigameIndex`、`winnerId`、`lastEventId`。
+
+## 5. 事件（events[]）
+
+`GameCore` 事件含 `type` 与自增 `eid`：
+
+`gameStart`、`turnStart`、`turnSkipped`、`turnEnd`、`roll{playerId, dice, bonus, steps, cursed?, source?}`、`move{playerId, from, to, steps, source}`、`coins{playerId, delta, reason, coins}`、`itemGain{playerId, itemId, reason}`、`shopOpen`、`shopClose`、`itemBought`、`minigameTile`、`eventCard{card}`、`itemUsed{itemId, targetId?}`、`trapPlaced{tile}`、`trap{playerId, ownerId, skip}`、`shieldBlocked`、`itemStolen`、`swap{a, b}`、`cursed`、`skip`、`extraRoll`、`minigameStart{id, afterRoundEnd}`、`minigameEnd{id, ranking, rewards}`、`gameOver{winnerId}`、`inventoryFull`。
+
+## 6. 小游戏模拟器接口与快照
+
+所有模拟器实现统一接口（`src/shared/minigames/*.js`）：
+
+```js
+meta = { id, name, icon, desc, controls, durationMs }
+createSim({ players: [{id, isBot}], seed }) -> {
+  id, durationMs, world: {w: 800, h: 450},
+  step(dt, inputs),          // inputs: { [playerId]: {left, right, up, down, action} }
+  finished(), ranking(),     // ranking: playerId[]（最优在前，含所有玩家）
+  snapshot(),
+}
+```
+
+| id | 时长 | 快照字段（`snapshot()`） | 输入要点 |
+| --- | --- | --- | --- |
+| `mash-race` | 15s | `players[{id, x(0-100), lane, done}]` | 左右交替（left/right 的上升沿），同侧连按收益低 |
+| `meteor-dodge` | 30s | `players[{id, x, y(392), lives, out}]`、`meteors[{x,y,r}]` | left/right 移动，3 条命 |
+| `coin-grab` | 20s | `players[{id, x, y, score}]`、`coins[{x,y,v}]` | 四方向移动；大金币 `v=3` |
+| `sumo-push` | 24s | `cx, cy, r`（擂台半径 232→118）、`players[{id, x, y, alive}]` | 四方向移动 + 碰撞推挤，出圈淘汰 |
+| `bomb-pass` | 45s | `holderId, fuse, bomb{x,y}?, players[{id, x, y, alive, hasBomb}]` | 四方向移动；接触即传递炸弹，引线归零爆炸淘汰持有者 |
+| `rps-arena` | ≤60s | `round, rounds(5), phase('pick'\|'reveal'), timeLeft, players[{id, cursor, locked, move\|null, score}]` | pick 阶段 left/right 切换手势、action 锁定；每赢一名对手 +1 分 |
+| `speed-tetris` | 90s | `players[{id, alive, lines, score, board(200 字符，10×20 行优先), piece{t, cells:[x,y,...]}, reason}]` | left/right 移动、up 旋转、down 软降、action 硬降；消行给随机对手塞 ≤2 行垃圾；顶出/垃圾挤出淘汰 |
+
+`step(dt)` 的 `dt` 由宿主按固定步长 ≤ 1/60s 调用；机器人逻辑内置于模拟器（`isBot` 玩家忽略外部输入）。浏览器端渲染器位于 `public/js/game/minigame-view.js`。
+
+## 7. ICE 响应示例（已配置 coturn）
+
+```json
+{
+  "ok": true,
+  "iceServers": [
+    { "urls": ["stun:stun.qq.com:3478", "stun:stun.miwifi.com:3478", "stun:stun.l.google.com:19302"] },
+    { "urls": ["turn:turn.example.com:3478?transport=udp", "turn:turn.example.com:3478?transport=tcp"],
+      "username": "1799999999:u-abc123def456", "credential": "base64hmacsha1..." }
+  ],
+  "stunUrls": ["..."],
+  "turnUrls": ["turn:turn.example.com:3478?transport=udp"],
+  "hasTurn": true,
+  "ttlSec": 3600
+}
+```

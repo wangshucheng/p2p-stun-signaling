@@ -1,0 +1,59 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "publicDir": "public",
+    "sharedDir": "src/shared",
+    "trustProxy": false,
+    "secret": "",
+    "tokenTtlSec": 43200,
+    "cors": { "allowedOrigins": [] },
+    "csp": { "connectSrc": [] }
+  },
+  "limits": {
+    "maxBodyBytes": 65536,
+    "maxRooms": 500,
+    "defaultMaxPeers": 8,
+    "maxPeersPerRoom": 8,
+    "minPeersPerRoom": 2,
+    "maxHistory": 500,
+    "maxWaitMs": 8000,
+    "peerStaleMs": 45000,
+    "sweepIntervalMs": 15000,
+    "roomIdleMs": 900000,
+    "maxRoomsListed": 100,
+    "nameMaxLen": 24,
+    "roomNameMaxLen": 32,
+    "banMs": 600000
+  },
+  "rateLimit": {
+    "enabled": true,
+    "ip": { "capacity": 900, "refillPerSec": 15 },
+    "roomCreate": { "capacity": 20, "refillPerSec": 0.2 },
+    "join": { "capacity": 60, "refillPerSec": 1 },
+    "poll": { "capacity": 400, "refillPerSec": 8 },
+    "signal": { "capacity": 900, "refillPerSec": 20 },
+    "ice": { "capacity": 120, "refillPerSec": 1 }
+  },
+  "ice": {
+    "stunUrls": [
+      "stun:stun.qq.com:3478",
+      "stun:stun.miwifi.com:3478",
+      "stun:stun.l.google.com:19302"
+    ],
+    "turn": {
+      "urls": [],
+      "secret": "",
+      "ttlSec": 3600,
+      "staticUsername": "",
+      "staticCredential": ""
+    }
+  },
+  "stun": {
+    "host": "0.0.0.0",
+    "port": 3478,
+    "family": 4,
+    "maxPerSecPerIp": 50
+  },
+  "log": { "level": "info", "json": false }
+}

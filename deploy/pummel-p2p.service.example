@@ -1,0 +1,33 @@
+[Unit]
+Description=Pummel P2P signaling + static site server
+After=network.target
+
+[Service]
+Type=simple
+User=pummel
+Group=pummel
+WorkingDirectory=/opt/pummel-p2p
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=2
+Environment=NODE_ENV=production
+Environment=P2P_HOST=127.0.0.1
+Environment=P2P_PORT=8000
+Environment=P2P_TRUST_PROXY=1
+# 生产必填：至少 32 字节随机值的 hex
+Environment=P2P_SECRET=replace-with-openssl-rand-hex-32
+# 反向代理后使用 X-Forwarded-For 识别客户端
+# TURN（与 coturn static-auth-secret 一致）
+# Environment=P2P_TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp
+# Environment=P2P_TURN_SECRET=replace-with-turn-static-auth-secret
+# Environment=P2P_TURN_TTL_SEC=3600
+# 前后端不同源时：
+# Environment=P2P_CORS_ORIGINS=https://game.example.com
+# Environment=P2P_CSP_CONNECT_SRC=https://api.example.com
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

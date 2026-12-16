@@ -1,0 +1,43 @@
+# nginx 反向代理示例：信令 + 静态前端（HTTPS）+ 长轮询
+# 信令服务监听 127.0.0.1:8000（P2P_HOST=127.0.0.1 P2P_PORT=8000 P2P_TRUST_PROXY=1）
+
+server {
+    listen 443 ssl http2;
+    server_name game.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/game.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/game.example.com/privkey.pem;
+
+    # 安全头主要由 Node 服务输出（CSP 等），此处只做兜底
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 长轮询：关闭缓冲，读超时大于 limits.maxWaitMs（默认 8s）
+    location /api/poll {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        gzip off;
+    }
+}
+
+server {
+    listen 80;
+    server_name game.example.com;
+    return 301 https://$host$request_uri;
+}

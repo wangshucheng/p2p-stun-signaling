@@ -1,0 +1,11 @@
+.git
+.gitignore
+node_modules
+deploy-site
+.screenshots
+config/local.json
+config/prod.json
+docs
+tests
+*.log
+.env

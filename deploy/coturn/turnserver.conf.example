@@ -1,0 +1,35 @@
+# coturn 示例配置（use-auth-secret 临时凭证模式）
+# 复制到 /etc/turnserver.conf 并按实际域名/网卡修改。
+# 信令服务器需设置相同的 P2P_TURN_SECRET 与 P2P_TURN_URLS。
+
+listening-port=3478
+# 多网卡/公网 NAT 环境请显式指定：
+# listening-ip=0.0.0.0
+# external-ip=公网IP/内网IP
+# relay-ip=内网IP（云主机 NAT 时）
+fingerprint
+lt-cred-mech
+use-auth-secret
+# 必须与信令服务 P2P_TURN_SECRET 完全一致
+static-auth-secret=replace-with-openssl-rand-hex-32
+realm=turn.example.com
+server-name=turn.example.com
+
+# 中继端口范围（防火墙/安全组需要放行 udp）
+min-port=49160
+max-port=49200
+
+# 安全性
+no-multicast-peers
+no-cli
+no-tlsv1
+no-tlsv1_1
+# 如需 TLS：cert=/etc/ssl/turn.crt  pkey=/etc/ssl/turn.key  tls-listening-port=5349
+
+# 日志
+log-file=stdout
+simple-log
+# 禁止中继到内网（按需启用，注意内网 peer 可能无法互通）
+# denied-peer-ip=10.0.0.0-10.255.255.255
+# denied-peer-ip=192.168.0.0-192.168.255.255
+# denied-peer-ip=172.16.0.0-172.31.255.255

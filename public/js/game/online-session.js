@@ -1,0 +1,367 @@
+import { GameCore } from '/shared/game-core.js';
+import { createMinigame, MINIGAMES } from '/shared/minigames/index.js';
+import { ITEMS } from '/shared/items.js';
+import { formatEvent } from './events-text.js';
+
+const BLANK = { left: false, right: false, up: false, down: false, action: false };
+
+function fire(list, ...args) {
+  for (const fn of list) {
+    try { fn(...args); } catch (err) { console.error(err); }
+  }
+}
+
+/**
+ * Online host session: the host runs the authoritative GameCore + minigame sims,
+ * accepts `intent` / `mgInput` messages from guests and broadcasts `sync` /
+ * `mgsync` snapshots over the PartyMesh (DataChannel when open, relay otherwise).
+ */
+export class OnlineHostSession {
+  constructor({ mesh, myPeerId, peers = [], botCount = 0, settings = {}, getInput } = {}) {
+    this.mode = 'host';
+    this.mesh = mesh;
+    this.myPeerId = myPeerId;
+    this.getInput = getInput || (() => BLANK);
+    this.core = new GameCore({ settings });
+    for (const peer of peers) this.core.addPlayer({ id: peer.peerId, name: peer.name });
+    for (let i = 0; i < botCount; i += 1) this.core.addPlayer({ id: 'b' + (i + 1), name: '机器人' + (i + 1), isBot: true });
+    this.listeners = { update: [], toast: [] };
+    this.sim = null;
+    this.mgId = null;
+    this.mgMeta = null;
+    this.mgIndex = 0;
+    this.mgResult = null;
+    this.guestInputs = new Map();
+    this._pendingEvents = [];
+    this._raf = 0;
+    this._last = 0;
+    this._mgBroadcastAt = 0;
+    this._botTimer = null;
+    this._destroyed = false;
+    this._hasBotControl = false;
+    try {
+      if (this.core.state.players.length >= 2) this.core.startGame();
+    } catch (err) {
+      console.error('startGame failed', err);
+      this._emitToast(err.message || '无法开始游戏');
+    }
+    this._afterMutation();
+  }
+
+  get state() { return this.core.state; }
+
+  get mg() {
+    if (!this.sim) return null;
+    return { id: this.mgId, index: this.mgIndex, meta: this.mgMeta, snapshot: this.sim.snapshot() };
+  }
+
+  controlledIds() { return new Set([this.myPeerId]); }
+
+  on(event, fn) {
+    if (this.listeners[event]) this.listeners[event].push(fn);
+  }
+
+  _emitUpdate() { if (!this._destroyed) fire(this.listeners.update); }
+  _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
+
+  _broadcastSync() {
+    const state = JSON.parse(JSON.stringify(this.core.state));
+    const events = this._pendingEvents;
+    this._pendingEvents = [];
+    const mg = this.sim ? { id: this.mgId, index: this.mgIndex, snapshot: this.sim.snapshot() } : null;
+    this.mesh.sendBroadcast({ k: 'sync', state, events, mg });
+  }
+
+  /** Re-send the full snapshot (e.g. a peer just joined and may have missed the last sync). */
+  resendSync() {
+    if (this._destroyed) return;
+    this._broadcastSync();
+  }
+
+  /** Local UI action (host's own player). */
+  act(op, payload = {}) {
+    if (op === 'dismissResult') {
+      this.mgResult = null;
+      this._emitUpdate();
+      return;
+    }
+    this._applyAs(this.myPeerId, op, payload, true);
+  }
+
+  _applyAs(peerId, op, payload = {}, fromLocal = false) {
+    try {
+      if (op === 'roll') this.core.rollDice(peerId);
+      else if (op === 'useItem') this.core.useItem(peerId, payload.itemId, payload.targetId);
+      else if (op === 'shopBuy') this.core.shopBuy(peerId, payload.itemId);
+      else return false;
+    } catch (err) {
+      const msg = err.message || '操作失败';
+      if (fromLocal) this._emitToast(msg);
+      else this.mesh.sendTo(peerId, { k: 'error', message: msg });
+      return false;
+    }
+    this._afterMutation();
+    return true;
+  }
+
+  handleMessage(from, data) {
+    if (!data || typeof data !== 'object' || this._destroyed) return;
+    if (data.k === 'intent') {
+      this._applyAs(from, data.op, data, false);
+    } else if (data.k === 'mgInput') {
+      if (data.mgIndex === this.mgIndex && this.core.getPlayer(from)) this.guestInputs.set(from, data.input || BLANK);
+    }
+  }
+
+  handlePeerLeft(peerId) {
+    const p = this.core.getPlayer(peerId);
+    if (!p || p.isBot) return;
+    if (this.core.state.phase !== 'playing') return;
+    p.isBot = true;
+    p.name = (p.name + '(托管)').slice(0, 24);
+    this.guestInputs.delete(peerId);
+    this._afterMutation();
+  }
+
+  _afterMutation() {
+    const state = this.core.state;
+    const events = this.core.drainEvents();
+    for (const ev of events) this._emitToast(formatEvent(state, ev));
+    this._pendingEvents.push(...events);
+    if (state.phase === 'playing' && state.turn.phase === 'minigame' && state.minigame && !this.sim) this._startMinigame();
+    this._scheduleBot();
+    this._broadcastSync();
+    this._emitUpdate();
+  }
+
+  _startMinigame() {
+    const mg = this.core.state.minigame;
+    if (!mg) return;
+    const meta = MINIGAMES[mg.id];
+    this.mgId = mg.id;
+    this.mgMeta = meta;
+    this.mgIndex = mg.index;
+    this.guestInputs.clear();
+    const seed = (this.core.rng.int(1, 0x7fffffff)) >>> 0;
+    this.sim = createMinigame(mg.id, {
+      players: this.core.state.players.map((p) => ({ id: p.id, isBot: p.isBot })),
+      seed,
+    });
+    this._last = performance.now();
+    this._mgBroadcastAt = 0;
+    this._loop();
+  }
+
+  _loop() {
+    if (this._destroyed || !this.sim) return;
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - this._last) / 1000);
+    this._last = now;
+    const inputs = {};
+    const me = this.core.state.players.find((p) => p.id === this.myPeerId);
+    if (me && !me.isBot) inputs[this.myPeerId] = this.getInput(0);
+    for (const [id, inp] of this.guestInputs) inputs[id] = inp;
+    let acc = dt;
+    while (acc > 1e-4 && this.sim && !this.sim.finished()) {
+      const step = Math.min(1 / 60, acc);
+      this.sim.step(step, inputs);
+      acc -= step;
+    }
+    if (this.sim && this.sim.finished()) {
+      this._finishMinigame();
+      return;
+    }
+    if (now - this._mgBroadcastAt > 50 && this.sim) {
+      this._mgBroadcastAt = now;
+      this.mesh.sendBroadcast({ k: 'mgsync', mg: { id: this.mgId, index: this.mgIndex, snapshot: this.sim.snapshot() } });
+    }
+    this._raf = requestAnimationFrame(() => this._loop());
+  }
+
+  _finishMinigame() {
+    const sim = this.sim;
+    if (!sim) return;
+    const ranking = sim.ranking();
+    const id = this.mgId;
+    const meta = this.mgMeta;
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._raf = 0;
+    this.sim = null;
+    this.mgId = null;
+    this.mgMeta = null;
+    this.guestInputs.clear();
+    let res = null;
+    try { res = this.core.finishMinigame(ranking); } catch (err) { console.error('finishMinigame failed', err); }
+    this.mgResult = {
+      id,
+      title: meta ? meta.name : id,
+      icon: meta ? meta.icon : '🎮',
+      ranking,
+      rewards: res ? res.rewards : [],
+      finished: !!(res && res.finished),
+      winnerId: res ? res.winnerId : null,
+    };
+    this._afterMutation();
+  }
+
+  _scheduleBot() {
+    if (this._botTimer) { clearTimeout(this._botTimer); this._botTimer = null; }
+    const st = this.core.state;
+    if (this._destroyed || st.phase !== 'playing' || this.sim) return;
+    if (st.turn.phase !== 'roll' && st.turn.phase !== 'shop') return;
+    const cur = this.core.currentPlayer;
+    if (!cur || !cur.isBot) return;
+    this._botTimer = setTimeout(() => {
+      this._botTimer = null;
+      this._botAction();
+    }, st.turn.phase === 'shop' ? 1100 : 1000);
+  }
+
+  _botAction() {
+    if (this._destroyed) return;
+    const cur = this.core.currentPlayer;
+    const st = this.core.state;
+    if (!cur || !cur.isBot || st.phase !== 'playing' || this.sim) return;
+    try {
+      if (st.turn.phase === 'shop') {
+        const affordable = Object.keys(ITEMS).filter((id) => ITEMS[id].cost <= cur.coins);
+        if (cur.items.length < 3 && affordable.length && Math.random() < 0.75) {
+          const pick = affordable[Math.floor(Math.random() * affordable.length)];
+          this.core.shopBuy(cur.id, pick);
+        }
+        if (this.core.state.turn.phase === 'shop') this.core.shopBuy(cur.id, null);
+      } else if (st.turn.phase === 'roll') {
+        if (!st.turn.itemUsed && cur.items.length && Math.random() < 0.55) {
+          const itemId = cur.items[Math.floor(Math.random() * cur.items.length)];
+          const def = ITEMS[itemId];
+          if (def) {
+            if (def.target === 'other') {
+              const others = st.players.filter((p) => p.id !== cur.id);
+              if (others.length) this.core.useItem(cur.id, itemId, others[Math.floor(Math.random() * others.length)].id);
+            } else {
+              this.core.useItem(cur.id, itemId);
+            }
+          }
+        }
+        const nowCur = this.core.currentPlayer;
+        if (nowCur && nowCur.id === cur.id && this.core.state.turn.phase === 'roll') this.core.rollDice(cur.id);
+      }
+    } catch (err) {
+      console.warn('bot action failed', err);
+    }
+    this._afterMutation();
+  }
+
+  destroy() {
+    this._destroyed = true;
+    if (this._botTimer) { clearTimeout(this._botTimer); this._botTimer = null; }
+    if (this._raf) { cancelAnimationFrame(this._raf); this._raf = 0; }
+    this.sim = null;
+    this.listeners = { update: [], toast: [] };
+  }
+}
+
+/**
+ * Online guest session: renders host snapshots, sends intents + minigame input.
+ */
+export class OnlineGuestSession {
+  constructor({ mesh, myPeerId } = {}) {
+    this.mode = 'guest';
+    this.mesh = mesh;
+    this.myPeerId = myPeerId;
+    this.state = null;
+    this.mg = null;
+    this.mgResult = null;
+    this.listeners = { update: [], toast: [] };
+    this._destroyed = false;
+    this._lastInputSent = 0;
+  }
+
+  on(event, fn) {
+    if (this.listeners[event]) this.listeners[event].push(fn);
+  }
+
+  _emitUpdate() { if (!this._destroyed) fire(this.listeners.update); }
+  _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
+
+  controlledIds() { return new Set([this.myPeerId]); }
+
+  act(op, payload = {}) {
+    if (op === 'dismissResult') {
+      this.mgResult = null;
+      this._emitUpdate();
+      return;
+    }
+    const host = this.mesh.hostPeerId;
+    if (!host) return;
+    if (op === 'roll') this.mesh.sendTo(host, { k: 'intent', op: 'roll' });
+    else if (op === 'useItem') this.mesh.sendTo(host, { k: 'intent', op: 'useItem', itemId: payload.itemId, targetId: payload.targetId });
+    else if (op === 'shopBuy') this.mesh.sendTo(host, { k: 'intent', op: 'shopBuy', itemId: payload.itemId });
+  }
+
+  /** Called from the render loop at ~20Hz while a minigame is running. */
+  sendMgInput(input, now = 0) {
+    if (!this.mg || !this.mesh.hostPeerId) return;
+    if (now && now - this._lastInputSent < 45) return;
+    this._lastInputSent = now;
+    this.mesh.sendTo(this.mesh.hostPeerId, { k: 'mgInput', mgIndex: this.mg.index, input: input || BLANK });
+  }
+
+  handleMessage(from, data) {
+    if (!data || typeof data !== 'object' || this._destroyed) return;
+    if (data.k === 'sync') {
+      const wasFinished = !!(this.state && this.state.phase === 'finished');
+      const prevMgIndex = this.mg ? this.mg.index : 0;
+      this.state = data.state;
+      if (data.mg) {
+        this.mg = {
+          id: data.mg.id,
+          index: data.mg.index,
+          meta: MINIGAMES[data.mg.id] || null,
+          snapshot: data.mg.snapshot,
+        };
+      } else {
+        this.mg = null;
+      }
+      if (wasFinished && data.state && data.state.phase === 'playing') {
+        this.mgResult = null;
+        this.mg = null;
+      }
+      const events = data.events || [];
+      for (const ev of events) {
+        const text = formatEvent(this.state, ev);
+        if (text) this._emitToast(text);
+        if (ev.type === 'minigameEnd') {
+          const meta = MINIGAMES[ev.id];
+          this.mgResult = {
+            id: ev.id,
+            title: meta ? meta.name : ev.id,
+            icon: meta ? meta.icon : '🎮',
+            ranking: ev.ranking || [],
+            rewards: ev.rewards || [],
+            finished: false,
+            winnerId: null,
+          };
+        }
+        if (ev.type === 'gameOver' && this.mgResult) {
+          this.mgResult.finished = true;
+          this.mgResult.winnerId = ev.winnerId;
+        }
+      }
+      // A sync without minigameEnd but with a cleared minigame clears stale mg
+      if (!data.mg && prevMgIndex) { /* keep mgResult for overlay */ }
+      this._emitUpdate();
+    } else if (data.k === 'mgsync') {
+      if (this.mg && data.mg && data.mg.index === this.mg.index) {
+        this.mg = { ...this.mg, snapshot: data.mg.snapshot };
+      }
+    } else if (data.k === 'error') {
+      this._emitToast(data.message || '操作失败');
+    }
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this.listeners = { update: [], toast: [] };
+  }
+}
