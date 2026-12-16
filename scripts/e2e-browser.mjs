@@ -1,10 +1,16 @@
 // Real-browser E2E smoke for pummel-p2p (optional, zero npm deps).
 //
 // Spawns the real server.js, two independent headless Chrome/Edge instances
-// (simulating two machines) and drives the full online flow through Chrome
-// DevTools Protocol: create room -> invite-link join -> lobby sync -> WebRTC
-// DataChannel (or relay fallback) -> chat -> start game -> host roll -> guest
-// intent roll -> minigame overlay + mgsync + guest input -> canvas paint check.
+// (simulating two machines) and drives the online + local flows through Chrome
+// DevTools Protocol:
+//   room 1: create room -> invite-link join -> lobby sync -> WebRTC DataChannel
+//           (or relay fallback) -> chat -> start -> host roll -> guest intent
+//           roll -> minigame overlay/mgsync/guest input/canvas -> guest leaves
+//           mid-game (host bot takeover 托管) -> host leaves
+//   room 2: host leaves mid-game -> guest promoted & back to lobby -> old host
+//           rejoins as guest -> new host restarts -> both back in party view
+//   room 3: kick flow -> kicked guest sent home, rejoin rejected by ban
+//   local:  2 humans + 2 bots hotseat -> HUD/board render -> roll advances turn
 //
 // Usage:
 //   npm run e2e:browser
@@ -360,6 +366,123 @@ async function main() {
       const painted = await pg.eval(`(() => { const c = document.getElementById('board-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`);
       assert(painted, `${nm} board canvas is painted`);
     }
+
+    // 10. guest leaves mid-game -> host converts the departed player into a bot (托管)
+    await guest.eval(`(() => { const b = document.querySelector('.party-top button'); if (!b) throw new Error('leave button missing'); b.click(); return true; })()`);
+    await guest.waitFor(`window.__p2pApp.screen === 'home'`, 'guest back home after leaving');
+    await host.waitFor(`(() => { const s = window.__p2pApp.session?.state; const p = s?.players?.find((x) => x.name.includes('访客Bob')); return !!(p && p.isBot && p.name.includes('托管')); })()`, 'host converts departed guest to bot', 8000);
+    console.log('  ok - guest left mid-game, host took over with bot (托管)');
+
+    await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'host back home after leaving');
+    console.log('  ok - host left room after guest, back to home');
+
+    // 11. room 2: host leaves mid-game -> guest promoted to host & returned to lobby -> old host rejoins -> new host restarts
+    await host.eval(`(() => {
+      document.getElementById('nick').value = '房主Alice';
+      document.getElementById('room-name').value = 'E2E迁移房';
+      document.getElementById('btn-create').click();
+      return true;
+    })()`);
+    await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'host lobby (room 2)');
+    const code2 = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
+    await guest.waitFor(`!!document.getElementById('join-code')`, 'guest on home');
+    await guest.eval(`(() => { document.getElementById('join-code').value = ${JSON.stringify(code2)}; document.getElementById('btn-join').click(); return true; })()`);
+    await guest.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'guest lobby (room 2)');
+    await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'host sees 2 peers (room 2)');
+    await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'guest sees 2 peers (room 2)');
+
+    await host.eval(`(() => { const b = [...document.querySelectorAll('#lobby-actions button')].find((x) => x.textContent.includes('开始游戏')); if (!b) throw new Error('start button missing (room 2)'); b.click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host'`, 'host in party (room 2)');
+    await guest.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest' && window.__p2pApp.session.state?.players?.length === 2`, 'guest in party (room 2)', 15000);
+
+    await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'old host back home');
+    await guest.waitFor(`window.__p2pApp.screen === 'lobby' && !!window.__p2pApp.lobby && window.__p2pApp.lobby.hostPeerId === window.__p2pApp.lobby.peerId`, 'guest promoted to host and back in lobby', 8000);
+    await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 1`, 'new host lobby shows 1 peer');
+    const hostChangeToast = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
+    assert(hostChangeToast.includes('房主'), `guest notified of host change (${hostChangeToast.slice(0, 60)})`);
+    console.log('  ok - host left mid-game -> guest promoted, returned to lobby');
+
+    await host.eval(`(() => { document.getElementById('join-code').value = ${JSON.stringify(code2)}; document.getElementById('btn-join').click(); return true; })()`);
+    await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'old host rejoined as guest');
+    await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'new host sees rejoined player');
+    await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'rejoined player sees 2 peers');
+    const rejoinedActions = await host.eval(`document.getElementById('lobby-actions').textContent`);
+    assert(rejoinedActions.includes('等待房主'), 'rejoined player waits for new host');
+
+    await guest.eval(`(() => { const b = [...document.querySelectorAll('#lobby-actions button')].find((x) => x.textContent.includes('开始游戏')); if (!b) throw new Error('new host has no start button'); b.click(); return true; })()`);
+    await guest.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host'`, 'new host in party');
+    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest' && window.__p2pApp.session.state?.players?.length === 2`, 'rejoined player synced in new game', 15000);
+    console.log('  ok - new host restarted the game; rejoined player synced');
+
+    // 12. kick flow (room 3): host kicks guest -> guest sent home -> same playerId is banned from rejoin
+    await guest.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
+    await guest.waitFor(`window.__p2pApp.screen === 'home'`, 'new host left game 2 to home');
+    await host.waitFor(`window.__p2pApp.screen === 'lobby' && !!window.__p2pApp.lobby && window.__p2pApp.lobby.hostPeerId === window.__p2pApp.lobby.peerId`, 'remaining guest promoted to host in lobby', 8000);
+    await host.eval(`(() => { document.querySelector('.lobby-head button').click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'old host left lobby to home');
+
+    await host.eval(`(() => {
+      document.getElementById('nick').value = '房主Alice';
+      document.getElementById('room-name').value = 'E2E踢人房';
+      document.getElementById('btn-create').click();
+      return true;
+    })()`);
+    await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'host lobby (room 3)');
+    const code3 = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
+    await guest.waitFor(`!!document.getElementById('join-code')`, 'guest on home (room 3)');
+    await guest.eval(`(() => { document.getElementById('join-code').value = ${JSON.stringify(code3)}; document.getElementById('btn-join').click(); return true; })()`);
+    await guest.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'guest lobby (room 3)');
+    await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'host sees 2 peers (room 3)');
+    await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'guest sees 2 peers (room 3)');
+
+    await host.eval(`(() => {
+      const row = [...document.querySelectorAll('#lobby-peers .peer-row')].find((r) => r.textContent.includes('访客Bob'));
+      const btn = row && row.querySelector('button.danger');
+      if (!btn) throw new Error('kick button missing');
+      btn.click();
+      return true;
+    })()`);
+    await guest.waitFor(`window.__p2pApp.screen === 'home'`, 'kicked guest sent back home', 8000);
+    const kickToast = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
+    assert(kickToast.includes('移出'), `kicked guest notified (${kickToast.slice(0, 60)})`);
+    await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 1`, 'host lobby shows 1 peer after kick');
+
+    await guest.eval(`(() => { document.getElementById('join-code').value = ${JSON.stringify(code3)}; document.getElementById('btn-join').click(); return true; })()`);
+    await waitFor(async () => {
+      const t = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
+      const scr = await guest.eval(`window.__p2pApp.screen`);
+      return scr === 'home' && /kicked|踢/i.test(t) ? t : false;
+    }, { label: 'banned player rejected on rejoin', timeout: 6000 });
+    assert(await guest.eval(`window.__p2pApp.screen === 'home'`), 'kicked player stays on home when rejoining (BANNED)');
+    console.log('  ok - kick flow: guest removed, notified, rejoin rejected by ban');
+
+    await host.eval(`(() => { document.querySelector('.lobby-head button').click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'host back home after room 3');
+
+    // 13. local hotseat in a real page: 2 humans + 2 bots, roll works
+    await host.waitFor(`!!document.getElementById('btn-local')`, 'local controls visible');
+    await host.eval(`(() => {
+      document.getElementById('local-humans').value = '2';
+      document.getElementById('local-bots').value = '2';
+      document.getElementById('local-board').value = 'town';
+      document.getElementById('btn-local').click();
+      return true;
+    })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'local' && window.__p2pApp.session.state?.players?.length === 4`, 'local session with 4 players');
+    await host.waitFor(`document.querySelectorAll('#players-panel .pcard').length === 4 && document.getElementById('players-panel').textContent.includes('机器人')`, 'local HUD rendered');
+    const localPainted = await host.eval(`(() => { const c = document.getElementById('board-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`);
+    assert(localPainted, 'local board canvas is painted');
+    const localSeatBefore = await host.eval(`window.__p2pApp.session.state.currentSeat`);
+    await host.eval(`(() => { const b = [...document.querySelectorAll('#action-panel button')].find((x) => x.textContent.includes('掷骰子')); if (!b) throw new Error('local roll button missing'); b.click(); return true; })()`);
+    await waitFor(async () => {
+      const s = await host.eval(`(() => { const st = window.__p2pApp.session?.state; return st ? { seat: st.currentSeat, turn: st.turn.phase, mg: !!window.__p2pApp.session.mg } : null; })()`);
+      return s && (s.seat !== localSeatBefore || s.turn === 'minigame' || s.mg);
+    }, { label: 'local roll advanced the turn', timeout: 6000 });
+    assert(true, 'local hotseat (2 humans + 2 bots) rolls and advances');
+    await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'local session exited to home');
 
     const errs = [...host.errors, ...guest.errors];
     assert(errs.length === 0, `no JS errors in either page (${errs.slice(0, 3).join(' | ')})`);
