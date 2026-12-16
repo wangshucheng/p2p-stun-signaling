@@ -65,6 +65,7 @@ class App {
     this._lastTickSec = -1;
     this.toastBox = null;
     this.sfx = new Sfx();
+    this._resumeReq = null;
   }
 
   _loadIdentity() {
@@ -179,9 +180,9 @@ class App {
   async boot() {
     window.addEventListener('pagehide', () => {
       if (!this.api.token) return;
-      // A guest with a stored resume token keeps its seat on the server across reloads;
-      // explicit "leave" and host exits still notify the server immediately.
-      if (this._isResumableGuest()) return;
+      // A guest or host with a stored resume token keeps its seat on the server across reloads;
+      // explicit "leave" (leaveRoom clears the token first) still notifies the server immediately.
+      if (this._isResumable()) return;
       this.api.beaconLeave();
     });
     document.addEventListener('pointerdown', (e) => {
@@ -210,22 +211,28 @@ class App {
     return null;
   }
 
-  _saveResume(token, roomCode) {
-    try { sessionStorage.setItem(RESUME_KEY, JSON.stringify({ token, roomCode })); } catch { /* ignore */ }
+  _saveResume(token, roomCode, extra = {}) {
+    try { sessionStorage.setItem(RESUME_KEY, JSON.stringify({ token, roomCode, ...extra })); } catch { /* ignore */ }
+  }
+
+  _patchResume(patch) {
+    const saved = this._readResume();
+    if (!saved || saved.token !== this.api.token) return;
+    try { sessionStorage.setItem(RESUME_KEY, JSON.stringify({ ...saved, ...patch })); } catch { /* ignore */ }
   }
 
   _clearResume() {
     try { sessionStorage.removeItem(RESUME_KEY); } catch { /* ignore */ }
   }
 
-  _isResumableGuest() {
+  /** True for a guest or host in a room whose token can be restored after a tab reload. */
+  _isResumable() {
     if (this.screen === 'home' || !this.lobby || !this.api.token) return false;
-    if (this.lobby.hostPeerId === this.lobby.peerId) return false; // host refresh is not resumable (authoritative state lives in the host tab)
     const saved = this._readResume();
     return !!(saved && saved.token === this.api.token);
   }
 
-  /** After a reload, restore guest identity from the saved token via GET /api/session. */
+  /** After a reload, restore identity from the saved token via GET /api/session. */
   async _tryResume() {
     const saved = this._readResume();
     if (!saved) return false;
@@ -233,7 +240,7 @@ class App {
       this.api.setToken(saved.token);
       const info = await this.api.session();
       if (!info || !info.ok || !info.room || !info.peerId) throw new Error('bad session response');
-      this._onJoined({ ...info, token: saved.token }, { resumed: true });
+      this._onJoined({ ...info, token: saved.token }, { resumed: true, wasInParty: !!saved.inParty });
       this.toast('已恢复对局连接');
       return true;
     } catch {
@@ -241,6 +248,47 @@ class App {
       this._clearResume();
       return false;
     }
+  }
+
+  /**
+   * Host reloaded mid-game: ask guests for their latest authoritative snapshot (`hostResume`),
+   * pick the most advanced response (`lastEventId`) and adopt it. The current minigame, if any,
+   * restarts from t=0 for the same id/index while all board/turn state is preserved.
+   */
+  _resumeHostState() {
+    if (!this.lobby || !this.mesh || !this._isHost()) return;
+    const nonce = 'r' + Math.random().toString(36).slice(2, 10);
+    const req = { nonce, best: null, bestScore: -1 };
+    this._resumeReq = req;
+    this.mesh.sendBroadcast({ k: 'hostResume', nonce });
+    this.toast('正在从队友恢复对局状态…');
+    setTimeout(() => {
+      if (this._resumeReq !== req) return;
+      this._resumeReq = null;
+      if (!this.lobby || this.screen === 'home' || this.session) return;
+      const best = req.best;
+      if (!best) {
+        this.toast('未找到可恢复的对局快照，已回到大厅');
+        return;
+      }
+      try {
+        const session = new OnlineHostSession({
+          mesh: this.mesh,
+          myPeerId: this.lobby.peerId,
+          peers: this.lobby.peers,
+          getInput: (scheme) => this.input.inputFor(scheme),
+          restoreState: best,
+        });
+        this._attachSession(session);
+        this.showParty(session);
+        this.toast(best.turn && best.turn.phase === 'minigame'
+          ? '房主重连成功，对局已恢复（当前小游戏重新开始）'
+          : '房主重连成功，对局已恢复');
+      } catch (err) {
+        console.warn('host resume failed', err);
+        this.toast('恢复对局失败，已回到大厅');
+      }
+    }, 900);
   }
 
   /* -------------------------------- home -------------------------------- */
@@ -423,7 +471,8 @@ class App {
 
   /* ------------------------------ online lobby ------------------------------ */
 
-  _onJoined(data, { resumed = false } = {}) {
+  _onJoined(data, { resumed = false, wasInParty = false } = {}) {
+    this._resumeReq = null;
     this.api.setToken(data.token);
     this.chat = [];
     this.lobby = {
@@ -438,9 +487,10 @@ class App {
       settings: { boardId: 'town', trophiesToWin: 3, minigameEveryRounds: 1 },
       name: this.me.name,
     };
-    // Only guests store a resume token: a host reload loses the authoritative GameCore state.
-    if (data.hostPeerId === data.peerId) this._clearResume();
-    else this._saveResume(data.token, data.room.id);
+    // Both guests and hosts store a resume token for reload recovery (host also restores the
+    // authoritative state from a guest snapshot via hostResume/resumeState).
+    const isHost = data.hostPeerId === data.peerId;
+    this._saveResume(data.token, data.room.id, (resumed && wasInParty) ? { inParty: true } : {});
     this._teardownMesh();
     this.mesh = new PartyMesh({
       api: this.api,
@@ -451,9 +501,13 @@ class App {
     });
     this.mesh.setSeq(data.seq);
     this.mesh.start();
-    if (resumed && data.hostPeerId && data.hostPeerId !== data.peerId) {
-      // Ask the host to re-send the authoritative snapshot (force-relayed so a stale DataChannel can't swallow it).
-      this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
+    if (resumed) {
+      if (isHost) {
+        if (wasInParty) this._resumeHostState();
+      } else if (data.hostPeerId) {
+        // Ask the host to re-send the authoritative snapshot (force-relayed so a stale DataChannel can't swallow it).
+        this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
+      }
     }
     this.renderLobby();
   }
@@ -516,6 +570,24 @@ class App {
     if (data.k === 'hello') {
       // A refreshed guest asks for the authoritative snapshot; relay it so a stale channel can't drop it.
       if (this.session && this.session.mode === 'host') this.session.resendSync(from);
+      return;
+    }
+    if (data.k === 'hostResume') {
+      // The host reloaded and asks the room for the latest snapshot it had synced to us.
+      if (this.session && this.session.mode === 'guest' && this.session.state && from) {
+        this.mesh.sendTo(from, { k: 'resumeState', nonce: data.nonce, state: this.session.state }, { forceRelay: true });
+      }
+      return;
+    }
+    if (data.k === 'resumeState') {
+      const req = this._resumeReq;
+      if (!req || data.nonce !== req.nonce || !this.lobby || !this.mesh) return;
+      if (!this.lobby.peers.some((p) => p.peerId === from)) return;
+      const st = data.state;
+      if (OnlineHostSession.canRestore(st, this.lobby.peerId)) {
+        const score = (Number(st.lastEventId) || 0) * 1000 + (Number(st.minigameIndex) || 0);
+        if (!req.best || score >= req.bestScore) { req.best = st; req.bestScore = score; }
+      }
       return;
     }
     if (data.k === 'chat') {
@@ -747,11 +819,13 @@ class App {
     });
     this._attachSession(session);
     this.showParty(session);
+    this._patchResume({ inParty: true });
   }
 
   _endPartyToLobby(message) {
     this._teardownSession();
     this.pendingTarget = null;
+    if (this._isHost()) this._patchResume({ inParty: false });
     if (!this.lobby) { this.showHome(); return; }
     if (this.screen !== 'lobby') {
       this.renderLobby();
@@ -765,6 +839,7 @@ class App {
   async leaveRoom() {
     this._teardownSession();
     this._teardownMesh();
+    this._resumeReq = null;
     this._clearResume();
     this.localCfg = null;
     this.lobby = null;

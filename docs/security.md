@@ -13,8 +13,9 @@
 | 静态资源 | 路径穿越、目录列举 | 仅允许 `/`、`/index.html`、`/styles.css`、`/config.js`、`/js/*`、`/shared/*`；解析后 `path.resolve` 校验必须落在 `publicDir` 或 `sharedDir` 内；拒绝 `..` 与 `\0`；目录不列举；`/favicon.ico` 204 |
 | TURN 滥用 | 公开 TURN 被白嫖中继流量 | 仅 `/api/ice`（需鉴权）下发**临时凭证**：coturn `use-auth-secret`，`username=<expiry>:<playerId>`、`credential=base64(HMAC-SHA1(secret, username))`，有效期 `ttlSec`；或静态凭证（不推荐，仅内网/测试） |
 | 踢人滥用 | 被踢者换房间继续骚扰 | 踢出后按 `playerId` 封禁 `limits.banMs`（默认 10 分钟），重新加入返回 `403 BANNED`；仅房主可踢，不可踢自己 |
-| 房主离开 | 群龙无首 / 状态分叉 | 服务端选举新主（最早加入者）并广播 `host-changed`；对局中换主不迁移权威状态，客户端回大厅由新房主重开（防止伪造状态）；房主刷新同样不做权威迁移 |
-| 会话恢复 | 令牌被其他页面/脚本读取或离线后长期有效 | 恢复令牌仅存 `sessionStorage`（仅当前标签页、关闭即清），不写 `localStorage`；`GET /api/session` 每次重新做 HMAC 校验 + peer 在线比对 + `playerId` 绑定并刷新 `lastSeen`；显式离开/被踢前端立即清除令牌且服务端移除 peer 使旧令牌 `PEER_GONE`；访客刷新期间 `pagehide` 不发 `beaconLeave`，但服务器 `peerStaleMs`（默认 45s）兜底清理关闭标签的成员 |
+| 房主离开/刷新 | 群龙无首 / 状态分叉 / 伪造恢复快照 | 房主主动离开：服务端选举新主（最早加入者）并广播 `host-changed`，对局不迁移权威状态、客户端回大厅由新房主重开。房主刷新：45s 宽限内凭原 HMAC 令牌 `/api/session` 恢复 host 身份，向在线访客广播 `hostResume{nonce}` 收集 `resumeState`，按 `lastEventId` 取最新且通过 `isValidRestoreState`（players 唯一且含房主、board/turn/minigame 引用、数值有限）的快照重建权威会话；只接受本房间成员（`lobby.peers`）的应答；超过 45s 未返回则按离开处理。恢复失败不会推进状态 |
+| 会话恢复 | 令牌被其他页面/脚本读取或离线后长期有效 | 恢复令牌仅存 `sessionStorage`（仅当前标签页、关闭即清），不写 `localStorage`；`GET /api/session` 每次重新做 HMAC 校验 + peer 在线比对 + `playerId` 绑定并刷新 `lastSeen`；显式离开/被踢前端立即清除令牌且服务端移除 peer 使旧令牌 `PEER_GONE`；访客与房主刷新期间 `pagehide` 不发 `beaconLeave`，但服务器 `peerStaleMs`（默认 45s）兜底清理关闭标签的成员 |
+| 房主刷新恢复快照 | 访客伪造/篡改 `resumeState` 注入非法状态 | `resumeState` 只接受当前房间 peer 的应答且必须匹配本轮 `nonce`；`isValidRestoreState` 校验 phase、2–8 名唯一 id 玩家且包含房主、board/tiles、turn、minigame id 在注册表内且 index 为整数、数值有限；不合法快照直接丢弃；无法完全防住“恶意客户端提交自洽但作弊的状态”——这与 P2P 休闲对战“玩家互信”模型一致（房主权威只防普通访客作弊，不防恢复源本身作弊） |
 
 明确不在范围内：信令服务器不解析 WebRTC 媒体（本项目不使用音视频轨道，仅 DataChannel）；对局数据在 DataChannel 直连路径下端到端不经服务器，服务器无法审计其内容；中继回退路径下业务消息会进入服务器内存态房间历史（不落盘、重启清空）。
 
@@ -38,4 +39,5 @@
 - 令牌无服务端吊销列表：踢人通过移除 peer 使旧令牌立即失效（`PEER_GONE`），离开同理。
 - 房间密码哈希使用固定盐（房间级）：因密码只保护房间信令、且加入受速率限制，风险可接受；如需更强可在 `rooms.js` 中为每个房间生成随机盐。
 - `config.js` 是公开静态文件：不要在其中放置任何密钥（只放 `apiBase`/`siteName`）。
-- 访客恢复令牌存于 `sessionStorage`，可被同源 XSS 读取（与内存令牌同等暴露面）；当前通过全量 DOM 安全构建 + 严格 CSP 控制该风险。生产环境必须全站 HTTPS，防止令牌在刷新后的 `/api/session` 请求中被中间人截获。
+- 访客与房主恢复令牌存于 `sessionStorage`，可被同源 XSS 读取（与内存令牌同等暴露面）；当前通过全量 DOM 安全构建 + 严格 CSP 控制该风险。生产环境必须全站 HTTPS，防止令牌在刷新后的 `/api/session` 请求中被中间人截获。
+- 房主刷新恢复依赖访客持有的快照，房主会信任 `lastEventId` 最高且结构合法的应答；这是为“休闲派对游戏不丢局”做的可用性取舍，不适用于需要强防作弊的竞技场景。

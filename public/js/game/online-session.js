@@ -5,6 +5,33 @@ import { formatEvent } from './events-text.js';
 
 const BLANK = { left: false, right: false, up: false, down: false, action: false };
 
+/** Structural validation for a host snapshot handed back by a guest after a host reload. */
+export function isValidRestoreState(st, hostId = null) {
+  if (!st || typeof st !== 'object') return false;
+  if (st.phase !== 'playing' && st.phase !== 'finished') return false;
+  if (!Array.isArray(st.players) || st.players.length < 2 || st.players.length > 8) return false;
+  if (!st.settings || typeof st.settings !== 'object') return false;
+  if (!st.turn || typeof st.turn !== 'object' || typeof st.turn.phase !== 'string') return false;
+  if (!st.board || !Array.isArray(st.board.tiles) || st.board.tiles.length < 8) return false;
+  if (!Number.isInteger(st.currentSeat) || st.currentSeat < 0 || st.currentSeat >= st.players.length) return false;
+  if (!Number.isFinite(st.round) || st.round < 1) return false;
+  const ids = new Set();
+  for (const p of st.players) {
+    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !p.id || typeof p.name !== 'string') return false;
+    if (ids.has(p.id)) return false;
+    ids.add(p.id);
+    if (!Array.isArray(p.items)) return false;
+    if (!Number.isFinite(p.coins) || !Number.isFinite(p.pos) || !Number.isFinite(p.trophies)) return false;
+  }
+  if (hostId && !ids.has(hostId)) return false;
+  if (st.minigame) {
+    if (typeof st.minigame.id !== 'string' || !MINIGAMES[st.minigame.id]) return false;
+    if (!Number.isInteger(st.minigame.index)) return false;
+  }
+  if (st.turn.phase === 'minigame' && !st.minigame) return false;
+  return true;
+}
+
 function fire(list, ...args) {
   for (const fn of list) {
     try { fn(...args); } catch (err) { console.error(err); }
@@ -17,14 +44,19 @@ function fire(list, ...args) {
  * `mgsync` snapshots over the PartyMesh (DataChannel when open, relay otherwise).
  */
 export class OnlineHostSession {
-  constructor({ mesh, myPeerId, peers = [], botCount = 0, settings = {}, getInput } = {}) {
+  constructor({ mesh, myPeerId, peers = [], botCount = 0, settings = {}, getInput, restoreState = null } = {}) {
     this.mode = 'host';
     this.mesh = mesh;
     this.myPeerId = myPeerId;
     this.getInput = getInput || (() => BLANK);
     this.core = new GameCore({ settings });
-    for (const peer of peers) this.core.addPlayer({ id: peer.peerId, name: peer.name });
-    for (let i = 0; i < botCount; i += 1) this.core.addPlayer({ id: 'b' + (i + 1), name: '机器人' + (i + 1), isBot: true });
+    if (restoreState) {
+      // Host reloaded mid-game: adopt the latest authoritative snapshot handed back by a guest.
+      this.core.state = JSON.parse(JSON.stringify(restoreState));
+    } else {
+      for (const peer of peers) this.core.addPlayer({ id: peer.peerId, name: peer.name });
+      for (let i = 0; i < botCount; i += 1) this.core.addPlayer({ id: 'b' + (i + 1), name: '机器人' + (i + 1), isBot: true });
+    }
     this.listeners = { update: [], toast: [], sfx: [] };
     this.sim = null;
     this.mgId = null;
@@ -39,14 +71,20 @@ export class OnlineHostSession {
     this._botTimer = null;
     this._destroyed = false;
     this._hasBotControl = false;
-    try {
-      if (this.core.state.players.length >= 2) this.core.startGame();
-    } catch (err) {
-      console.error('startGame failed', err);
-      this._emitToast(err.message || '无法开始游戏');
+    if (!restoreState) {
+      try {
+        if (this.core.state.players.length >= 2) this.core.startGame();
+      } catch (err) {
+        console.error('startGame failed', err);
+        this._emitToast(err.message || '无法开始游戏');
+      }
     }
+    // Broadcast the restored snapshot immediately; if a minigame was in flight a fresh sim
+    // for the same id/index starts from t=0 (the core state itself is preserved).
     this._afterMutation();
   }
+
+  static canRestore(state, hostId = null) { return isValidRestoreState(state, hostId); }
 
   get state() { return this.core.state; }
 

@@ -7,7 +7,7 @@
 - 线上为 **星型 WebRTC P2P 拓扑**（房主为权威节点），信令走 HTTP 长轮询；当 DataChannel 未建立或直连失败时自动降级为信令中继。
 - 后端达到线上项目水平：**HMAC 鉴权令牌、每路由令牌桶限流、coturn 临时 TURN 凭证、外置配置、安全响应头、CORS 白名单、请求体/路径防护、优雅退出**。
 - 完整自动化测试：`node:test` 59 项单测/集成测 + 信令端到端冒烟脚本 + 双浏览器真实联机 E2E（`scripts/e2e-browser.mjs`，覆盖刷新重连、移动端触控与音效，可选，需本机 Chrome/Edge）。
-- 对局体验：对局中访客刷新自动恢复身份并补发快照；移动端虚拟方向键 + 响应式布局；WebAudio 实时合成音效（静音开关持久化，零音频资源）。
+- 对局体验：对局中访客/房主刷新自动恢复身份与对局（房主权威状态从访客快照接续）；移动端虚拟方向键 + 响应式布局；WebAudio 实时合成音效（静音开关持久化，零音频资源）；GitHub Actions CI。
 
 ---
 
@@ -45,7 +45,7 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 | 7 种小游戏 | 极速冲刺、陨石躲避、金币大乱斗、相扑推挤、传递炸弹、猜拳大乱斗、方块对决（每局 15–90 秒，含机器人 AI） |
 | 本地同屏 | 1–4 名人类共用键盘（4 套键位方案），机器人补足至 2–8 人 |
 | 线上联机 | 房间码 / 邀请链接 / 公开房间列表、房间密码、房主踢人（10 分钟封禁）、房主迁移、聊天、中途加入观战、掉线/离开自动托管为机器人、房主一键重开 |
-| 对局中刷新重连（访客） | 访客令牌存 `sessionStorage`（仅当前标签页）；页面刷新后启动时用 `GET /api/session` 校验原令牌恢复同一 `peerId`，重连 DataChannel 并向房主发 `{k:'hello'}` 请求 `resendSync` 补发完整快照，不触发托管、不掉座位。显式离开/被踢会清除令牌；房主刷新不迁移权威状态（仍回大厅重开） |
+| 对局中刷新重连（访客 & 房主） | 令牌存 `sessionStorage`（仅当前标签页）。**访客刷新**：`GET /api/session` 恢复同一 `peerId`，重连 DataChannel 并 `hello → resendSync` 补发完整快照。**房主刷新**：同样恢复 host 身份，广播 `hostResume` 收集各访客手里的最新权威快照（取 `lastEventId` 最大者）并 `restoreState` 重建 `OnlineHostSession`，棋盘/回合/道具/金币完整接续；若刷新时正在小游戏，同一小游戏 id/index 从 0 秒重新开始；同时向访客广播 `reset` 触发立即重协商 DataChannel。无在线访客（如仅房主+机器人）时回到大厅。显式离开/被踢会清除令牌 |
 | 移动端触控 | `pointer: coarse` 或宽度 ≤ 760px 时显示虚拟方向键（W/A/S/D）与确认键（空格），Pointer Events + pointer capture，支持滑出取消与多点按压；首页/大厅/派对视图/商店单列响应式布局，无横向溢出 |
 | 音效与反馈 | WebAudio 实时合成（无音频文件）：掷骰、金币、道具、陷阱/受击、护盾、传送、事件卡、小游戏开始/倒计时滴答/结算、胜利、UI 点击；首次交互解锁 AudioContext；右上角静音开关状态持久化到 `localStorage`（`pummel-p2p.muted`） |
 | 信令服务 | 房间生命周期、长轮询游标重放、定向/广播信令、离线清理器、公开房间列表（不泄露令牌/密码哈希） |
@@ -96,6 +96,7 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 │           ├── minigame-view.js   # 7 个小游戏的 Canvas 渲染器
 │           ├── sfx.js             # WebAudio 合成音效（无资源文件，静音持久化）
 │           └── events-text.js     # 事件 → 提示文案
+├── .github/workflows/ci.yml   # CI：npm test + signaling:test + stun:self-test + build:site + e2e:browser
 ├── scripts/
 │   ├── build-site.mjs         # 打包静态站点到 deploy-site/（注入 apiBase）
 │   ├── signal-test.mjs        # 信令端到端冒烟 CLI
@@ -153,7 +154,7 @@ npm test
 npm run e2e:browser            # 自动探测浏览器；也可用 CHROME_PATH=/path/to/chrome 指定
 ```
 
-它会在随机端口启动真实 `server.js`，拉起两个独立的无头浏览器实例（模拟两台机器），跑通：创建房间 → 邀请链接 `#room=` 自动预填 → 访客加入 → 双方大厅同步 → WebRTC DataChannel（或自动中继回退）→ 大厅聊天 → 房主开局 → 房主掷骰同步 → 访客点击掷骰经 `intent` 由房主权威结算 → 掷骰音效计数 → **访客对局中刷新**（`/api/session` 校验原令牌、`peerId` 不变、房主未转托管、状态一致、`hello → resendSync` 补发、DataChannel 重建）→ 小游戏覆盖层 / `mgsync` 推进 / 访客键盘输入到达房主并正确释放 / Canvas 实际绘制 → **390×844 移动端模拟**（虚拟方向键可见、无横向溢出、CDP 触摸 `touchStart/touchEnd` 经 pointer → virtual key → `mgInput` 驱动房主侧输入）→ **音效静音开关**（`localStorage` 持久化 + `aria-pressed`）→ 访客中途离开、房主端自动托管为机器人（托管）→ 房主中途离开、访客被提升为新房主并回到大厅 → 新房主重开、旧房主以访客身份重新加入并同步 → 踢人流程（被踢者回首页且同身份重进被 BANNED 拒绝）→ 本地同屏（2 人类 + 2 机器人）操作与回合推进 → 全程无 JS 异常。
+它会在随机端口启动真实 `server.js`，拉起两个独立的无头浏览器实例（模拟两台机器），跑通：创建房间 → 邀请链接 `#room=` 自动预填 → 访客加入 → 双方大厅同步 → WebRTC DataChannel（或自动中继回退）→ 大厅聊天 → 房主开局 → 房主掷骰同步 → 访客点击掷骰经 `intent` 由房主权威结算 → 掷骰音效计数 → **访客对局中刷新**（`/api/session` 校验原令牌、`peerId` 不变、房主未转托管、状态一致、`hello → resendSync` 补发、DataChannel 重建）→ 小游戏覆盖层 / `mgsync` 推进 / 访客键盘输入到达房主并正确释放 / Canvas 实际绘制 → **390×844 移动端模拟**（虚拟方向键可见、无横向溢出、CDP 触摸 `touchStart/touchEnd` 经 pointer → virtual key → `mgInput` 驱动房主侧输入）→ **音效静音开关**（`localStorage` 持久化 + `aria-pressed`）→ **房主对局中刷新**（`/api/session` 保持 host 身份、`hostResume/resumeState` 从访客快照恢复棋盘与回合状态、玩家数据一致、无托管、`reset → 重新 offer` 重建 DataChannel、恢复后小游戏 `mgsync` 继续推进）→ 访客中途离开、房主端自动托管为机器人（托管）→ 房主中途离开、访客被提升为新房主并回到大厅 → 新房主重开、旧房主以访客身份重新加入并同步 → 踢人流程（被踢者回首页且同身份重进被 BANNED 拒绝）→ 本地同屏（2 人类 + 2 机器人）操作与回合推进 → 全程无 JS 异常。
 
 ---
 
@@ -168,7 +169,7 @@ npm run e2e:browser            # 自动探测浏览器；也可用 CHROME_PATH=/
 ## 已知边界
 
 - 房间状态为单实例内存态：重启即清空；横向扩容需要粘性会话或外置状态存储（当前定位单实例）。
-- 房主离开对局时不会迁移权威状态：其余玩家返回大厅，由新选举出的房主重新开局。房主刷新同理（不迁移权威状态），只有访客刷新能无缝恢复身份。
-- 访客恢复令牌只存在 `sessionStorage`（同标签页刷新有效，关闭标签即清）；若访客直接关闭标签而不点「离开」，服务器会在 `peerStaleMs`（默认 45s）无轮询后清理该成员，期间房主端视为在线，超时后转为机器人托管。
+- 房主离开对局时不会迁移权威状态：其余玩家返回大厅，由新选举出的房主重新开局。房主**刷新**页面则会通过访客快照恢复对局，但需要至少一名仍在线且持有最近 `sync` 的访客；若对局中刷新时正在小游戏，该小游戏从 0 秒重新开始（棋盘与回合状态完整保留）；若没有在线访客（如仅房主 + 机器人）则回到大厅。
+- 刷新恢复令牌只存在 `sessionStorage`（同标签页刷新有效，关闭标签即清）；若访客或房主直接关闭标签而不点「离开」，服务器会在 `peerStaleMs`（默认 45s）无轮询后清理该成员：期间房主端视为在线，访客超时后转为机器人托管；房主超时后按原逻辑触发 `host-changed`（其余玩家回大厅）。
 - 无 TURN 且双方处于对称 NAT 时，WebRTC 直连会失败并自动退化为信令中继：功能可用，但小游戏输入延迟升高（建议生产配置 coturn）。
 - 线上聊天与对局消息在直连时端到端经 DataChannel，不落盘；中继回退时会经过信令服务器的房间历史（内存，上限 `limits.maxHistory` 条）。

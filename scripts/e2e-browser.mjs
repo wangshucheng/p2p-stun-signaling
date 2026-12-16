@@ -7,7 +7,9 @@
 //           (or relay fallback) -> chat -> start -> host roll -> guest intent
 //           roll -> guest refresh resumes via /api/session + hello/resendSync ->
 //           minigame overlay/mgsync/guest input (keyboard + mobile touch D-pad)/
-//           canvas -> sound toggle -> guest leaves mid-game (host bot 托管) -> host leaves
+//           canvas -> sound toggle -> host refresh resumes authority from the
+//           guest snapshot (hostResume/resumeState + DC renegotiation) -> guest
+//           leaves mid-game (host bot 托管) -> host leaves
 //   room 2: host leaves mid-game -> guest promoted & back to lobby -> old host
 //           rejoins as guest -> new host restarts -> both back in party view
 //   room 3: kick flow -> kicked guest sent home, rejoin rejected by ban
@@ -428,6 +430,35 @@ async function main() {
     await host.eval(`document.getElementById('btn-sound').click(); true`);
     snd = await host.eval(`({ muted: window.__p2pApp.sfx.muted, stored: localStorage.getItem('pummel-p2p.muted'), pressed: document.getElementById('btn-sound').getAttribute('aria-pressed') })`);
     assert(snd.muted === false && snd.stored === '0' && snd.pressed === 'true', 'sound toggle unmutes');
+
+    // 9c. host refresh mid-game -> identity kept, authority restored from the guest's latest snapshot
+    const hostIdBefore = await host.eval(`window.__p2pApp.lobby.peerId`);
+    const preReload = await summary(host);
+    await host.reload();
+    await host.waitFor(`!!window.__p2pApp && window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host' && !!window.__p2pApp.session.state`, 'host resumed into party after reload', 15000);
+    const hostIdAfter = await host.eval(`window.__p2pApp.lobby.peerId`);
+    assert(hostIdAfter === hostIdBefore, `reloaded host kept its peer identity (${hostIdBefore.slice(0, 8)})`);
+    const hostAfter = await summary(host);
+    assert(hostAfter.phase === preReload.phase && hostAfter.round === preReload.round && hostAfter.currentSeat === preReload.currentSeat && hostAfter.turnPhase === preReload.turnPhase,
+      `host restored board/turn state from guest snapshot (round=${hostAfter.round} seat=${hostAfter.currentSeat} turn=${hostAfter.turnPhase} mg=${hostAfter.mg?.id || '-'})`);
+    assert(JSON.stringify(hostAfter.players) === JSON.stringify(preReload.players), 'host restored player positions/coins/items from guest snapshot');
+    assert(hostAfter.players.length === 2 && hostAfter.players.every((p) => !p.isBot && !p.name.includes('托管')), 'host restore kept both players human (no bot takeover)');
+    const guestAfterHostReload = await summary(guest);
+    assert(await guest.eval(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest'`), 'guest stayed in party view during host reload');
+    assert(guestAfterHostReload.round === hostAfter.round && guestAfterHostReload.currentSeat === hostAfter.currentSeat && guestAfterHostReload.turnPhase === hostAfter.turnPhase && JSON.stringify(guestAfterHostReload.players) === JSON.stringify(hostAfter.players),
+      'guest state consistent with restored host');
+    await waitFor(async () => (await host.eval(`window.__p2pApp.mesh.isOpen(window.__p2pApp.lobby.peers.find(p => p.peerId !== window.__p2pApp.lobby.peerId)?.peerId)`)) &&
+      (await guest.eval(`window.__p2pApp.mesh.isOpen(window.__p2pApp.mesh.hostPeerId)`)), { timeout: 15000, interval: 200, label: 'dc open after host reload' });
+    assert(true, 'WebRTC DataChannel re-negotiated after host reload (reset -> re-offer)');
+    if (hostAfter.mg) {
+      await guest.waitFor(`!document.getElementById('mg-overlay').classList.contains('hidden')`, 'guest minigame overlay after host restore', 5000);
+      const gt0 = (await summary(guest)).mg?.t ?? 0;
+      await sleep(900);
+      const gt1 = (await summary(guest)).mg?.t ?? 0;
+      const ht1 = (await summary(host)).mg?.t ?? 0;
+      assert(gt1 > gt0 && ht1 > 0, `minigame resumed on restored host (guest t ${gt0.toFixed(2)} -> ${gt1.toFixed(2)})`);
+    }
+    console.log(`  ok - host reload restored authority via guest snapshot (hostResume/resumeState, peerId ${hostIdAfter.slice(0, 8)})`);
 
     // 10. guest leaves mid-game -> host converts the departed player into a bot (托管)
     await guest.eval(`(() => { const b = document.querySelector('.party-top button'); if (!b) throw new Error('leave button missing'); b.click(); return true; })()`);

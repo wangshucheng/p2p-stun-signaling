@@ -32,6 +32,11 @@ export class PartyMesh {
     this.running = true;
     // Kick off the link / first offer immediately instead of waiting for the first long-poll to return.
     this._applyTopology(this.peers, this.hostPeerId);
+    // A (re)started host may be a refreshed tab whose old peer connections are gone.
+    // Tell guests to drop their stale links and renegotiate right away.
+    if (this.hostPeerId && this.hostPeerId === this.peerId && this.peers.some((p) => p.peerId !== this.peerId)) {
+      this.api.signal({ type: 'reset', data: { reason: 'host-restarted' } }).catch(() => {});
+    }
     this._loop();
   }
 
@@ -107,6 +112,10 @@ export class PartyMesh {
       case 'reset':
       case 'bye':
         this._dropLink(from);
+        // The host restarted (e.g. page reload): guests immediately offer a fresh connection.
+        if (type === 'reset' && from === this.hostPeerId && this.peerId !== this.hostPeerId && this.running) {
+          this._offerToHost();
+        }
         break;
       case 'relay':
         this.onEvent('message', { from, data, via: 'relay' });

@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unit & integration tests (node:test)
+        run: npm test
+      - name: Signaling end-to-end smoke
+        run: npm run signaling:test
+      - name: Standalone STUN self-test
+        run: npm run stun:self-test
+      - name: Static site build
+        run: node scripts/build-site.mjs
+      - name: Browser E2E (dual headless Chrome over CDP)
+        run: npm run e2e:browser

@@ -55,7 +55,7 @@
 - **拓扑**：房主为中心。访客在 `_applyTopology` 中发现自己不是房主且尚无到房主的链路时，创建 `RTCPeerConnection` + 有序可靠 DataChannel `party`，发出 offer；房主收到 offer 后创建连接、回 answer，并通过 `ondatachannel` 接管 DataChannel。
 - **信令通道**：`/api/signal` 的 `offer/answer/candidate` 定向发送；`relay` 用于 DataChannel 未就绪时承载业务消息（定向或广播）。
 - **发送策略**：`sendTo(peerId, data, { forceRelay })` 默认优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`forceRelay: true` 强制走信令中继（用于刷新后补齐 `sync`，避免 DataChannel 刚打开时的首包竞态）；`sendBroadcast` 由房主逐成员扇出，访客发往房主。
-- **启动即建连**：`start()` 在长轮询启动后立即调用 `_applyTopology`，访客第一时间向房主发 offer（不必等待下一次 `peers` 事件），刷新重连的 DataChannel 建立时间从数秒降到数百毫秒级。
+- **启动即建连**：`start()` 在长轮询启动后立即调用 `_applyTopology`，访客第一时间向房主发 offer（不必等待下一次 `peers` 事件），刷新重连的 DataChannel 建立时间从数秒降到数百毫秒级。房主端启动时若已有其他成员，会广播 `{type:'reset'}` 通知访客丢弃旧连接；访客收到房主的 `reset` 后立刻 `_dropLink` 并重新 `_offerToHost()`（旧标签页刷新后原 RTCPeerConnection 已不存在，靠这一握手完成重协商）。
 - **ICE**：首个连接建立前请求 `/api/ice`（带令牌），拿到 STUN + 可能存在的临时 TURN 凭证；失败时仍可用空配置 + relay 兜底。
 - **生命周期**：`peers`/`host-changed`/`kicked`/`fatal` 事件驱动大厅与对局状态；`stop()` 中断长轮询并关闭所有连接；`pagehide` 时用 `sendBeacon(text/plain)` 通知 `/api/leave`（可恢复的访客刷新除外，由服务端 45s 超时兜底清理关闭的标签）。
 
@@ -74,6 +74,7 @@
 - 小游戏期间 rAF 循环 20Hz 广播 `{k:'mgsync', mg:{id, index, snapshot}}`（仅快照，不含完整 state）；输入来自房主键盘方案 0 + 各访客 `mgInput`（按 `mgIndex` 过滤）。访客发送 `mgInput` 时按住状态按 45ms 节流，但按键按下/松开等边沿（`changed`）强制发送，避免释放帧落在节流窗口内被吞导致“粘键”。
 - 处理访客 `intent`（`roll/useItem/shopBuy`）时校验轮次归属（由 `GameCore` 抛 `NOT_YOUR_TURN` 等），失败回 `{k:'error'}`。
 - 成员离开：`handlePeerLeft(peerId)` 把对应对局玩家转为机器人托管并继续游戏；新成员加入：`resendSync()` 补发完整快照（中途加入者作为观战者）。`resendSync(peerId)` 带目标时以 `forceRelay: true` 经信令 relay 定向发送，供刷新恢复与 `hello` 使用；DataChannel 新开时房主主动全量 `resendSync()`。
+- 构造器支持 `restoreState`（房主刷新恢复）：跳过 `addPlayer/startGame`，把传入快照深拷贝为 `core.state`（保留棋盘、玩家、金币、道具、陷阱、回合与 `lastEventId`），随后走 `_afterMutation()` 广播 `sync`；若快照处于小游戏回合，则以同一 `minigame.id/index` 用新种子创建模拟器从 `t=0` 重启。`OnlineHostSession.canRestore(state, hostId)` 用 `isValidRestoreState` 做结构校验（phase/players 唯一且含房主/board/turn/minigame 引用有效/数值有限）。
 
 ### 对局中访客刷新重连（会话恢复）
 1. 加入成功时访客把 `{token, roomCode}` 写入 `sessionStorage['pummel-p2p.session']`；显式离开/被踢时清除。房主不写。
@@ -81,7 +82,15 @@
 3. 启动时先 `_tryResume()`：读 `sessionStorage` → 设置临时令牌 → `GET /api/session` 校验并刷新 `lastSeen`；失败则清令牌回到首页；成功则走 `_onJoined(data, {resumed: true})` 进入原座位（同一 `peerId`）。
 4. `mesh.start()` 立即发起 offer 重建 DataChannel，同时访客向房主发 `{k:'hello'}`（DC 未开自动走 relay）；房主校验发送者是本房间成员且存在会话后调用 `resendSync(from)` 定向回发当前 `sync`。
 5. 访客 App 收到 `sync` 后重建 `OnlineGuestSession` 并应用快照，UI 回到派对视图；若当前处于对局/小游戏，随后的 `mgsync` 继续推进。
-6. 房主端无需变更状态：peer 身份未变、未被清理则不会触发 `handlePeerLeft`，因此不会转托管；房主刷新不迁移权威状态（仍在本次范围之外）。
+6. 房主端无需变更状态：peer 身份未变、未被清理则不会触发 `handlePeerLeft`，因此不会转托管。
+
+### 对局中房主刷新（权威状态接续）
+1. 房主也会把 `{token, roomCode}` 写入 `sessionStorage`；开始/重开对局时追加 `inParty: true`。刷新时 `pagehide` 对可恢复的房主同样跳过 `beaconLeave`，服务端在 `peerStaleMs`（45s）内保留 host 身份与房间。
+2. 刷新后 `_tryResume()` 调 `GET /api/session`，返回 `hostPeerId === peerId` 且 `saved.inParty` 为真 → `_onJoined(..., {resumed:true, wasInParty:true})`：重建 mesh（立即广播 `reset` 让访客重新 offer）并进入 `_resumeHostState()`。
+3. `_resumeHostState()` 广播 `{k:'hostResume', nonce}`；仍停留在派对视图的访客用 `{k:'resumeState', nonce, state}` 强制经 relay 回传各自最新的 `OnlineGuestSession.state`。
+4. 房主在 900ms 收集窗口内按 `lastEventId`（次级 `minigameIndex`）选最靠前且通过 `OnlineHostSession.canRestore(state, hostPeerId)` 结构校验的快照；超时无有效快照（如访客已全部离开/仅机器人）则留在/回到大厅并提示。
+5. 用 `restoreState` 新建 `OnlineHostSession` 并 `showParty()`：核心状态原样接续；`_afterMutation()` 立即广播 `sync` 给所有访客，`turn.phase === 'minigame'` 时同一小游戏从 `t=0` 重启（id/index 不变），访客端由 `sync.mg` 自动切换并继续接收 `mgsync`。
+6. 房主在收集窗口期间若用户手动点了“开始游戏”，`_resumeHostState` 的定时器检测到 `session` 已存在会直接放弃恢复，不会覆盖新开局；`leaveRoom`/`showHome`/新的 `_onJoined` 会清空 `_resumeReq` 防串房。
 
 ### 线上访客 `OnlineGuestSession`
 - 仅接收快照并渲染；`act()` 将操作转为 `intent` 发给房主；小游戏期间由渲染循环以约 20Hz 发送 `mgInput`（空白输入不重复发送，减少中继开销）。
@@ -99,5 +108,6 @@
 - 长轮询"旧 waiter 悬挂"修复：同一 peer 新 poll 到达时先完成旧响应，再挂新 waiter；`res.close` 清理 waiter。
 - 机器人定时器、rAF 句柄、长轮询 `AbortController`、DataChannel/RTCPeerConnection 均在 `destroy()/stop()/close()` 中释放。
 - `http-app.close()` 调用 `server.closeAllConnections()` 避免长轮询 keep-alive 阻塞测试/退出。
-- 房主离开对局不迁移权威状态：访客收到 `host-changed` 后回到大厅（新主机为房主），避免伪造/分叉状态。
+- 房主离开对局不迁移权威状态：访客收到 `host-changed` 后回到大厅（新主机为房主），避免伪造/分叉状态；但房主**刷新**会在 45s 宽限内凭原令牌与访客快照恢复同一权威会话（见上节），超过 45s 未返回则仍按离开处理。
 - 访客刷新恢复只覆盖“页面刷新/短时间重连”：`peerId` 与令牌由服务端保留，但超过 `peerStaleMs`（45s）仍无 `/api/session` 或轮询到达的成员会被清理并触发托管。
+- 房主刷新恢复的信任边界：状态快照来自访客（任何在线访客都可应答，房主只做结构与数值校验），在“玩家互信”的休闲 P2P 模型下可接受；无法防止恶意改造客户端伪造快照。房主恢复失败时停留在房间大厅，不会卡死。

@@ -64,6 +64,8 @@
 
 `offer` / `answer` / `candidate` / `reset` / `relay` / `bye`。`to` 为空表示广播；`to === from` → `400 INVALID_TARGET`；目标不在房间 → `409 PEER_NOT_FOUND`。`data` 序列化后不得超过 `maxBodyBytes`（`413 DATA_TOO_LARGE`）。
 
+> `reset` 在房主标签页刷新/重启 mesh 时以广播发送（`{reason:'host-restarted'}`）。访客收到后丢弃旧 RTCPeerConnection 并立即向房主重新发起 offer，避免旧连接半开导致 `sync`/`mgsync` 停滞。`bye` 仍仅表示离开，不触发重连。
+
 ## 3. 系统消息（poll 的 messages[] 项）
 
 结构：`{seq, from, to, type, data, ts}`；`from === null` 为系统发送。
@@ -86,11 +88,15 @@
 | `intent` | 访客→房主 | `{op: 'roll'\|'useItem'\|'shopBuy', itemId?, targetId?}` | 操作请求；房主按 `GameCore` 规则校验 |
 | `mgInput` | 访客→房主 | `{mgIndex, input: {left, right, up, down, action}}` | 小游戏输入（按住时约 20Hz 节流；按下/松开等边沿变化立即发送且不受节流限制；索引不匹配则丢弃） |
 | `hello` | 访客→房主 | `{}` | 访客刷新/重连后请求补发权威快照（`{k:'hello'}`）；房主收到后以 `relay` 强制定向回发当前 `sync` |
+| `hostResume` | 房主→全员 | `{nonce}` | 房主刷新恢复后广播，向访客索取各自持有的最新权威状态快照；`nonce` 用于匹配本轮请求 |
+| `resumeState` | 访客→房主 | `{nonce, state}` | 访客对 `hostResume` 的应答：回传当前 `OnlineGuestSession.state`（强制走 `relay` 防旧 DataChannel 吞噬）；房主按 `lastEventId`（次级 `minigameIndex`）选取最靠前的一份做结构校验后恢复 |
 | `chat` | 访客→房主 | `{text}` | 访客提交聊天；房主补全 `from/name` 后广播 |
 | `chat` | 房主→全员 | `{from, name, text}` | 聊天广播（同时回显给发送者的本地列表） |
 | `error` | 房主→访客 | `{message}` | 操作被拒绝（非法回合、金币不足等） |
 
 `sync` 既用于状态变化后的全量广播，也用于定向补齐：访客刷新后通过 `GET /api/session` 恢复同一 `peerId` 并重建 DataChannel，向房主发 `hello`（DataChannel 尚未就绪时自动走 relay），房主调用 `resendSync(peerId)` 以 `{forceRelay: true}` 经信令 `relay` 定向回发当前快照，避免首包丢失。客户端收到 `sync` 时重建 `OnlineGuestSession` 状态；房主端在每个 DataChannel 新打开时也会主动 `resendSync()`。
+
+房主刷新恢复流程：房主同样用原令牌调用 `GET /api/session`（返回的 `hostPeerId === peerId`，服务端在 `peerStaleMs` 内保留其 host 身份）→ mesh 启动并广播 `reset` 让访客重建连接 → 广播 `hostResume{nonce}` → 在线访客各自以 `resumeState{nonce, state}` 应答 → 房主在 900ms 收集窗口内选 `lastEventId` 最大且通过 `isValidRestoreState` 校验的快照，重建 `OnlineHostSession`（`restoreState`）并广播新 `sync`。若快照中 `turn.phase === 'minigame'`，同一 `minigame.id/index` 的小游戏模拟器以新种子从 `t=0` 重新开始（棋盘、金币、道具、奖杯、回合归属均保留）。
 
 `state` 即 `GameCore.state` 的 JSON 深拷贝，包含：`phase`、`settings`、`board`、`players[]`、`currentSeat`、`round`、`turn{phase, itemUsed, extraRoll, extraRollUsed}`、`traps`、`pendingMinigame`、`minigame`、`minigameIndex`、`winnerId`、`lastEventId`。
 
