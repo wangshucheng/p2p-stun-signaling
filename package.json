@@ -1,0 +1,17 @@
+{
+  "name": "p2p-stun-signaling",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HTTP signaling server for WebRTC P2P, browser test page, and a standalone STUN server",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "stun": "node stun/stun-server.js",
+    "stun:self-test": "node stun/stun-server.js --self-test",
+    "signaling:test": "node scripts/signal-test.js"
+  },
+  "dependencies": {}
+}
