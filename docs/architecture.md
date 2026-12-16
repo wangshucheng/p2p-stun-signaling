@@ -55,13 +55,14 @@
 - **拓扑**：房主为中心。访客在 `_applyTopology` 中发现自己不是房主且尚无到房主的链路时，创建 `RTCPeerConnection` + 有序可靠 DataChannel `party`，发出 offer；房主收到 offer 后创建连接、回 answer，并通过 `ondatachannel` 接管 DataChannel。
 - **信令通道**：`/api/signal` 的 `offer/answer/candidate` 定向发送；`relay` 用于 DataChannel 未就绪时承载业务消息（定向或广播）。
 - **发送策略**：`sendTo(peerId, data, { forceRelay })` 默认优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`forceRelay: true` 强制走信令中继（用于刷新后补齐 `sync`，避免 DataChannel 刚打开时的首包竞态）；`sendBroadcast` 由房主逐成员扇出，访客发往房主。
+- **强制纯中继模式**：`new PartyMesh({..., forceRelay:true})`（由 `?relay=1` 或 `window.__P2P_FORCE_RELAY__` 触发）跳过所有 offer/answer 建连与 DataChannel 发送，`sendTo` 一律走信令 relay；`stats()` 暴露 `{forceRelay, links, open, relayTx, relayRx}` 统计，用于调试无 TURN/对称 NAT 降级路径与 E2E 断言。
 - **启动即建连**：`start()` 在长轮询启动后立即调用 `_applyTopology`，访客第一时间向房主发 offer（不必等待下一次 `peers` 事件），刷新重连的 DataChannel 建立时间从数秒降到数百毫秒级。房主端启动时若已有其他成员，会广播 `{type:'reset'}` 通知访客丢弃旧连接；访客收到房主的 `reset` 后立刻 `_dropLink` 并重新 `_offerToHost()`（旧标签页刷新后原 RTCPeerConnection 已不存在，靠这一握手完成重协商）。
 - **ICE**：首个连接建立前请求 `/api/ice`（带令牌），拿到 STUN + 可能存在的临时 TURN 凭证；失败时仍可用空配置 + relay 兜底。
 - **生命周期**：`peers`/`host-changed`/`kicked`/`fatal` 事件驱动大厅与对局状态；`stop()` 中断长轮询并关闭所有连接；`pagehide` 时用 `sendBeacon(text/plain)` 通知 `/api/leave`（可恢复的访客刷新除外，由服务端 45s 超时兜底清理关闭的标签）。
 
 ## 4. 会话模型
 
-所有会话（本地 / 线上房主 / 线上访客）向上层 UI 暴露统一接口：`mode`、`state`、`mg`（当前小游戏 `{id, index, meta, snapshot}` 或 `null`）、`mgResult`、`controlledIds()`、`act(op, payload)`、`on('update'|'toast'|'sfx')`。`sfx` 事件携带本批 `GameCore` 事件数组，由 `main.js` 映射为 WebAudio 合成音效（如 `roll → dice`、`coins → coin/buy`、`minigameStart → start`、`minigameEnd → result`、`gameOver → win`），不依赖音频文件。
+所有会话（本地 / 线上房主 / 线上访客）向上层 UI 暴露统一接口：`mode`、`state`、`mg`（当前小游戏 `{id, index, meta, snapshot}` 或 `null`）、`mgResult`、`replay`（本地回放帧 `[{state, label}]`，最多 600 帧）、`controlledIds()`、`act(op, payload)`、`on('update'|'toast'|'sfx')`。`sfx` 事件携带本批 `GameCore` 事件数组，由 `main.js` 映射为 WebAudio 合成音效（如 `roll → dice`、`coins → coin/buy`、`minigameStart → start`、`minigameEnd → result`、`gameOver → win`），不依赖音频文件。
 
 ### 本地同屏 `LocalSession`
 - 构造时按 `humans`（`h1..h4`）与 `bots`（`b1..`）建 `GameCore` 并立即 `startGame()`。
@@ -96,11 +97,16 @@
 - 仅接收快照并渲染；`act()` 将操作转为 `intent` 发给房主；小游戏期间由渲染循环以约 20Hz 发送 `mgInput`（空白输入不重复发送，减少中继开销）。
 - 通过 `events` 中的 `minigameEnd`/`gameOver` 推导结算面板与胜利面板。
 
+### 观战（中途加入）与本地回放
+- **观战判定**：访客会话在 `state.players` 中找不到自己的 `peerId` 即视为观战者（对局中途加入、未占座位）。`main.js` 据此在标题显示「线上 · 观战 👁」、在行动面板显示「观战中…房主开始下一局后自动加入」并提前返回（不渲染掷骰/道具/商店按钮）；棋盘与小游戏覆盖层照常实时渲染，`mgInput` 不发送（找不到自己的玩家对象）。房主新成员加入或收到 `hello` 时 `resendSync` 补发快照，观战端自行进入派对视图。房主开局（含新一局）时成员即玩家，观战者自动转为正式玩家。
+- **回放记录**：三类会话维护 `replay[]`；`_recordReplay(label)` 以 `state.lastEventId + phase` 去重（同帧仅补全空 label），深拷贝当前 `state` 并附带本批事件汇总文案（`formatEvent`），超过 600 帧时丢弃最旧帧。`LocalSession._afterMutation` / `OnlineHostSession._afterMutation` 在每次权威状态变化后记录；`OnlineGuestSession.handleMessage('sync')` 在应用快照后记录。回放只含棋盘状态帧，不含小游戏过程画面。
+- **回放 UI**：`showParty` 在 `.stage` 内新增 `#replay-bar`（⏮ / ▶⏸ / ⏭ / 帧信息 / 退出回放）与顶栏 `#btn-replay`「🎬 回放」，胜利覆盖层在 `session.replay.length > 1` 时追加「观看回放」按钮。`_openReplay()` 复制帧数组、置 `this.replay = {frames, idx, playing, lastTs}` 并隐藏结算/胜利覆盖层；`_startPartyLoop` 检测到回放态时优先推进回放（自动播放约 650ms/帧）并只绘制回放帧的棋盘，屏蔽小游戏覆盖层与实时输入；`_renderAction` 提示正在回放，`_renderOverlays` 隐藏所有覆盖层；退出回放清空状态并重绘行动面板与覆盖层。回放完全本地，无协议交互。
+
 ## 5. 渲染层
 
 - `board-view.js`：`computeBoardLayout(n)` 在 `cols×rows` 网格中选取"周长 ≥ n、浪费最小且格子最接近正方形"的矩形，将 n 个格子均匀分布在矩形环上；`drawBoard` 绘制背景、环形路径、格子（图标 + 编号）、香蕉皮陷阱、玩家棋子（当前玩家脉冲光环、同名格棋子环形错位、机器人 🤖、冠军 👑）。
-- `minigame-view.js`：7 个小游戏各有一个 Canvas 渲染器，输入统一为 `{id, index, meta, snapshot}` 与 `state`（用于解析名字/座位颜色）。
-- `main.js` 的派对循环按 rAF 持续绘制：有 `mg` 时显示小游戏覆盖层并画模拟器快照，否则画棋盘；状态变化（`update` 事件）时重绘 HUD（玩家卡、行动面板、商店、目标选择、结算/胜利覆盖层）。
+- `minigame-view.js`：9 个小游戏各有一个 Canvas 渲染器，输入统一为 `{id, index, meta, snapshot}` 与 `state`（用于解析名字/座位颜色）；打地鼠按人数分栏绘制各自 3×3 地洞/准星/得分，拔河绘制巨怪、绳子位移、拔河进度条与玩家 `taps` 榜。
+- `main.js` 的派对循环按 rAF 持续绘制：回放态优先画回放帧；否则有 `mg` 时显示小游戏覆盖层并画模拟器快照，否则画棋盘；状态变化（`update` 事件）时重绘 HUD（玩家卡、行动面板、商店、目标选择、结算/胜利覆盖层）。
 - 移动端与音效：`#touch-controls` 内为 4 向虚拟方向键（映射 `KeyW/KeyA/KeyS/KeyD`）+ 确认键（`Space`），按钮通过 Pointer Events（`pointerdown` + `setPointerCapture`，`pointerup/pointercancel/lostpointercapture` 释放）调用 `Input.pressVirtual/releaseVirtual`，与键盘共用同一 `Input` 状态；`@media (pointer: coarse), (max-width: 760px)` 显示触控层，`@media (max-width: 760px)` 做首页单列、玩家面板横向滚动等响应式调整（`index.html` 带 `viewport`）。`public/js/game/sfx.js` 懒创建 `AudioContext`（首次 `pointerdown/keydown` 解锁），每次播放用振荡器 + 增益包络合成短音，`localStorage['pummel-p2p.muted']` 持久化静音；小游戏最后 5 秒由派对循环逐秒播放 `tick` 倒计时（`_mgTickKey/_lastTickSec` 去重）。
 
 ## 6. 并发与健壮性要点

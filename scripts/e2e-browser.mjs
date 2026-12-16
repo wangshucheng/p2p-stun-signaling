@@ -13,7 +13,8 @@
 //   room 2: host leaves mid-game -> guest promoted & back to lobby -> old host
 //           rejoins as guest -> new host restarts -> both back in party view
 //   room 3: kick flow -> kicked guest sent home, rejoin rejected by ban
-//   local:  2 humans + 2 bots hotseat -> HUD/board render -> roll advances turn
+//   local:  2 humans + 2 bots hotseat -> HUD/board render -> roll advances turn ->
+//           replay frames recorded, replay bar scrubs and exits cleanly
 //
 // Usage:
 //   npm run e2e:browser
@@ -574,6 +575,24 @@ async function main() {
       return s && (s.seat !== localSeatBefore || s.turn === 'minigame' || s.mg);
     }, { label: 'local roll advanced the turn', timeout: 6000 });
     assert(true, 'local hotseat (2 humans + 2 bots) rolls and advances');
+
+    // 13b. replay: scrub through recorded frames and exit back to the live view
+    await host.waitFor(`window.__p2pApp.session.replay.length >= 2`, 'replay frames recorded');
+    const replayCount = await host.eval(`window.__p2pApp.session.replay.length`);
+    await host.eval(`document.getElementById('btn-replay').click(); true`);
+    await host.waitFor(`!document.getElementById('replay-bar').classList.contains('hidden')`, 'replay bar shown');
+    const replayInfo = await host.eval(`document.getElementById('replay-info').textContent`);
+    assert(replayInfo.includes(`1/${replayCount}`) || replayInfo.includes('回放'), `replay bar shows frame info (${replayInfo.slice(0, 50)})`);
+    await host.waitFor(`!document.getElementById('replay-prev').disabled || window.__p2pApp.replay.idx === 0`, 'replay prev state');
+    await host.eval(`document.getElementById('replay-next').click(); true`);
+    const idxAfterNext = await host.eval(`window.__p2pApp.replay.idx`);
+    assert(idxAfterNext === 1, `replay next steps to frame 2 (idx=${idxAfterNext})`);
+    await host.waitFor(`document.getElementById('replay-prev').disabled === false`, 'replay prev enabled after step');
+    const replayPainted = await host.eval(`(() => { const c = document.getElementById('board-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`);
+    assert(replayPainted, 'replay frame renders the board');
+    await host.eval(`document.getElementById('replay-exit').click(); true`);
+    await host.waitFor(`window.__p2pApp.replay === null && document.getElementById('replay-bar').classList.contains('hidden')`, 'replay exited');
+    assert(true, `replay recorded ${replayCount} frames, stepped and exited cleanly`);
     await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
     await host.waitFor(`window.__p2pApp.screen === 'home'`, 'local session exited to home');
 

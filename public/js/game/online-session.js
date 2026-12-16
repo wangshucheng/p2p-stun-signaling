@@ -4,6 +4,7 @@ import { ITEMS } from '/shared/items.js';
 import { formatEvent } from './events-text.js';
 
 const BLANK = { left: false, right: false, up: false, down: false, action: false };
+const REPLAY_MAX = 600;
 
 /** Structural validation for a host snapshot handed back by a guest after a host reload. */
 export function isValidRestoreState(st, hostId = null) {
@@ -71,6 +72,7 @@ export class OnlineHostSession {
     this._botTimer = null;
     this._destroyed = false;
     this._hasBotControl = false;
+    this.replay = [];
     if (!restoreState) {
       try {
         if (this.core.state.players.length >= 2) this.core.startGame();
@@ -171,11 +173,28 @@ export class OnlineHostSession {
     this._afterMutation();
   }
 
+  _recordReplay(label = '') {
+    const st = this.core.state;
+    const last = this.replay[this.replay.length - 1];
+    if (last && last.state.lastEventId === st.lastEventId && last.state.phase === st.phase) {
+      if (label && !last.label) last.label = String(label).slice(0, 90);
+      return;
+    }
+    this.replay.push({ state: JSON.parse(JSON.stringify(st)), label: String(label || '').slice(0, 90) });
+    while (this.replay.length > REPLAY_MAX) this.replay.shift();
+  }
+
   _afterMutation() {
     const state = this.core.state;
     const events = this.core.drainEvents();
-    for (const ev of events) this._emitToast(formatEvent(state, ev));
+    const labels = [];
+    for (const ev of events) {
+      const text = formatEvent(state, ev);
+      if (text) labels.push(text);
+      this._emitToast(text);
+    }
     if (events.length) this._emitSfx(events);
+    this._recordReplay(labels.join('；'));
     this._pendingEvents.push(...events);
     if (state.phase === 'playing' && state.turn.phase === 'minigame' && state.minigame && !this.sim) this._startMinigame();
     this._scheduleBot();
@@ -324,6 +343,19 @@ export class OnlineGuestSession {
     this.listeners = { update: [], toast: [], sfx: [] };
     this._destroyed = false;
     this._lastInputSent = 0;
+    this.replay = [];
+  }
+
+  _recordReplay(label = '') {
+    const st = this.state;
+    if (!st) return;
+    const last = this.replay[this.replay.length - 1];
+    if (last && last.state.lastEventId === st.lastEventId && last.state.phase === st.phase) {
+      if (label && !last.label) last.label = String(label).slice(0, 90);
+      return;
+    }
+    this.replay.push({ state: JSON.parse(JSON.stringify(st)), label: String(label || '').slice(0, 90) });
+    while (this.replay.length > REPLAY_MAX) this.replay.shift();
   }
 
   on(event, fn) {
@@ -386,9 +418,10 @@ export class OnlineGuestSession {
         this.mg = null;
       }
       const events = data.events || [];
+      const labels = [];
       for (const ev of events) {
         const text = formatEvent(this.state, ev);
-        if (text) this._emitToast(text);
+        if (text) { labels.push(text); this._emitToast(text); }
         if (ev.type === 'minigameEnd') {
           const meta = MINIGAMES[ev.id];
           this.mgResult = {
@@ -407,6 +440,7 @@ export class OnlineGuestSession {
         }
       }
       if (events.length) this._emitSfx(events);
+      this._recordReplay(labels.join('；'));
       // A sync without minigameEnd but with a cleared minigame clears stale mg
       if (!data.mg && prevMgIndex) { /* keep mgResult for overlay */ }
       this._emitUpdate();

@@ -11,12 +11,15 @@ import { ApiError } from './api.js';
  * - Handles join/leave/kick/host-change notifications from the poll stream.
  */
 export class PartyMesh {
-  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = () => {} }) {
+  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = () => {}, forceRelay = false }) {
     this.api = api;
     this.peerId = peerId;
     this.hostPeerId = hostPeerId || null;
     this.peers = peers.map((p) => ({ ...p }));
     this.onEvent = onEvent;
+    this.forceRelay = !!forceRelay;
+    this.relayTx = 0;
+    this.relayRx = 0;
     this.links = new Map();
     this.seq = 0;
     this.running = false;
@@ -34,7 +37,7 @@ export class PartyMesh {
     this._applyTopology(this.peers, this.hostPeerId);
     // A (re)started host may be a refreshed tab whose old peer connections are gone.
     // Tell guests to drop their stale links and renegotiate right away.
-    if (this.hostPeerId && this.hostPeerId === this.peerId && this.peers.some((p) => p.peerId !== this.peerId)) {
+    if (!this.forceRelay && this.hostPeerId && this.hostPeerId === this.peerId && this.peers.some((p) => p.peerId !== this.peerId)) {
       this.api.signal({ type: 'reset', data: { reason: 'host-restarted' } }).catch(() => {});
     }
     this._loop();
@@ -88,7 +91,7 @@ export class PartyMesh {
     const ids = new Set(this.peers.map((p) => p.peerId));
     for (const id of [...this.links.keys()]) if (!ids.has(id)) this._dropLink(id);
     this.onEvent('peers', { peers: this.peers, hostPeerId: this.hostPeerId, hostChanged, prevHost });
-    if (this.running && this.hostPeerId && this.hostPeerId !== this.peerId) {
+    if (this.running && !this.forceRelay && this.hostPeerId && this.hostPeerId !== this.peerId) {
       if (!this.links.has(this.hostPeerId)) this._offerToHost();
     }
   }
@@ -113,11 +116,12 @@ export class PartyMesh {
       case 'bye':
         this._dropLink(from);
         // The host restarted (e.g. page reload): guests immediately offer a fresh connection.
-        if (type === 'reset' && from === this.hostPeerId && this.peerId !== this.hostPeerId && this.running) {
+        if (type === 'reset' && !this.forceRelay && from === this.hostPeerId && this.peerId !== this.hostPeerId && this.running) {
           this._offerToHost();
         }
         break;
       case 'relay':
+        this.relayRx += 1;
         this.onEvent('message', { from, data, via: 'relay' });
         break;
       default: break;
@@ -251,20 +255,30 @@ export class PartyMesh {
    */
   async sendTo(peerId, data, { forceRelay = false } = {}) {
     if (!peerId || peerId === this.peerId) return false;
-    const link = this.links.get(peerId);
-    if (!forceRelay && link && link.dc && link.dc.readyState === 'open') {
-      try {
-        link.dc.send(JSON.stringify(data));
-        return true;
-      } catch { /* fall through to relay */ }
+    if (!this.forceRelay) {
+      const link = this.links.get(peerId);
+      if (!forceRelay && link && link.dc && link.dc.readyState === 'open') {
+        try {
+          link.dc.send(JSON.stringify(data));
+          return true;
+        } catch { /* fall through to relay */ }
+      }
     }
     try {
       await this.api.signal({ type: 'relay', to: peerId, data });
+      this.relayTx += 1;
       return false;
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.status === 404)) this._dropLink(peerId);
       return false;
     }
+  }
+
+  /** Lightweight diagnostics used by the browser E2E tests. */
+  stats() {
+    let open = 0;
+    for (const link of this.links.values()) if (link.dc && link.dc.readyState === 'open') open += 1;
+    return { forceRelay: this.forceRelay, links: this.links.size, open, relayTx: this.relayTx, relayRx: this.relayRx };
   }
 
   /** Sends to every other peer (host fans out per peer; guest goes to host). */

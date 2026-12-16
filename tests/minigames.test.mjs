@@ -17,9 +17,9 @@ function runSim(id, count, { bot = true, seed = 12345, maxSeconds = 130 } = {}) 
   return { sim, steps, players };
 }
 
-test('minigame registry exposes metadata for 7 minigames', () => {
-  assert.equal(MINIGAME_IDS.length, 7);
-  assert.equal(MINIGAME_META.length, 7);
+test('minigame registry exposes metadata for 9 minigames', () => {
+  assert.equal(MINIGAME_IDS.length, 9);
+  assert.equal(MINIGAME_META.length, 9);
   for (const m of MINIGAME_META) {
     assert.ok(m.id && m.name && m.icon && m.desc && m.controls);
     assert.ok(m.durationMs >= 10000);
@@ -123,6 +123,63 @@ test('bomb-pass: bomb is always held by a living player while running', () => {
   const snap = sim.snapshot();
   for (const p of snap.players) if (p.hasBomb) assert.equal(p.alive, true);
   assert.equal(sim.ranking().length, 6);
+});
+
+test('whack-mole: humans move the cursor and whack an active mole for score', () => {
+  const players = [{ id: 'a', isBot: false }, { id: 'b', isBot: false }];
+  const sim = createMinigame('whack-mole', { players, seed: 7 });
+  const none = { left: false, right: false, up: false, down: false, action: false };
+  let snap;
+  for (let i = 0; i < 600; i += 1) {
+    sim.step(1 / 60, { a: none, b: none });
+    snap = sim.snapshot();
+    if (snap.players[0].hole >= 0) break;
+  }
+  assert.ok(snap.players[0].hole >= 0, 'a mole should appear for player a');
+  let guard = 0;
+  while (guard < 60 && !sim.finished()) {
+    guard += 1;
+    snap = sim.snapshot();
+    const p = snap.players[0];
+    if (p.hole < 0) break;
+    const hx = p.hole % 3;
+    const hy = Math.floor(p.hole / 3);
+    if (p.cx === hx && p.cy === hy) {
+      sim.step(1 / 60, { a: { ...none, action: true }, b: none });
+      break;
+    }
+    const dir = p.cx !== hx ? (p.cx < hx ? 'right' : 'left') : (p.cy < hy ? 'down' : 'up');
+    sim.step(1 / 60, { a: { ...none, [dir]: true }, b: none });
+    sim.step(1 / 60, { a: none, b: none });
+  }
+  const after = sim.snapshot().players[0];
+  assert.ok(after.score >= 1, `whacking the active mole should score (score=${after.score})`);
+  for (const pl of sim.snapshot().players) {
+    assert.ok(pl.hole >= -1 && pl.hole <= 8);
+    assert.equal(typeof pl.golden, 'boolean');
+  }
+  assert.equal(sim.ranking().length, 2);
+});
+
+test('tug-war: alternating taps pull the rope harder than holding one key', () => {
+  const players = [{ id: 'a', isBot: false }, { id: 'b', isBot: false }];
+  const sim = createMinigame('tug-war', { players, seed: 11 });
+  const DT60 = 1 / 60;
+  for (let i = 0; i < 300 && !sim.finished(); i += 1) {
+    // a alternates left / right with a release frame in between; b only ever holds left
+    let inpA = {};
+    if (i % 4 === 0) inpA = { left: true };
+    else if (i % 4 === 2) inpA = { right: true };
+    sim.step(DT60, { a: inpA, b: { left: true } });
+  }
+  const snap = sim.snapshot();
+  const a = snap.players.find((p) => p.id === 'a');
+  const b = snap.players.find((p) => p.id === 'b');
+  assert.ok(a.taps > b.taps + 2, `alternating taps (${a.taps}) should beat single-key (${b.taps})`);
+  assert.equal(b.taps, 1, 'holding one side only registers once');
+  assert.ok(snap.rope >= -1 && snap.rope <= 1);
+  assert.ok(snap.bossPull > 0);
+  assert.equal(sim.ranking()[0], 'a');
 });
 
 test('deterministic seeds produce identical rankings', () => {

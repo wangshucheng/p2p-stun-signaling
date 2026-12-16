@@ -321,6 +321,118 @@ function drawSpeedTetris(ctx, snap, state) {
   });
 }
 
+function drawWhackMole(ctx, snap, state) {
+  bg(ctx, '#14241a', '#1d3325');
+  const ps = snap.players;
+  const n = ps.length;
+  const cols = Math.min(4, Math.max(1, n));
+  const rows = Math.ceil(n / cols);
+  const cellW = MG_W / cols;
+  const cellH = MG_H / rows;
+  ps.forEach((p, i) => {
+    const m = metaOf(state, p.id);
+    const ox = (i % cols) * cellW;
+    const oy = Math.floor(i / cols) * cellH;
+    const gridSize = Math.min(cellW - 22, cellH - 52);
+    const cell = gridSize / 3;
+    const bx = ox + (cellW - gridSize) / 2;
+    const by = oy + 36;
+    label(ctx, `${m.name} · 🔨 ${p.score}`, ox + cellW / 2, oy + 15, m.color, 12);
+    for (let gy = 0; gy < 3; gy += 1) {
+      for (let gx = 0; gx < 3; gx += 1) {
+        const idx = gy * 3 + gx;
+        const x = bx + gx * cell;
+        const y = by + gy * cell;
+        const pad = Math.max(2, cell * 0.08);
+        rr(ctx, x + pad, y + pad, cell - pad * 2, cell - pad * 2, 7);
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.stroke();
+        label(ctx, '🕳', x + cell / 2, y + cell / 2 + 1, '#6b7280', Math.max(10, Math.round(cell * 0.34)));
+        if (p.hole === idx) {
+          ctx.globalAlpha = p.golden ? 0.4 : 0.24;
+          circle(ctx, x + cell / 2, y + cell / 2, cell * 0.42, p.golden ? '#ffd166' : '#a3e635');
+          ctx.globalAlpha = 1;
+          label(ctx, p.golden ? '🌟' : '🐹', x + cell / 2, y + cell / 2 + 1, '#fff', Math.round(cell * 0.48));
+        }
+        if (p.cx === gx && p.cy === gy) {
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = m.color;
+          rr(ctx, x + pad, y + pad, cell - pad * 2, cell - pad * 2, 7);
+          ctx.stroke();
+          circle(ctx, x + cell * 0.82, y + cell * 0.18, Math.max(3, cell * 0.07), m.color, '#fff', 1);
+        }
+      }
+    }
+  });
+}
+
+function drawTugWar(ctx, snap, state) {
+  bg(ctx, '#221528', '#301a1d');
+  label(ctx, snap.rope > 0.05 ? '玩家队占优！' : snap.rope < -0.05 ? '巨怪正在发力！' : '势均力敌！', MG_W / 2, 26, '#fff', 16);
+  const y = 185;
+  ctx.fillStyle = 'rgba(255,255,255,0.06)';
+  ctx.fillRect(80, y - 4, MG_W - 160, 8);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  for (let k = 0; k <= 10; k += 1) ctx.fillRect(80 + ((MG_W - 160) * k) / 10 - 1, y - 12, 2, 24);
+  const cx = MG_W / 2 + snap.rope * 280;
+  ctx.font = '64px "Segoe UI Emoji", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('👹', 96, y);
+  label(ctx, '巨怪', 96, y + 48, '#ff7a9c', 12);
+  ctx.strokeStyle = '#c8a165';
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(128, y);
+  ctx.lineTo(cx, y);
+  ctx.stroke();
+  ctx.strokeStyle = '#f4d58d';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(128, y);
+  ctx.lineTo(cx, y);
+  ctx.stroke();
+  ctx.fillStyle = '#ff4d4f';
+  ctx.fillRect(cx - 2, y - 26, 4, 52);
+  ctx.beginPath();
+  ctx.moveTo(cx + 2, y - 26);
+  ctx.lineTo(cx + 30, y - 18);
+  ctx.lineTo(cx + 2, y - 10);
+  ctx.closePath();
+  ctx.fill();
+  const ps = snap.players;
+  const n = ps.length;
+  const baseX = MG_W - 92;
+  ps.forEach((p, i) => {
+    const m = metaOf(state, p.id);
+    const py = y - 96 + (n === 1 ? 96 : (i / (n - 1)) * 192);
+    const px = baseX - (i % 2) * 24;
+    ctx.strokeStyle = m.color + '88';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(Math.min(cx + 40, baseX - 76), y);
+    ctx.stroke();
+    circle(ctx, px, py, 12, m.color, '#fff', 2);
+    label(ctx, m.name, px - 18, py - 5, m.color, 11, 'right');
+    label(ctx, `${p.taps} 次`, px - 18, py + 10, '#ffd166', 10, 'right');
+  });
+  const bw = 360;
+  const bx = (MG_W - bw) / 2;
+  const by = 392;
+  rr(ctx, bx, by, bw, 16, 8);
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fill();
+  const pos = Math.max(0, Math.min(1, (snap.rope + 1) / 2));
+  circle(ctx, bx + bw * pos, by + 8, 9, '#ffd166', '#fff', 2);
+  label(ctx, '← 巨怪', bx - 10, by + 8, '#ff7a9c', 11, 'right');
+  label(ctx, '玩家 →', bx + bw + 10, by + 8, '#3ddc97', 11, 'left');
+  label(ctx, `巨怪拉力 ${snap.bossPull}/s`, MG_W / 2, by - 18, 'rgba(255,255,255,0.6)', 11);
+}
+
 const RENDERERS = {
   'mash-race': drawMashRace,
   'meteor-dodge': drawMeteorDodge,
@@ -329,6 +441,8 @@ const RENDERERS = {
   'bomb-pass': drawBombPass,
   'rps-arena': drawRpsArena,
   'speed-tetris': drawSpeedTetris,
+  'whack-mole': drawWhackMole,
+  'tug-war': drawTugWar,
 };
 
 export function drawMinigame(ctx, mg, state, opts = {}) {

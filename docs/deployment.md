@@ -130,13 +130,15 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 ## 9. 发布前验证清单
 
 ```bash
-npm test                      # 59 项自动化测试
-npm run signaling:test        # 信令端到端冒烟（进程内临时服务器）
-npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge）
+npm test                      # 66 项自动化测试
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
+npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge）
+npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
 curl -s $BASE/api/health
 ```
 
-以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`（使用 runner 自带 Chrome 的无头 CDP）。
+以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`（使用 runner 自带 Chrome 的无头 CDP）。
+
+排障提示：若怀疑是网络/中继路径问题，可在客户端 URL 后加 `?relay=1` 强制该端跳过 DataChannel 全程走信令 relay，对比是否恢复即可区分 NAT/ICE 问题与业务逻辑问题；`window.__p2pApp.mesh.stats()` 可查看 `links/open/relayTx/relayRx`。

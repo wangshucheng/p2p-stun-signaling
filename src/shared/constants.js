@@ -8,7 +8,7 @@ export const COIN_START = 10;
 export const PHASE = { LOBBY: 'lobby', PLAYING: 'playing', FINISHED: 'finished' };
 export const TURN_PHASE = { IDLE: 'idle', ROLL: 'roll', RESOLVING: 'resolving', SHOP: 'shop', MINIGAME: 'minigame' };
 
-export const BOARD_IDS = ['town', 'volcano', 'candy'];
+export const BOARD_IDS = ['town', 'volcano', 'candy', 'space', 'pirate'];
 export const MINIGAME_ROUND_MS = 1500;
 
 export const TILE_META = {

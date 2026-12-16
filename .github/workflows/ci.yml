@@ -28,3 +28,5 @@ jobs:
         run: node scripts/build-site.mjs
       - name: Browser E2E (dual headless Chrome over CDP)
         run: npm run e2e:browser
+      - name: 3-browser E2E (spectator + relay-only path over CDP)
+        run: npm run e2e:multi

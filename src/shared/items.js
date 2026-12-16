@@ -9,6 +9,8 @@ export const ITEMS = {
   doubleRoll: { id: 'doubleRoll', name: '连击骰子', icon: '🎲', cost: 12, target: 'self', desc: '本回合移动后再掷一次' },
   mischief: { id: 'mischief', name: '恶作剧炸弹', icon: '💣', cost: 14, target: 'all-others', desc: '其他所有玩家各损失 3 金币' },
   curse: { id: 'curse', name: '倒霉诅咒', icon: '🧿', cost: 9, target: 'other', desc: '目标下一回合只能掷出 1 点' },
+  freeze: { id: 'freeze', name: '急冻怀表', icon: '🧊', cost: 11, target: 'other', desc: '把目标冻住，下一回合暂停一次（护盾可挡）' },
+  magnet: { id: 'magnet', name: '磁力手套', icon: '🧲', cost: 9, target: 'all-others', desc: '从其他每名玩家各吸取 2 金币（护盾可挡）' },
 };
 
 export const ITEM_ORDER = Object.keys(ITEMS);

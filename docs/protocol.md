@@ -94,7 +94,11 @@
 | `chat` | 房主→全员 | `{from, name, text}` | 聊天广播（同时回显给发送者的本地列表） |
 | `error` | 房主→访客 | `{message}` | 操作被拒绝（非法回合、金币不足等） |
 
-`sync` 既用于状态变化后的全量广播，也用于定向补齐：访客刷新后通过 `GET /api/session` 恢复同一 `peerId` 并重建 DataChannel，向房主发 `hello`（DataChannel 尚未就绪时自动走 relay），房主调用 `resendSync(peerId)` 以 `{forceRelay: true}` 经信令 `relay` 定向回发当前快照，避免首包丢失。客户端收到 `sync` 时重建 `OnlineGuestSession` 状态；房主端在每个 DataChannel 新打开时也会主动 `resendSync()`。
+`sync` 既用于状态变化后的全量广播，也用于定向补齐：访客刷新后通过 `GET /api/session` 恢复同一 `peerId` 并重建 DataChannel，向房主发 `hello`（DataChannel 尚未就绪时自动走 relay），房主调用 `resendSync(peerId)` 以 `{forceRelay: true}` 经信令 `relay` 定向回发当前快照，避免首包丢失。客户端收到 `sync` 时重建 `OnlineGuestSession` 状态；房主端在每个 DataChannel 新打开时也会主动 `resendSync()`。访客在加入房间后也会立即发一次 `hello`（大厅阶段房主尚无会话时忽略），因此**对局中途加入的观战者**、或错过 `peers` 变更的纯中继访客也能在第一时间拿到最新 `sync`。观战端只读不写：其 `state.players` 不包含自己的 `peerId`，UI 显示观战态且不发 `intent`/`mgInput`。
+
+协议本身没有为回放新增消息：回放帧完全由各客户端在本地 `sync` / 状态变化时记录，回放控制条只在本地渲染，不产生任何网络流量。
+
+强制中继调试开关：客户端 URL 带 `?relay=1`（或 `window.__P2P_FORCE_RELAY__ = true`）时，`PartyMesh` 不创建、不发起 WebRTC 连接，所有 `sendTo` 一律调用 `POST /api/signal {type:'relay', to, data}`；业务消息格式与 DataChannel 路径完全一致，`mesh.stats()` 返回 `{forceRelay, links, open, relayTx, relayRx}` 供 E2E 断言。
 
 房主刷新恢复流程：房主同样用原令牌调用 `GET /api/session`（返回的 `hostPeerId === peerId`，服务端在 `peerStaleMs` 内保留其 host 身份）→ mesh 启动并广播 `reset` 让访客重建连接 → 广播 `hostResume{nonce}` → 在线访客各自以 `resumeState{nonce, state}` 应答 → 房主在 900ms 收集窗口内选 `lastEventId` 最大且通过 `isValidRestoreState` 校验的快照，重建 `OnlineHostSession`（`restoreState`）并广播新 `sync`。若快照中 `turn.phase === 'minigame'`，同一 `minigame.id/index` 的小游戏模拟器以新种子从 `t=0` 重新开始（棋盘、金币、道具、奖杯、回合归属均保留）。
 
@@ -104,7 +108,7 @@
 
 `GameCore` 事件含 `type` 与自增 `eid`：
 
-`gameStart`、`turnStart`、`turnSkipped`、`turnEnd`、`roll{playerId, dice, bonus, steps, cursed?, source?}`、`move{playerId, from, to, steps, source}`、`coins{playerId, delta, reason, coins}`、`itemGain{playerId, itemId, reason}`、`shopOpen`、`shopClose`、`itemBought`、`minigameTile`、`eventCard{card}`、`itemUsed{itemId, targetId?}`、`trapPlaced{tile}`、`trap{playerId, ownerId, skip}`、`shieldBlocked`、`itemStolen`、`swap{a, b}`、`cursed`、`skip`、`extraRoll`、`minigameStart{id, afterRoundEnd}`、`minigameEnd{id, ranking, rewards}`、`gameOver{winnerId}`、`inventoryFull`。
+`gameStart`、`turnStart`、`turnSkipped`、`turnEnd`、`roll{playerId, dice, bonus, steps, cursed?, source?}`、`move{playerId, from, to, steps, source}`、`coins{playerId, delta, reason, coins}`、`itemGain{playerId, itemId, reason}`、`shopOpen`、`shopClose`、`itemBought`、`minigameTile`、`eventCard{card}`、`itemUsed{itemId, targetId?}`、`trapPlaced{tile}`、`trap{playerId, ownerId, skip}`、`shieldBlocked{playerId, effect}`（`effect` 可取 `freeze` / `magnet` 等被护盾挡下的负面效果）、`itemStolen`、`swap{a, b}`、`cursed{playerId}`、`frozen{playerId}`（急冻怀表命中，下回合跳过）、`skip`、`extraRoll`、`minigameStart{id, afterRoundEnd}`、`minigameEnd{id, ranking, rewards}`、`gameOver{winnerId}`、`inventoryFull`；磁力手套的金币转移会为双方各发一条 `coins{reason:'magnet'}` 事件。
 
 ## 6. 小游戏模拟器接口与快照
 
@@ -129,6 +133,8 @@ createSim({ players: [{id, isBot}], seed }) -> {
 | `bomb-pass` | 45s | `holderId, fuse, bomb{x,y}?, players[{id, x, y, alive, hasBomb}]` | 四方向移动；接触即传递炸弹，引线归零爆炸淘汰持有者 |
 | `rps-arena` | ≤60s | `round, rounds(5), phase('pick'\|'reveal'), timeLeft, players[{id, cursor, locked, move\|null, score}]` | pick 阶段 left/right 切换手势、action 锁定；每赢一名对手 +1 分 |
 | `speed-tetris` | 90s | `players[{id, alive, lines, score, board(200 字符，10×20 行优先), piece{t, cells:[x,y,...]}, reason}]` | left/right 移动、up 旋转、down 软降、action 硬降；消行给随机对手塞 ≤2 行垃圾；顶出/垃圾挤出淘汰 |
+| `whack-mole` | 20s | `players[{id, cx, cy, score, hole(-1 或 0..8), golden}]` | 方向键移动准星（格子边沿）、action 敲击当前地洞；普通地鼠 1 分、金地鼠 2 分，超时自动缩回 |
+| `tug-war` | 15s | `t, rope(-1..1), bossPull, players[{id, taps}]` | 全员对巨怪拔河；left/right 交替按才计入 `taps`，同侧连按无效；`|rope|>=1` 或 15s 结束，按 `taps` 排名 |
 
 `step(dt)` 的 `dt` 由宿主按固定步长 ≤ 1/60s 调用；机器人逻辑内置于模拟器（`isBot` 玩家忽略外部输入）。浏览器端渲染器位于 `public/js/game/minigame-view.js`。
 

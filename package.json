@@ -15,6 +15,7 @@
     "build:site": "node scripts/build-site.mjs",
     "signaling:test": "node scripts/signal-test.mjs",
     "e2e:browser": "node scripts/e2e-browser.mjs",
+    "e2e:multi": "node scripts/e2e-multi.mjs",
     "test": "node --test \"tests/*.test.mjs\""
   }
 }

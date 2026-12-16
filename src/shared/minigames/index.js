@@ -5,8 +5,10 @@ import * as sumoPush from './sumo-push.js';
 import * as bombPass from './bomb-pass.js';
 import * as rpsArena from './rps-arena.js';
 import * as speedTetris from './speed-tetris.js';
+import * as whackMole from './whack-mole.js';
+import * as tugWar from './tug-war.js';
 
-const MODULES = [mashRace, meteorDodge, coinGrab, sumoPush, bombPass, rpsArena, speedTetris];
+const MODULES = [mashRace, meteorDodge, coinGrab, sumoPush, bombPass, rpsArena, speedTetris, whackMole, tugWar];
 
 export const MINIGAMES = {};
 for (const m of MODULES) MINIGAMES[m.meta.id] = { ...m.meta, createSim: m.createSim };

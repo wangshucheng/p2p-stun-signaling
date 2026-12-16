@@ -33,6 +33,7 @@
 - [ ] 进程守护（systemd / Docker restart: unless-stopped）+ 健康检查 `/api/health`。
 - [ ] 房间为内存态：接受重启后房间清空（客户端提示重新加入）；不要对同一房间跨实例负载均衡，除非启用源 IP 粘性。
 - [ ] 移动端触控与音效均为纯前端能力：无新增网络面；`#btn-sound` 只读写本站 `localStorage`（键 `pummel-p2p.muted`），上线前确认 CSP 仍不含 `unsafe-inline`（当前所有脚本均为同源 ES 模块，音效由 WebAudio API 运行时合成，无外部音频域名）。
+- [ ] 观战与回放：观战端是只读角色（不发 `intent`/`mgInput`，不占座位），不改变房主权威逻辑；回放数据仅保存在客户端内存中，无导出/分享接口，不新增服务端存储或攻击面。`?relay=1` 只是客户端让 `PartyMesh` 跳过 DataChannel、继续调用既有鉴权 + 限流的 `/api/signal` `relay` 通道，不增加服务端新路由；发布前可用 `npm run e2e:multi` 验证 3 浏览器 + 纯中继路径。
 
 ## 3. 已知取舍
 

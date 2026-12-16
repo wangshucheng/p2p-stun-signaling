@@ -254,6 +254,32 @@ export class GameCore {
         target.curse = true;
         this._emit({ type: 'cursed', playerId: target.id });
         break;
+      case 'freeze':
+        if (target.shield) {
+          target.shield = false;
+          this._emit({ type: 'shieldBlocked', playerId: target.id, effect: 'freeze' });
+        } else {
+          target.skipTurns += 1;
+          this._emit({ type: 'frozen', playerId: target.id });
+        }
+        break;
+      case 'magnet': {
+        for (const o of this.state.players) {
+          if (o.id === p.id) continue;
+          if (o.shield) {
+            o.shield = false;
+            this._emit({ type: 'shieldBlocked', playerId: o.id, effect: 'magnet' });
+            continue;
+          }
+          const take = Math.min(2, o.coins);
+          if (take <= 0) continue;
+          o.coins -= take;
+          p.coins += take;
+          this._emit({ type: 'coins', playerId: o.id, delta: -take, reason: 'magnet', coins: o.coins });
+          this._emit({ type: 'coins', playerId: p.id, delta: take, reason: 'magnet', coins: p.coins });
+        }
+        break;
+      }
       default:
         break;
     }

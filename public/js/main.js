@@ -10,7 +10,7 @@ import { ITEMS, ITEM_ORDER } from '/shared/items.js';
 import { BOARD_IDS } from '/shared/constants.js';
 import { MINIGAMES } from '/shared/minigames/index.js';
 
-const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果王国' };
+const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 const LS_ID = 'pummel-p2p.playerId';
 const LS_NAME = 'pummel-p2p.name';
 const RESUME_KEY = 'pummel-p2p.session';
@@ -66,6 +66,12 @@ class App {
     this.toastBox = null;
     this.sfx = new Sfx();
     this._resumeReq = null;
+    this.replay = null;
+    // ?relay=1 forces all peer traffic over the server signaling relay (exercises the
+    // TURN-less/symmetric-NAT fallback path without needing a real coturn instance).
+    let forceRelay = !!window.__P2P_FORCE_RELAY__;
+    try { forceRelay = forceRelay || new URLSearchParams(location.search).get('relay') === '1'; } catch { /* ignore */ }
+    this.forceRelay = forceRelay;
   }
 
   _loadIdentity() {
@@ -142,6 +148,7 @@ class App {
         case 'trap':
         case 'trapPlaced':
         case 'cursed':
+        case 'frozen':
         case 'skip':
         case 'turnSkipped': this.sfx.play('bad'); break;
         case 'shieldBlocked': this.sfx.play('shield'); break;
@@ -162,6 +169,7 @@ class App {
       this.session = null;
     }
     this.partyEls = null;
+    this.replay = null;
   }
 
   _teardownMesh() {
@@ -497,10 +505,16 @@ class App {
       peerId: data.peerId,
       hostPeerId: data.hostPeerId,
       peers: data.peers || [],
+      forceRelay: this.forceRelay,
       onEvent: (type, payload) => this._onMeshEvent(type, payload),
     });
     this.mesh.setSeq(data.seq);
     this.mesh.start();
+    if (!isHost && data.hostPeerId) {
+      // Ask the host for a snapshot right away: harmless in a fresh lobby, and lets a
+      // late joiner (spectator) or relay-only guest get state even if a peers change was missed.
+      this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
+    }
     if (resumed) {
       if (isHost) {
         if (wasInParty) this._resumeHostState();
@@ -930,23 +944,37 @@ class App {
     const resultOverlay = h('div', { class: 'overlay hidden', id: 'result-overlay' });
     const winnerOverlay = h('div', { class: 'overlay winner hidden', id: 'winner-overlay' });
     const soundBtn = this._soundButton();
+    const replayBtn = h('button', {
+      class: 'btn small', id: 'btn-replay', type: 'button', title: '观看本局回放',
+      onclick: () => this._openReplay(),
+    }, '🎬 回放');
+    const replayBar = h('div', { class: 'replay-bar hidden', id: 'replay-bar' },
+      h('button', { class: 'btn small', id: 'replay-prev', type: 'button', onclick: () => this._replayStep(-1) }, '⏮'),
+      h('button', { class: 'btn small primary', id: 'replay-play', type: 'button', onclick: () => this._replayToggle() }, '▶ 播放'),
+      h('button', { class: 'btn small', id: 'replay-next', type: 'button', onclick: () => this._replayStep(1) }, '⏭'),
+      h('span', { class: 'replay-info', id: 'replay-info' }),
+      h('button', { class: 'btn small', id: 'replay-exit', type: 'button', onclick: () => this._exitReplay() }, '退出回放')
+    );
     const screen = h('div', { class: 'party-screen' },
       h('header', { class: 'party-top' },
         h('button', { class: 'btn small', onclick: () => this._exitParty() }, '← 离开'),
         h('div', { class: 'party-title', id: 'party-title' }, '💥 揍击派对'),
         h('div', { class: 'party-round', id: 'party-round' }),
+        replayBtn,
         soundBtn
       ),
       h('div', { class: 'party-main' },
         h('aside', { class: 'players-panel', id: 'players-panel' }),
         h('section', { class: 'stage' },
           h('div', { class: 'board-wrap' }, boardCanvas, mgOverlay, resultOverlay, winnerOverlay),
+          replayBar,
           h('div', { class: 'action-panel', id: 'action-panel' }),
           this._touchControls()
         )
       )
     );
     this.root.replaceChildren(screen);
+    this.replay = null;
     this.partyEls = {
       title: screen.querySelector('#party-title'),
       round: screen.querySelector('#party-round'),
@@ -963,6 +991,11 @@ class App {
       mgHint: screen.querySelector('#mg-hint'),
       resultOverlay,
       winnerOverlay,
+      replayBar,
+      replayPrev: screen.querySelector('#replay-prev'),
+      replayPlay: screen.querySelector('#replay-play'),
+      replayNext: screen.querySelector('#replay-next'),
+      replayInfo: screen.querySelector('#replay-info'),
     };
     this._renderPartyChrome();
     this._startPartyLoop();
@@ -982,6 +1015,22 @@ class App {
       if (!els) return;
       const st = s.state;
       const mg = s.mg;
+      if (this.replay) {
+        const rp = this.replay;
+        if (!rp.lastTs) rp.lastTs = ts;
+        if (rp.playing && ts - rp.lastTs >= 650) {
+          rp.lastTs = ts;
+          if (rp.idx < rp.frames.length - 1) rp.idx += 1;
+          if (rp.idx >= rp.frames.length - 1) rp.playing = false;
+          this._syncReplayBar();
+        }
+        const frame = rp.frames[rp.idx];
+        els.mgOverlay.classList.add('hidden');
+        els.boardCanvas.classList.remove('dim');
+        if (frame) drawBoard(els.boardCtx, frame.state, { t: ts / 1000, replay: true });
+        this.partyRaf = requestAnimationFrame(loop);
+        return;
+      }
       if (mg) {
         els.mgOverlay.classList.remove('hidden');
         els.boardCanvas.classList.add('dim');
@@ -1044,9 +1093,10 @@ class App {
       els.round.textContent = '';
       return;
     }
-    const modeLabel = s.mode === 'local' ? '本地同屏' : s.mode === 'host' ? '线上 · 房主' : '线上 · 玩家';
+    const spectator = s.mode === 'guest' && !!st && !st.players.some((p) => p.id === s.myPeerId);
+    const modeLabel = s.mode === 'local' ? '本地同屏' : s.mode === 'host' ? '线上 · 房主' : spectator ? '线上 · 观战' : '线上 · 玩家';
     const boardName = st.board ? (BOARD_NAMES[st.board.id] || st.board.id) : '';
-    els.title.textContent = `💥 揍击派对 · ${boardName} · ${modeLabel}`;
+    els.title.textContent = `💥 揍击派对 · ${boardName} · ${modeLabel}${spectator ? ' 👁' : ''}`;
     els.round.textContent = st.phase === 'playing' ? `第 ${st.round} 轮` : st.phase === 'finished' ? '🏁 游戏结束' : '';
     this._renderPlayers(st);
     this._renderAction();
@@ -1098,8 +1148,20 @@ class App {
     const box = els.action;
     box.replaceChildren();
     if (!st) { box.appendChild(h('div', { class: 'action-hint' }, '正在同步游戏状态…')); return; }
+    if (this.replay) {
+      box.appendChild(h('div', { class: 'action-hint' }, '🎬 正在回放本局…请使用棋盘下方的回放控制条'));
+      return;
+    }
     const controlled = s.controlledIds();
     const cur = st.players[st.currentSeat];
+    if (s.mode === 'guest' && !st.players.some((p) => p.id === s.myPeerId)) {
+      box.appendChild(h('div', { class: 'action-hint spectator-hint' }, '👁 观战中：你正在观看本局，房主开始下一局后自动加入。'));
+      if (cur) {
+        box.appendChild(h('div', { class: 'muted small' },
+          `第 ${st.round} 轮 · 轮到 ${cur.name}${st.turn.phase === 'minigame' ? ' · 🎮 小游戏进行中' : ''}${st.phase === 'finished' ? ' · 🏁 已结束' : ''}`));
+      }
+      return;
+    }
     if (st.phase === 'finished') {
       box.appendChild(h('div', { class: 'action-hint' }, '🏁 游戏已结束'));
       return;
@@ -1206,6 +1268,11 @@ class App {
     const els = this.partyEls;
     if (!s || !els) return;
     const st = s.state;
+    if (this.replay) {
+      els.winnerOverlay.classList.add('hidden');
+      els.resultOverlay.classList.add('hidden');
+      return;
+    }
     const res = s.mgResult;
     const showWinner = !!(res && res.finished) || !!(st && st.phase === 'finished' && st.winnerId && !res);
     const showResult = !!(res && !res.finished);
@@ -1224,6 +1291,9 @@ class App {
       } else {
         btns.push(h('span', { class: 'muted small' }, '等待房主开始新一局…'));
         btns.push(h('button', { class: 'btn', onclick: () => this.leaveRoom() }, '退出房间'));
+      }
+      if (Array.isArray(s.replay) && s.replay.length > 1) {
+        btns.push(h('button', { class: 'btn', id: 'btn-replay-win', onclick: () => this._openReplay() }, '🎬 观看回放'));
       }
       els.winnerOverlay.replaceChildren(
         h('div', { class: 'overlay-card winner-card' },
@@ -1251,6 +1321,64 @@ class App {
         )
       );
     }
+  }
+
+  /* ------------------------------- replay ------------------------------- */
+
+  _openReplay() {
+    const s = this.session;
+    const els = this.partyEls;
+    const frames = s && Array.isArray(s.replay) ? s.replay : [];
+    if (!frames.length) { this.toast('暂无可回放的对局'); return; }
+    this.replay = { frames: frames.slice(), idx: 0, playing: frames.length > 1, lastTs: 0 };
+    if (els) {
+      els.winnerOverlay.classList.add('hidden');
+      els.resultOverlay.classList.add('hidden');
+    }
+    this._syncReplayBar();
+  }
+
+  _syncReplayBar() {
+    const els = this.partyEls;
+    const rp = this.replay;
+    if (!els || !els.replayBar) return;
+    els.replayBar.classList.toggle('hidden', !rp);
+    if (!rp) return;
+    const frame = rp.frames[rp.idx] || null;
+    const st = frame && frame.state;
+    const bits = [`🎬 回放 ${rp.idx + 1}/${rp.frames.length}`];
+    if (st) bits.push(`第 ${st.round || 1} 轮`);
+    if (frame && frame.label) bits.push(frame.label);
+    els.replayInfo.textContent = bits.join(' · ');
+    if (els.replayPlay) els.replayPlay.textContent = rp.playing ? '⏸ 暂停' : '▶ 播放';
+    if (els.replayPrev) els.replayPrev.disabled = rp.idx <= 0;
+    if (els.replayNext) els.replayNext.disabled = rp.idx >= rp.frames.length - 1;
+  }
+
+  _replayToggle() {
+    const rp = this.replay;
+    if (!rp) return;
+    if (!rp.playing && rp.idx >= rp.frames.length - 1) rp.idx = 0;
+    rp.playing = !rp.playing;
+    rp.lastTs = 0;
+    this._syncReplayBar();
+  }
+
+  _replayStep(delta) {
+    const rp = this.replay;
+    if (!rp) return;
+    rp.playing = false;
+    rp.idx = Math.max(0, Math.min(rp.frames.length - 1, rp.idx + delta));
+    rp.lastTs = 0;
+    this._syncReplayBar();
+  }
+
+  _exitReplay() {
+    if (!this.replay) return;
+    this.replay = null;
+    this._syncReplayBar();
+    this._renderAction();
+    this._renderOverlays();
   }
 }
 

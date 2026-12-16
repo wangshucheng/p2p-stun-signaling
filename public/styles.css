@@ -352,6 +352,16 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
   .item-btn { max-width: 100%; }
 }
 
+/* ---------- replay & spectator ---------- */
+.replay-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 10px; padding: 8px 10px; border-radius: var(--radius);
+  background: rgba(74, 168, 255, 0.1); border: 1px solid rgba(74, 168, 255, 0.35);
+}
+.replay-info { flex: 1; min-width: 140px; font-size: 13px; font-weight: 700; color: #dbe4ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.replay-bar .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.spectator-hint { color: #ffd166; font-weight: 700; }
+
 /* ---------- scrollbars ---------- */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 8px; }

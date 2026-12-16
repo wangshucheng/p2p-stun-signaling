@@ -260,6 +260,56 @@ test('items: rocketDice, shield, stealCoins, stealItem, swap, doubleRoll, mischi
   assert.equal(core.getPlayer('p1').skipTurns, 0);
 });
 
+test('items: freeze skips the target next turn (shield blocks), magnet drains every other player', () => {
+  // freeze: target skips next turn and is auto-skipped when the seat reaches them
+  let core = freshCore({ players: 3 });
+  core.state.board = flatBoard();
+  forceDice(core, 2);
+  const f0 = core.getPlayer('p0');
+  const f1 = core.getPlayer('p1');
+  f0.items = ['freeze'];
+  core.useItem('p0', 'freeze', 'p1');
+  assert.equal(f1.skipTurns, 1);
+  let events = core.drainEvents();
+  assert.ok(events.some((e) => e.type === 'frozen' && e.playerId === 'p1'));
+  core.rollDice('p0'); // ends p0's turn -> p1 is frozen & skipped -> p2's turn
+  assert.equal(core.currentPlayer.id, 'p2');
+  events = core.drainEvents();
+  assert.ok(events.some((e) => e.type === 'turnSkipped' && e.playerId === 'p1'));
+  assert.equal(core.getPlayer('p1').skipTurns, 0);
+
+  // freeze blocked by shield
+  core = freshCore();
+  core.state.board = flatBoard();
+  core.getPlayer('p0').items = ['freeze'];
+  core.getPlayer('p1').shield = true;
+  core.drainEvents();
+  core.useItem('p0', 'freeze', 'p1');
+  assert.equal(core.getPlayer('p1').skipTurns, 0);
+  assert.equal(core.getPlayer('p1').shield, false);
+  events = core.drainEvents();
+  assert.ok(events.some((e) => e.type === 'shieldBlocked' && e.effect === 'freeze'));
+
+  // magnet drains 2 coins from every other player; shields block and are consumed
+  core = freshCore({ players: 3 });
+  const m0 = core.getPlayer('p0');
+  const m1 = core.getPlayer('p1');
+  const m2 = core.getPlayer('p2');
+  m1.coins = 5;
+  m2.coins = 1;
+  m2.shield = true;
+  m0.items = ['magnet'];
+  core.drainEvents();
+  core.useItem('p0', 'magnet');
+  assert.equal(m0.coins, 12);
+  assert.equal(m1.coins, 3);
+  assert.equal(m2.coins, 1);
+  assert.equal(m2.shield, false);
+  events = core.drainEvents();
+  assert.ok(events.some((e) => e.type === 'coins' && e.playerId === 'p0' && e.reason === 'magnet'));
+  assert.ok(events.some((e) => e.type === 'shieldBlocked' && e.playerId === 'p2' && e.effect === 'magnet'));
+});
+
 test('minigame flow: round-end trigger, rewards, round increment, victory', () => {
   const core = freshCore({ settings: { minigameEveryRounds: 1, trophiesToWin: 2 }, players: 3 });
   core.state.board = flatBoard();

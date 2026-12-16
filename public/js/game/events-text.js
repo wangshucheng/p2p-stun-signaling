@@ -45,6 +45,8 @@ export function formatEvent(state, ev) {
       return `🔄 ${n(ev.a)} 与 ${n(ev.b)} 交换了位置`;
     case 'cursed':
       return `${n(ev.playerId)} 被诅咒：下次只能掷出 1`;
+    case 'frozen':
+      return `🧊 ${n(ev.playerId)} 被急冻：下回合暂停`;
     case 'skip':
       return `${n(ev.playerId)} 倒霉一天：下回合暂停`;
     case 'turnSkipped':

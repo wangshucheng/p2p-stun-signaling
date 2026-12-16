@@ -5,6 +5,7 @@ import { ITEMS, ITEM_ORDER } from '../src/shared/items.js';
 import { TILE_META, COIN_START } from '../src/shared/constants.js';
 
 test('boards are deterministic, cyclic and use known tile types', () => {
+  assert.equal(BOARD_DEFS.length, 5);
   for (const def of BOARD_DEFS) {
     const a = buildBoard(def.id);
     const b = buildBoard(def.id);
@@ -29,7 +30,7 @@ test('advancePosition handles forward wrap, exact lap and backward moves', () =>
 });
 
 test('items catalog is complete and consistent', () => {
-  assert.equal(ITEM_ORDER.length, 10);
+  assert.equal(ITEM_ORDER.length, 12);
   for (const id of ITEM_ORDER) {
     const it = ITEMS[id];
     assert.equal(it.id, id);
@@ -37,5 +38,6 @@ test('items catalog is complete and consistent', () => {
     assert.ok(it.cost > 0);
     assert.ok(['self', 'other', 'all-others'].includes(it.target));
   }
+  assert.ok(ITEMS.freeze && ITEMS.magnet);
   assert.ok(COIN_START > 0);
 });
