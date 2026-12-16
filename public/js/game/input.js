@@ -32,6 +32,11 @@ export class InputManager {
 
   setEnabled(v) { this.enabled = !!v; if (!v) this.down.clear(); }
 
+  /** Virtual on-screen key (mobile touch controls), mapped to the same key codes as the keyboard. */
+  pressVirtual(code) { if (code) this.down.add(code); }
+
+  releaseVirtual(code) { if (code) this.down.delete(code); }
+
   any(codes) {
     for (const c of codes) if (this.down.has(c)) return true;
     return false;

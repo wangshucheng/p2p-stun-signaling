@@ -70,6 +70,7 @@ export class ApiClient {
   }
   signal(body) { return this.request('POST', '/api/signal', { body }); }
   ice() { return this.request('GET', '/api/ice'); }
+  session() { return this.request('GET', '/api/session'); }
   leave() {
     const token = this.token;
     if (!token) return Promise.resolve(null);

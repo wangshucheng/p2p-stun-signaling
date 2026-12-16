@@ -4,7 +4,7 @@
 
 ## 1. 认证
 
-- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join` 外，其余接口需要 `Authorization: Bearer <token>`。
+- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join` 外，其余接口（含 `GET /api/session`、`GET /api/ice`、`GET /api/poll`、`POST /api/signal`、`PATCH /api/rooms/:id`、`POST /api/rooms/:id/kick`、`POST /api/leave`）需要 `Authorization: Bearer <token>`。
 - `POST /api/leave` 额外接受 `Content-Type: text/plain` 的 JSON 体并把 `token` 放在 body 中（便于 `navigator.sendBeacon`）。
 - 令牌格式：`v1.<base64url(payload)>.<base64url(hmacSha256(secret, "v1." + payloadB64))>`。
   - payload：`{sub: peerId, room: roomId, playerId, name, iat, exp}`（秒）。
@@ -27,6 +27,7 @@
 | `POST /api/signal` | signal | Bearer + `{type, to?, data?}` | `200 {ok, seq, broadcast}` |
 | `POST /api/leave` | ip | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
 | `GET /api/ice` | ice | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
+| `GET /api/session` | ip | Bearer | `200 {ok, room, peerId, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
 
 **校验规则**
 
@@ -41,7 +42,18 @@
 
 **Peer（公开视图）**：`{peerId, name, playerId, isHost, joinedAt}`。
 
+**会话恢复端点（GET /api/session）**
+
+用于对局中访客刷新页面后凭原令牌恢复身份（令牌由客户端保存在 `sessionStorage`）。鉴权成功时刷新该 peer 的 `lastSeen` 并返回当前房间元信息（结构与建/加房响应一致，`expiresIn` 为令牌剩余有效秒数，不返回令牌本身）；`seq` 是当前房间游标，恢复后的客户端从新游标开始轮询，不会重放历史消息。失败语义：
+
+- 缺少/伪造/过期令牌 → `401 UNAUTHORIZED`；
+- 令牌对应的 peer 已不在房间（已主动离开、被踢或超时清理）或房间已回收 → `404 PEER_GONE` / `404 ROOM_NOT_FOUND`，客户端应清除本地令牌并回首页。
+
+`GET /api/ice` 以上表为准（`GET /api/health`、`/api/config`、`/api/rooms` 列表/详情、建/加房与 `/api/session` 等鉴权规则见第 1 节）。
+
 ### 长轮询语义（/api/poll）
+
+**长轮询语义（/api/poll）**
 
 - `since` 缺省：游标 = 当前 `room.seq`（只收新消息）；`since >= 0` 显式给出：返回 `seq > since` 的消息。
 - 过滤规则：不回显自己发出的消息（`from !== me`）；`to` 为空（广播）或等于自己才可见。
@@ -72,10 +84,13 @@
 | `sync` | 房主→全员 | `{state, events[], mg}` | 完整权威状态快照 + 本批次事件（`eid` 递增）+ 当前小游戏 `{id, index, snapshot}` 或 `null` |
 | `mgsync` | 房主→全员 | `{mg: {id, index, snapshot}}` | 小游戏期间的 20Hz 轻量快照 |
 | `intent` | 访客→房主 | `{op: 'roll'\|'useItem'\|'shopBuy', itemId?, targetId?}` | 操作请求；房主按 `GameCore` 规则校验 |
-| `mgInput` | 访客→房主 | `{mgIndex, input: {left, right, up, down, action}}` | 小游戏输入（约 20Hz；索引不匹配则丢弃） |
+| `mgInput` | 访客→房主 | `{mgIndex, input: {left, right, up, down, action}}` | 小游戏输入（按住时约 20Hz 节流；按下/松开等边沿变化立即发送且不受节流限制；索引不匹配则丢弃） |
+| `hello` | 访客→房主 | `{}` | 访客刷新/重连后请求补发权威快照（`{k:'hello'}`）；房主收到后以 `relay` 强制定向回发当前 `sync` |
 | `chat` | 访客→房主 | `{text}` | 访客提交聊天；房主补全 `from/name` 后广播 |
 | `chat` | 房主→全员 | `{from, name, text}` | 聊天广播（同时回显给发送者的本地列表） |
 | `error` | 房主→访客 | `{message}` | 操作被拒绝（非法回合、金币不足等） |
+
+`sync` 既用于状态变化后的全量广播，也用于定向补齐：访客刷新后通过 `GET /api/session` 恢复同一 `peerId` 并重建 DataChannel，向房主发 `hello`（DataChannel 尚未就绪时自动走 relay），房主调用 `resendSync(peerId)` 以 `{forceRelay: true}` 经信令 `relay` 定向回发当前快照，避免首包丢失。客户端收到 `sync` 时重建 `OnlineGuestSession` 状态；房主端在每个 DataChannel 新打开时也会主动 `resendSync()`。
 
 `state` 即 `GameCore.state` 的 JSON 深拷贝，包含：`phase`、`settings`、`board`、`players[]`、`currentSeat`、`round`、`turn{phase, itemUsed, extraRoll, extraRollUsed}`、`traps`、`pendingMinigame`、`minigame`、`minigameIndex`、`winnerId`、`lastEventId`。
 

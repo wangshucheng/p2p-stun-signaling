@@ -30,6 +30,8 @@ export class PartyMesh {
   start() {
     if (this.running) return;
     this.running = true;
+    // Kick off the link / first offer immediately instead of waiting for the first long-poll to return.
+    this._applyTopology(this.peers, this.hostPeerId);
     this._loop();
   }
 
@@ -234,11 +236,14 @@ export class PartyMesh {
     return !!(link && link.dc && link.dc.readyState === 'open');
   }
 
-  /** Sends to a single peer over DataChannel, falling back to signaling relay. */
-  async sendTo(peerId, data) {
+  /**
+   * Sends to a single peer over DataChannel, falling back to signaling relay.
+   * `forceRelay` skips the DataChannel (used to resend state to a peer whose old channel may be stale).
+   */
+  async sendTo(peerId, data, { forceRelay = false } = {}) {
     if (!peerId || peerId === this.peerId) return false;
     const link = this.links.get(peerId);
-    if (link && link.dc && link.dc.readyState === 'open') {
+    if (!forceRelay && link && link.dc && link.dc.readyState === 'open') {
       try {
         link.dc.send(JSON.stringify(data));
         return true;

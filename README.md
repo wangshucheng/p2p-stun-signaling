@@ -6,7 +6,8 @@
 - 零运行时依赖：Node.js ≥ 20 原生 ESM，无 npm 依赖（`npm install` 都不需要）。
 - 线上为 **星型 WebRTC P2P 拓扑**（房主为权威节点），信令走 HTTP 长轮询；当 DataChannel 未建立或直连失败时自动降级为信令中继。
 - 后端达到线上项目水平：**HMAC 鉴权令牌、每路由令牌桶限流、coturn 临时 TURN 凭证、外置配置、安全响应头、CORS 白名单、请求体/路径防护、优雅退出**。
-- 完整自动化测试：`node:test` 58 项单测/集成测 + 信令端到端冒烟脚本 + 双浏览器真实联机 E2E（`scripts/e2e-browser.mjs`，可选，需本机 Chrome/Edge）。
+- 完整自动化测试：`node:test` 59 项单测/集成测 + 信令端到端冒烟脚本 + 双浏览器真实联机 E2E（`scripts/e2e-browser.mjs`，覆盖刷新重连、移动端触控与音效，可选，需本机 Chrome/Edge）。
+- 对局体验：对局中访客刷新自动恢复身份并补发快照；移动端虚拟方向键 + 响应式布局；WebAudio 实时合成音效（静音开关持久化，零音频资源）。
 
 ---
 
@@ -22,7 +23,7 @@ P2P_SECRET=please-change-me-to-a-long-random-string npm start
 ```
 
 ```bash
-npm test           # 58 个自动化测试（node --test "tests/*.test.mjs"）
+npm test           # 59 个自动化测试（node --test "tests/*.test.mjs"）
 npm run signaling:test   # 信令端到端冒烟（默认在进程内起临时服务器，15 项检查）
 npm run e2e:browser      # 可选：双无头 Chrome 真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge）
 npm run stun:self-test   # 独立 STUN 服务自测（IPv4/IPv6 由 --family 指定）
@@ -44,6 +45,9 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 | 7 种小游戏 | 极速冲刺、陨石躲避、金币大乱斗、相扑推挤、传递炸弹、猜拳大乱斗、方块对决（每局 15–90 秒，含机器人 AI） |
 | 本地同屏 | 1–4 名人类共用键盘（4 套键位方案），机器人补足至 2–8 人 |
 | 线上联机 | 房间码 / 邀请链接 / 公开房间列表、房间密码、房主踢人（10 分钟封禁）、房主迁移、聊天、中途加入观战、掉线/离开自动托管为机器人、房主一键重开 |
+| 对局中刷新重连（访客） | 访客令牌存 `sessionStorage`（仅当前标签页）；页面刷新后启动时用 `GET /api/session` 校验原令牌恢复同一 `peerId`，重连 DataChannel 并向房主发 `{k:'hello'}` 请求 `resendSync` 补发完整快照，不触发托管、不掉座位。显式离开/被踢会清除令牌；房主刷新不迁移权威状态（仍回大厅重开） |
+| 移动端触控 | `pointer: coarse` 或宽度 ≤ 760px 时显示虚拟方向键（W/A/S/D）与确认键（空格），Pointer Events + pointer capture，支持滑出取消与多点按压；首页/大厅/派对视图/商店单列响应式布局，无横向溢出 |
+| 音效与反馈 | WebAudio 实时合成（无音频文件）：掷骰、金币、道具、陷阱/受击、护盾、传送、事件卡、小游戏开始/倒计时滴答/结算、胜利、UI 点击；首次交互解锁 AudioContext；右上角静音开关状态持久化到 `localStorage`（`pummel-p2p.muted`） |
 | 信令服务 | 房间生命周期、长轮询游标重放、定向/广播信令、离线清理器、公开房间列表（不泄露令牌/密码哈希） |
 | 安全 | Bearer 令牌（HMAC-SHA256，`timingSafeEqual` 校验）、令牌桶限流（429 + `Retry-After`）、请求体上限 413、Content-Type 校验 415、CORS 白名单、CSP 等安全头、静态目录穿越防护 |
 | ICE / TURN | `/api/ice` 需鉴权；支持 STUN 列表 + coturn `use-auth-secret` 临时凭证（HMAC-SHA1，按用户与 TTL 签发）或静态凭证 |
@@ -90,12 +94,13 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 │           ├── online-session.js  # 线上房主/玩家会话（sync/mgsync/intent/mgInput）
 │           ├── board-view.js      # Canvas 棋盘渲染（环形路径布局、棋子、陷阱）
 │           ├── minigame-view.js   # 7 个小游戏的 Canvas 渲染器
+│           ├── sfx.js             # WebAudio 合成音效（无资源文件，静音持久化）
 │           └── events-text.js     # 事件 → 提示文案
 ├── scripts/
 │   ├── build-site.mjs         # 打包静态站点到 deploy-site/（注入 apiBase）
 │   ├── signal-test.mjs        # 信令端到端冒烟 CLI
 │   └── e2e-browser.mjs        # 双浏览器无头联机 E2E（CDP 驱动，可选）
-├── tests/                     # node:test 测试套件（8 个文件，58 项）
+├── tests/                     # node:test 测试套件（8 个文件，59 项）
 ├── docs/
 │   ├── architecture.md        # 架构说明
 │   ├── protocol.md            # HTTP API + 信令 + P2P 协议
@@ -140,7 +145,7 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 npm test
 ```
 
-覆盖：配置合并与环境变量（config）、令牌签发/篡改/过期（auth）、令牌桶（rate-limit）、STUN 编解码与 IPv4/IPv6 绑定及限流（stun）、棋盘确定性（board）、信令全生命周期与安全（signaling：8 人上限、游标重放、踢人封禁、房主迁移、密码房、临时 TURN、CORS、413/415、路径穿越、429）、规则引擎（game-core：移动/金币/事件/10 种道具/小游戏结算/胜负）、7 个小游戏模拟器（minigames）。
+覆盖：配置合并与环境变量（config）、令牌签发/篡改/过期（auth）、令牌桶（rate-limit）、STUN 编解码与 IPv4/IPv6 绑定及限流（stun）、棋盘确定性（board）、信令全生命周期与安全（signaling：8 人上限、游标重放、`/api/session` 会话恢复与令牌校验、踢人封禁、房主迁移、密码房、临时 TURN、CORS、413/415、路径穿越、429）、规则引擎（game-core：移动/金币/事件/10 种道具/小游戏结算/胜负）、7 个小游戏模拟器（minigames）。
 
 可选的真实浏览器联机冒烟（不依赖任何 npm 包，使用本机 Chrome/Edge 的 CDP 协议）：
 
@@ -148,7 +153,7 @@ npm test
 npm run e2e:browser            # 自动探测浏览器；也可用 CHROME_PATH=/path/to/chrome 指定
 ```
 
-它会在随机端口启动真实 `server.js`，拉起两个独立的无头浏览器实例（模拟两台机器），跑通：创建房间 → 邀请链接 `#room=` 自动预填 → 访客加入 → 双方大厅同步 → WebRTC DataChannel（或自动中继回退）→ 大厅聊天 → 房主开局 → 房主掷骰同步 → 访客点击掷骰经 `intent` 由房主权威结算 → 小游戏覆盖层 / `mgsync` 推进 / 访客按键输入到达房主 / Canvas 实际绘制 → 访客中途离开、房主端自动托管为机器人（托管）→ 房主中途离开、访客被提升为新房主并回到大厅 → 新房主重开、旧房主以访客身份重新加入并同步 → 踢人流程（被踢者回首页且同身份重进被 BANNED 拒绝）→ 本地同屏（2 人类 + 2 机器人）操作与回合推进 → 全程无 JS 异常。
+它会在随机端口启动真实 `server.js`，拉起两个独立的无头浏览器实例（模拟两台机器），跑通：创建房间 → 邀请链接 `#room=` 自动预填 → 访客加入 → 双方大厅同步 → WebRTC DataChannel（或自动中继回退）→ 大厅聊天 → 房主开局 → 房主掷骰同步 → 访客点击掷骰经 `intent` 由房主权威结算 → 掷骰音效计数 → **访客对局中刷新**（`/api/session` 校验原令牌、`peerId` 不变、房主未转托管、状态一致、`hello → resendSync` 补发、DataChannel 重建）→ 小游戏覆盖层 / `mgsync` 推进 / 访客键盘输入到达房主并正确释放 / Canvas 实际绘制 → **390×844 移动端模拟**（虚拟方向键可见、无横向溢出、CDP 触摸 `touchStart/touchEnd` 经 pointer → virtual key → `mgInput` 驱动房主侧输入）→ **音效静音开关**（`localStorage` 持久化 + `aria-pressed`）→ 访客中途离开、房主端自动托管为机器人（托管）→ 房主中途离开、访客被提升为新房主并回到大厅 → 新房主重开、旧房主以访客身份重新加入并同步 → 踢人流程（被踢者回首页且同身份重进被 BANNED 拒绝）→ 本地同屏（2 人类 + 2 机器人）操作与回合推进 → 全程无 JS 异常。
 
 ---
 
@@ -163,6 +168,7 @@ npm run e2e:browser            # 自动探测浏览器；也可用 CHROME_PATH=/
 ## 已知边界
 
 - 房间状态为单实例内存态：重启即清空；横向扩容需要粘性会话或外置状态存储（当前定位单实例）。
-- 房主离开对局时不会迁移权威状态：其余玩家返回大厅，由新选举出的房主重新开局。
+- 房主离开对局时不会迁移权威状态：其余玩家返回大厅，由新选举出的房主重新开局。房主刷新同理（不迁移权威状态），只有访客刷新能无缝恢复身份。
+- 访客恢复令牌只存在 `sessionStorage`（同标签页刷新有效，关闭标签即清）；若访客直接关闭标签而不点「离开」，服务器会在 `peerStaleMs`（默认 45s）无轮询后清理该成员，期间房主端视为在线，超时后转为机器人托管。
 - 无 TURN 且双方处于对称 NAT 时，WebRTC 直连会失败并自动退化为信令中继：功能可用，但小游戏输入延迟升高（建议生产配置 coturn）。
 - 线上聊天与对局消息在直连时端到端经 DataChannel，不落盘；中继回退时会经过信令服务器的房间历史（内存，上限 `limits.maxHistory` 条）。

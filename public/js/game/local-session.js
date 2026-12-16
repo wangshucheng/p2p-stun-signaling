@@ -6,7 +6,7 @@ import { formatEvent } from './events-text.js';
 const BLANK = { left: false, right: false, up: false, down: false, action: false };
 
 function makeListeners() {
-  return { update: [], toast: [] };
+  return { update: [], toast: [], sfx: [] };
 }
 
 function fire(list, ...args) {
@@ -64,6 +64,7 @@ export class LocalSession {
 
   _emitUpdate() { if (!this._destroyed) fire(this.listeners.update); }
   _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
+  _emitSfx(events) { if (events && events.length && !this._destroyed) fire(this.listeners.sfx, events); }
 
   act(op, payload = {}) {
     if (op === 'dismissResult') {
@@ -89,6 +90,7 @@ export class LocalSession {
     const state = this.core.state;
     const events = this.core.drainEvents();
     for (const ev of events) this._emitToast(formatEvent(state, ev));
+    if (events.length) this._emitSfx(events);
     if (state.phase === 'playing' && state.turn.phase === 'minigame' && state.minigame && !this.sim) this._startMinigame();
     this._scheduleBot();
     this._emitUpdate();

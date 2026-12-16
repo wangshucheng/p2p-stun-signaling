@@ -120,7 +120,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 | 启动报 `EACCES` 绑定端口失败 | Windows 保留端口段或 1024 以下端口无权限，换高端口（如 `P2P_PORT=18765`）或授权 |
 | 客户端 401 `UNAUTHORIZED` | 服务端 `P2P_SECRET` 是否改变；令牌 TTL 是否过期；时钟是否偏差 |
 | 客户端 429 | 同一出口 IP 人数多/刷新频繁；调大 `rateLimit.poll/signal/ip` |
-| 客户端 `PEER_GONE` | 45s 无轮询被清理（休眠/断网）或房间被踢；重新加入 |
+| 客户端 `PEER_GONE` | 45s 无轮询/无 `/api/session` 被清理（休眠/断网/直接关闭标签）或房间被踢；对局中刷新页面会自动恢复，崩溃/断网超时则重新加入 |
 | 无法建立直连但能玩 | 检查 `GET /api/ice` 的 `hasTurn`；配置 coturn 并核对共享密钥与防火墙端口 |
 | 静态资源 404 | 仅 `public/` 下 `/js/*`、`/styles.css`、`/config.js`、`/shared/*` 可访问，其它路径需放到 `public/js/` 或调整 `server.publicDir` 结构 |
 | 反向代理后所有人共享一个限流桶 | 设置 `P2P_TRUST_PROXY=1` 且确认代理写入 `X-Forwarded-For` |
@@ -129,7 +129,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 ## 9. 发布前验证清单
 
 ```bash
-npm test                      # 58 项自动化测试
+npm test                      # 59 项自动化测试
 npm run signaling:test        # 信令端到端冒烟（进程内临时服务器）
 npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge）
 npm run signaling:test        # 15 项信令端到端检查

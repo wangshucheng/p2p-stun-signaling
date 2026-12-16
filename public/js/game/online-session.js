@@ -25,7 +25,7 @@ export class OnlineHostSession {
     this.core = new GameCore({ settings });
     for (const peer of peers) this.core.addPlayer({ id: peer.peerId, name: peer.name });
     for (let i = 0; i < botCount; i += 1) this.core.addPlayer({ id: 'b' + (i + 1), name: '机器人' + (i + 1), isBot: true });
-    this.listeners = { update: [], toast: [] };
+    this.listeners = { update: [], toast: [], sfx: [] };
     this.sim = null;
     this.mgId = null;
     this.mgMeta = null;
@@ -63,19 +63,29 @@ export class OnlineHostSession {
 
   _emitUpdate() { if (!this._destroyed) fire(this.listeners.update); }
   _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
+  _emitSfx(events) { if (events && events.length && !this._destroyed) fire(this.listeners.sfx, events); }
 
-  _broadcastSync() {
+  _makeSync(events) {
     const state = JSON.parse(JSON.stringify(this.core.state));
-    const events = this._pendingEvents;
-    this._pendingEvents = [];
     const mg = this.sim ? { id: this.mgId, index: this.mgIndex, snapshot: this.sim.snapshot() } : null;
-    this.mesh.sendBroadcast({ k: 'sync', state, events, mg });
+    return { k: 'sync', state, events, mg };
   }
 
-  /** Re-send the full snapshot (e.g. a peer just joined and may have missed the last sync). */
-  resendSync() {
+  _broadcastSync() {
+    const events = this._pendingEvents;
+    this._pendingEvents = [];
+    this.mesh.sendBroadcast(this._makeSync(events));
+  }
+
+  /**
+   * Re-send the full snapshot (a peer just joined or a refreshed guest sent `hello`).
+   * With `peerId` it goes to that peer via signaling relay so a stale DataChannel cannot swallow it.
+   */
+  resendSync(peerId = null) {
     if (this._destroyed) return;
-    this._broadcastSync();
+    const msg = this._makeSync([]);
+    if (peerId) this.mesh.sendTo(peerId, msg, { forceRelay: true });
+    else this.mesh.sendBroadcast(msg);
   }
 
   /** Local UI action (host's own player). */
@@ -127,6 +137,7 @@ export class OnlineHostSession {
     const state = this.core.state;
     const events = this.core.drainEvents();
     for (const ev of events) this._emitToast(formatEvent(state, ev));
+    if (events.length) this._emitSfx(events);
     this._pendingEvents.push(...events);
     if (state.phase === 'playing' && state.turn.phase === 'minigame' && state.minigame && !this.sim) this._startMinigame();
     this._scheduleBot();
@@ -257,7 +268,7 @@ export class OnlineHostSession {
     if (this._botTimer) { clearTimeout(this._botTimer); this._botTimer = null; }
     if (this._raf) { cancelAnimationFrame(this._raf); this._raf = 0; }
     this.sim = null;
-    this.listeners = { update: [], toast: [] };
+    this.listeners = { update: [], toast: [], sfx: [] };
   }
 }
 
@@ -272,7 +283,7 @@ export class OnlineGuestSession {
     this.state = null;
     this.mg = null;
     this.mgResult = null;
-    this.listeners = { update: [], toast: [] };
+    this.listeners = { update: [], toast: [], sfx: [] };
     this._destroyed = false;
     this._lastInputSent = 0;
   }
@@ -283,6 +294,7 @@ export class OnlineGuestSession {
 
   _emitUpdate() { if (!this._destroyed) fire(this.listeners.update); }
   _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
+  _emitSfx(events) { if (events && events.length && !this._destroyed) fire(this.listeners.sfx, events); }
 
   controlledIds() { return new Set([this.myPeerId]); }
 
@@ -299,12 +311,20 @@ export class OnlineGuestSession {
     else if (op === 'shopBuy') this.mesh.sendTo(host, { k: 'intent', op: 'shopBuy', itemId: payload.itemId });
   }
 
-  /** Called from the render loop at ~20Hz while a minigame is running. */
-  sendMgInput(input, now = 0) {
-    if (!this.mg || !this.mesh.hostPeerId) return;
-    if (now && now - this._lastInputSent < 45) return;
+  /**
+   * Called from the render loop while a minigame is running.
+   * Held keys are throttled (~22 Hz); `force` bypasses the throttle so a
+   * press/release edge is sent immediately and can never be swallowed
+   * (otherwise a release within 45 ms of the previous frame would be lost
+   * and the host would keep the stale key state).
+   * Returns true when the packet was actually handed to the mesh.
+   */
+  sendMgInput(input, now = 0, force = false) {
+    if (!this.mg || !this.mesh.hostPeerId) return false;
+    if (!force && now && now - this._lastInputSent < 45) return false;
     this._lastInputSent = now;
     this.mesh.sendTo(this.mesh.hostPeerId, { k: 'mgInput', mgIndex: this.mg.index, input: input || BLANK });
+    return true;
   }
 
   handleMessage(from, data) {
@@ -348,6 +368,7 @@ export class OnlineGuestSession {
           this.mgResult.winnerId = ev.winnerId;
         }
       }
+      if (events.length) this._emitSfx(events);
       // A sync without minigameEnd but with a cleared minigame clears stale mg
       if (!data.mg && prevMgIndex) { /* keep mgResult for overlay */ }
       this._emitUpdate();
@@ -362,6 +383,6 @@ export class OnlineGuestSession {
 
   destroy() {
     this._destroyed = true;
-    this.listeners = { update: [], toast: [] };
+    this.listeners = { update: [], toast: [], sfx: [] };
   }
 }

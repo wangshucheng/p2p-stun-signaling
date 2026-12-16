@@ -291,6 +291,63 @@ test('password rooms, ICE with ephemeral TURN, CORS, body limits, static safety'
   assert.equal(shared.headers.get('x-frame-options'), 'DENY');
 });
 
+test('session resume endpoint validates tokens and restores peer identity', async (t) => {
+  const { base, close } = await boot();
+  t.after(close);
+
+  let r = await call(base, 'POST', '/api/rooms', { body: { name: 'H', roomName: 'resume', maxPeers: 4, playerId: 'player_host_41' } });
+  const roomId = r.data.room.id;
+  const host = { peerId: r.data.peerId, token: r.data.token };
+  const join = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'G', playerId: 'player_guest_42' } });
+  const guest = { peerId: join.data.peerId, token: join.data.token };
+
+  // unauthenticated / forged tokens are rejected
+  r = await call(base, 'GET', '/api/session');
+  assert.equal(r.status, 401);
+  assert.equal(r.data.error.code, 'UNAUTHORIZED');
+  r = await call(base, 'GET', '/api/session', { token: 'v1.bad.sig' });
+  assert.equal(r.status, 401);
+
+  // create some history, then validate the guest token
+  r = await call(base, 'POST', '/api/signal', { token: host.token, body: { type: 'relay', to: guest.peerId, data: { x: 1 } } });
+  assert.equal(r.status, 200);
+  r = await call(base, 'GET', '/api/session', { token: guest.token });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.ok, true);
+  assert.equal(r.data.room.id, roomId);
+  assert.equal(r.data.peerId, guest.peerId);
+  assert.equal(r.data.hostPeerId, host.peerId);
+  assert.equal(r.data.peers.length, 2);
+  assert.equal(r.data.expiresIn, 43200);
+  assert.ok(r.data.seq >= 2, 'seq is the room cursor so a resumed client skips old history');
+  assert.ok(!JSON.stringify(r.data).includes(guest.token));
+
+  // polling from the returned cursor does not replay old messages
+  const pollNow = await call(base, 'GET', `/api/poll?since=${r.data.seq}&wait=0`, { token: guest.token });
+  assert.equal(pollNow.status, 200);
+  assert.equal(pollNow.data.messages.length, 0);
+
+  // a relay addressed to the same peer still delivers after "reload" (same peerId/token)
+  r = await call(base, 'POST', '/api/signal', { token: host.token, body: { type: 'relay', to: guest.peerId, data: { k: 'sync', resumed: true } } });
+  assert.equal(r.status, 200);
+  const pollAfter = await call(base, 'GET', `/api/poll?since=${pollNow.data.seq}&wait=0`, { token: guest.token });
+  assert.ok(pollAfter.data.messages.some((m) => m.type === 'relay' && m.data && m.data.resumed === true));
+
+  // explicit leave invalidates resume
+  r = await call(base, 'POST', '/api/leave', { token: guest.token, body: {} });
+  assert.equal(r.status, 200);
+  r = await call(base, 'GET', '/api/session', { token: guest.token });
+  assert.equal(r.status, 404);
+  assert.equal(r.data.error.code, 'PEER_GONE');
+
+  // host token resumes with its seat intact
+  r = await call(base, 'GET', '/api/session', { token: host.token });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.peerId, host.peerId);
+  assert.equal(r.data.peers.length, 1);
+  assert.equal(r.data.hostPeerId, host.peerId);
+});
+
 test('rate limiting returns 429 with Retry-After and per-route buckets', async (t) => {
   const { base, close } = await boot({
     rateLimit: {

@@ -376,6 +376,20 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
         if (route === '/api/poll' && req.method === 'GET') return handlePoll(req, res, url);
         if (route === '/api/leave' && req.method === 'POST') return await handleLeave(req, res);
         if (route === '/api/ice' && req.method === 'GET') return handleIce(req, res);
+        // Session resume: lets a refreshed guest validate its stored token and restore peer identity.
+        if (route === '/api/session' && req.method === 'GET') {
+          const { room, peer } = authenticate(req);
+          peer.lastSeen = now();
+          return sendJson(req, res, 200, {
+            ok: true,
+            room: rooms.roomSummary(room),
+            peerId: peer.peerId,
+            peers: rooms.publicPeers(room),
+            hostPeerId: room.hostPeerId,
+            seq: room.seq,
+            expiresIn: config.server.tokenTtlSec,
+          });
+        }
         return sendError(req, res, 404, 'NOT_FOUND', 'unknown route: ' + route);
       }
 

@@ -5,6 +5,7 @@ import { LocalSession } from './game/local-session.js';
 import { OnlineHostSession, OnlineGuestSession } from './game/online-session.js';
 import { drawBoard, PLAYER_COLORS, BOARD_W, BOARD_H } from './game/board-view.js';
 import { drawMinigame, MG_W, MG_H } from './game/minigame-view.js';
+import { Sfx } from './game/sfx.js';
 import { ITEMS, ITEM_ORDER } from '/shared/items.js';
 import { BOARD_IDS } from '/shared/constants.js';
 import { MINIGAMES } from '/shared/minigames/index.js';
@@ -12,6 +13,7 @@ import { MINIGAMES } from '/shared/minigames/index.js';
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果王国' };
 const LS_ID = 'pummel-p2p.playerId';
 const LS_NAME = 'pummel-p2p.name';
+const RESUME_KEY = 'pummel-p2p.session';
 const CHAT_MAX = 80;
 
 function h(tag, attrs = {}, ...children) {
@@ -59,7 +61,10 @@ class App {
     this.lobbyEls = null;
     this.pendingTarget = null;
     this._lastMgKey = '';
+    this._mgTickKey = '';
+    this._lastTickSec = -1;
     this.toastBox = null;
+    this.sfx = new Sfx();
   }
 
   _loadIdentity() {
@@ -109,10 +114,44 @@ class App {
 
   _attachSession(session) {
     this.session = session;
+    this._mgTickKey = '';
+    this._lastTickSec = -1;
     session.on('update', () => {
       if (this.session === session && this.screen === 'party') this._renderPartyChrome();
     });
     session.on('toast', (text) => this.toast(text));
+    session.on('sfx', (events) => this._playEventSfx(events));
+  }
+
+  /** Maps authoritative game events to synthesized sounds. */
+  _playEventSfx(events) {
+    if (!Array.isArray(events)) return;
+    for (const ev of events) {
+      if (!ev || !ev.type) continue;
+      switch (ev.type) {
+        case 'roll': this.sfx.play('dice'); break;
+        case 'coins':
+          if (ev.delta > 0) this.sfx.play('coin');
+          else if (ev.reason === 'buy') this.sfx.play('buy');
+          break;
+        case 'itemUsed':
+        case 'itemGain':
+        case 'itemBought':
+        case 'itemStolen': this.sfx.play('item'); break;
+        case 'trap':
+        case 'trapPlaced':
+        case 'cursed':
+        case 'skip':
+        case 'turnSkipped': this.sfx.play('bad'); break;
+        case 'shieldBlocked': this.sfx.play('shield'); break;
+        case 'swap': this.sfx.play('warp'); break;
+        case 'eventCard': this.sfx.play('event'); break;
+        case 'minigameStart': this.sfx.play('start'); break;
+        case 'minigameEnd': this.sfx.play('result'); break;
+        case 'gameOver': this.sfx.play('win'); break;
+        default: break;
+      }
+    }
   }
 
   _teardownSession() {
@@ -139,13 +178,69 @@ class App {
 
   async boot() {
     window.addEventListener('pagehide', () => {
-      if (this.api.token) this.api.beaconLeave();
+      if (!this.api.token) return;
+      // A guest with a stored resume token keeps its seat on the server across reloads;
+      // explicit "leave" and host exits still notify the server immediately.
+      if (this._isResumableGuest()) return;
+      this.api.beaconLeave();
     });
+    document.addEventListener('pointerdown', (e) => {
+      this.sfx.unlock();
+      const btn = e.target && e.target.closest ? e.target.closest('button') : null;
+      if (btn && !btn.disabled && !btn.classList.contains('touch-btn')) this.sfx.play('click');
+    }, { passive: true });
+    window.addEventListener('keydown', () => this.sfx.unlock(), { passive: true });
     try {
       const cfg = await this.api.getConfig();
       this.caps = { ...this.caps, ...cfg };
     } catch { /* offline tolerant: defaults stand */ }
-    this.showHome();
+    const resumed = await this._tryResume();
+    if (!resumed) this.showHome();
+  }
+
+  /* --------------------------- session resume --------------------------- */
+
+  _readResume() {
+    try {
+      const raw = sessionStorage.getItem(RESUME_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj.token === 'string' && typeof obj.roomCode === 'string') return obj;
+    } catch { /* storage may be unavailable */ }
+    return null;
+  }
+
+  _saveResume(token, roomCode) {
+    try { sessionStorage.setItem(RESUME_KEY, JSON.stringify({ token, roomCode })); } catch { /* ignore */ }
+  }
+
+  _clearResume() {
+    try { sessionStorage.removeItem(RESUME_KEY); } catch { /* ignore */ }
+  }
+
+  _isResumableGuest() {
+    if (this.screen === 'home' || !this.lobby || !this.api.token) return false;
+    if (this.lobby.hostPeerId === this.lobby.peerId) return false; // host refresh is not resumable (authoritative state lives in the host tab)
+    const saved = this._readResume();
+    return !!(saved && saved.token === this.api.token);
+  }
+
+  /** After a reload, restore guest identity from the saved token via GET /api/session. */
+  async _tryResume() {
+    const saved = this._readResume();
+    if (!saved) return false;
+    try {
+      this.api.setToken(saved.token);
+      const info = await this.api.session();
+      if (!info || !info.ok || !info.room || !info.peerId) throw new Error('bad session response');
+      this._onJoined({ ...info, token: saved.token }, { resumed: true });
+      this.toast('已恢复对局连接');
+      return true;
+    } catch {
+      this.api.setToken(null);
+      this._clearResume();
+      return false;
+    }
   }
 
   /* -------------------------------- home -------------------------------- */
@@ -328,7 +423,7 @@ class App {
 
   /* ------------------------------ online lobby ------------------------------ */
 
-  _onJoined(data) {
+  _onJoined(data, { resumed = false } = {}) {
     this.api.setToken(data.token);
     this.chat = [];
     this.lobby = {
@@ -343,6 +438,9 @@ class App {
       settings: { boardId: 'town', trophiesToWin: 3, minigameEveryRounds: 1 },
       name: this.me.name,
     };
+    // Only guests store a resume token: a host reload loses the authoritative GameCore state.
+    if (data.hostPeerId === data.peerId) this._clearResume();
+    else this._saveResume(data.token, data.room.id);
     this._teardownMesh();
     this.mesh = new PartyMesh({
       api: this.api,
@@ -353,10 +451,24 @@ class App {
     });
     this.mesh.setSeq(data.seq);
     this.mesh.start();
+    if (resumed && data.hostPeerId && data.hostPeerId !== data.peerId) {
+      // Ask the host to re-send the authoritative snapshot (force-relayed so a stale DataChannel can't swallow it).
+      this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
+    }
     this.renderLobby();
   }
 
   _onMeshEvent(type, payload) {
+    if (type === 'link') {
+      if (!payload || !payload.open || !this.lobby || !this.mesh) return;
+      if (this.session && this.session.mode === 'host') {
+        // A peer's DataChannel just (re)opened: make sure it has the latest snapshot.
+        this.session.resendSync();
+      } else if (!this.session && !this._isHost() && this.screen === 'lobby') {
+        this.mesh.sendTo(this.mesh.hostPeerId, { k: 'hello' });
+      }
+      return;
+    }
     if (type === 'peers') {
       if (!this.lobby) return;
       const l = this.lobby;
@@ -401,6 +513,11 @@ class App {
 
   _onMeshMessage(from, data) {
     if (!data || typeof data !== 'object') return;
+    if (data.k === 'hello') {
+      // A refreshed guest asks for the authoritative snapshot; relay it so a stale channel can't drop it.
+      if (this.session && this.session.mode === 'host') this.session.resendSync(from);
+      return;
+    }
     if (data.k === 'chat') {
       if (data.from) {
         this._pushChat({ from: data.from, name: data.name, text: data.text });
@@ -648,6 +765,7 @@ class App {
   async leaveRoom() {
     this._teardownSession();
     this._teardownMesh();
+    this._clearResume();
     this.localCfg = null;
     this.lobby = null;
     this.pendingTarget = null;
@@ -662,6 +780,64 @@ class App {
   }
 
   /* ------------------------------ party view ------------------------------ */
+
+  _soundButton() {
+    return h('button', {
+      class: 'btn small sound-btn', id: 'btn-sound', type: 'button',
+      'aria-label': '音效开关', 'aria-pressed': String(!this.sfx.muted),
+      onclick: () => this._toggleSound(this.partyEls ? this.partyEls.soundBtn : null),
+    }, this.sfx.muted ? '🔇' : '🔊');
+  }
+
+  _toggleSound(btn) {
+    const muted = this.sfx.toggleMuted();
+    if (btn) {
+      btn.textContent = muted ? '🔇' : '🔊';
+      btn.setAttribute('aria-pressed', String(!muted));
+    }
+    this.toast(muted ? '音效已关闭' : '音效已开启');
+  }
+
+  _touchBtn(label, code, touch, aria, extra = '') {
+    const btn = h('button', {
+      type: 'button',
+      class: `touch-btn ${extra}`.trim(),
+      'aria-label': aria,
+      'data-touch': touch,
+    }, label);
+    const press = (e) => {
+      e.preventDefault();
+      try { btn.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      btn.classList.add('pressed');
+      this.input.pressVirtual(code);
+    };
+    const release = () => {
+      btn.classList.remove('pressed');
+      this.input.releaseVirtual(code);
+    };
+    btn.addEventListener('pointerdown', press);
+    btn.addEventListener('pointerup', release);
+    btn.addEventListener('pointercancel', release);
+    btn.addEventListener('lostpointercapture', release);
+    btn.addEventListener('contextmenu', (e) => e.preventDefault());
+    return btn;
+  }
+
+  /** Virtual D-pad + action button for touch devices (controls local P1 scheme: WASD + Space). */
+  _touchControls() {
+    return h('div', { class: 'touch-controls', id: 'touch-controls' },
+      h('div', { class: 'touch-dpad' },
+        this._touchBtn('▲', 'KeyW', 'up', '上'),
+        this._touchBtn('◀', 'KeyA', 'left', '左'),
+        this._touchBtn('▼', 'KeyS', 'down', '下'),
+        this._touchBtn('▶', 'KeyD', 'right', '右'),
+      ),
+      h('div', { class: 'touch-action-wrap' },
+        h('span', { class: 'touch-label muted small' }, 'P1 操作'),
+        this._touchBtn('A', 'Space', 'action', '确认', 'big'),
+      )
+    );
+  }
 
   showParty(session) {
     this._setScreen('party');
@@ -678,17 +854,20 @@ class App {
     );
     const resultOverlay = h('div', { class: 'overlay hidden', id: 'result-overlay' });
     const winnerOverlay = h('div', { class: 'overlay winner hidden', id: 'winner-overlay' });
+    const soundBtn = this._soundButton();
     const screen = h('div', { class: 'party-screen' },
       h('header', { class: 'party-top' },
         h('button', { class: 'btn small', onclick: () => this._exitParty() }, '← 离开'),
         h('div', { class: 'party-title', id: 'party-title' }, '💥 揍击派对'),
-        h('div', { class: 'party-round', id: 'party-round' })
+        h('div', { class: 'party-round', id: 'party-round' }),
+        soundBtn
       ),
       h('div', { class: 'party-main' },
         h('aside', { class: 'players-panel', id: 'players-panel' }),
         h('section', { class: 'stage' },
           h('div', { class: 'board-wrap' }, boardCanvas, mgOverlay, resultOverlay, winnerOverlay),
-          h('div', { class: 'action-panel', id: 'action-panel' })
+          h('div', { class: 'action-panel', id: 'action-panel' }),
+          this._touchControls()
         )
       )
     );
@@ -696,6 +875,7 @@ class App {
     this.partyEls = {
       title: screen.querySelector('#party-title'),
       round: screen.querySelector('#party-round'),
+      soundBtn,
       players: screen.querySelector('#players-panel'),
       action: screen.querySelector('#action-panel'),
       boardCanvas,
@@ -739,6 +919,17 @@ class App {
           timerText = `⏱ ${left.toFixed(1)}s`;
         }
         els.mgTimer.textContent = timerText;
+        // Countdown ticks for the final 5 seconds of a minigame.
+        if (meta && mg.snapshot) {
+          const mgKey = `${mg.id}#${mg.index}`;
+          if (mgKey !== this._mgTickKey) { this._mgTickKey = mgKey; this._lastTickSec = -1; }
+          const left = Math.max(0, meta.durationMs / 1000 - (mg.snapshot.t || 0));
+          const sec = Math.ceil(left);
+          if (left > 0 && left <= 5 && sec !== this._lastTickSec) {
+            this._lastTickSec = sec;
+            this.sfx.play('tick');
+          }
+        }
         els.mgHint.textContent = meta ? `${meta.desc || ''} ｜ 操作：${meta.controls || ''}` : '';
         drawMinigame(els.mgCtx, mg, st, { t: ts / 1000 });
         if (s.mode === 'guest' && st) {
@@ -746,14 +937,19 @@ class App {
           if (meP && !meP.isBot) {
             const inp = this.input.inputFor(0);
             const key = (inp.left ? 'L' : '') + (inp.right ? 'R' : '') + (inp.up ? 'U' : '') + (inp.down ? 'D' : '') + (inp.action ? 'A' : '');
-            if (key || this._lastMgKey) s.sendMgInput(inp, ts);
-            this._lastMgKey = key;
+            const changed = key !== this._lastMgKey;
+            if (key || changed) {
+              // edge changes bypass the 45ms throttle so a quick release is never dropped
+              if (s.sendMgInput(inp, ts, changed)) this._lastMgKey = key;
+            }
           }
         } else {
           this._lastMgKey = '';
         }
       } else {
         this._lastMgKey = '';
+        this._mgTickKey = '';
+        this._lastTickSec = -1;
         els.mgOverlay.classList.add('hidden');
         els.boardCanvas.classList.remove('dim');
         drawBoard(els.boardCtx, st, { t: ts / 1000 });

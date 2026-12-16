@@ -5,8 +5,9 @@
 // DevTools Protocol:
 //   room 1: create room -> invite-link join -> lobby sync -> WebRTC DataChannel
 //           (or relay fallback) -> chat -> start -> host roll -> guest intent
-//           roll -> minigame overlay/mgsync/guest input/canvas -> guest leaves
-//           mid-game (host bot takeover 托管) -> host leaves
+//           roll -> guest refresh resumes via /api/session + hello/resendSync ->
+//           minigame overlay/mgsync/guest input (keyboard + mobile touch D-pad)/
+//           canvas -> sound toggle -> guest leaves mid-game (host bot 托管) -> host leaves
 //   room 2: host leaves mid-game -> guest promoted & back to lobby -> old host
 //           rejoins as guest -> new host restarts -> both back in party view
 //   room 3: kick flow -> kicked guest sent home, rejoin rejected by ban
@@ -113,6 +114,7 @@ class Page {
     await this.send('Page.bringToFront');
   }
   goto(url) { return this.send('Page.navigate', { url }); }
+  reload() { return this.send('Page.reload', {}); }
   async eval(expr) {
     const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error('eval error: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
@@ -338,7 +340,37 @@ async function main() {
       console.log(`  info - seat 1 not up next (turnPhase=${sHost.turnPhase} seat=${sHost.currentSeat}), skipping guest roll`);
     }
 
-    // 8. minigame: overlay, mgsync ticks, guest input, painted canvas
+    // 7a. sound effects: synthesized dice sfx counted on both host and guest
+    await host.waitFor(`(window.__p2pApp.sfx.stats.dice || 0) >= 1`, 'host dice sfx');
+    await guest.waitFor(`(window.__p2pApp.sfx.stats.dice || 0) >= 1`, 'guest dice sfx');
+    assert(true, 'WebAudio dice sfx triggered on host and guest');
+
+    // 7b. guest refresh mid-game -> token from sessionStorage restores peer identity + hello -> resendSync
+    const bobIdBefore = await guest.eval(`window.__p2pApp.lobby.peerId`);
+    const hostPlayersBefore = (await summary(host)).players;
+    await guest.reload();
+    await guest.waitFor(`!!window.__p2pApp && window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest' && !!window.__p2pApp.session.state`, 'guest resumed into party after reload', 15000);
+    const bobIdAfter = await guest.eval(`window.__p2pApp.lobby.peerId`);
+    assert(bobIdAfter === bobIdBefore, `reloaded guest kept its peer identity (${bobIdBefore.slice(0, 8)})`);
+    sHost = await summary(host);
+    assert(sHost.players.length === 2 && sHost.players[1].isBot === false && !sHost.players[1].name.includes('托管'), 'host kept the guest seat as human (no bot takeover)');
+    assert(JSON.stringify(sHost.players) === JSON.stringify(hostPlayersBefore), 'host state uninterrupted across guest reload');
+    await waitFor(async () => {
+      const g = await summary(guest);
+      return JSON.stringify(g.players) === JSON.stringify(sHost.players);
+    }, { label: 'resumed guest state matches host' });
+    assert(true, 'resumed guest received fresh sync (hello -> resendSync)');
+    console.log(`  ok - guest reload resumed via /api/session + hello (peerId ${bobIdAfter.slice(0, 8)})`);
+
+    let dcAgain = false;
+    try {
+      await waitFor(async () => (await host.eval(`window.__p2pApp.mesh.isOpen(window.__p2pApp.lobby.peers.find(p => p.peerId !== window.__p2pApp.lobby.peerId)?.peerId)`)) &&
+        (await guest.eval(`window.__p2pApp.mesh.isOpen(window.__p2pApp.mesh.hostPeerId)`)), { timeout: 15000, interval: 200, label: 'dc open after reload' });
+      dcAgain = true;
+    } catch { dcAgain = false; }
+    assert(dcAgain, 'WebRTC DataChannel re-established after reload');
+
+    // 8. minigame: overlay, mgsync ticks, guest input (keyboard + mobile touch D-pad), painted canvas
     if (sHost.mg) {
       await host.waitFor(`!document.getElementById('mg-overlay').classList.contains('hidden')`, 'host minigame overlay shown', 5000);
       await guest.waitFor(`!document.getElementById('mg-overlay').classList.contains('hidden')`, 'guest minigame overlay shown', 5000);
@@ -349,23 +381,53 @@ async function main() {
       assert(g1.mg && g1.mg.id === h1.mg?.id && g1.mg.index === h1.mg?.index, `guest mg id/index matches host (${g1.mg?.id}#${g1.mg?.index})`);
       assert((h1.mg?.t ?? 0) > t0, `minigame sim advances on host (t ${t0.toFixed(2)} -> ${(h1.mg?.t ?? 0).toFixed(2)})`);
       assert((g1.mg?.t ?? 0) > t0, `mgsync advances on guest (t ${t0.toFixed(2)} -> ${(g1.mg?.t ?? 0).toFixed(2)})`);
-      const bobId = await guest.eval(`window.__p2pApp.lobby.peerId`);
+      assert(await host.eval(`(window.__p2pApp.sfx.stats.start || 0) >= 1`), 'minigame start sfx triggered on host');
+      const bobId = bobIdAfter;
+      const hostLeft = () => host.eval(`(() => { const s = window.__p2pApp.session; const i = s.guestInputs.get(${JSON.stringify(bobId)}); return !!(i && i.left); })()`);
       await guest.key('keyDown', 'KeyA', 'a', 65);
       await sleep(350);
-      const got = await host.eval(`(() => { const s = window.__p2pApp.session; const i = s.guestInputs.get(${JSON.stringify(bobId)}); return !!(i && i.left); })()`);
+      assert(await hostLeft(), 'guest keyboard minigame input reached host guestInputs');
       await guest.key('keyUp', 'KeyA', 'a', 65);
-      assert(got, 'guest minigame input reached host guestInputs');
+      await waitFor(async () => !(await hostLeft()), { label: 'host sees key released', timeout: 3000 });
       const painted = await guest.eval(`(() => { const c = document.getElementById('mg-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`);
       assert(painted, 'guest minigame canvas is painted');
+
+      // mobile emulation: responsive layout + virtual D-pad touch drives the same input path
+      await guest.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+      await guest.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+      await sleep(250);
+      const touchVisible = await guest.eval(`(() => { const el = document.getElementById('touch-controls'); if (!el) return false; const r = el.getBoundingClientRect(); return getComputedStyle(el).display !== 'none' && r.height > 40; })()`);
+      assert(touchVisible, 'virtual D-pad visible at 390px touch viewport');
+      const noOverflow = await guest.eval(`document.documentElement.scrollWidth <= window.innerWidth + 1`);
+      assert(noOverflow, 'no horizontal overflow on 390px mobile viewport');
+      const pt = await guest.eval(`(() => { const b = document.querySelector('.touch-btn[data-touch="left"]'); b.scrollIntoView({ block: 'center' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+      await guest.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
+      await waitFor(hostLeft, { label: 'touch D-pad press reached host', timeout: 2500 });
+      assert(true, 'touch D-pad press reached host guestInputs (touch -> pointer -> virtual key -> mgInput)');
+      const btnPressed = await guest.eval(`!!document.querySelector('.touch-btn[data-touch="left"].pressed') && window.__p2pApp.input.any(['KeyA'])`);
+      assert(btnPressed, 'pressed touch button visual + virtual key state set');
+      await guest.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await waitFor(async () => !(await hostLeft()), { label: 'host sees touch released', timeout: 3000 });
+      assert(true, 'touch release cleared the virtual key');
+      await guest.send('Emulation.clearDeviceMetricsOverride');
+      await guest.send('Emulation.setTouchEmulationEnabled', { enabled: false, maxTouchPoints: 1 });
     } else {
       console.log('  info - no minigame yet after two turns (shop/extra-roll path)');
     }
 
-    // 9. board canvas painted on both
+    // 9. active canvas painted on both (board when idle, minigame canvas while a minigame is running)
     for (const [pg, nm] of [[host, 'host'], [guest, 'guest']]) {
-      const painted = await pg.eval(`(() => { const c = document.getElementById('board-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`);
-      assert(painted, `${nm} board canvas is painted`);
+      const painted = await pg.eval(`(() => { const inMg = !!window.__p2pApp.session?.mg; const c = document.getElementById(inMg ? 'mg-canvas' : 'board-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`);
+      assert(painted, `${nm} active canvas is painted`);
     }
+
+    // 9b. sound toggle mutes + persists in localStorage
+    await host.eval(`document.getElementById('btn-sound').click(); true`);
+    let snd = await host.eval(`({ muted: window.__p2pApp.sfx.muted, stored: localStorage.getItem('pummel-p2p.muted'), pressed: document.getElementById('btn-sound').getAttribute('aria-pressed') })`);
+    assert(snd.muted === true && snd.stored === '1' && snd.pressed === 'false', 'sound toggle mutes and persists');
+    await host.eval(`document.getElementById('btn-sound').click(); true`);
+    snd = await host.eval(`({ muted: window.__p2pApp.sfx.muted, stored: localStorage.getItem('pummel-p2p.muted'), pressed: document.getElementById('btn-sound').getAttribute('aria-pressed') })`);
+    assert(snd.muted === false && snd.stored === '0' && snd.pressed === 'true', 'sound toggle unmutes');
 
     // 10. guest leaves mid-game -> host converts the departed player into a bot (托管)
     await guest.eval(`(() => { const b = document.querySelector('.party-top button'); if (!b) throw new Error('leave button missing'); b.click(); return true; })()`);

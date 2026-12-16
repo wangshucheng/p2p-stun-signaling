@@ -17,7 +17,7 @@
 │ server.js → http-app.js                                                      │
 │   ├─ 鉴权：HMAC-SHA256 令牌（auth.js）                                        │
 │   ├─ 限流：令牌桶（rate-limit.js，按 IP + 路由桶）                             │
-│   ├─ 路由：/api/health /config /rooms /poll /signal /leave /ice              │
+│   ├─ 路由：/api/health /config /rooms /poll /signal /leave /session /ice     │
 │   ├─ 静态：public/* 与 /shared/*（共享内核）                                  │
 │   ├─ 房间管理（rooms.js）：8 人上限、历史游标、长轮询唤醒、踢人封禁、房主选举、清理器 │
 │   └─ TURN（turn.js）：coturn use-auth-secret 临时凭证                         │
@@ -54,13 +54,14 @@
 
 - **拓扑**：房主为中心。访客在 `_applyTopology` 中发现自己不是房主且尚无到房主的链路时，创建 `RTCPeerConnection` + 有序可靠 DataChannel `party`，发出 offer；房主收到 offer 后创建连接、回 answer，并通过 `ondatachannel` 接管 DataChannel。
 - **信令通道**：`/api/signal` 的 `offer/answer/candidate` 定向发送；`relay` 用于 DataChannel 未就绪时承载业务消息（定向或广播）。
-- **发送策略**：`sendTo(peerId, data)` 优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`sendBroadcast` 由房主逐成员扇出，访客发往房主。
+- **发送策略**：`sendTo(peerId, data, { forceRelay })` 默认优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`forceRelay: true` 强制走信令中继（用于刷新后补齐 `sync`，避免 DataChannel 刚打开时的首包竞态）；`sendBroadcast` 由房主逐成员扇出，访客发往房主。
+- **启动即建连**：`start()` 在长轮询启动后立即调用 `_applyTopology`，访客第一时间向房主发 offer（不必等待下一次 `peers` 事件），刷新重连的 DataChannel 建立时间从数秒降到数百毫秒级。
 - **ICE**：首个连接建立前请求 `/api/ice`（带令牌），拿到 STUN + 可能存在的临时 TURN 凭证；失败时仍可用空配置 + relay 兜底。
-- **生命周期**：`peers`/`host-changed`/`kicked`/`fatal` 事件驱动大厅与对局状态；`stop()` 中断长轮询并关闭所有连接；`pagehide` 时用 `sendBeacon(text/plain)` 通知 `/api/leave`。
+- **生命周期**：`peers`/`host-changed`/`kicked`/`fatal` 事件驱动大厅与对局状态；`stop()` 中断长轮询并关闭所有连接；`pagehide` 时用 `sendBeacon(text/plain)` 通知 `/api/leave`（可恢复的访客刷新除外，由服务端 45s 超时兜底清理关闭的标签）。
 
 ## 4. 会话模型
 
-所有会话（本地 / 线上房主 / 线上访客）向上层 UI 暴露统一接口：`mode`、`state`、`mg`（当前小游戏 `{id, index, meta, snapshot}` 或 `null`）、`mgResult`、`controlledIds()`、`act(op, payload)`、`on('update'|'toast')`。
+所有会话（本地 / 线上房主 / 线上访客）向上层 UI 暴露统一接口：`mode`、`state`、`mg`（当前小游戏 `{id, index, meta, snapshot}` 或 `null`）、`mgResult`、`controlledIds()`、`act(op, payload)`、`on('update'|'toast'|'sfx')`。`sfx` 事件携带本批 `GameCore` 事件数组，由 `main.js` 映射为 WebAudio 合成音效（如 `roll → dice`、`coins → coin/buy`、`minigameStart → start`、`minigameEnd → result`、`gameOver → win`），不依赖音频文件。
 
 ### 本地同屏 `LocalSession`
 - 构造时按 `humans`（`h1..h4`）与 `bots`（`b1..`）建 `GameCore` 并立即 `startGame()`。
@@ -69,10 +70,18 @@
 
 ### 线上房主 `OnlineHostSession`
 - 以房间当前 `peers`（含自己）+ `botCount` 个机器人建 `GameCore` 并开局。
-- 每次核心状态变化 `_afterMutation()`：抽取事件 → toast + 加入待广播事件 → 必要时启动小游戏 → 调度机器人 → `_broadcastSync()`（`{k:'sync', state, events, mg}`）。
-- 小游戏期间 rAF 循环 20Hz 广播 `{k:'mgsync', mg:{id, index, snapshot}}`（仅快照，不含完整 state）；输入来自房主键盘方案 0 + 各访客 `mgInput`（按 `mgIndex` 过滤）。
+- 每次核心状态变化 `_afterMutation()`：抽取事件 → toast + 加入待广播事件 → 必要时启动小游戏 → 调度机器人 → `_broadcastSync()`（`{k:'sync', state, events, mg}`，由 `_makeSync(events)` 生成）。
+- 小游戏期间 rAF 循环 20Hz 广播 `{k:'mgsync', mg:{id, index, snapshot}}`（仅快照，不含完整 state）；输入来自房主键盘方案 0 + 各访客 `mgInput`（按 `mgIndex` 过滤）。访客发送 `mgInput` 时按住状态按 45ms 节流，但按键按下/松开等边沿（`changed`）强制发送，避免释放帧落在节流窗口内被吞导致“粘键”。
 - 处理访客 `intent`（`roll/useItem/shopBuy`）时校验轮次归属（由 `GameCore` 抛 `NOT_YOUR_TURN` 等），失败回 `{k:'error'}`。
-- 成员离开：`handlePeerLeft(peerId)` 把对应对局玩家转为机器人托管并继续游戏；新成员加入：`resendSync()` 补发完整快照（中途加入者作为观战者）。
+- 成员离开：`handlePeerLeft(peerId)` 把对应对局玩家转为机器人托管并继续游戏；新成员加入：`resendSync()` 补发完整快照（中途加入者作为观战者）。`resendSync(peerId)` 带目标时以 `forceRelay: true` 经信令 relay 定向发送，供刷新恢复与 `hello` 使用；DataChannel 新开时房主主动全量 `resendSync()`。
+
+### 对局中访客刷新重连（会话恢复）
+1. 加入成功时访客把 `{token, roomCode}` 写入 `sessionStorage['pummel-p2p.session']`；显式离开/被踢时清除。房主不写。
+2. 刷新时 `pagehide` 检测到可恢复访客（非房主、持有与当前 API 令牌一致的存储令牌）则**不**发 `beaconLeave`；其他情况照常离开。
+3. 启动时先 `_tryResume()`：读 `sessionStorage` → 设置临时令牌 → `GET /api/session` 校验并刷新 `lastSeen`；失败则清令牌回到首页；成功则走 `_onJoined(data, {resumed: true})` 进入原座位（同一 `peerId`）。
+4. `mesh.start()` 立即发起 offer 重建 DataChannel，同时访客向房主发 `{k:'hello'}`（DC 未开自动走 relay）；房主校验发送者是本房间成员且存在会话后调用 `resendSync(from)` 定向回发当前 `sync`。
+5. 访客 App 收到 `sync` 后重建 `OnlineGuestSession` 并应用快照，UI 回到派对视图；若当前处于对局/小游戏，随后的 `mgsync` 继续推进。
+6. 房主端无需变更状态：peer 身份未变、未被清理则不会触发 `handlePeerLeft`，因此不会转托管；房主刷新不迁移权威状态（仍在本次范围之外）。
 
 ### 线上访客 `OnlineGuestSession`
 - 仅接收快照并渲染；`act()` 将操作转为 `intent` 发给房主；小游戏期间由渲染循环以约 20Hz 发送 `mgInput`（空白输入不重复发送，减少中继开销）。
@@ -83,6 +92,7 @@
 - `board-view.js`：`computeBoardLayout(n)` 在 `cols×rows` 网格中选取"周长 ≥ n、浪费最小且格子最接近正方形"的矩形，将 n 个格子均匀分布在矩形环上；`drawBoard` 绘制背景、环形路径、格子（图标 + 编号）、香蕉皮陷阱、玩家棋子（当前玩家脉冲光环、同名格棋子环形错位、机器人 🤖、冠军 👑）。
 - `minigame-view.js`：7 个小游戏各有一个 Canvas 渲染器，输入统一为 `{id, index, meta, snapshot}` 与 `state`（用于解析名字/座位颜色）。
 - `main.js` 的派对循环按 rAF 持续绘制：有 `mg` 时显示小游戏覆盖层并画模拟器快照，否则画棋盘；状态变化（`update` 事件）时重绘 HUD（玩家卡、行动面板、商店、目标选择、结算/胜利覆盖层）。
+- 移动端与音效：`#touch-controls` 内为 4 向虚拟方向键（映射 `KeyW/KeyA/KeyS/KeyD`）+ 确认键（`Space`），按钮通过 Pointer Events（`pointerdown` + `setPointerCapture`，`pointerup/pointercancel/lostpointercapture` 释放）调用 `Input.pressVirtual/releaseVirtual`，与键盘共用同一 `Input` 状态；`@media (pointer: coarse), (max-width: 760px)` 显示触控层，`@media (max-width: 760px)` 做首页单列、玩家面板横向滚动等响应式调整（`index.html` 带 `viewport`）。`public/js/game/sfx.js` 懒创建 `AudioContext`（首次 `pointerdown/keydown` 解锁），每次播放用振荡器 + 增益包络合成短音，`localStorage['pummel-p2p.muted']` 持久化静音；小游戏最后 5 秒由派对循环逐秒播放 `tick` 倒计时（`_mgTickKey/_lastTickSec` 去重）。
 
 ## 6. 并发与健壮性要点
 
@@ -90,3 +100,4 @@
 - 机器人定时器、rAF 句柄、长轮询 `AbortController`、DataChannel/RTCPeerConnection 均在 `destroy()/stop()/close()` 中释放。
 - `http-app.close()` 调用 `server.closeAllConnections()` 避免长轮询 keep-alive 阻塞测试/退出。
 - 房主离开对局不迁移权威状态：访客收到 `host-changed` 后回到大厅（新主机为房主），避免伪造/分叉状态。
+- 访客刷新恢复只覆盖“页面刷新/短时间重连”：`peerId` 与令牌由服务端保留，但超过 `peerStaleMs`（45s）仍无 `/api/session` 或轮询到达的成员会被清理并触发托管。
