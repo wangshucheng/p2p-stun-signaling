@@ -467,6 +467,7 @@ test('page main flow and lobby/party UI wire the lazy RoomChainSession status', 
   assert.ok(BROWSER_CHAIN_FILES.includes('room-chain.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('duel-match.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('player-envelope.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('cross-peer-input.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('keys.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('ledger.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('room-ledger.js'));

@@ -195,9 +195,67 @@ function planSafeInternal(state, k, leafOpenings, { playerId, takeInput = null }
   return { payloads, nextState, frames, inputUsage };
 }
 
+function planSharedInternal(state, k, leafOpenings, inputsByPlayer) {
+  const temp = cloneDuelState(state);
+  const frames = [[], []];
+  const usage = [emptyInputUsage(), emptyInputUsage()];
+  const cursors = [0, 0];
+  for (let f = 0; f < k && !temp.finished; f += 1) {
+    const { p, candidates, defaultIndex } = buildFrameCandidates(temp, leafOpenings);
+    const list = inputsByPlayer[p] || [];
+    let record = null;
+    if (cursors[p] < list.length) {
+      record = list[cursors[p]];
+      cursors[p] += 1;
+    }
+    const u = usage[p];
+    u.localFrames += 1;
+    let chosen = defaultIndex;
+    if (record) {
+      u.consumed += 1;
+      u.realFrames += 1;
+      if (record.source) u.bySource[record.source] = (u.bySource[record.source] || 0) + 1;
+      if (record.op) u.byOp[record.op] = (u.byOp[record.op] || 0) + 1;
+      chosen = choosePartyInputCandidate(record, candidates, defaultIndex, f);
+    } else {
+      u.fallbackFrames += 1;
+    }
+    const action = encodeCandidate(candidates[chosen] || candidates[defaultIndex]);
+    frames[p][f] = action;
+    const pair = p === 0
+      ? [action, new Uint8Array(0)]
+      : [new Uint8Array(0), action];
+    applyDuelFrame(temp, pair, { epoch: 0, frame: f });
+  }
+  const payloads = [0, 1].map((pid) => encodePlayerPayload(frames[pid], k));
+  return { payloads, nextState: temp, frames, inputUsageByPlayer: usage };
+}
+
 export function planEpochPayloads(state, k, leafOpenings, { preferDrawFirst = true } = {}) {
   void preferDrawFirst;
   return planInternal(state, k, leafOpenings);
+}
+
+/**
+ * Deterministic JOINT planner that consumes frozen input slices for BOTH players.
+ * Both peers run it over the identical confirmed state + bundles, so each signs
+ * its own payload from a mutually consistent joint plan. With empty inputs it
+ * produces exactly the same payloads/nextState as planEpochPayloads.
+ */
+export function planEpochPayloadsWithSharedInputs(state, k, leafOpenings, {
+  inputsByPlayer = [null, null],
+  preferDrawFirst = true,
+} = {}) {
+  void preferDrawFirst;
+  if (!Array.isArray(inputsByPlayer) || inputsByPlayer.length !== 2) {
+    throw new TypeError('inputsByPlayer must be a two-element array');
+  }
+  const clean = inputsByPlayer.map((list) => {
+    if (list === null || list === undefined) return [];
+    if (!Array.isArray(list)) throw new TypeError('inputsByPlayer entries must be arrays or null');
+    return list;
+  });
+  return planSharedInternal(state, k, leafOpenings, clean);
 }
 
 /** Deterministic safe planner that consumes real Pummel party inputs for one player's frames. */

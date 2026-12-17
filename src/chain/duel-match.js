@@ -20,10 +20,16 @@
 import { blake3 } from './blake3.js';
 import { bytesToHex, hexToBytes, utf8, bytesEqual } from './bytes.js';
 import { signBytes as pureSignBytes, verifyBytes as pureVerifyBytes } from './keys-pure.js';
-import { createDeckOpenings } from './core.js';
+import { createDeckOpenings, emptyPlayerPayload } from './core.js';
 import { merkleProofFromNodes } from './state.js';
 import { planEpochPayloads } from './planner.js';
-import { planEpochPayloadsWithPartyInputs, accumulateInputUsage, emptyInputUsage } from './planner.js';
+import {
+  planEpochPayloadsWithPartyInputs,
+  planEpochPayloadsWithSharedInputs,
+  accumulateInputUsage,
+  emptyInputUsage,
+} from './planner.js';
+import { CrossPeerInputExchange, MAX_INPUTS_PER_BUNDLE } from './cross-peer-input.js';
 import {
   PROTOCOL_VERSION,
   computeCommitHash,
@@ -410,6 +416,12 @@ export class DuelMatchBridge {
     maxPhaseSends = 4,
     maxEpochs = 80,
     mismatchThreshold = 5,
+    crossPeerInput = false,
+    sendInput = null,
+    inputRetryMs = 60,
+    inputCommitReserveMs = 60,
+    maxInputsPerEpoch = MAX_INPUTS_PER_BUNDLE,
+    inputMaxSends = 4,
   } = {}) {
     if (!descriptor || !descriptor.ready || !descriptor.genesis) throw new TypeError('ready room chain descriptor is required');
     if (typeof localPeerId !== 'string' || localPeerId.length < 1) throw new TypeError('localPeerId is required');
@@ -428,22 +440,81 @@ export class DuelMatchBridge {
       && (typeof partyInputFeed !== 'object' || typeof partyInputFeed.takeOne !== 'function')) {
       throw new TypeError('partyInputFeed must expose takeOne() or be null');
     }
+    if (typeof crossPeerInput !== 'boolean') throw new TypeError('crossPeerInput must be a boolean');
+    if (crossPeerInput) {
+      if (typeof sendInput !== 'function') throw new TypeError('sendInput must be a function when crossPeerInput is enabled');
+      if (typeof inputRetryMs !== 'number' || !Number.isFinite(inputRetryMs) || inputRetryMs < 0) {
+        throw new RangeError('inputRetryMs must be a finite number >= 0');
+      }
+      if (typeof inputCommitReserveMs !== 'number' || !Number.isFinite(inputCommitReserveMs) || inputCommitReserveMs < 0) {
+        throw new RangeError('inputCommitReserveMs must be a finite number >= 0');
+      }
+      if (!Number.isInteger(maxInputsPerEpoch) || maxInputsPerEpoch < 1 || maxInputsPerEpoch > MAX_INPUTS_PER_BUNDLE) {
+        throw new RangeError(`maxInputsPerEpoch must be an integer in 1..${MAX_INPUTS_PER_BUNDLE}`);
+      }
+      if (!Number.isInteger(inputMaxSends) || inputMaxSends < 1) throw new RangeError('inputMaxSends must be >= 1');
+    }
 
     this.descriptor = descriptor;
     this.localPeerId = localPeerId;
     this.playerId = playerId;
     this.node = node;
     this.sendTx = sendTx;
+    this.sendInput = sendInput;
     this.retryMs = retryMs;
     this.maxPhaseSends = maxPhaseSends;
     this.maxEpochs = maxEpochs;
+    this.crossPeerInput = crossPeerInput;
+    this.inputRetryMs = inputRetryMs;
+    this.inputCommitReserveMs = inputCommitReserveMs;
+    this.maxInputsPerEpoch = maxInputsPerEpoch;
+    this.inputMaxSends = inputMaxSends;
+    this.partyInputFeed = partyInputFeed || null;
+    this._crossInput = null;
+    this._epochModes = new Map();
+    this._crossPlanningEpoch = null;
+    this.crossJointEpochs = 0;
+    this.crossEmptyEpochs = 0;
+    this.crossSafeEpochs = 0;
+    this._lastCrossMode = null;
+    this._crossLeftover = [];
+    this._crossRecoveredEpochs = new Set();
+    const keyPair = descriptor.keyPairForPlayer(playerId);
+    if (crossPeerInput) {
+      const peerId = 1 - playerId;
+      const peer = Array.isArray(descriptor.players)
+        ? descriptor.players.find((p) => p && p.id === peerId)
+        : null;
+      if (!peer || typeof peer.publicKeyHex !== 'string') {
+        throw new Error('descriptor is missing the other player public key');
+      }
+      this._crossInput = new CrossPeerInputExchange({
+        sessionIdHex: descriptor.sessionIdHex,
+        localPlayerId: playerId,
+        peerPlayerId: peerId,
+        peerPeerId: peer.peerId || null,
+        peerPublicKeyHex: peer.publicKeyHex,
+        sign: (message) => pureSignBytes(seedFromKeyPair(keyPair), message),
+        verify,
+        send: (envelope) => {
+          const pending = sendInput(envelope);
+          if (pending === false) throw new Error('sendInput returned false');
+        },
+        maxInputsPerEpoch,
+        retryMs: inputRetryMs,
+        maxSendsPerStage: inputMaxSends,
+      });
+    }
+    const effectivePlanner = crossPeerInput
+      ? (state, k, leafOpenings) => this._planCrossEpoch(state, k, leafOpenings)
+      : planner;
     this.player = new DuelPlayer({
       genesis: descriptor.genesis,
       playerId,
-      keyPair: descriptor.keyPairForPlayer(playerId),
+      keyPair,
       verify,
       dealSeed: descriptor.dealSeed,
-      planner,
+      planner: effectivePlanner,
       partyInputFeed,
       nonceFor,
       mismatchThreshold,
@@ -539,6 +610,116 @@ export class DuelMatchBridge {
     }
   }
 
+  _setCrossLeftover(records) {
+    this._crossLeftover = records.map((rec) => ({ ...rec }));
+  }
+
+  _recoverCrossEpoch(epoch) {
+    if (!this._crossInput) return;
+    if (this._crossRecoveredEpochs.has(epoch)) return;
+    this._crossRecoveredEpochs.add(epoch);
+    const local = this._crossInput.localRecords(epoch);
+    if (!local || local.length === 0) return;
+    const merged = [...local, ...this._crossLeftover];
+    this._crossLeftover = merged.slice(0, this.maxInputsPerEpoch).map((rec) => ({ ...rec }));
+    for (const key of Array.from(this._crossRecoveredEpochs)) {
+      if (key < epoch - 8) this._crossRecoveredEpochs.delete(key);
+    }
+  }
+
+  _prepareCrossEpoch(epoch, now) {
+    if (!this._crossInput) return;
+    if (this._crossInput.localRecords(epoch) === null) {
+      let records = this._crossLeftover.slice(0, this.maxInputsPerEpoch);
+      this._crossLeftover = [];
+      const need = this.maxInputsPerEpoch - records.length;
+      if (need > 0 && this.partyInputFeed && typeof this.partyInputFeed.take === 'function') {
+        records = records.concat(this.partyInputFeed.take(need));
+      }
+      this._crossInput.freezeLocal(epoch, records, now);
+    }
+    for (const key of Array.from(this._epochModes.keys())) {
+      if (key < epoch - 8) this._epochModes.delete(key);
+    }
+  }
+
+  _decideCrossMode(epoch, now) {
+    const protocol = this._crossInput;
+    let res = protocol.resolve(epoch, { force: false });
+    if (res.mode !== 'pending') return res;
+    const cutoff = this.node.phaseDeadline - this.inputCommitReserveMs;
+    if (now >= cutoff || this.node.phase !== PHASE.CommitWindow) {
+      res = protocol.resolve(epoch, { force: true });
+    }
+    return res;
+  }
+
+  _planCrossEpoch(state, k, leafOpenings) {
+    const epoch = this._crossPlanningEpoch;
+    const decided = this._epochModes.get(epoch);
+    if (!decided || decided.mode === 'pending') {
+      throw new Error('cross-peer input mode is not decided for this epoch');
+    }
+    this._lastCrossMode = decided.mode;
+    const ownRecords = (decided.bundles && decided.bundles[this.playerId])
+      ? decided.bundles[this.playerId]
+      : (this._crossInput.localRecords(epoch) || []);
+    if (decided.mode === 'joint') {
+      const plan = planEpochPayloadsWithSharedInputs(state, k, leafOpenings, {
+        inputsByPlayer: decided.bundles,
+      });
+      const usage = plan.inputUsageByPlayer[this.playerId];
+      accumulateInputUsage(this.player.inputUsage, usage);
+      this._setCrossLeftover(ownRecords.slice(usage.consumed));
+      this.crossJointEpochs += 1;
+      return plan;
+    }
+    if (decided.mode === 'empty') {
+      this._setCrossLeftover(ownRecords);
+      this.crossEmptyEpochs += 1;
+      return {
+        payloads: [emptyPlayerPayload(k), emptyPlayerPayload(k)],
+        nextState: state,
+        frames: [[], []],
+        inputUsageByPlayer: [emptyInputUsage(), emptyInputUsage()],
+      };
+    }
+    this.crossSafeEpochs += 1;
+    const records = ownRecords;
+    let cursor = 0;
+    const plan = planEpochPayloadsWithPartyInputs(state, k, leafOpenings, {
+      playerId: this.playerId,
+      takeInput: () => (cursor < records.length ? records[cursor++] : null),
+    });
+    if (plan.inputUsage) accumulateInputUsage(this.player.inputUsage, plan.inputUsage);
+    this._setCrossLeftover(records.slice(plan.inputUsage ? plan.inputUsage.consumed : cursor));
+    return plan;
+  }
+
+  /** Feed one signed cross-peer input envelope received from the opponent player peer. */
+  receiveInputEnvelope(envelope, fromPeerId, now = this.node.now) {
+    if (!this._crossInput) return false;
+    try {
+      const res = this._crossInput.receiveEnvelope(envelope, { fromPeerId, now });
+      return !!res.ok;
+    } catch (err) {
+      this._recordError(err);
+      return false;
+    }
+  }
+
+  _ensureCrossPlan(epoch, now) {
+    if (!this._crossInput) return true;
+    this._prepareCrossEpoch(epoch, now);
+    const decided = this._decideCrossMode(epoch, now);
+    if (decided.mode === 'pending') {
+      this._crossInput.tick(now);
+      return false;
+    }
+    this._epochModes.set(epoch, decided);
+    return true;
+  }
+
   /** Advance the player bridge using the local node's current phase and confirmed chain. */
   tick(now = this.node.now) {
     try {
@@ -553,7 +734,9 @@ export class DuelMatchBridge {
 
       if (commitReveal) {
         if (phase === PHASE.CommitWindow) {
+          if (!this._ensureCrossPlan(epoch, now)) return this.stats();
           if (!this._commit || this._commit.epoch !== epoch) {
+            this._crossPlanningEpoch = epoch;
             this.player.planEpoch(epoch);
             const bytes = this.player.makeCommit(epoch);
             this._commit = { epoch, bytes, sends: 0, lastAt: null };
@@ -561,6 +744,7 @@ export class DuelMatchBridge {
           this._send('commit', this._commit, now);
         } else if (phase === PHASE.RevealWindow) {
           if (!this._commit || this._commit.epoch !== epoch) {
+            this._recoverCrossEpoch(epoch);
             if (!this._skippedRevealEpochs.has(epoch)) {
               this._skippedRevealEpochs.add(epoch);
               this.revealsSkipped += 1;
@@ -574,7 +758,9 @@ export class DuelMatchBridge {
           this._send('reveal', this._reveal, now);
         }
       } else if (phase === PHASE.CommitWindow) {
+        if (!this._ensureCrossPlan(epoch, now)) return this.stats();
         if (!this._direct || this._direct.epoch !== epoch) {
+          this._crossPlanningEpoch = epoch;
           this.player.planEpoch(epoch);
           const bytes = this.player.makeReveal(epoch);
           this._direct = { epoch, bytes, sends: 0, lastAt: null };
@@ -627,6 +813,15 @@ export class DuelMatchBridge {
       partyInputConsumed: m.inputUsage.consumed,
       partyInputBySource: { ...m.inputUsage.bySource },
       partyInputByOp: { ...m.inputUsage.byOp },
+      crossPeerInputEnabled: !!this._crossInput,
+      crossPeerInput: this._crossInput ? this._crossInput.stats() : null,
+      crossPeerModes: {
+        joint: this.crossJointEpochs,
+        empty: this.crossEmptyEpochs,
+        safe: this.crossSafeEpochs,
+      },
+      crossPeerLastMode: this._lastCrossMode,
+      crossInputLeftover: this._crossLeftover.length,
       player: m,
       node: nodeStats,
     };

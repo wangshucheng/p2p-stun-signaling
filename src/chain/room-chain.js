@@ -20,6 +20,7 @@ import { MinerRuntime } from './miner-runtime.js';
 import { decodePlayerTxEnvelope, encodePlayerTxEnvelope } from './player-envelope.js';
 import { DuelMatchBridge } from './duel-match.js';
 import { PartyInputFeed } from './party-input.js';
+import { CROSS_PEER_INPUT_KEY } from './cross-peer-input.js';
 
 export const ROOM_CHAIN_MINERS = 4;
 export const ROOM_CHAIN_DOMAIN = 'pummel-chain.room.v1';
@@ -305,6 +306,11 @@ export class RoomChainSession {
     this.playerTxsReceived = 0;
     this.playerTxsInvalid = 0;
     this.playerTxInjects = 0;
+    this.inputEnvelopesSent = 0;
+    this.inputEnvelopeNetworkSends = 0;
+    this.inputEnvelopeSendFailures = 0;
+    this.inputEnvelopesReceived = 0;
+    this.inputEnvelopesInvalid = 0;
 
     if (typeof mesh.subscribe === 'function') {
       const off = mesh.subscribe((type, payload) => this._onMeshEnvelope(type, payload));
@@ -318,7 +324,12 @@ export class RoomChainSession {
   _onMeshEnvelope(type, payload) {
     if (type !== 'message' || !payload || !payload.data) return;
     const data = payload.data;
-    if (!data || typeof data !== 'object' || !Object.prototype.hasOwnProperty.call(data, '__chainTx')) return;
+    if (!data || typeof data !== 'object') return;
+    if (Object.prototype.hasOwnProperty.call(data, CROSS_PEER_INPUT_KEY)) {
+      this._onInputEnvelope(payload);
+      return;
+    }
+    if (!Object.prototype.hasOwnProperty.call(data, '__chainTx')) return;
     const bytes = decodePlayerTxEnvelope(data);
     if (!bytes) {
       this.playerTxsInvalid += 1;
@@ -331,6 +342,53 @@ export class RoomChainSession {
     }
     this.playerTxsReceived += 1;
     this._injectPlayerTx(bytes);
+  }
+
+  _onInputEnvelope(payload) {
+    const from = payload.from;
+    if (!this._matchBridge || !this.descriptor || typeof from !== 'string' || !this.peerIds.includes(from)) {
+      this.inputEnvelopesInvalid += 1;
+      return;
+    }
+    const localPlayerId = this.descriptor.playerForPeer(this.localPeerId);
+    if (localPlayerId < 0) {
+      this.inputEnvelopesInvalid += 1;
+      return;
+    }
+    const opponent = this.descriptor.players[1 - localPlayerId];
+    if (!opponent || opponent.peerId !== from) {
+      this.inputEnvelopesInvalid += 1;
+      return;
+    }
+    this.inputEnvelopesReceived += 1;
+    if (!this._matchBridge.receiveInputEnvelope(payload.data, from)) {
+      this.inputEnvelopesInvalid += 1;
+    }
+  }
+
+  /** Send one signed cross-peer input envelope only to the opponent player peer. */
+  _sendInputEnvelope(envelope) {
+    if (this.closed || !this.descriptor || !this.descriptor.ready) return false;
+    const localPlayerId = this.descriptor.playerForPeer(this.localPeerId);
+    if (localPlayerId < 0) return false;
+    const opponent = this.descriptor.players[1 - localPlayerId];
+    if (!opponent || typeof opponent.peerId !== 'string') return false;
+    this.inputEnvelopesSent += 1;
+    this.inputEnvelopeNetworkSends += 1;
+    try {
+      const pending = this.mesh.sendTo(opponent.peerId, envelope);
+      if (pending === false) {
+        this.inputEnvelopeSendFailures += 1;
+        return false;
+      }
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(() => { this.inputEnvelopeSendFailures += 1; });
+      }
+      return true;
+    } catch {
+      this.inputEnvelopeSendFailures += 1;
+      return false;
+    }
   }
 
   _injectPlayerTx(bytes) {
@@ -528,6 +586,7 @@ export class RoomChainSession {
           playerId: localPlayerId,
           node: runtime.node,
           sendTx: (bytes) => this._sendPlayerTx(bytes),
+          sendInput: (envelope) => this._sendInputEnvelope(envelope),
           partyInputFeed: matchOptions.partyInputFeed || this.partyInputFeed,
           verify: this.runtimeOptions.verify || pureVerifyBytes,
         });
@@ -648,6 +707,13 @@ export class RoomChainSession {
         received: this.playerTxsReceived,
         invalid: this.playerTxsInvalid,
         injected: this.playerTxInjects,
+      },
+      inputEnvelopes: {
+        sent: this.inputEnvelopesSent,
+        networkSends: this.inputEnvelopeNetworkSends,
+        sendFailures: this.inputEnvelopeSendFailures,
+        received: this.inputEnvelopesReceived,
+        invalid: this.inputEnvelopesInvalid,
       },
       match: this._matchBridge ? this._matchBridge.stats() : null,
       builds: this.builds,
