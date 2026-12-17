@@ -36,6 +36,8 @@ export class PartyMesh {
     this.hostPeerId = hostPeerId || null;
     this.peers = peers.map((p) => ({ ...p }));
     this.onEvent = onEvent;
+    /** @type {Set<(type: string, payload: any) => void>} */
+    this.listeners = new Set();
     this.forceRelay = !!forceRelay;
     this.relayTx = 0;
     this.relayRx = 0;
@@ -48,6 +50,26 @@ export class PartyMesh {
   }
 
   setSeq(seq) { this.seq = Number(seq) || 0; }
+
+  /**
+   * Add an extra event listener without replacing the constructor's onEvent.
+   * Returns an unsubscribe function. Listener failures are isolated.
+   * @param {(type: string, payload: any) => void} listener
+   */
+  subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  _emit(type, payload) {
+    if (typeof this.onEvent === 'function') {
+      try { this.onEvent(type, payload); } catch (err) { console.error('PartyMesh listener failed:', err); }
+    }
+    for (const listener of [...this.listeners]) {
+      try { listener(type, payload); } catch (err) { console.error('PartyMesh listener failed:', err); }
+    }
+  }
 
   start() {
     if (this.running) return;
@@ -94,7 +116,7 @@ export class PartyMesh {
         if (err && err.name === 'AbortError') continue;
         if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
           this.running = false;
-          this.onEvent('fatal', { err });
+          this._emit('fatal', { err });
           break;
         }
         // 429: honor Retry-After instead of hammering the limiter; the cursor keeps missed messages.
@@ -113,7 +135,7 @@ export class PartyMesh {
     this.hostPeerId = hostPeerId;
     const ids = new Set(this.peers.map((p) => p.peerId));
     for (const id of [...this.links.keys()]) if (!ids.has(id)) this._dropLink(id);
-    this.onEvent('peers', { peers: this.peers, hostPeerId: this.hostPeerId, hostChanged, prevHost });
+    this._emit('peers', { peers: this.peers, hostPeerId: this.hostPeerId, hostChanged, prevHost });
     if (this.running && !this.forceRelay && this.hostPeerId && this.hostPeerId !== this.peerId) {
       if (!this.links.has(this.hostPeerId)) this._offerToHost();
     }
@@ -123,13 +145,17 @@ export class PartyMesh {
     const { type, from, data } = msg;
     switch (type) {
       case 'peer-left':
-        if (data && data.peerId) this._dropLink(data.peerId);
+        if (data && data.peerId) {
+          this._dropLink(data.peerId);
+          this._emit('peer-left', { peerId: data.peerId });
+        }
         break;
       case 'kicked':
         if (data && data.peerId === this.peerId) {
-          this.onEvent('kicked', data);
+          this._emit('kicked', data);
         } else if (data && data.peerId) {
           this._dropLink(data.peerId);
+          this._emit('peer-left', { peerId: data.peerId, reason: 'kicked' });
         }
         break;
       case 'offer': this._onOffer(from, data); break;
@@ -138,6 +164,7 @@ export class PartyMesh {
       case 'reset':
       case 'bye':
         this._dropLink(from);
+        this._emit(type, { peerId: from });
         // The host restarted (e.g. page reload): guests immediately offer a fresh connection.
         if (type === 'reset' && !this.forceRelay && from === this.hostPeerId && this.peerId !== this.hostPeerId && this.running) {
           this._offerToHost();
@@ -145,7 +172,7 @@ export class PartyMesh {
         break;
       case 'relay':
         this.relayRx += 1;
-        this.onEvent('message', { from, data, via: 'relay' });
+        this._emit('message', { from, data, via: 'relay' });
         break;
       default: break;
     }
@@ -174,16 +201,16 @@ export class PartyMesh {
     link.dc = dc;
     dc.onopen = () => {
       link.open = true;
-      this.onEvent('link', { peerId: link.remoteId, open: true });
+      this._emit('link', { peerId: link.remoteId, open: true });
     };
     dc.onclose = () => {
       link.open = false;
-      this.onEvent('link', { peerId: link.remoteId, open: false });
+      this._emit('link', { peerId: link.remoteId, open: false });
     };
     dc.onmessage = (e) => {
       let data;
       try { data = JSON.parse(e.data); } catch { return; }
-      this.onEvent('message', { from: link.remoteId, data, via: 'dc' });
+      this._emit('message', { from: link.remoteId, data, via: 'dc' });
     };
   }
 
@@ -198,7 +225,7 @@ export class PartyMesh {
       link.pc.ondatachannel = null;
       link.pc.close();
     } catch { /* ignore */ }
-    if (link.open) this.onEvent('link', { peerId, open: false });
+    if (link.open) this._emit('link', { peerId, open: false });
   }
 
   async _flushPending(link) {
