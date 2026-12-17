@@ -1,5 +1,46 @@
 import { ApiError } from './api.js';
 
+/** Default interval for ICE path re-probing when a peer falls back to relay/TURN. */
+export const DEFAULT_ICE_REPROBE_MS = 30000;
+
+/**
+ * Inspect an `RTCPeerConnection.getStats()` report and return true when the selected
+ * (nominated/succeeded) candidate pair uses a TURN relay candidate on either side.
+ * Accepts a browser RTCStatsReport (forEach/get) or a plain Map.
+ */
+export function candidatePairIsRelay(stats) {
+  if (!stats) return false;
+  /** @type {Map<string, any>} */
+  const reports = new Map();
+  if (typeof stats.forEach === 'function') {
+    stats.forEach((report, id) => {
+      if (report) reports.set(String(id ?? report.id ?? ''), report);
+    });
+  } else if (stats instanceof Map) {
+    for (const [id, report] of stats) reports.set(String(id), report);
+  } else if (typeof stats === 'object') {
+    for (const [id, report] of Object.entries(stats)) reports.set(String(id), report);
+  }
+  let pair = null;
+  for (const report of reports.values()) {
+    if (report && report.type === 'transport' && report.selectedCandidatePairId) {
+      const selected = reports.get(String(report.selectedCandidatePairId));
+      if (selected) { pair = selected; break; }
+    }
+  }
+  if (!pair) {
+    for (const report of reports.values()) {
+      if (!report || report.type !== 'candidate-pair') continue;
+      if (report.nominated === true) { pair = report; break; }
+      if (!pair && report.state === 'succeeded') pair = report;
+    }
+  }
+  if (!pair) return false;
+  const local = reports.get(String(pair.localCandidateId ?? ''));
+  const remote = reports.get(String(pair.remoteCandidateId ?? ''));
+  return !!((local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay'));
+}
+
 /**
  * Decide how one broadcast should be delivered to `targets`.
  * - Targets with an open DataChannel get the message directly.
@@ -30,7 +71,7 @@ export function planBroadcast(targets, isOpen, { forceRelay = false } = {}) {
  * - Handles join/leave/kick/host-change notifications from the poll stream.
  */
 export class PartyMesh {
-  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = (type = '', payload = null) => {}, forceRelay = false }) {
+  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = (type = '', payload = null) => {}, forceRelay = false, iceReprobeMs = DEFAULT_ICE_REPROBE_MS }) {
     this.api = api;
     this.peerId = peerId;
     this.hostPeerId = hostPeerId || null;
@@ -39,14 +80,28 @@ export class PartyMesh {
     /** @type {Set<(type: string, payload: any) => void>} */
     this.listeners = new Set();
     this.forceRelay = !!forceRelay;
+    const rawProbe = /** @type {any} */ (iceReprobeMs);
+    const probeMs = rawProbe === false ? 0 : rawProbe;
+    if (typeof probeMs !== 'number') throw new TypeError('iceReprobeMs must be a number or false');
+    if (!Number.isFinite(probeMs) || probeMs < 0) throw new RangeError('iceReprobeMs must be finite and >= 0');
+    this.iceReprobeMs = probeMs;
     this.relayTx = 0;
     this.relayRx = 0;
+    this.iceReprobeTicks = 0;
+    this.iceReprobeOffers = 0;
+    this.iceReprobeRestarts = 0;
+    this.iceReprobeSkips = 0;
+    this.iceReprobeErrors = 0;
     this.links = new Map();
     this.seq = 0;
     this.running = false;
     this._abort = null;
     this._icePromise = null;
     this._offerInFlight = new Set();
+    /** @type {any} */
+    this._reprobeTimer = null;
+    this._reprobeInFlight = false;
+    this._renegotiating = new Set();
   }
 
   setSeq(seq) { this.seq = Number(seq) || 0; }
@@ -81,14 +136,107 @@ export class PartyMesh {
     if (!this.forceRelay && this.hostPeerId && this.hostPeerId === this.peerId && this.peers.some((p) => p.peerId !== this.peerId)) {
       this.api.signal({ type: 'reset', data: { reason: 'host-restarted' } }).catch(() => {});
     }
+    this._startReprobeTimer();
     this._loop();
   }
 
   stop() {
     this.running = false;
+    this._stopReprobeTimer();
+    this._reprobeInFlight = false;
+    this._renegotiating.clear();
     if (this._abort) this._abort.abort();
     this._abort = null;
     for (const id of [...this.links.keys()]) this._dropLink(id);
+  }
+
+  /* ------------------------------ ICE re-probing ------------------------------ */
+
+  _startReprobeTimer() {
+    if (this._reprobeTimer || !this.running || this.forceRelay || this.iceReprobeMs <= 0) return;
+    /** @type {any} */
+    const timer = setInterval(() => this._onReprobeTick(), this.iceReprobeMs);
+    this._reprobeTimer = timer;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+
+  _stopReprobeTimer() {
+    if (!this._reprobeTimer) return;
+    clearInterval(this._reprobeTimer);
+    this._reprobeTimer = null;
+  }
+
+  _onReprobeTick() {
+    if (!this.running || this._reprobeInFlight) return;
+    this.iceReprobeTicks += 1;
+    this._reprobeInFlight = true;
+    this._maybeReprobeIce()
+      .catch(() => { this.iceReprobeErrors += 1; })
+      .finally(() => { this._reprobeInFlight = false; });
+  }
+
+  /**
+   * Periodic direct-path re-probe (default every 30s, guests only):
+   * - no open DataChannel to the host (relay fallback): issue a fresh direct offer;
+   * - open DataChannel selected through a TURN relay candidate: in-place ICE restart
+   *   (does not drop the existing DataChannel or emit link-down);
+   * - already direct / not applicable: skip and count.
+   * @returns {Promise<{action: string}>}
+   */
+  async _maybeReprobeIce() {
+    const hostId = this.hostPeerId;
+    if (!this.running || this.forceRelay || !hostId || hostId === this.peerId) {
+      this.iceReprobeSkips += 1;
+      return { action: 'skip' };
+    }
+    const link = this.links.get(hostId);
+    const open = !!(link && link.dc && link.dc.readyState === 'open');
+    if (!open) {
+      if (this._offerInFlight.has(hostId)) {
+        this.iceReprobeSkips += 1;
+        return { action: 'busy' };
+      }
+      this.iceReprobeOffers += 1;
+      this._offerToHost();
+      return { action: 'offer' };
+    }
+    let isRelay = false;
+    try {
+      isRelay = candidatePairIsRelay(await link.pc.getStats());
+    } catch {
+      this.iceReprobeErrors += 1;
+      return { action: 'error' };
+    }
+    link.relayCandidate = isRelay;
+    if (!isRelay) {
+      this.iceReprobeSkips += 1;
+      return { action: 'direct' };
+    }
+    if (this._renegotiating.has(hostId)) {
+      this.iceReprobeSkips += 1;
+      return { action: 'busy' };
+    }
+    this._renegotiating.add(hostId);
+    this.iceReprobeRestarts += 1;
+    try {
+      if (this.links.get(hostId) !== link || !this.running) return { action: 'stale' };
+      if (typeof link.pc.restartIce === 'function') link.pc.restartIce();
+      const offer = await link.pc.createOffer({ iceRestart: true });
+      if (this.links.get(hostId) !== link || !this.running) return { action: 'stale' };
+      await link.pc.setLocalDescription(offer);
+      await this.api.signal({ type: 'offer', to: hostId, data: { sdp: link.pc.localDescription, iceRestart: true } });
+      return { action: 'restart' };
+    } catch {
+      this.iceReprobeErrors += 1;
+      if (this.running && this.links.get(hostId) === link) {
+        // Fall back to a full offer so a failed in-place restart still has a path to recover.
+        this.iceReprobeOffers += 1;
+        this._offerToHost();
+      }
+      return { action: 'error' };
+    } finally {
+      this._renegotiating.delete(hostId);
+    }
   }
 
   async _rtcConfig() {
@@ -182,7 +330,7 @@ export class PartyMesh {
 
   _newLink(remoteId, cfg) {
     const pc = new RTCPeerConnection(cfg);
-    const link = { remoteId, pc, dc: null, pending: [], open: false };
+    const link = { remoteId, pc, dc: null, pending: [], open: false, relayCandidate: false };
     pc.onicecandidate = (e) => {
       if (!e.candidate || !this.running) return;
       const cand = typeof e.candidate.toJSON === 'function' ? e.candidate.toJSON() : e.candidate;
@@ -216,6 +364,7 @@ export class PartyMesh {
 
   _dropLink(peerId) {
     const link = this.links.get(peerId);
+    this._renegotiating.delete(peerId);
     if (!link) return;
     this.links.delete(peerId);
     try {
@@ -259,6 +408,21 @@ export class PartyMesh {
 
   async _onOffer(from, data) {
     if (!data || !data.sdp) return;
+    // In-place ICE restart from an existing peer: renegotiate SDP on the current
+    // RTCPeerConnection so an open DataChannel is preserved across the re-probe.
+    if (data.iceRestart) {
+      const existing = this.links.get(from);
+      if (existing && existing.pc && existing.pc.remoteDescription) {
+        try {
+          await existing.pc.setRemoteDescription(data.sdp);
+          await this._flushPending(existing);
+          const restartAnswer = await existing.pc.createAnswer();
+          await existing.pc.setLocalDescription(restartAnswer);
+          await this.api.signal({ type: 'answer', to: from, data: { sdp: existing.pc.localDescription, iceRestart: true } });
+          return;
+        } catch { /* fall through to a fresh link */ }
+      }
+    }
     try {
       this._dropLink(from);
       const cfg = await this._rtcConfig();
@@ -343,8 +507,25 @@ export class PartyMesh {
   /** Lightweight diagnostics used by the browser E2E tests. */
   stats() {
     let open = 0;
-    for (const link of this.links.values()) if (link.dc && link.dc.readyState === 'open') open += 1;
-    return { forceRelay: this.forceRelay, links: this.links.size, open, relayTx: this.relayTx, relayRx: this.relayRx };
+    let relayCandidateLinks = 0;
+    for (const link of this.links.values()) {
+      if (link.dc && link.dc.readyState === 'open') open += 1;
+      if (link.relayCandidate) relayCandidateLinks += 1;
+    }
+    return {
+      forceRelay: this.forceRelay,
+      links: this.links.size,
+      open,
+      relayTx: this.relayTx,
+      relayRx: this.relayRx,
+      iceReprobeMs: this.iceReprobeMs,
+      iceReprobeTicks: this.iceReprobeTicks,
+      iceReprobeOffers: this.iceReprobeOffers,
+      iceReprobeRestarts: this.iceReprobeRestarts,
+      iceReprobeSkips: this.iceReprobeSkips,
+      iceReprobeErrors: this.iceReprobeErrors,
+      relayCandidateLinks,
+    };
   }
 
   /**
