@@ -22,28 +22,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BROWSER_CHAIN_FILES } from '../src/shared/browser-chain-files.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-// Explicit allowlist: Node-only chain modules (keys.js, simulation.js, ledger*.js,
-// replay.js) stay out of the static browser bundle.
-const BROWSER_CHAIN_FILES = [
-  'bytes.js',
-  'blake3.js',
-  'fixed.js',
-  'rng.js',
-  'state.js',
-  'core.js',
-  'protocol.js',
-  'params.js',
-  'finality-outbox.js',
-  'consensus.js',
-  'transport.js',
-  'keys-pure.js',
-  'miner-runtime.js',
-  'client.js',
-  'planner.js',
-];
 
 function parseArgs(argv) {
   const out = { api: process.env.P2P_API_BASE || '', out: 'deploy-site', paths: 'relative' };
@@ -84,7 +65,7 @@ async function rewritePathsToRelative(outDir) {
       const depth = relDir ? relDir.split(/[\\/]/).filter(Boolean).length : 0;
       const prefix = depth === 0 ? './' : '../'.repeat(depth);
       const src = await fsp.readFile(full, 'utf8');
-      const out = src.replace(/(['"])\/shared\//g, (m, quote) => quote + prefix + 'shared/');
+      const out = src.replace(/(['"])\/(shared|chain)\//g, (m, quote, dir) => quote + prefix + dir + '/');
       if (out !== src) await fsp.writeFile(full, out, 'utf8');
     }
   };

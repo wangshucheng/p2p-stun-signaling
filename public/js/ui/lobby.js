@@ -1,4 +1,5 @@
 import { h } from './dom.js';
+import { chainStatusEl } from './chain.js';
 import { OnlineHostSession } from '../game/online-session.js';
 import { BOARD_IDS } from '/shared/constants.js';
 
@@ -80,6 +81,7 @@ export function renderLobby(app) {
           },
         }, '复制邀请链接')
       ),
+      chainStatusEl(),
       h('div', { class: 'muted small' }, l.room.name + (l.room.hasPassword ? ' · 🔒 密码房' : '') + (l.role === 'spectator' ? ' · 👁 观战中' : ''))
     ),
     h('div', { class: 'lobby-grid' },
@@ -105,6 +107,7 @@ export function renderLobby(app) {
   renderLobbyPeers(app);
   renderLobbySettings(app);
   renderChatLog(app);
+  app._renderChainStatus();
 }
 
 export function renderLobbySettings(app) {

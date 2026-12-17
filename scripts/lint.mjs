@@ -66,6 +66,9 @@ for (const file of files) {
     if (spec.startsWith('/shared/')) {
       const target = path.join(ROOT, 'src', 'shared', spec.slice('/shared/'.length));
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved import '${spec}' -> ${path.relative(ROOT, target)}`);
+    } else if (spec.startsWith('/chain/')) {
+      const target = path.join(ROOT, 'src', 'chain', spec.slice('/chain/'.length));
+      if (!fs.existsSync(target)) errors.push(`${rel}: unresolved import '${spec}' -> ${path.relative(ROOT, target)}`);
     } else if (spec.startsWith('.')) {
       const target = path.resolve(path.dirname(file), spec);
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved relative import '${spec}'`);

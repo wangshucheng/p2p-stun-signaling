@@ -152,6 +152,16 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .peer-row .btn { margin-left: 4px; }
 .lobby-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
 .lobby-actions .waiting-hint { color: var(--gold); margin: 4px 0 0; }
+.chain-status {
+  font-size: 12px; line-height: 1.35; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid rgba(157, 168, 214, 0.35); background: rgba(157, 168, 214, 0.1);
+  color: var(--muted); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+}
+.chain-status.active { color: var(--green); border-color: rgba(61, 220, 151, 0.45); background: rgba(61, 220, 151, 0.1); }
+.chain-status.ready { color: var(--accent2); border-color: rgba(74, 168, 255, 0.45); background: rgba(74, 168, 255, 0.1); }
+.chain-status.waiting { color: var(--gold); border-color: rgba(255, 209, 102, 0.45); background: rgba(255, 209, 102, 0.1); }
+.chain-status.observer { color: #c8b4ff; border-color: rgba(168, 139, 250, 0.45); background: rgba(168, 139, 250, 0.1); }
+.chain-status.error { color: var(--danger); border-color: rgba(255, 92, 108, 0.45); background: rgba(255, 92, 108, 0.1); }
 .settings-box label { margin-bottom: 12px; }
 .chat-card { display: flex; flex-direction: column; min-height: 320px; }
 .chat-log {

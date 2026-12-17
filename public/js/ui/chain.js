@@ -1,0 +1,36 @@
+import { h } from './dom.js';
+
+/** Placeholder rendered inside the lobby / party header; stays hidden unless `?chain=1`. */
+export function chainStatusEl() {
+  return h('div', { id: 'chain-status', class: 'chain-status hidden', 'aria-live': 'polite' });
+}
+
+/** Refresh the compact chain-miner badge from the live RoomChainSession (if any). */
+export function renderChainStatus(app) {
+  const el = document.getElementById('chain-status');
+  if (!el) return;
+  if (!app.chainMode) {
+    el.classList.add('hidden');
+    return;
+  }
+  const chain = app.chain;
+  if (!chain) {
+    if (app.chainLoadError) {
+      el.className = 'chain-status error';
+      el.textContent = '⛓ 链演示加载失败：' + app.chainLoadError;
+      el.title = app.chainLoadError;
+    } else {
+      el.className = 'chain-status waiting';
+      el.textContent = '⛓ 链演示：加载中…';
+      el.title = '正在加载浏览器链运行时';
+    }
+    return;
+  }
+  const st = chain.stats();
+  el.className = 'chain-status ' + st.state;
+  el.textContent = chain.summary();
+  let title = `房间 ${st.roomId} · 在线 ${st.peerCount}/${st.requiredPeers} · 仅 dev 演示（密钥可由房间信息推导）`;
+  if (st.sessionIdHex) title += ` · session ${st.sessionIdHex.slice(0, 12)}… · genesis ${st.genesisHashHex.slice(0, 12)}…`;
+  if (st.localMinerId !== null && st.localMinerId !== undefined) title += ` · 本机矿工 #${st.localMinerId}`;
+  el.title = title;
+}

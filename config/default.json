@@ -4,6 +4,7 @@
     "port": 8000,
     "publicDir": "public",
     "sharedDir": "src/shared",
+    "chainDir": "src/chain",
     "trustProxy": false,
     "trustedProxyHops": 1,
     "secret": "",

@@ -9,6 +9,7 @@ import * as homeUi from './ui/home.js';
 import * as lobbyUi from './ui/lobby.js';
 import * as partyUi from './ui/party.js';
 import * as replayUi from './ui/replay.js';
+import * as chainUi from './ui/chain.js';
 
 const LS_ID = 'pummel-p2p.playerId';
 const LS_NAME = 'pummel-p2p.name';
@@ -58,6 +59,15 @@ class App {
     let forceRelay = !!window.__P2P_FORCE_RELAY__;
     try { forceRelay = forceRelay || new URLSearchParams(location.search).get('relay') === '1'; } catch { /* ignore */ }
     this.forceRelay = forceRelay;
+    // ?chain=1 opts into the browser chain-miner demo: a RoomChainSession instantiates
+    // MinerRuntime in the live room (4+ online peers, dev-only deterministic genesis).
+    let chainMode = !!window.__P2P_CHAIN_MODE__;
+    try { chainMode = chainMode || new URLSearchParams(location.search).get('chain') === '1'; } catch { /* ignore */ }
+    this.chainMode = chainMode;
+    this.chain = null;
+    this.chainLoadError = null;
+    this._chainToken = 0;
+    this._lastChainUiTs = 0;
   }
 
   _loadIdentity() {
@@ -134,10 +144,56 @@ class App {
   }
 
   _teardownMesh() {
+    this._chainToken += 1;
+    if (this.chain) {
+      try { this.chain.close(); } catch { /* ignore */ }
+      this.chain = null;
+    }
+    this.chainLoadError = null;
     if (this.mesh) {
       try { this.mesh.stop(); } catch { /* ignore */ }
       this.mesh = null;
     }
+  }
+
+  /**
+   * Lazily load the browser chain runtime and bind it to the live PartyMesh.
+   * The token guards against a room switch / teardown while the import resolves.
+   */
+  _startChainSession() {
+    const token = ++this._chainToken;
+    this.chainLoadError = null;
+    if (!this.chainMode || !this.mesh || !this.lobby) return;
+    const mesh = this.mesh;
+    const lobby = this.lobby;
+    // @ts-ignore -- `/chain/*` comes from the browser-safe src/chain allowlist at runtime (outside jsconfig's TS graph).
+    import('/chain/room-chain.js').then(({ RoomChainSession }) => {
+      if (token !== this._chainToken || this.mesh !== mesh || this.lobby !== lobby) return;
+      try {
+        this.chain = new RoomChainSession({
+          mesh,
+          roomId: lobby.roomId,
+          localPeerId: lobby.peerId,
+          peers: lobby.peers,
+          autoStart: true,
+          autoTick: true,
+          tickIntervalMs: 100,
+          reliable: true,
+          onUpdate: () => this._renderChainStatus(),
+        });
+        this.chainLoadError = null;
+      } catch (err) {
+        console.warn('chain session init failed', err);
+        this.chain = null;
+        this.chainLoadError = err && err.message ? err.message : String(err);
+      }
+      this._renderChainStatus();
+    }).catch((err) => {
+      if (token !== this._chainToken) return;
+      console.warn('chain module load failed', err);
+      this.chainLoadError = err && err.message ? err.message : String(err);
+      this._renderChainStatus();
+    });
   }
 
   _isHost() {
@@ -171,6 +227,7 @@ class App {
   showParty(session) { partyUi.showParty(this, session); }
   _startPartyLoop() { partyUi.startPartyLoop(this); }
   _renderPartyChrome() { partyUi.renderPartyChrome(this); }
+  _renderChainStatus() { chainUi.renderChainStatus(this); }
   _renderAction() { partyUi.renderAction(this); }
   _renderOverlays() { partyUi.renderOverlays(this); }
   _exitParty() { partyUi.exitParty(this); }
@@ -400,6 +457,7 @@ class App {
     });
     this.mesh.setSeq(data.seq);
     this.mesh.start();
+    this._startChainSession();
     if (!isHost && data.hostPeerId) {
       // Ask the host for a snapshot right away: harmless in a fresh lobby, and lets a
       // late joiner (spectator) or relay-only guest get state even if a peers change was missed.
@@ -434,6 +492,9 @@ class App {
       const prevHost = l.hostPeerId;
       l.peers = payload.peers || [];
       l.hostPeerId = payload.hostPeerId || null;
+      if (this.chain && !this.chain.closed) {
+        try { this.chain.reconcile(l.peers); } catch (err) { console.warn('chain reconcile failed', err); }
+      }
       const newIds = new Set(l.peers.map((p) => p.peerId));
       if (this.session && this.session.mode === 'host') {
         let hadNewPeer = false;

@@ -9,6 +9,7 @@ import { signToken, verifyToken, bearerFromHeader } from './auth.js';
 import { TokenBucketLimiter, buildLimiterConfig } from './rate-limit.js';
 import { buildIceServers, isTurnConfigured } from './turn.js';
 import { RoomManager, RoomError, normalizeRoomId, ROOM_ID_RE } from './rooms.js';
+import { BROWSER_CHAIN_FILES } from '../shared/browser-chain-files.js';
 
 export const APP_VERSION = '2.0.0';
 
@@ -74,6 +75,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   }
   const publicDir = resolveProjectPath(PROJECT_ROOT, config.server.publicDir);
   const sharedDir = resolveProjectPath(PROJECT_ROOT, config.server.sharedDir);
+  const chainDir = resolveProjectPath(PROJECT_ROOT, config.server.chainDir || 'src/chain');
   const rooms = new RoomManager(config, { now, logger: log });
   const limiter = new TokenBucketLimiter({ now });
   limiter.configure(buildLimiterConfig(config.rateLimit));
@@ -417,12 +419,19 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     if (pathname === '/' || pathname === '/index.html') filePath = path.join(publicDir, 'index.html');
     else if (pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     else if (pathname.startsWith('/shared/')) filePath = path.join(sharedDir, pathname.slice('/shared/'.length));
+    else if (pathname.startsWith('/chain/')) {
+      const name = pathname.slice('/chain/'.length);
+      // Only browser-safe chain modules are published; Node-only ledger/key files stay private.
+      if (!BROWSER_CHAIN_FILES.includes(name)) return sendError(req, res, 404, 'NOT_FOUND', 'file not found');
+      filePath = path.join(chainDir, name);
+    }
     else if (pathname.startsWith('/js/') || pathname === '/styles.css' || pathname === '/config.js') filePath = path.join(publicDir, pathname.slice(1));
     if (!filePath) return false;
     const resolved = path.resolve(filePath);
     const inPublic = resolved === publicDir || resolved.startsWith(publicDir + path.sep);
     const inShared = resolved === sharedDir || resolved.startsWith(sharedDir + path.sep);
-    if (!inPublic && !inShared) return sendError(req, res, 403, 'FORBIDDEN', 'forbidden path');
+    const inChain = resolved === chainDir || resolved.startsWith(chainDir + path.sep);
+    if (!inPublic && !inShared && !inChain) return sendError(req, res, 403, 'FORBIDDEN', 'forbidden path');
     if (pathname.includes('..') || pathname.includes('\u0000')) return sendError(req, res, 400, 'BAD_REQUEST', 'bad path');
     let stat;
     try { stat = await fsp.stat(resolved); } catch { return sendError(req, res, 404, 'NOT_FOUND', 'file not found'); }

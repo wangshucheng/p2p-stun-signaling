@@ -638,7 +638,7 @@ test('MinerRuntime timer, peer-up replay options and transport reliability pass-
 
 test('browser-safe chain runtime has no Node imports and build-site copies its full closure', async () => {
   const chainDir = path.join(ROOT, 'src', 'chain');
-  const entryFiles = ['miner-runtime.js', 'keys-pure.js', 'client.js'];
+  const entryFiles = ['miner-runtime.js', 'keys-pure.js', 'client.js', 'room-chain.js'];
   const closure = new Set();
   const visit = (file) => {
     const full = path.resolve(chainDir, file);
@@ -660,9 +660,10 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     const stdout = execFileSync(process.execPath, [
       path.join(ROOT, 'scripts', 'build-site.mjs'), '--out', outDir,
     ], { cwd: ROOT, encoding: 'utf8' });
-    assert.match(stdout, /chain modules: 15 browser-safe files/);
+    assert.match(stdout, /chain modules: 16 browser-safe files/);
     const chainOut = path.join(outDir, 'chain');
     assert.ok(fs.existsSync(path.join(outDir, 'index.html')));
+    assert.ok(fs.existsSync(path.join(chainOut, 'room-chain.js')));
     for (const file of fs.readdirSync(chainOut)) {
       assert.match(file, /\.js$/);
       const src = fs.readFileSync(path.join(chainOut, file), 'utf8');
@@ -685,6 +686,12 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     const msg = new Uint8Array([1, 2, 3]);
     const sig = builtKeys.signBytes(pair.privateKey, msg);
     assert.equal(builtKeys.verifyBytes(pair.publicKey, msg, sig), true);
+    const builtRoom = await import(`${pathToFileURL(path.join(chainOut, 'room-chain.js')).href}?t=${Date.now()}`);
+    assert.equal(typeof builtRoom.RoomChainSession, 'function');
+    const descriptor = builtRoom.buildRoomChainSession({ roomId: 'built-site', peerIds: ['p0', 'p1', 'p2', 'p3'] });
+    assert.equal(descriptor.ready, true);
+    assert.equal(descriptor.genesis.miners.length, 4);
+    assert.equal(builtKeys.verifyBytes(descriptor.genesis.miners[0].pubkey, descriptor.genesis.preimage, descriptor.genesis.minerSigs[0].sig), true);
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
   }

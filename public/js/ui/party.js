@@ -1,4 +1,5 @@
 import { h } from './dom.js';
+import { chainStatusEl } from './chain.js';
 import { drawBoard, PLAYER_COLORS, BOARD_W, BOARD_H } from '../game/board-view.js';
 import { drawMinigame, MG_W, MG_H } from '../game/minigame-view.js';
 import { ITEMS, ITEM_ORDER } from '/shared/items.js';
@@ -129,6 +130,7 @@ export function showParty(app, session) {
       h('button', { class: 'btn small', onclick: () => app._exitParty() }, '← 离开'),
       h('div', { class: 'party-title', id: 'party-title' }, '💥 揍击派对'),
       h('div', { class: 'party-round', id: 'party-round' }),
+      chainStatusEl(),
       replayBtn,
       soundBtn
     ),
@@ -248,6 +250,10 @@ export function startPartyLoop(app) {
       els.boardCanvas.classList.remove('dim');
       drawBoard(els.boardCtx, st, { t: ts / 1000 });
     }
+    if (app.chainMode && (!app._lastChainUiTs || ts - app._lastChainUiTs >= 500)) {
+      app._lastChainUiTs = ts;
+      app._renderChainStatus();
+    }
     app.partyRaf = requestAnimationFrame(loop);
   };
   app.partyRaf = requestAnimationFrame(loop);
@@ -261,6 +267,7 @@ export function renderPartyChrome(app) {
   if (!st) {
     els.title.textContent = '💥 揍击派对 · 等待同步…';
     els.round.textContent = '';
+    app._renderChainStatus();
     return;
   }
   const spectator = (s.mode === 'guest' || s.mode === 'host') && !st.players.some((p) => p.id === s.myPeerId);
@@ -271,6 +278,7 @@ export function renderPartyChrome(app) {
   renderPlayers(app, st);
   renderAction(app);
   renderOverlays(app);
+  app._renderChainStatus();
 }
 
 export function renderPlayers(app, st) {
