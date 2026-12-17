@@ -1,11 +1,16 @@
 /**
- * Zero-dependency minimal PostgreSQL wire-protocol v3 client (Node-only reference).
+ * Zero-dependency PostgreSQL wire-protocol v3 client and connection pool (Node-only).
  *
  * Supports: startup, trust / cleartext / md5 / SCRAM-SHA-256 authentication, optional
- * TLS via SSLRequest (rejectUnauthorized configurable), and the Simple Query protocol
- * with text-format result decoding. It intentionally does NOT implement the extended
- * protocol, COPY, LISTEN/NOTIFY, type OIDs mapping, or connection pooling; it exists
- * so the Raft reference can persist term/vote/log rows in Postgres without npm deps.
+ * TLS via SSLRequest (rejectUnauthorized + pass-through tlsOptions for ca/cert/key/
+ * servername), the Simple Query protocol with text-format result decoding, serialized
+ * per-connection queries, bounded retries for connection-class errors, transactions
+ * (BEGIN/COMMIT/ROLLBACK with isolation level and read-only mode), and a small
+ * fairness-agnostic connection pool (`PostgresPool`).
+ *
+ * Still intentionally NOT implemented: the extended query protocol / prepared
+ * statements, COPY, LISTEN/NOTIFY, binary format or OID->JS type mapping beyond
+ * text cells, SCRAM channel binding, query cancellation, or multi-host routing.
  *
  * Inputs are escaped with SQL literal quoting helpers; callers that build SQL from
  * untrusted data should keep using strictly validated values/identifiers (see
@@ -15,14 +20,66 @@ import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
+const RETRYABLE_PG_CODES = new Set([
+  '57P01', '57P02', '57P03', '53300',
+  'POSTGRES_TIMEOUT', 'POSTGRES_CONNECTION_CLOSED', 'POSTGRES_NOT_CONNECTED', 'POSTGRES_POOL_TIMEOUT',
+]);
+const RETRYABLE_SYS_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
+  'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EAI_AGAIN', 'ERR_STREAM_DESTROYED',
+]);
+const TX_ISOLATION_LEVELS = new Set(['READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE', 'READ UNCOMMITTED']);
+
 export class PostgresError extends Error {
   constructor(message, fields = {}) {
     super(message || 'postgres error');
     this.name = 'PostgresError';
     this.code = fields.code || fields.C || null;
     this.severity = fields.severity || fields.S || null;
+    this.detail = fields.detail || fields.D || null;
+    this.hint = fields.hint || fields.H || null;
+    this.position = fields.position || fields.P || null;
+    this.schema = fields.schema || fields.s || null;
+    this.table = fields.table || fields.t || null;
+    this.constraint = fields.constraint || fields.n || null;
     this.fields = { ...fields };
   }
+}
+
+/** True for transport/connection-class failures that are safe to retry on a new connection. */
+export function isRetryablePostgresError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (!code) return false;
+  if (RETRYABLE_PG_CODES.has(code) || RETRYABLE_SYS_CODES.has(code)) return true;
+  // Class 08 = connection exception; class 53 = insufficient resources (e.g. too many connections).
+  if (/^08[0-9A-Z]{3}$/.test(code)) return true;
+  if (/^53[0-9A-Z]{3}$/.test(code)) return true;
+  return false;
+}
+
+function validateSqlText(sql) {
+  if (typeof sql !== 'string' || !sql.trim()) throw new TypeError('sql must be a non-empty string');
+  if (sql.includes('\0')) throw new RangeError('sql must not contain NUL');
+  return sql;
+}
+
+function validateTimeoutMs(value, fallback, name = 'timeoutMs') {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new RangeError(`${name} must be a finite number > 0`);
+  }
+  return value;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function poolError(code, message) {
+  const err = new PostgresError(message, { code });
+  err.code = code;
+  return err;
 }
 
 export function sqlQuote(value) {
@@ -166,6 +223,7 @@ export class PostgresClient {
     applicationName = 'pummel-p2p',
     ssl = false,
     rejectUnauthorized = true,
+    tlsOptions = null,
     connectTimeoutMs = 5000,
     queryTimeoutMs = 10000,
   } = {}) {
@@ -177,6 +235,9 @@ export class PostgresClient {
     if (typeof applicationName !== 'string') throw new TypeError('applicationName must be a string');
     if (typeof ssl !== 'boolean') throw new TypeError('ssl must be boolean');
     if (typeof rejectUnauthorized !== 'boolean') throw new TypeError('rejectUnauthorized must be boolean');
+    if (tlsOptions !== null && tlsOptions !== undefined && (typeof tlsOptions !== 'object' || Array.isArray(tlsOptions))) {
+      throw new TypeError('tlsOptions must be an object or null');
+    }
     if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) throw new RangeError('connectTimeoutMs must be > 0');
     if (!Number.isFinite(queryTimeoutMs) || queryTimeoutMs <= 0) throw new RangeError('queryTimeoutMs must be > 0');
 
@@ -188,8 +249,10 @@ export class PostgresClient {
     this.applicationName = applicationName;
     this.ssl = ssl;
     this.rejectUnauthorized = rejectUnauthorized;
+    this.tlsOptions = tlsOptions ? { ...tlsOptions } : {};
     this.connectTimeoutMs = connectTimeoutMs;
     this.queryTimeoutMs = queryTimeoutMs;
+    this._stats = { queries: 0, statements: 0, retries: 0, failures: 0, transactions: 0, commits: 0, rollbacks: 0 };
 
     this.socket = null;
     this.connected = false;
@@ -221,7 +284,9 @@ export class PostgresClient {
       if (this.socket !== socket) return;
       this.connected = false;
       this.socket = null;
-      if (!this._fatal) this._fatal = new Error('postgres connection closed');
+      if (!this._fatal) {
+        this._fatal = new PostgresError('postgres connection closed', { code: 'POSTGRES_CONNECTION_CLOSED' });
+      }
       this._rejectWaiters(this._fatal);
     });
   }
@@ -270,7 +335,9 @@ export class PostgresClient {
   }
 
   async _write(buf) {
-    if (!this.socket || this.socket.destroyed) throw new PostgresError('postgres socket is not connected');
+    if (!this.socket || this.socket.destroyed) {
+      throw new PostgresError('postgres socket is not connected', { code: 'POSTGRES_NOT_CONNECTED' });
+    }
     await new Promise((resolve, reject) => this.socket.write(buf, (err) => (err ? reject(err) : resolve())));
   }
 
@@ -315,7 +382,13 @@ export class PostgresClient {
         throw new PostgresError('postgres server refused SSL');
       }
       socket = await new Promise((resolve, reject) => {
-        const t = tls.connect({ socket: raw, servername: this.host, rejectUnauthorized: this.rejectUnauthorized }, () => resolve(t));
+        const tlsConnectOptions = {
+          ...this.tlsOptions,
+          socket: raw,
+          servername: this.tlsOptions.servername || this.host,
+          rejectUnauthorized: this.rejectUnauthorized,
+        };
+        const t = tls.connect(tlsConnectOptions, () => resolve(t));
         t.once('error', reject);
       });
     }
@@ -442,57 +515,161 @@ export class PostgresClient {
     }
   }
 
-  query(sql, { timeoutMs = this.queryTimeoutMs } = {}) {
-    if (typeof sql !== 'string' || !sql.trim()) throw new TypeError('sql must be a non-empty string');
-    if (sql.includes('\0')) throw new RangeError('sql must not contain NUL');
+  _enqueue(task) {
+    const result = this._queryQueue.then(task, task);
+    this._queryQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async _executeSimpleQuery(sql, timeoutMs) {
+    await this.connect();
+    await this._write(frame('Q', Buffer.concat([Buffer.from(sql, 'utf8'), Buffer.from([0])])));
+    this._stats.statements += 1;
+    let fields = [];
+    const rows = [];
+    let command = '';
+    let rowCount = 0;
+    let tag = '';
+    let error = null;
+    for (;;) {
+      const { type, payload } = await this._nextMessage(timeoutMs);
+      if (type === 'T') fields = parseRowDescription(payload);
+      else if (type === 'D') rows.push(parseDataRow(payload, fields));
+      else if (type === 'C') {
+        const parsed = parseCommandTag(cstr(payload, 0).value);
+        command = parsed.command; rowCount = parsed.rowCount; tag = parsed.tag;
+      } else if (type === 'I') {
+        command = 'EMPTY';
+      } else if (type === 'E') {
+        error = parseErrorFields(payload);
+      } else if (type === 'Z') {
+        if (error) throw error;
+        return { fields, rows, rowCount, command, tag };
+      } else if (type === 'S') {
+        const k = cstr(payload, 0);
+        const v = cstr(payload, k.next);
+        this.serverParams[k.value] = v.value;
+      } else if (type === 'N' || type === 'A') {
+        // ignore notice / notification
+      } else if (type === '1' || type === '2' || type === '3') {
+        // ignore extended-protocol responses
+      } else if (type === 'G' || type === 'H' || type === 'W') {
+        throw new PostgresError(`COPY protocol is not supported (${type})`);
+      } else {
+        // Unknown/unsupported messages are ignored rather than corrupting the stream framing.
+      }
+    }
+  }
+
+  query(sql, { timeoutMs = this.queryTimeoutMs, retries = 0, retryDelayMs = 50 } = {}) {
+    validateSqlText(sql);
+    const timeout = validateTimeoutMs(timeoutMs, this.queryTimeoutMs);
+    if (!Number.isInteger(retries) || retries < 0 || retries > 10) throw new RangeError('retries must be an integer 0..10');
+    if (typeof retryDelayMs !== 'number' || !Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+      throw new RangeError('retryDelayMs must be a finite number >= 0');
+    }
     const run = async () => {
-      await this.connect();
-      await this._write(frame('Q', Buffer.concat([Buffer.from(sql, 'utf8'), Buffer.from([0])])));
-      let fields = [];
-      const rows = [];
-      let command = '';
-      let rowCount = 0;
-      let tag = '';
-      let error = null;
-      for (;;) {
-        const { type, payload } = await this._nextMessage(timeoutMs);
-        if (type === 'T') fields = parseRowDescription(payload);
-        else if (type === 'D') rows.push(parseDataRow(payload, fields));
-        else if (type === 'C') {
-          const parsed = parseCommandTag(cstr(payload, 0).value);
-          command = parsed.command; rowCount = parsed.rowCount; tag = parsed.tag;
-        } else if (type === 'I') {
-          command = 'EMPTY';
-        } else if (type === 'E') {
-          error = parseErrorFields(payload);
-        } else if (type === 'Z') {
-          if (error) throw error;
-          return { fields, rows, rowCount, command, tag };
-        } else if (type === 'S') {
-          const k = cstr(payload, 0);
-          const v = cstr(payload, k.next);
-          this.serverParams[k.value] = v.value;
-        } else if (type === 'N' || type === 'A') {
-          // ignore notice / notification
-        } else if (type === '1' || type === '2' || type === '3') {
-          // ignore extended-protocol responses
-        } else if (type === 'G' || type === 'H' || type === 'W') {
-          throw new PostgresError(`COPY protocol is not supported (${type})`);
-        } else {
-          // Unknown/unsupported messages are ignored rather than corrupting the stream framing.
+      this._stats.queries += 1;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await this._executeSimpleQuery(sql, timeout);
+        } catch (err) {
+          if (attempt >= retries || !isRetryablePostgresError(err)) {
+            this._stats.failures += 1;
+            throw err;
+          }
+          this._stats.retries += 1;
+          this.destroy();
+          if (retryDelayMs > 0) await sleep(retryDelayMs);
         }
       }
     };
-    const result = this._queryQueue.then(run, run);
-    this._queryQueue = result.then(() => undefined, () => undefined);
-    return result;
+    return this._enqueue(run);
+  }
+
+  /**
+   * Run `fn(tx)` inside BEGIN/COMMIT on this connection. All queries issued through
+   * `tx.query(sql, opts)` stay on the same socket; other callers' queries wait in the
+   * client queue until the transaction finishes. On any callback/query error the
+   * transaction is rolled back (and the connection destroyed if ROLLBACK fails).
+   */
+  transaction(fn, { timeoutMs = this.queryTimeoutMs, isolationLevel = null, readOnly = false } = {}) {
+    if (typeof fn !== 'function') throw new TypeError('transaction callback must be a function');
+    const timeout = validateTimeoutMs(timeoutMs, this.queryTimeoutMs);
+    if (isolationLevel !== null && isolationLevel !== undefined) {
+      if (typeof isolationLevel !== 'string' || !TX_ISOLATION_LEVELS.has(isolationLevel.trim().toUpperCase())) {
+        throw new RangeError('isolationLevel must be one of READ COMMITTED, REPEATABLE READ, SERIALIZABLE, READ UNCOMMITTED');
+      }
+    }
+    if (typeof readOnly !== 'boolean') throw new TypeError('readOnly must be boolean');
+    const iso = isolationLevel ? String(isolationLevel).trim().toUpperCase() : null;
+    const beginSql = `BEGIN${iso ? ` ISOLATION LEVEL ${iso}` : ''}${readOnly ? ' READ ONLY' : ''}`;
+    const run = async () => {
+      await this.connect();
+      await this._executeSimpleQuery(beginSql, timeout);
+      this._stats.transactions += 1;
+      let finished = false;
+      let txTail = Promise.resolve();
+      let txError = null;
+      const tx = {
+        query: (sql, opts = {}) => {
+          if (finished) {
+            return Promise.reject(new PostgresError('transaction already finished', { code: 'TX_FINISHED' }));
+          }
+          try {
+            validateSqlText(sql);
+          } catch (err) {
+            return Promise.reject(err);
+          }
+          const stmtTimeout = validateTimeoutMs(opts.timeoutMs, timeout, 'timeoutMs');
+          this._stats.queries += 1;
+          const p = txTail.then(() => this._executeSimpleQuery(sql, stmtTimeout));
+          txTail = p.then(() => undefined, (err) => { if (!txError) txError = err; });
+          return p;
+        },
+        transaction: () => {
+          throw new PostgresError('nested transactions are not supported', { code: 'NESTED_TRANSACTION' });
+        },
+      };
+      let result;
+      try {
+        result = await fn(tx);
+        await txTail;
+        if (txError) throw txError;
+      } catch (err) {
+        finished = true;
+        try {
+          await txTail;
+          await this._executeSimpleQuery('ROLLBACK', timeout);
+          this._stats.rollbacks += 1;
+        } catch (rollbackErr) {
+          err.rollbackError = rollbackErr;
+          this.destroy();
+        }
+        throw err;
+      }
+      finished = true;
+      try {
+        await this._executeSimpleQuery('COMMIT', timeout);
+        this._stats.commits += 1;
+      } catch (err) {
+        this.destroy();
+        throw err;
+      }
+      return result;
+    };
+    return this._enqueue(run);
+  }
+
+  stats() {
+    return { ...this._stats };
   }
 
   destroy() {
     const s = this.socket;
     this.socket = null;
     this.connected = false;
-    this._rejectWaiters(new Error('postgres connection destroyed'));
+    this._rejectWaiters(new PostgresError('postgres connection destroyed', { code: 'POSTGRES_CONNECTION_CLOSED' }));
     if (s) s.destroy();
   }
 
@@ -509,6 +686,248 @@ export class PostgresClient {
       s.once('close', () => { clearTimeout(timer); resolve(); });
       s.end();
     });
+  }
+}
+
+/**
+ * Minimal zero-dependency connection pool over PostgresClient.
+ *
+ * - At most `max` live/connecting clients; extra callers wait up to `acquireTimeoutMs`.
+ * - Idle clients are closed after `idleTimeoutMs` (0 disables idle eviction).
+ * - `query()` / `transaction()` acquire one client for the duration and always release.
+ * - `end()` rejects waiters, closes idle clients, waits up to `acquireTimeoutMs` for active
+ *   clients to drain, then force-destroys any stragglers.
+ */
+export class PostgresPool {
+  constructor({
+    max = 10,
+    idleTimeoutMs = 30000,
+    acquireTimeoutMs = 5000,
+    ...clientOptions
+  } = {}) {
+    if (!Number.isInteger(max) || max < 1 || max > 1000) throw new RangeError('max must be an integer 1..1000');
+    if (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < 0) throw new RangeError('idleTimeoutMs must be an integer >= 0');
+    if (typeof acquireTimeoutMs !== 'number' || !Number.isFinite(acquireTimeoutMs) || acquireTimeoutMs <= 0) {
+      throw new RangeError('acquireTimeoutMs must be a finite number > 0');
+    }
+    this.max = max;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.acquireTimeoutMs = acquireTimeoutMs;
+    this.clientOptions = { ...clientOptions };
+    this._idle = [];
+    this._active = new Set();
+    this._waiters = [];
+    this._creating = 0;
+    this._creatingPromises = new Set();
+    this._ended = false;
+    this._closing = new Set();
+    this._drainWaiters = [];
+    this._stats = { created: 0, acquired: 0, released: 0, closed: 0, waiters: 0, acquireTimeouts: 0 };
+  }
+
+  _closeClient(client) {
+    this._stats.closed += 1;
+    let p;
+    if (client && typeof client.end === 'function') {
+      p = Promise.resolve().then(() => client.end()).catch(() => {});
+    } else if (client && typeof client.destroy === 'function') {
+      client.destroy();
+      p = Promise.resolve();
+    } else {
+      p = Promise.resolve();
+    }
+    this._closing.add(p);
+    p.finally(() => this._closing.delete(p));
+    return p;
+  }
+
+  _addIdle(client) {
+    const entry = { client, timer: null };
+    if (this.idleTimeoutMs > 0) {
+      entry.timer = setTimeout(() => {
+        const i = this._idle.indexOf(entry);
+        if (i < 0) return;
+        this._idle.splice(i, 1);
+        void this._closeClient(client);
+      }, this.idleTimeoutMs);
+      if (typeof entry.timer.unref === 'function') entry.timer.unref();
+    }
+    this._idle.push(entry);
+  }
+
+  _takeIdle() {
+    while (this._idle.length > 0) {
+      const entry = this._idle.pop();
+      if (entry.timer) clearTimeout(entry.timer);
+      const client = entry.client;
+      if (client && client.socket && client.socket.destroyed) {
+        void this._closeClient(client);
+        continue;
+      }
+      return client;
+    }
+    return null;
+  }
+
+  _notifySlots() {
+    const waiters = this._waiters.splice(0);
+    for (const w of waiters) {
+      if (w.settled) continue;
+      w.settled = true;
+      if (w.timer) clearTimeout(w.timer);
+      w.resolve();
+    }
+  }
+
+  _waitForSlot() {
+    return new Promise((resolve, reject) => {
+      const waiter = { settled: false, timer: null, resolve: null, reject: null };
+      waiter.timer = setTimeout(() => {
+        const i = this._waiters.indexOf(waiter);
+        if (i < 0 || waiter.settled) return;
+        this._waiters.splice(i, 1);
+        waiter.settled = true;
+        this._stats.acquireTimeouts += 1;
+        reject(poolError('POOL_TIMEOUT', `postgres pool acquire timed out after ${this.acquireTimeoutMs}ms`));
+      }, this.acquireTimeoutMs);
+      if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+      waiter.resolve = () => resolve();
+      waiter.reject = reject;
+      this._stats.waiters += 1;
+      this._waiters.push(waiter);
+    });
+  }
+
+  async _createActive() {
+    this._creating += 1;
+    this._stats.created += 1;
+    const client = new PostgresClient(this.clientOptions);
+    try {
+      await client.connect();
+    } catch (err) {
+      this._creating -= 1;
+      this._stats.closed += 1;
+      try { client.destroy(); } catch {}
+      this._notifySlots();
+      throw err;
+    }
+    this._creating -= 1;
+    if (this._ended) {
+      await this._closeClient(client);
+      throw poolError('POOL_CLOSED', 'postgres pool is closed');
+    }
+    this._active.add(client);
+    this._stats.acquired += 1;
+    return client;
+  }
+
+  async acquire() {
+    for (;;) {
+      if (this._ended) throw poolError('POOL_CLOSED', 'postgres pool is closed');
+      const idle = this._takeIdle();
+      if (idle) {
+        this._active.add(idle);
+        this._stats.acquired += 1;
+        return idle;
+      }
+      if (this._active.size + this._creating < this.max) {
+        const creating = this._createActive();
+        this._creatingPromises.add(creating);
+        creating.then(
+          () => this._creatingPromises.delete(creating),
+          () => this._creatingPromises.delete(creating),
+        );
+        return creating;
+      }
+      await this._waitForSlot();
+    }
+  }
+
+  release(client) {
+    if (!this._active.delete(client)) return false;
+    this._stats.released += 1;
+    if (this._ended) {
+      void this._closeClient(client);
+      this._notifyDrain();
+      return true;
+    }
+    this._addIdle(client);
+    this._notifySlots();
+    return true;
+  }
+
+  _notifyDrain() {
+    if (this._active.size !== 0) return;
+    const resolvers = this._drainWaiters.splice(0);
+    for (const resolve of resolvers) resolve();
+  }
+
+  async query(sql, options) {
+    const client = await this.acquire();
+    try {
+      return await client.query(sql, options);
+    } finally {
+      this.release(client);
+    }
+  }
+
+  async transaction(fn, options) {
+    const client = await this.acquire();
+    try {
+      return await client.transaction(fn, options);
+    } finally {
+      this.release(client);
+    }
+  }
+
+  stats() {
+    return {
+      ...this._stats,
+      total: this._active.size + this._idle.length + this._creating,
+      active: this._active.size,
+      idle: this._idle.length,
+      creating: this._creating,
+      waiting: this._waiters.length,
+      max: this.max,
+      ended: this._ended,
+    };
+  }
+
+  async end({ force = false } = {}) {
+    if (this._ended && this._active.size === 0 && this._idle.length === 0
+      && this._closing.size === 0 && this._creatingPromises.size === 0) return;
+    this._ended = true;
+    const waiters = this._waiters.splice(0);
+    for (const w of waiters) {
+      if (w.settled) continue;
+      w.settled = true;
+      if (w.timer) clearTimeout(w.timer);
+      w.reject(poolError('POOL_CLOSED', 'postgres pool is closed'));
+    }
+    const idleEntries = this._idle.splice(0);
+    for (const entry of idleEntries) {
+      if (entry.timer) clearTimeout(entry.timer);
+      void this._closeClient(entry.client);
+    }
+    if (this._active.size > 0 && !force) {
+      await new Promise((resolve) => {
+        this._drainWaiters.push(resolve);
+        const timer = setTimeout(resolve, this.acquireTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+    }
+    if (this._active.size > 0) {
+      for (const client of [...this._active]) {
+        this._active.delete(client);
+        this._stats.closed += 1;
+        if (typeof client.destroy === 'function') client.destroy();
+      }
+      this._notifyDrain();
+    }
+    if (this._creatingPromises.size > 0) {
+      await Promise.allSettled([...this._creatingPromises]);
+    }
+    await Promise.all([...this._closing]);
   }
 }
 

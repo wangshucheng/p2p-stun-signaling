@@ -1031,6 +1031,7 @@ class FakePgClient {
     this.meta = new Map();
     this.log = new Map();
     this.snapshots = new Map();
+    this.migrations = new Map();
     this.queries = [];
     this.closed = false;
   }
@@ -1038,6 +1039,17 @@ class FakePgClient {
   async query(sql) {
     this.queries.push(sql);
     if (sql.startsWith('CREATE TABLE IF NOT EXISTS ')) return { rows: [], rowCount: 0, command: 'CREATE', tag: 'CREATE TABLE' };
+    if (sql.startsWith('SELECT version FROM ') && sql.includes('_schema_migrations"')) {
+      const rows = [...this.migrations.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([version]) => ({ version: String(version) }));
+      return { rows, rowCount: rows.length, command: 'SELECT' };
+    }
+    if (sql.startsWith('INSERT INTO ') && sql.includes('_schema_migrations" (')) {
+      const [[version, name]] = sqlParseInsertRows(sql);
+      this.migrations.set(Number(version), String(name));
+      return { rows: [], rowCount: 1, command: 'INSERT' };
+    }
     if (sql.startsWith('SELECT current_term, voted_for, commit_index FROM ')) {
       const rid = sqlFindReplicaFilter(sql);
       const row = this.meta.get(rid);

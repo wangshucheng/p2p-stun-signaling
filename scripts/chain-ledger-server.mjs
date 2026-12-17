@@ -21,6 +21,13 @@
  *   P2P_RAFT_STORAGE (file|postgres; default postgres when P2P_RAFT_PG_HOST is set else file)
  *   P2P_RAFT_DATA_DIR (default data/raft)
  *   P2P_RAFT_PG_HOST/PORT/USER/PASSWORD/DATABASE/SSL/REJECT_UNAUTHORIZED, P2P_RAFT_NAMESPACE
+ *   P2P_RAFT_PG_SSL_CA/P2P_RAFT_PG_SSL_CERT/P2P_RAFT_PG_SSL_KEY/P2P_RAFT_PG_SSL_SERVERNAME
+ *     (file paths / SNI host used when P2P_RAFT_PG_SSL=true)
+ *   P2P_RAFT_PG_POOL_MAX (default 4), P2P_RAFT_PG_POOL_IDLE_MS (default 30000),
+ *   P2P_RAFT_PG_POOL_ACQUIRE_TIMEOUT_MS (default 5000),
+ *   P2P_RAFT_PG_CONNECT_TIMEOUT_MS (default 5000), P2P_RAFT_PG_QUERY_TIMEOUT_MS (default 10000),
+ *   P2P_RAFT_PG_QUERY_RETRIES (default 2; connection-class errors only),
+ *   P2P_RAFT_PG_RETRY_DELAY_MS (default 50)
  *   P2P_RAFT_ELECTION_TIMEOUT_MS (default 300), P2P_RAFT_HEARTBEAT_INTERVAL_MS (default 100),
  *   P2P_RAFT_TICK_MS (default 25), P2P_RAFT_READ_TIMEOUT_MS (default 2000)
  *   P2P_RAFT_SNAPSHOT_INTERVAL_MS (default 60000; 0 disables periodic snapshots)
@@ -28,6 +35,7 @@
  *   P2P_LEDGER_LINEARIZABLE_READS (default true in raft mode)
  */
 import path from 'node:path';
+import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { LedgerService } from '../src/chain/ledger.js';
@@ -35,6 +43,7 @@ import { createLedgerHttpServer } from '../src/chain/ledger-http.js';
 import { RaftLedgerReplica } from '../src/chain/raft-ledger.js';
 import { FileRaftStorage } from '../src/chain/raft-file.js';
 import { PostgresRaftStorage } from '../src/chain/raft-postgres.js';
+import { PostgresPool } from '../src/chain/postgres.js';
 import { RaftHttpTransport, parseRaftPeerList } from '../src/chain/raft-http.js';
 import { hexToBytes } from '../src/chain/bytes.js';
 
@@ -63,6 +72,34 @@ function parseSeedHex() {
   const bytes = hexToBytes(raw);
   if (bytes.length !== 32) throw new RangeError('P2P_LEDGER_SEED must be 32-byte hex');
   return { hex: raw, bytes };
+}
+
+function readTlsFilePath(name) {
+  const file = process.env[name];
+  if (!file) return undefined;
+  try {
+    return fs.readFileSync(file);
+  } catch (err) {
+    throw new Error(`${name} cannot be read: ${err && err.message ? err.message : err}`);
+  }
+}
+
+function buildPgTlsOptions(ssl) {
+  const names = ['P2P_RAFT_PG_SSL_CA', 'P2P_RAFT_PG_SSL_CERT', 'P2P_RAFT_PG_SSL_KEY', 'P2P_RAFT_PG_SSL_SERVERNAME'];
+  const anySet = names.some((name) => !!process.env[name]);
+  if (!ssl) {
+    if (anySet) throw new Error('P2P_RAFT_PG_SSL_CA/CERT/KEY/SERVERNAME require P2P_RAFT_PG_SSL=true');
+    return null;
+  }
+  const out = {};
+  const ca = readTlsFilePath('P2P_RAFT_PG_SSL_CA');
+  const cert = readTlsFilePath('P2P_RAFT_PG_SSL_CERT');
+  const key = readTlsFilePath('P2P_RAFT_PG_SSL_KEY');
+  if (ca) out.ca = ca;
+  if (cert) out.cert = cert;
+  if (key) out.key = key;
+  if (process.env.P2P_RAFT_PG_SSL_SERVERNAME) out.servername = process.env.P2P_RAFT_PG_SSL_SERVERNAME;
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function logBanner(payload) {
@@ -112,20 +149,42 @@ async function startRaftMode({ port, host, adminToken, seed }) {
   const proxyToLeader = readBool('P2P_RAFT_PROXY_TO_LEADER', true);
 
   let storage;
+  let pgPool = null;
+  let pgPoolMax = null;
   if (storageMode === 'postgres') {
     if (!pgHost) throw new Error('P2P_RAFT_STORAGE=postgres requires P2P_RAFT_PG_HOST');
-    storage = new PostgresRaftStorage({
-      replicaId: id,
-      namespace: process.env.P2P_RAFT_NAMESPACE || 'pummel_raft',
+    const pgSsl = readBool('P2P_RAFT_PG_SSL', false);
+    const tlsOptions = buildPgTlsOptions(pgSsl);
+    const pgPoolMaxValue = readInt('P2P_RAFT_PG_POOL_MAX', 4, { min: 1 });
+    pgPool = new PostgresPool({
+      max: pgPoolMaxValue,
+      idleTimeoutMs: readInt('P2P_RAFT_PG_POOL_IDLE_MS', 30000, { min: 0 }),
+      acquireTimeoutMs: readInt('P2P_RAFT_PG_POOL_ACQUIRE_TIMEOUT_MS', 5000, { min: 1 }),
       host: pgHost,
       port: readInt('P2P_RAFT_PG_PORT', 5432, { min: 1 }),
       user: process.env.P2P_RAFT_PG_USER || 'postgres',
       password: process.env.P2P_RAFT_PG_PASSWORD || '',
       database: process.env.P2P_RAFT_PG_DATABASE || null,
-      ssl: readBool('P2P_RAFT_PG_SSL', false),
+      ssl: pgSsl,
       rejectUnauthorized: readBool('P2P_RAFT_PG_REJECT_UNAUTHORIZED', true),
+      tlsOptions,
+      connectTimeoutMs: readInt('P2P_RAFT_PG_CONNECT_TIMEOUT_MS', 5000, { min: 1 }),
+      queryTimeoutMs: readInt('P2P_RAFT_PG_QUERY_TIMEOUT_MS', 10000, { min: 1 }),
     });
-    await storage.init();
+    pgPoolMax = pgPool.max;
+    storage = new PostgresRaftStorage({
+      replicaId: id,
+      namespace: process.env.P2P_RAFT_NAMESPACE || 'pummel_raft',
+      client: pgPool,
+      queryRetries: readInt('P2P_RAFT_PG_QUERY_RETRIES', 2, { min: 0 }),
+      retryDelayMs: readInt('P2P_RAFT_PG_RETRY_DELAY_MS', 50, { min: 0 }),
+    });
+    try {
+      await storage.init();
+    } catch (err) {
+      try { await pgPool.end({ force: true }); } catch {}
+      throw err;
+    }
   } else if (storageMode === 'file') {
     const safeId = id.replace(/[^A-Za-z0-9_.-]/g, '_');
     storage = new FileRaftStorage(path.join(dataDir, `${safeId}.json`));
@@ -215,6 +274,8 @@ async function startRaftMode({ port, host, adminToken, seed }) {
       peers,
       peerUrls,
       storage: storageMode,
+      pgPoolMax,
+      pgSchemaVersion: storage.schemaVersion || null,
       role: replica.role,
       leaderId: replica.leaderId,
       ledgerPubkey: replica.ledger.stats().ledgerPubkey,
@@ -234,6 +295,7 @@ async function startRaftMode({ port, host, adminToken, seed }) {
     const finish = async () => {
       try { await replica.close(); } catch {}
       try { if (typeof storage.close === 'function') await storage.close(); } catch {}
+      try { if (pgPool) await pgPool.end({ force: true }); } catch {}
       process.exit(0);
     };
     server.close(() => { finish(); });

@@ -140,7 +140,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 250 项自动化测试（含链/账本/Raft 部署测试）
+npm test                      # 256 项自动化测试（含链/账本/Raft 部署与 Postgres 连接层测试）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
@@ -176,8 +176,8 @@ P2P_RAFT_CLUSTER_TOKEN=change-cluster-token P2P_LEDGER_SEED=<64hex> \
 P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
 ```
 
-- 存储：设置 `P2P_RAFT_PG_HOST`（或 `P2P_RAFT_STORAGE=postgres`）时使用 `PostgresRaftStorage`，另配 `P2P_RAFT_PG_PORT/USER/PASSWORD/DATABASE/SSL/REJECT_UNAUTHORIZED` 与 `P2P_RAFT_NAMESPACE`（默认 `pummel_raft`）。仓库不随附 PostgreSQL 实例；Raft 写入/清理非单事务，当前无连接池/迁移工具。
+- 存储：设置 `P2P_RAFT_PG_HOST`（或 `P2P_RAFT_STORAGE=postgres`）时使用 `PostgresPool` + `PostgresRaftStorage`，另配 `P2P_RAFT_PG_PORT/USER/PASSWORD/DATABASE/SSL/REJECT_UNAUTHORIZED` 与 `P2P_RAFT_NAMESPACE`（默认 `pummel_raft`）。连接池/超时：`P2P_RAFT_PG_POOL_MAX`（默认 4）、`P2P_RAFT_PG_POOL_IDLE_MS`（默认 30000）、`P2P_RAFT_PG_POOL_ACQUIRE_TIMEOUT_MS`（默认 5000）、`P2P_RAFT_PG_CONNECT_TIMEOUT_MS`（默认 5000）、`P2P_RAFT_PG_QUERY_TIMEOUT_MS`（默认 10000）；连接类错误重试：`P2P_RAFT_PG_QUERY_RETRIES`（默认 2）、`P2P_RAFT_PG_RETRY_DELAY_MS`（默认 50，仅 SQLSTATE 08xxx/53xxx/57P01-03 与断连/超时，不重试语法/约束错误；连接失败后重放语句要求幂等，因此内置 Raft 存储语句可安全重试）。TLS：`P2P_RAFT_PG_SSL=1` 时可用 `P2P_RAFT_PG_SSL_CA/CERT/KEY`（文件路径）与 `P2P_RAFT_PG_SSL_SERVERNAME`（SNI），`P2P_RAFT_PG_REJECT_UNAUTHORIZED` 默认 true；未启用 SSL 却设置这些 TLS 变量会启动失败。`init()` 在 `<namespace>_schema_migrations` 幂等记录 schema v1（已有旧表自动接管），`load()` 在 REPEATABLE READ READ ONLY 事务读取，`saveSnapshot()` 在单事务内写快照行并清理 `log_index <= lastIncludedIndex` 的旧日志（失败回滚）。仓库不随附 PostgreSQL 实例；无 extended query/prepared/COPY/类型 OID 映射与真实 PostgreSQL 实例 E2E（测试使用假 PG wire 服务，TLS 未做真实证书握手）。
 - 跨节点请求：`P2P_RAFT_PROXY_TO_LEADER=1`（默认）时 follower 自动把写/线性一致读请求代理到 leader（最多 `P2P_RAFT_PROXY_MAX_REDIRECTS=2` 跳并防环）；关闭后返回 421 + `X-Raft-Leader-Url`，`LedgerHttpClient` 客户端自动重定向。`/raft/snapshot` 与 `/raft/backup` 为 admin-only leader 路由。
 - 备份：`npm run chain:backup -- raft-backup http://<任意节点>:8790 backup.json --token=<admin>` 自动重定向到 leader，触发快照并下载带 BLAKE3 摘要与账本 Ed25519 签名的清单；`verify backup.json` 重放校验，`restore backup.json recovered.wal.jsonl --force [--seed=<64hex>]` 还原为单实例 WAL。定期备份可配 cron。
 - 旧单实例 WAL：显式设置 `P2P_LEDGER_MODE=wal P2P_LEDGER_WAL=data/ledger.wal.jsonl`，使用原 WAL 备份命令 `backup/verify/restore`。
-- 仍属零依赖参考实现：无动态成员/pre-vote/leadership transfer、无增量快照、Raft RPC/代理/Postgres 默认无生产级 TLS/双向认证/重试封装（cluster token 为明文共享头），生产使用请置于可信内网/反向代理 TLS 后并自行评估。
+- 仍属零依赖参考实现：无动态成员/pre-vote/leadership transfer、无增量快照、Raft RPC/HTTP 代理默认无生产级 TLS/双向认证/重试封装（cluster token 为明文共享头）；Postgres 连接层已有连接池/事务/迁移/断连重试与可选 `tlsOptions`，但无真实 PostgreSQL 实例 E2E；生产使用请置于可信内网/反向代理 TLS 后并自行评估。

@@ -1,7 +1,9 @@
 /**
- * PostgreSQL-backed RaftStorage (Node-only reference) for RaftNode / RaftLedgerReplica.
+ * PostgreSQL-backed RaftStorage (Node-only) for RaftNode / RaftLedgerReplica.
  *
  * Tables (created by init()):
+ *   <namespace>_schema_migrations(version INT PRIMARY KEY, name TEXT NOT NULL,
+ *                                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())
  *   <namespace>_meta(replica_id TEXT PRIMARY KEY, current_term BIGINT NOT NULL,
  *                     voted_for TEXT, commit_index BIGINT NOT NULL)
  *   <namespace>_log (replica_id TEXT NOT NULL, log_index BIGINT NOT NULL,
@@ -10,16 +12,24 @@
  *   <namespace>_snapshot (replica_id TEXT PRIMARY KEY, last_included_index BIGINT NOT NULL,
  *                         last_included_term BIGINT NOT NULL, data JSONB NOT NULL)
  *
- * All mutations are single SQL statements (meta upsert / multi-row log upsert / tail delete /
- * snapshot upsert followed by prefix delete). Snapshot persistence is crash-safe by ordering:
- * the snapshot row is written before compacted log rows are deleted, and load() ignores any
- * stale log rows at or below last_included_index.
- * Values are escaped via sqlQuote after strict validation; identifiers via sqlIdent.
- * The Raft node awaits these methods before acknowledging votes/AppendEntries, preserving
- * Raft's persistence-before-response requirement. No transactions/migrations/pooling are
- * implemented (reference scope); callers can inject a shared PostgresClient.
+ * init() records schema migrations in `<namespace>_schema_migrations`; existing
+ * pre-migration tables are adopted idempotently (CREATE TABLE IF NOT EXISTS + applied
+ * migration row). `load()` runs in a REPEATABLE READ READ ONLY transaction when the
+ * injected client exposes transaction() (PostgresClient/PostgresPool do); `saveSnapshot()`
+ * writes the snapshot row and deletes compacted log rows in one transaction so a crash
+ * or SQL error never leaves a half-applied compaction. Injected clients without
+ * transaction() fall back to the legacy sequential statements.
+ *
+ * Connection-class failures (SQLSTATE 08xxx/53xxx/57P01-03, socket resets/timeouts) are
+ * retried up to `queryRetries` (default 2) with `retryDelayMs` spacing; SQL errors such as
+ * syntax/constraint violations are never retried. Values are escaped via sqlQuote after
+ * strict validation; identifiers via sqlIdent. Still not implemented: extended query
+ * protocol/prepared statements, COPY, LISTEN/NOTIFY, binary/OID type decoding, multi-host
+ * routing, or schema rollback/down migrations.
  */
-import { PostgresClient, PostgresError, sqlIdent, sqlQuote } from './postgres.js';
+import { PostgresClient, PostgresError, isRetryablePostgresError, sqlIdent, sqlQuote } from './postgres.js';
+
+export const RAFT_PG_SCHEMA_VERSION = 1;
 
 function requireReplicaId(replicaId) {
   if (typeof replicaId !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(replicaId)) {
@@ -53,21 +63,37 @@ function parseCommandCell(value) {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class PostgresRaftStorage {
   constructor({
     replicaId,
     client = null,
     namespace = 'pummel_raft',
+    queryRetries = 2,
+    retryDelayMs = 50,
     ...clientOptions
   } = {}) {
     this.replicaId = requireReplicaId(replicaId);
     if (typeof namespace !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,48}$/.test(namespace)) {
       throw new RangeError('namespace must be a valid SQL identifier prefix');
     }
+    if (!Number.isInteger(queryRetries) || queryRetries < 0 || queryRetries > 10) {
+      throw new RangeError('queryRetries must be an integer 0..10');
+    }
+    if (typeof retryDelayMs !== 'number' || !Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+      throw new RangeError('retryDelayMs must be a finite number >= 0');
+    }
     this.namespace = namespace;
     this.metaTable = `${namespace}_meta`;
     this.logTable = `${namespace}_log`;
     this.snapshotTable = `${namespace}_snapshot`;
+    this.migrationTable = `${namespace}_schema_migrations`;
+    this.queryRetries = queryRetries;
+    this.retryDelayMs = retryDelayMs;
+    this.schemaVersion = 0;
     this._ownsClient = !client;
     if (client) {
       if (typeof client.query !== 'function') throw new TypeError('client must expose query(sql)');
@@ -75,8 +101,61 @@ export class PostgresRaftStorage {
     } else {
       this.client = new PostgresClient(clientOptions);
     }
+    this._migrations = [
+      {
+        version: 1,
+        name: 'initial_raft_tables',
+        statements: [
+          `CREATE TABLE IF NOT EXISTS ${sqlIdent(this.metaTable)} (
+      replica_id TEXT PRIMARY KEY,
+      current_term BIGINT NOT NULL,
+      voted_for TEXT,
+      commit_index BIGINT NOT NULL
+    )`,
+          `CREATE TABLE IF NOT EXISTS ${sqlIdent(this.logTable)} (
+      replica_id TEXT NOT NULL,
+      log_index BIGINT NOT NULL,
+      term BIGINT NOT NULL,
+      command JSONB NOT NULL,
+      primary key (replica_id, log_index)
+    )`,
+          `CREATE TABLE IF NOT EXISTS ${sqlIdent(this.snapshotTable)} (
+      replica_id TEXT PRIMARY KEY,
+      last_included_index BIGINT NOT NULL,
+      last_included_term BIGINT NOT NULL,
+      data JSONB NOT NULL
+    )`,
+        ],
+      },
+    ];
     this._ready = false;
     this._initPromise = null;
+  }
+
+  async _retry(fn) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (attempt >= this.queryRetries || !isRetryablePostgresError(err)) throw err;
+        if (this._ownsClient && typeof this.client.destroy === 'function') this.client.destroy();
+        if (this.retryDelayMs > 0) await sleep(this.retryDelayMs);
+      }
+    }
+  }
+
+  _query(sql) {
+    return this._retry(() => this.client.query(sql));
+  }
+
+  _transaction(fn, options = {}) {
+    return this._retry(async () => {
+      if (typeof this.client.transaction === 'function') {
+        return this.client.transaction(fn, options);
+      }
+      // Injected clients without transaction support keep the legacy sequential behavior.
+      return fn({ query: (sql) => this.client.query(sql) });
+    });
   }
 
   async _ensureReady() {
@@ -86,25 +165,30 @@ export class PostgresRaftStorage {
   }
 
   async _createSchema() {
-    await this.client.query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.metaTable)} (
-      replica_id TEXT PRIMARY KEY,
-      current_term BIGINT NOT NULL,
-      voted_for TEXT,
-      commit_index BIGINT NOT NULL
+    await this._query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.migrationTable)} (
+      version INT PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
-    await this.client.query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.logTable)} (
-      replica_id TEXT NOT NULL,
-      log_index BIGINT NOT NULL,
-      term BIGINT NOT NULL,
-      command JSONB NOT NULL,
-      primary key (replica_id, log_index)
-    )`);
-    await this.client.query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.snapshotTable)} (
-      replica_id TEXT PRIMARY KEY,
-      last_included_index BIGINT NOT NULL,
-      last_included_term BIGINT NOT NULL,
-      data JSONB NOT NULL
-    )`);
+    const appliedRes = await this._query(`SELECT version FROM ${sqlIdent(this.migrationTable)} ORDER BY version ASC`);
+    const applied = new Set((appliedRes.rows || []).map((row) => Number(row.version)));
+    let latest = 0;
+    for (const migration of this._migrations) {
+      if (applied.has(migration.version)) {
+        latest = Math.max(latest, migration.version);
+        continue;
+      }
+      await this._transaction(async (tx) => {
+        for (const stmt of migration.statements) await tx.query(stmt);
+        await tx.query(
+          `INSERT INTO ${sqlIdent(this.migrationTable)} (version, name) `
+          + `VALUES (${migration.version}, ${sqlQuote(migration.name)}) ON CONFLICT (version) DO NOTHING`,
+        );
+      }, {});
+      applied.add(migration.version);
+      latest = Math.max(latest, migration.version);
+    }
+    this.schemaVersion = latest;
   }
 
   async init() {
@@ -114,18 +198,20 @@ export class PostgresRaftStorage {
       metaTable: this.metaTable,
       logTable: this.logTable,
       snapshotTable: this.snapshotTable,
+      migrationTable: this.migrationTable,
+      schemaVersion: this.schemaVersion,
       replicaId: this.replicaId,
+      migrations: this._migrations.map((m) => ({ version: m.version, name: m.name })),
     };
   }
 
-  async load() {
-    await this._ensureReady();
-    const metaRes = await this.client.query(
+  async _loadFrom(runner) {
+    const metaRes = await runner.query(
       `SELECT current_term, voted_for, commit_index FROM ${sqlIdent(this.metaTable)} `
       + `WHERE replica_id = ${sqlQuote(this.replicaId)}`,
     );
     const metaRow = metaRes.rows && metaRes.rows[0];
-    const snapshotRes = await this.client.query(
+    const snapshotRes = await runner.query(
       `SELECT last_included_index, last_included_term, data FROM ${sqlIdent(this.snapshotTable)} `
       + `WHERE replica_id = ${sqlQuote(this.replicaId)}`,
     );
@@ -138,7 +224,7 @@ export class PostgresRaftStorage {
       if (!Number.isInteger(lastIncludedTerm) || lastIncludedTerm < 0) throw new PostgresError('corrupt raft snapshot term');
       snapshot = { lastIncludedIndex, lastIncludedTerm, data: parseCommandCell(snapshotRow.data) };
     }
-    const logRes = await this.client.query(
+    const logRes = await runner.query(
       `SELECT log_index, term, command FROM ${sqlIdent(this.logTable)} `
       + `WHERE replica_id = ${sqlQuote(this.replicaId)} ORDER BY log_index ASC`,
     );
@@ -171,6 +257,14 @@ export class PostgresRaftStorage {
     };
   }
 
+  async load() {
+    await this._ensureReady();
+    return this._transaction(
+      (runner) => this._loadFrom(runner),
+      { isolationLevel: 'REPEATABLE READ', readOnly: true },
+    );
+  }
+
   async saveMeta({ currentTerm, votedFor = null, commitIndex = 0 }) {
     await this._ensureReady();
     const term = requireInt(currentTerm, 'currentTerm', 0);
@@ -178,7 +272,7 @@ export class PostgresRaftStorage {
     if (votedFor !== null && (typeof votedFor !== 'string' || !votedFor)) {
       throw new TypeError('votedFor must be a non-empty string or null');
     }
-    await this.client.query(
+    await this._query(
       `INSERT INTO ${sqlIdent(this.metaTable)} (replica_id, current_term, voted_for, commit_index) `
       + `VALUES (${sqlQuote(this.replicaId)}, ${term}, ${sqlQuote(votedFor)}, ${commit}) `
       + 'ON CONFLICT (replica_id) DO UPDATE SET '
@@ -197,7 +291,7 @@ export class PostgresRaftStorage {
     const values = validated.map((entry) => (
       `(${sqlQuote(this.replicaId)}, ${entry.index}, ${entry.term}, ${sqlQuote(JSON.stringify(entry.command))}::jsonb)`
     )).join(', ');
-    await this.client.query(
+    await this._query(
       `INSERT INTO ${sqlIdent(this.logTable)} (replica_id, log_index, term, command) VALUES ${values} `
       + 'ON CONFLICT (replica_id, log_index) DO UPDATE SET term = EXCLUDED.term, command = EXCLUDED.command',
     );
@@ -206,7 +300,7 @@ export class PostgresRaftStorage {
   async truncateFrom(index) {
     await this._ensureReady();
     const idx = requireInt(index, 'index', 1);
-    await this.client.query(
+    await this._query(
       `DELETE FROM ${sqlIdent(this.logTable)} `
       + `WHERE replica_id = ${sqlQuote(this.replicaId)} AND log_index >= ${idx}`,
     );
@@ -221,18 +315,20 @@ export class PostgresRaftStorage {
     let json;
     try { json = JSON.stringify(snapshot.data); } catch (err) { throw new TypeError(`snapshot.data must be JSON-serializable: ${err.message}`); }
     if (json === undefined) throw new TypeError('snapshot.data must be JSON-serializable');
-    // Write the snapshot row first; then compact log rows. If the second statement fails,
-    // load() still filters entries at/below lastIncludedIndex, so the state remains consistent.
-    await this.client.query(
-      `INSERT INTO ${sqlIdent(this.snapshotTable)} (replica_id, last_included_index, last_included_term, data) `
-      + `VALUES (${sqlQuote(this.replicaId)}, ${lastIncludedIndex}, ${lastIncludedTerm}, ${sqlQuote(json)}::jsonb) `
-      + 'ON CONFLICT (replica_id) DO UPDATE SET '
-      + 'last_included_index = EXCLUDED.last_included_index, last_included_term = EXCLUDED.last_included_term, data = EXCLUDED.data',
-    );
-    await this.client.query(
-      `DELETE FROM ${sqlIdent(this.logTable)} `
-      + `WHERE replica_id = ${sqlQuote(this.replicaId)} AND log_index <= ${lastIncludedIndex}`,
-    );
+    // Atomic when the client supports transactions (PostgresClient / PostgresPool):
+    // either both the snapshot row and the log compaction commit, or neither does.
+    await this._transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO ${sqlIdent(this.snapshotTable)} (replica_id, last_included_index, last_included_term, data) `
+        + `VALUES (${sqlQuote(this.replicaId)}, ${lastIncludedIndex}, ${lastIncludedTerm}, ${sqlQuote(json)}::jsonb) `
+        + 'ON CONFLICT (replica_id) DO UPDATE SET '
+        + 'last_included_index = EXCLUDED.last_included_index, last_included_term = EXCLUDED.last_included_term, data = EXCLUDED.data',
+      );
+      await tx.query(
+        `DELETE FROM ${sqlIdent(this.logTable)} `
+        + `WHERE replica_id = ${sqlQuote(this.replicaId)} AND log_index <= ${lastIncludedIndex}`,
+      );
+    }, {});
   }
 
   async close() {
