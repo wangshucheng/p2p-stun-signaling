@@ -1,0 +1,298 @@
+/**
+ * Browser-safe MinerRuntime: wires one MinerNode to a PartyMesh-like transport.
+ *
+ * Responsibilities:
+ * - Creates MinerNode + MeshChainTransport and maps logical miner ids <-> mesh
+ *   peer ids (array or object `peerIds`, forwarded to MeshChainTransport).
+ * - Routes miner sends through the transport, incoming fragments back into the
+ *   consensus node, and keeps the node clock driven by `start()` / `tick()`.
+ * - On transport `peer-up`: if the node is finished, retries the bounded
+ *   Done-finality outbox for that peer; otherwise sends one bounded `SYNC_REQ`
+ *   (unless a sync request is already awaiting a response).
+ *
+ * It deliberately does not create timers, WebRTC links or a domain UI. The page
+ * (or a test harness) calls `start()` plus `tick()` on its own ticker and owns
+ * the mesh lifecycle. No Node.js imports are used here.
+ */
+import { MinerNode } from './consensus.js';
+import { MeshChainTransport } from './transport.js';
+import { signBytes as pureSignBytes, verifyBytes as pureVerifyBytes } from './keys-pure.js';
+
+function isPlainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeNow(now, label = 'now') {
+  if (typeof now !== 'number' || !Number.isFinite(now) || now < 0) {
+    throw new RangeError(`${label} must be a finite number >= 0`);
+  }
+  return now;
+}
+
+function keyPairSeed(keyPair) {
+  if (!keyPair || typeof keyPair !== 'object') throw new TypeError('keyPair must be an object');
+  const raw = keyPair.seed !== undefined ? keyPair.seed : keyPair.privateKey;
+  if (raw instanceof Uint8Array) {
+    if (raw.length !== 32) throw new RangeError('keyPair seed must be 32 bytes');
+    return raw;
+  }
+  if (typeof raw === 'string' && /^[0-9a-fA-F]{64}$/.test(raw)) return raw;
+  throw new TypeError('keyPair must include a 32-byte seed (or pass a sign callback)');
+}
+
+export class MinerRuntime {
+  constructor(options = {}) {
+    if (!isPlainObject(options)) throw new TypeError('options must be an object');
+    const {
+      id,
+      genesis,
+      keyPair = null,
+      sign = null,
+      verify = pureVerifyBytes,
+      mesh,
+      peerIds = [],
+      localPeerId = null,
+      clock = () => Date.now(),
+      nodeOptions = {},
+      transportOptions = {},
+      onEvent = null,
+      syncOnPeerUp = true,
+      retryFinalityOnPeerUp = true,
+    } = options;
+
+    if (!mesh || typeof mesh.sendTo !== 'function') throw new TypeError('mesh.sendTo is required');
+    if (typeof verify !== 'function') throw new TypeError('verify must be a function');
+    if (typeof clock !== 'function') throw new TypeError('clock must be a function');
+    if (onEvent !== null && typeof onEvent !== 'function') throw new TypeError('onEvent must be a function or null');
+    if (typeof syncOnPeerUp !== 'boolean') throw new TypeError('syncOnPeerUp must be a boolean');
+    if (typeof retryFinalityOnPeerUp !== 'boolean') throw new TypeError('retryFinalityOnPeerUp must be a boolean');
+    if (!isPlainObject(nodeOptions)) throw new TypeError('nodeOptions must be an object');
+    if (!isPlainObject(transportOptions)) throw new TypeError('transportOptions must be an object');
+
+    let effectiveSign = sign;
+    if (effectiveSign !== null && effectiveSign !== undefined) {
+      if (typeof effectiveSign !== 'function') throw new TypeError('sign must be a function');
+    } else if (keyPair !== null && keyPair !== undefined) {
+      const seed = keyPairSeed(keyPair);
+      effectiveSign = (message) => pureSignBytes(seed, message);
+    } else {
+      throw new TypeError('sign function or keyPair is required');
+    }
+
+    this.id = id;
+    this.clock = clock;
+    this.onEvent = onEvent;
+    this.syncOnPeerUp = syncOnPeerUp;
+    this.retryFinalityOnPeerUp = retryFinalityOnPeerUp;
+    this.started = false;
+    this.closed = false;
+    this.sendCalls = 0;
+    this.sendFailures = 0;
+    this.peerUps = 0;
+    this.peerDowns = 0;
+    this.resyncRequests = 0;
+    this.resyncSkipped = 0;
+    this.finalityRetries = 0;
+    this.eventErrors = 0;
+
+    const {
+      send: _send,
+      now: _now,
+      id: _id,
+      genesis: _genesis,
+      sign: _sign,
+      verify: _verify,
+      ...extraNodeOptions
+    } = nodeOptions;
+    this.node = new MinerNode({
+      ...extraNodeOptions,
+      id,
+      genesis,
+      sign: effectiveSign,
+      verify,
+      now: 0,
+      send: (bytes, opts) => { this._sendFromNode(bytes, opts); },
+    });
+
+    const {
+      mesh: _mesh,
+      localId: _localId,
+      peerIds: _peerIds,
+      localPeerId: _localPeerId,
+      onMessage: _onMessage,
+      onEvent: _onEvent,
+      now: _transportNow,
+      ...extraTransportOptions
+    } = transportOptions;
+    this.transport = new MeshChainTransport({
+      ...extraTransportOptions,
+      mesh,
+      localId: id,
+      peerIds,
+      localPeerId,
+      now: clock,
+      onMessage: (bytes, fromId) => {
+        this.node.handleMessage(bytes, fromId);
+      },
+      onEvent: (type, payload) => {
+        this._handleTransportEvent(type, payload);
+      },
+    });
+  }
+
+  _clockNow() {
+    return normalizeNow(this.clock(), 'clock()');
+  }
+
+  _sendFromNode(bytes, opts) {
+    this.send(bytes, opts || {});
+  }
+
+  /** Send one chain message through the transport; always resolves to boolean. */
+  send(bytes, opts = {}) {
+    if (this.closed) {
+      this.sendFailures += 1;
+      return Promise.resolve(false);
+    }
+    this.sendCalls += 1;
+    let pending;
+    try {
+      pending = this.transport.send(bytes, opts || {});
+    } catch {
+      this.sendFailures += 1;
+      return Promise.resolve(false);
+    }
+    if (!pending || typeof pending.then !== 'function') {
+      const ok = !!pending;
+      if (!ok) this.sendFailures += 1;
+      return Promise.resolve(ok);
+    }
+    return pending.then(
+      (ok) => {
+        if (!ok) this.sendFailures += 1;
+        return ok;
+      },
+      () => {
+        this.sendFailures += 1;
+        return false;
+      },
+    );
+  }
+
+  _handleTransportEvent(type, payload) {
+    let enriched = payload;
+    if (type === 'peer-up') {
+      this.peerUps += 1;
+      const peerId = payload ? payload.peerId : null;
+      let action = 'none';
+      let finalityRetried = 0;
+      if (peerId !== null && peerId !== undefined) {
+        if (this.node.finished) {
+          if (this.retryFinalityOnPeerUp) {
+            const retried = this.node.retryFinality(peerId, this.node.now);
+            if (retried > 0) {
+              this.finalityRetries += retried;
+              finalityRetried = retried;
+              action = 'finality-retry';
+            } else {
+              action = 'finality-idle';
+            }
+          } else {
+            action = 'finality-disabled';
+          }
+        } else if (this.syncOnPeerUp) {
+          if (!this.node.started) {
+            action = 'not-started';
+          } else if (this.node.sync && this.node.sync.active && this.node.sync.awaiting) {
+            this.resyncSkipped += 1;
+            action = 'sync-busy';
+          } else {
+            const req = this.node.requestSync(peerId);
+            if (req) {
+              this.resyncRequests += 1;
+              action = 'sync-requested';
+            } else {
+              this.resyncSkipped += 1;
+              action = 'sync-skipped';
+            }
+          }
+        } else {
+          action = 'sync-disabled';
+        }
+      }
+      enriched = { ...(payload || {}), runtimeAction: action, finalityRetried };
+    } else if (type === 'peer-down') {
+      this.peerDowns += 1;
+    }
+    if (this.onEvent) {
+      try {
+        this.onEvent(type, enriched);
+      } catch {
+        this.eventErrors += 1;
+      }
+    }
+  }
+
+  /** Start the consensus node at `now` (defaults to clock()). Returns false if already started. */
+  start(now = undefined) {
+    if (this.closed) throw new Error('runtime is closed');
+    if (this.started) return false;
+    const t = now === undefined ? this._clockNow() : normalizeNow(now, 'now');
+    this.started = true;
+    this.node.start(t);
+    return true;
+  }
+
+  /** Drive heartbeat, windows, sync retries and the Done finality outbox. */
+  tick(now = undefined) {
+    if (this.closed) return;
+    const t = now === undefined ? this._clockNow() : normalizeNow(now, 'now');
+    this.transport.prune(t);
+    this.node.tick(t);
+  }
+
+  /** Inject one mesh message directly (custom bindings / tests). */
+  receive(data, fromPeerId, via = 'unknown') {
+    return this.transport.receive(data, fromPeerId, via);
+  }
+
+  peerIdFor(logicalId) {
+    return this.transport.peerIdFor(logicalId);
+  }
+
+  /** Wait until all queued transport sends settle. */
+  flush() {
+    return this.transport.flush();
+  }
+
+  /** Detach from the mesh; subsequent sends fail cleanly and ticks are ignored. */
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.transport.detach();
+  }
+
+  stats() {
+    return {
+      id: this.id,
+      started: this.started,
+      closed: this.closed,
+      sendCalls: this.sendCalls,
+      sendFailures: this.sendFailures,
+      peerUps: this.peerUps,
+      peerDowns: this.peerDowns,
+      resyncRequests: this.resyncRequests,
+      resyncSkipped: this.resyncSkipped,
+      finalityRetries: this.finalityRetries,
+      eventErrors: this.eventErrors,
+      node: {
+        ...this.node.stats(),
+        started: this.node.started,
+        finished: this.node.finished,
+      },
+      finality: this.node.finalityState(),
+      sync: this.node.syncState(),
+      transport: this.transport.stats(),
+    };
+  }
+}
