@@ -623,3 +623,87 @@ test('buildSettlementPayload rejects malformed inputs', () => {
     /endBlockBytes must be a Uint8Array/,
   );
 });
+
+test('four RoomChainSession peers consume real party input feeds and still reach identical EndBlock state', async () => {
+  const net = new LocalMeshNet();
+  const peerIds = ['peer-0', 'peer-1', 'peer-2', 'peer-3'];
+  const meshes = peerIds.map((peerId) => net.createMesh(peerId, 'peer-0'));
+  const sessions = peerIds.map((peerId, i) => new RoomChainSession({
+    mesh: meshes[i],
+    roomId: 'duel-party-input-room',
+    localPeerId: peerId,
+    peers: peerIds,
+    autoTick: false,
+    reliable: true,
+    autoMatch: true,
+    clock: () => net.now,
+  }));
+  try {
+    assert.equal(sessions[0].recordPartyInput({ source: 'bogus', op: 'nope' }), null);
+    assert.equal(sessions[0].partyInputStats().rejected, 1);
+    assert.deepEqual(sessions[2].partyInputStats().queued, 0);
+    for (const s of [sessions[0], sessions[1]]) {
+      for (let i = 0; i < 128; i += 1) {
+        const rec = i % 2 === 0
+          ? { source: 'render', op: 'mgInput', mgId: 'whack', mgIndex: 2, input: { right: (i & 1) === 0, action: i % 3 === 0 } }
+          : (i % 4 === 1 ? { source: 'turn', op: 'roll' } : { source: 'turn', op: 'shopBuy', itemId: 'potion' });
+        assert.ok(s.recordPartyInput(rec), `input ${i} accepted`);
+      }
+      assert.equal(s.partyInputStats().queued, 128);
+    }
+
+    const allDone = () => sessions.every((s) => {
+      if (!s.runtime || !s.runtime.node.finished) return false;
+      const st = s.stats();
+      return st.match === null || st.match.finished;
+    });
+    let steps = 0;
+    while (!allDone() && steps < 600) {
+      await pumpSessions(sessions, net, steps * 100);
+      steps += 1;
+    }
+    assert.ok(steps < 600, `duel with real inputs should finish within virtual time (steps=${steps})`);
+    assert.ok(allDone());
+
+    const tip = sessions[0].runtime.node;
+    const chainLen = tip.chain.length;
+    assert.ok(chainLen > 0 && chainLen < 80);
+    for (let i = 0; i < 4; i += 1) {
+      const node = sessions[i].runtime.node;
+      assert.equal(node.chain.length, chainLen);
+      assert.equal(node.stats().stateRoot, tip.stats().stateRoot);
+      assert.equal(node.faults.length, 0);
+      assert.equal(node.violations.length, 0, `miner ${i}: ${JSON.stringify(node.violations[0] || null).slice(0, 600)}`);
+      assert.equal(node.divergences.length, 0);
+      if (i < 2) {
+        const m = sessions[i].stats().match;
+        assert.ok(m && m.finished && m.settlementReady);
+        assert.equal(m.mismatches, 0);
+        assert.equal(m.errors, 0);
+        assert.equal(m.revealsSkipped, 0);
+        assert.ok(m.partyInputFrames >= 2, `player ${i} planned ${m.partyInputFrames} local frames`);
+        assert.equal(m.partyInputConsumed, m.partyInputFrames);
+        assert.equal(m.partyInputFallbackFrames, 0);
+        assert.equal(m.partyInputBySource.render + m.partyInputBySource.turn, m.partyInputConsumed);
+        assert.ok(m.partyInputBySource.render >= 1);
+        assert.ok(m.partyInputBySource.turn >= 1);
+        assert.equal(m.player.inputUsage.consumed, m.partyInputConsumed);
+        const feedStats = sessions[i].partyInputStats();
+        assert.equal(feedStats.consumed, m.partyInputConsumed);
+        assert.equal(feedStats.queued, 128 - m.partyInputConsumed);
+        assert.equal(feedStats.rejected, i === 0 ? 1 : 0);
+      } else {
+        assert.equal(sessions[i].stats().match, null);
+        assert.equal(sessions[i].partyInputStats().consumed, 0);
+      }
+    }
+    const sp0 = sessions[0].settlementPayload();
+    const sp1 = sessions[1].settlementPayload();
+    assert.ok(sp0 && sp1);
+    assert.equal(sp0.endBlockHash, sp1.endBlockHash);
+    assert.deepEqual(sp0.rewards, sp1.rewards);
+  } finally {
+    for (const session of sessions) session.close();
+  }
+  assert.equal(sessions[0].recordPartyInput({ source: 'turn', op: 'roll' }), null, 'closed session rejects inputs');
+});

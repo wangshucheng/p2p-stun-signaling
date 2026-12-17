@@ -7,6 +7,11 @@ import { shouldSendMgInput } from '/shared/mg-input.js';
 import { formatEvent } from './events-text.js';
 
 const BLANK = { left: false, right: false, up: false, down: false, action: false };
+function mgMask(input) {
+  if (!input || typeof input !== 'object') return 0;
+  return (input.left ? 1 : 0) | (input.right ? 2 : 0) | (input.up ? 4 : 0)
+    | (input.down ? 8 : 0) | (input.action ? 16 : 0);
+}
 /** Snapshot broadcast cadence while a minigame runs. 10 Hz stays inside the poll/signal rate budget on the relay path. */
 export const MG_SYNC_INTERVAL_MS = 100;
 
@@ -24,11 +29,14 @@ function fire(list, ...args) {
  * `mgsync` snapshots over the PartyMesh (DataChannel when open, relay otherwise).
  */
 export class OnlineHostSession {
-  constructor({ mesh = null, myPeerId = null, peers = [], botCount = 0, settings = {}, getInput = undefined, restoreState = null } = {}) {
+  constructor({ mesh = null, myPeerId = null, peers = [], botCount = 0, settings = {}, getInput = undefined, restoreState = null, onInput = null } = {}) {
+    if (onInput !== null && typeof onInput !== 'function') throw new TypeError('onInput must be a function or null');
     this.mode = 'host';
     this.mesh = mesh;
     this.myPeerId = myPeerId;
     this.getInput = getInput || (() => BLANK);
+    this.onInput = onInput;
+    this._lastLocalMgKey = '';
     this.core = new GameCore({ settings });
     if (restoreState) {
       // Host reloaded mid-game: adopt the latest authoritative snapshot handed back by a guest.
@@ -85,6 +93,11 @@ export class OnlineHostSession {
   _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
   _emitSfx(events) { if (events && events.length && !this._destroyed) fire(this.listeners.sfx, events); }
 
+  _noteInput(entry) {
+    if (!this.onInput) return;
+    try { this.onInput(entry); } catch { /* input hooks must never break gameplay */ }
+  }
+
   _makeSync(events) {
     const state = JSON.parse(JSON.stringify(this.core.state));
     const mg = this.sim ? { id: this.mgId, index: this.mgIndex, snapshot: this.sim.snapshot() } : null;
@@ -129,6 +142,9 @@ export class OnlineHostSession {
       if (fromLocal) this._emitToast(msg);
       else this.mesh.sendTo(peerId, { k: 'error', message: msg });
       return false;
+    }
+    if (peerId === this.myPeerId) {
+      this._noteInput({ source: 'turn', op, itemId: payload.itemId, targetId: payload.targetId });
     }
     this._afterMutation();
     return true;
@@ -183,6 +199,7 @@ export class OnlineHostSession {
     this.mgMeta = meta;
     this.mgIndex = mg.index;
     this.guestInputs.clear();
+    this._lastLocalMgKey = '';
     const seed = (this.core.rng.int(1, 0x7fffffff)) >>> 0;
     this.sim = createMinigame(mg.id, {
       players: this.core.state.players.map((p) => ({ id: p.id, isBot: p.isBot })),
@@ -200,7 +217,15 @@ export class OnlineHostSession {
     this._last = now;
     const inputs = {};
     const me = this.core.state.players.find((p) => p.id === this.myPeerId);
-    if (me && !me.isBot) inputs[this.myPeerId] = this.getInput(0);
+    if (me && !me.isBot) {
+      const localInput = this.getInput(0);
+      inputs[this.myPeerId] = localInput;
+      const key = `${this.mgIndex}:${mgMask(localInput)}`;
+      if (key !== this._lastLocalMgKey) {
+        this._lastLocalMgKey = key;
+        this._noteInput({ source: 'render', op: 'mgInput', mgId: this.mgId, mgIndex: this.mgIndex, input: localInput });
+      }
+    }
     for (const [id, inp] of this.guestInputs) inputs[id] = inp;
     let acc = dt;
     while (acc > 1e-4 && this.sim && !this.sim.finished()) {
@@ -306,10 +331,13 @@ export class OnlineHostSession {
  * Online guest session: renders host snapshots, sends intents + minigame input.
  */
 export class OnlineGuestSession {
-  constructor({ mesh = null, myPeerId = null } = {}) {
+  constructor({ mesh = null, myPeerId = null, onInput = null } = {}) {
+    if (onInput !== null && typeof onInput !== 'function') throw new TypeError('onInput must be a function or null');
     this.mode = 'guest';
     this.mesh = mesh;
     this.myPeerId = myPeerId;
+    this.onInput = onInput;
+    this._lastLocalMgKey = '';
     this.state = null;
     this.mg = null;
     this.mgResult = null;
@@ -333,6 +361,11 @@ export class OnlineGuestSession {
   _emitToast(text) { if (text && !this._destroyed) fire(this.listeners.toast, text); }
   _emitSfx(events) { if (events && events.length && !this._destroyed) fire(this.listeners.sfx, events); }
 
+  _noteInput(entry) {
+    if (!this.onInput) return;
+    try { this.onInput(entry); } catch { /* input hooks must never break gameplay */ }
+  }
+
   controlledIds() { return new Set([this.myPeerId]); }
 
   act(op, payload = {}) {
@@ -346,6 +379,8 @@ export class OnlineGuestSession {
     if (op === 'roll') this.mesh.sendTo(host, { k: 'intent', op: 'roll' });
     else if (op === 'useItem') this.mesh.sendTo(host, { k: 'intent', op: 'useItem', itemId: payload.itemId, targetId: payload.targetId });
     else if (op === 'shopBuy') this.mesh.sendTo(host, { k: 'intent', op: 'shopBuy', itemId: payload.itemId });
+    else return;
+    this._noteInput({ source: 'turn', op, itemId: payload.itemId, targetId: payload.targetId });
   }
 
   /**
@@ -361,6 +396,11 @@ export class OnlineGuestSession {
     if (!shouldSendMgInput(this._lastInputSent, now, force)) return false;
     this._lastInputSent = now;
     this.mesh.sendTo(this.mesh.hostPeerId, { k: 'mgInput', mgIndex: this.mg.index, input: input || BLANK });
+    const key = `${this.mg.index}:${mgMask(input)}`;
+    if (key !== this._lastLocalMgKey) {
+      this._lastLocalMgKey = key;
+      this._noteInput({ source: 'render', op: 'mgInput', mgId: this.mg.id, mgIndex: this.mg.index, input: input || BLANK });
+    }
     return true;
   }
 

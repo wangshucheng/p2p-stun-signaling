@@ -161,6 +161,12 @@ class App {
     }
   }
 
+  /** Forward real party turn / minigame inputs to the room chain session (when active). */
+  _recordChainPartyInput(entry) {
+    if (!this.chain || typeof this.chain.recordPartyInput !== 'function') return;
+    try { this.chain.recordPartyInput(entry); } catch { /* ignore */ }
+  }
+
   /**
    * Lazily load the browser chain runtime and bind it to the live PartyMesh.
    * The token guards against a room switch / teardown while the import resolves.
@@ -412,6 +418,7 @@ class App {
           myPeerId: this.lobby.peerId,
           peers: this.lobby.peers,
           getInput: (scheme) => this.input.inputFor(scheme),
+          onInput: (entry) => this._recordChainPartyInput(entry),
           restoreState: best,
         });
         this._attachSession(session);
@@ -556,6 +563,7 @@ class App {
             myPeerId: l.peerId,
             peers: l.peers,
             getInput: (scheme) => this.input.inputFor(scheme),
+            onInput: (entry) => this._recordChainPartyInput(entry),
             restoreState: migrated,
           });
           this._attachSession(session);
@@ -637,7 +645,11 @@ class App {
   _startGuestSession() {
     if (!this.lobby) return;
     this._teardownSession();
-    const session = new OnlineGuestSession({ mesh: this.mesh, myPeerId: this.lobby.peerId });
+    const session = new OnlineGuestSession({
+      mesh: this.mesh,
+      myPeerId: this.lobby.peerId,
+      onInput: (entry) => this._recordChainPartyInput(entry),
+    });
     this._attachSession(session);
     this.showParty(session);
   }

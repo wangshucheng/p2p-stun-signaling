@@ -19,6 +19,7 @@ import {
 import { MinerRuntime } from './miner-runtime.js';
 import { decodePlayerTxEnvelope, encodePlayerTxEnvelope } from './player-envelope.js';
 import { DuelMatchBridge } from './duel-match.js';
+import { PartyInputFeed } from './party-input.js';
 
 export const ROOM_CHAIN_MINERS = 4;
 export const ROOM_CHAIN_DOMAIN = 'pummel-chain.room.v1';
@@ -273,6 +274,7 @@ export class RoomChainSession {
     this.onUpdate = onUpdate;
     this._userOnEvent = typeof runtimeOptions.onEvent === 'function' ? runtimeOptions.onEvent : null;
     this._userOnTick = typeof runtimeOptions.onTick === 'function' ? runtimeOptions.onTick : null;
+    this.partyInputFeed = new PartyInputFeed();
 
     this.closed = false;
     this.state = 'idle';
@@ -405,6 +407,16 @@ export class RoomChainSession {
     return this._matchBridge ? this._matchBridge.settlementPayload() : null;
   }
 
+  /** Record a real local Pummel turn/render input for upcoming on-chain duel frames. */
+  recordPartyInput(input) {
+    if (this.closed) return null;
+    return this.partyInputFeed.record(input);
+  }
+
+  partyInputStats() {
+    return this.partyInputFeed.stats();
+  }
+
   _notify() {
     if (!this.onUpdate || this._initializing) return;
     try {
@@ -455,6 +467,7 @@ export class RoomChainSession {
     }
     this._rosterKey = nextRoster;
     this._teardownRuntime();
+    this.partyInputFeed.clear();
     this.localMinerId = null;
     this.lastError = null;
     this.lastEvent = null;
@@ -515,6 +528,7 @@ export class RoomChainSession {
           playerId: localPlayerId,
           node: runtime.node,
           sendTx: (bytes) => this._sendPlayerTx(bytes),
+          partyInputFeed: matchOptions.partyInputFeed || this.partyInputFeed,
           verify: this.runtimeOptions.verify || pureVerifyBytes,
         });
       }

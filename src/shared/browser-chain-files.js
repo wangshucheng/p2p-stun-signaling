@@ -21,6 +21,7 @@ export const BROWSER_CHAIN_FILES = [
   'miner-runtime.js',
   'room-chain.js',
   'client.js',
+  'party-input.js',
   'planner.js',
   'player-envelope.js',
   'duel-match.js',

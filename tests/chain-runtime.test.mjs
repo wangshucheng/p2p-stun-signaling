@@ -654,6 +654,7 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
   assert.ok(closure.has(path.join(chainDir, 'consensus.js')));
   assert.ok(closure.has(path.join(chainDir, 'duel-match.js')));
   assert.ok(closure.has(path.join(chainDir, 'player-envelope.js')));
+  assert.ok(closure.has(path.join(chainDir, 'party-input.js')));
   assert.ok(!closure.has(path.join(chainDir, 'keys.js')));
   assert.ok(!closure.has(path.join(chainDir, 'simulation.js')));
 
@@ -662,7 +663,7 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     const stdout = execFileSync(process.execPath, [
       path.join(ROOT, 'scripts', 'build-site.mjs'), '--out', outDir,
     ], { cwd: ROOT, encoding: 'utf8' });
-    assert.match(stdout, /chain modules: 18 browser-safe files/);
+    assert.match(stdout, /chain modules: 19 browser-safe files/);
     const chainOut = path.join(outDir, 'chain');
     assert.ok(fs.existsSync(path.join(outDir, 'index.html')));
     assert.ok(fs.existsSync(path.join(chainOut, 'room-chain.js')));

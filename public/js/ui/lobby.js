@@ -213,6 +213,7 @@ export function startOnlineGame(app) {
     botCount: l.botCount,
     settings: { ...l.settings },
     getInput: (scheme) => app.input.inputFor(scheme),
+    onInput: (entry) => app._recordChainPartyInput(entry),
   });
   app._attachSession(session);
   app.showParty(session);

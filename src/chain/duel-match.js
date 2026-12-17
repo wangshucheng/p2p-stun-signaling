@@ -23,6 +23,7 @@ import { signBytes as pureSignBytes, verifyBytes as pureVerifyBytes } from './ke
 import { createDeckOpenings } from './core.js';
 import { merkleProofFromNodes } from './state.js';
 import { planEpochPayloads } from './planner.js';
+import { planEpochPayloadsWithPartyInputs, accumulateInputUsage, emptyInputUsage } from './planner.js';
 import {
   PROTOCOL_VERSION,
   computeCommitHash,
@@ -83,6 +84,7 @@ export class DuelPlayer {
     dealSeed = null,
     leafOpenings = null,
     planner = planEpochPayloads,
+    partyInputFeed = null,
     nonceFor = null,
     mismatchThreshold = 5,
     onAnomaly = null,
@@ -95,6 +97,10 @@ export class DuelPlayer {
     if (typeof planner !== 'function') throw new TypeError('planner must be a function');
     if (nonceFor !== null && typeof nonceFor !== 'function') throw new TypeError('nonceFor must be a function or null');
     if (onAnomaly !== null && typeof onAnomaly !== 'function') throw new TypeError('onAnomaly must be a function or null');
+    if (partyInputFeed !== null && partyInputFeed !== undefined
+      && (typeof partyInputFeed !== 'object' || typeof partyInputFeed.takeOne !== 'function')) {
+      throw new TypeError('partyInputFeed must expose takeOne() or be null');
+    }
 
     let effectiveSign = sign;
     if (effectiveSign !== null && effectiveSign !== undefined) {
@@ -123,6 +129,8 @@ export class DuelPlayer {
     this.sign = effectiveSign;
     this.verify = verify;
     this.planner = planner;
+    this.partyInputFeed = partyInputFeed || null;
+    this.inputUsage = emptyInputUsage();
     this.nonceFor = nonceFor;
     this.leafOpenings = openings;
     this.client = new ChainClient({
@@ -164,7 +172,16 @@ export class DuelPlayer {
     if (epoch !== this.client.nextEpoch) {
       throw new Error(`epoch must equal nextEpoch (${this.client.nextEpoch}), got ${epoch}`);
     }
-    const plan = this.planner(this.client.confirmedState, this.k, this.leafOpenings);
+    let plan;
+    if (this.partyInputFeed && this.planner === planEpochPayloads) {
+      plan = planEpochPayloadsWithPartyInputs(this.client.confirmedState, this.k, this.leafOpenings, {
+        playerId: this.playerId,
+        takeInput: () => this.partyInputFeed.takeOne(),
+      });
+      if (plan.inputUsage) accumulateInputUsage(this.inputUsage, plan.inputUsage);
+    } else {
+      plan = this.planner(this.client.confirmedState, this.k, this.leafOpenings);
+    }
     if (!plan || !Array.isArray(plan.payloads) || !(plan.payloads[this.playerId] instanceof Uint8Array)) {
       throw new Error('planner must return payloads[0] and payloads[1] as Uint8Array');
     }
@@ -286,6 +303,11 @@ export class DuelPlayer {
       endBlockValidSigs: this.endBlockCheck ? this.endBlockCheck.valid : 0,
       errors: this.errors,
       lastError: this.lastError,
+      inputUsage: {
+        ...this.inputUsage,
+        bySource: { ...this.inputUsage.bySource },
+        byOp: { ...this.inputUsage.byOp },
+      },
     };
   }
 }
@@ -382,6 +404,7 @@ export class DuelMatchBridge {
     sendTx,
     verify = pureVerifyBytes,
     planner = planEpochPayloads,
+    partyInputFeed = null,
     nonceFor = null,
     retryMs = 90,
     maxPhaseSends = 4,
@@ -401,6 +424,10 @@ export class DuelMatchBridge {
     }
     if (!Number.isInteger(maxPhaseSends) || maxPhaseSends < 1) throw new RangeError('maxPhaseSends must be >= 1');
     if (!Number.isInteger(maxEpochs) || maxEpochs < 1) throw new RangeError('maxEpochs must be >= 1');
+    if (partyInputFeed !== null && partyInputFeed !== undefined
+      && (typeof partyInputFeed !== 'object' || typeof partyInputFeed.takeOne !== 'function')) {
+      throw new TypeError('partyInputFeed must expose takeOne() or be null');
+    }
 
     this.descriptor = descriptor;
     this.localPeerId = localPeerId;
@@ -417,6 +444,7 @@ export class DuelMatchBridge {
       verify,
       dealSeed: descriptor.dealSeed,
       planner,
+      partyInputFeed,
       nonceFor,
       mismatchThreshold,
     });
@@ -594,6 +622,11 @@ export class DuelMatchBridge {
       winner: this.settlement ? this.settlement.winner : null,
       resultCode: this.settlement ? this.settlement.resultCode : null,
       result: this.settlement ? this.settlement.result : null,
+      partyInputFrames: m.inputUsage.realFrames,
+      partyInputFallbackFrames: m.inputUsage.fallbackFrames,
+      partyInputConsumed: m.inputUsage.consumed,
+      partyInputBySource: { ...m.inputUsage.bySource },
+      partyInputByOp: { ...m.inputUsage.byOp },
       player: m,
       node: nodeStats,
     };
