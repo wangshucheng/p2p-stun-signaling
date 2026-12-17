@@ -2,7 +2,7 @@
 
 本文档描述《P2P 锁步对战链 · 技术说明 v2.0（完整版）》在本仓库中的**可运行参考实现**：2 玩家 + 4 裁判矿工的许可式无中心锁步对战链。实现为零运行时依赖的纯 ESM（Node ≥ 20），不修改既有派对游戏的浏览器运行路径；链模块位于 `src/chain/`，工具脚本位于 `scripts/chain-*`，测试位于 `tests/chain-*`。
 
-> 与 v2.0 文档目标栈的边界：文档把 Rust cdylib、QUIC(quinn)/KCP、Pion/coturn、3 副本 Raft + Postgres、ZK 作为生产选型；本仓库保持零 npm 依赖，因此以纯 JS 确定性内核、Node 原生 Ed25519、纯 JS Blake3/ChaCha20、进程内网络模拟器（`SimNetwork`）、单实例事件溯源账本（JSONL WAL + 可选零依赖 HTTP 服务）作为参考实现。所有状态机、字节布局、签名域与账本规则按文档落地，替换生产传输/存储/ZK 时不需要改变核心协议与账本语义。差异与替换路径见各节及文末“能力边界”。
+> 与 v2.0 文档目标栈的边界：文档把 Rust cdylib、QUIC(quinn)/KCP、Pion/coturn、3 副本 Raft + Postgres、ZK 作为生产选型；本仓库保持零 npm 依赖，因此以纯 JS 确定性内核、Node 原生 Ed25519、纯 JS Blake3/ChaCha20、进程内网络模拟器（`SimNetwork`）、单实例事件溯源账本（JSONL WAL + 零依赖 HTTP 服务 + 自包含 WAL 备份/校验/恢复 CLI）作为参考实现，并额外提供矿工环 commit/reveal gossip 补齐、跨矿工违规聚合审计上报与无头 Chrome Web 运行时 1000 局确定性门禁。
 
 ---
 
@@ -38,13 +38,13 @@
 
 | v2.0 分层 | 本仓库文件 | 说明 |
 | --- | --- | --- |
-| `core-deterministic/` | `src/chain/{fixed,rng,state,core}.js` | 决斗内核：定点、ChaCha20、手牌哈希承诺/分片状态根、K 帧执行 |
-| `consensus/` | `src/chain/consensus.js`、`src/chain/simulation.js` | 矿工 FSM、投票/轮换/冻结审计、EndBlock、心跳/SYNC、创世组装、玩家 tx 构造、模拟网络 |
+| `core-deterministic/` | `src/chain/{fixed,rng,state,core,planner,determinism}.js` | 决斗内核：定点、ChaCha20、手牌哈希承诺/分片状态根、K 帧执行；纯 JS 规划器与 1000 局确定性 harness（Node 与浏览器同源） |
+| `consensus/` | `src/chain/consensus.js`、`src/chain/simulation.js` | 矿工 FSM、投票/轮换/冻结审计、EndBlock、心跳/SYNC、创世组装、玩家 tx 构造、窗口内矿工环 gossip 补齐、模拟网络 |
 | `net/` | `src/chain/{bytes,blake3,keys,protocol}.js` + `simulation.js` 的 `SimNetwork` | canonical 编解码、哈希、Ed25519、定长消息、进程内可靠性模拟网络 |
-| `ledger/` | `src/chain/ledger.js`、`src/chain/ledger-http.js`、`src/chain/miner-select.js` | 账户/质押/罚没/托管/结算/WAL/HTTP、混合提名矿工选择 |
+| `ledger/` | `src/chain/{ledger,ledger-http,ledger-backup,miner-select,audit}.js` | 账户/质押/罚没/托管/结算/WAL/HTTP、WAL 自包含备份校验恢复、混合提名矿工选择、跨矿工违规聚合与账本上报 |
 | `client/` | `src/chain/client.js` | 玩家端主链校验、重放、回滚、预测渲染、连续 5 次不一致审计 |
 | `tools/replay/` | `src/chain/replay.js`、`scripts/chain-replay.mjs` | 便携回放 JSON、离线验证、分叉复现与分片定位 |
-| 辅助脚本 | `scripts/chain-{demo,determinism,ledger-server}.mjs` | 端到端演示、确定性门禁、账本 HTTP 服务 |
+| 辅助脚本 | `scripts/chain-{demo,determinism,ledger-server,ledger-backup}.mjs`、`scripts/chain-browser-determinism.mjs` | 端到端演示、Node 确定性门禁、无头 Chrome Web 运行时门禁、账本 HTTP 服务、WAL 备份/校验/恢复 |
 
 ## 4. 密码学与编码规范
 
@@ -96,9 +96,10 @@
 ```
 A 承诺窗口 Wc：P0/P1 广播 TX_COMMIT(E) 给全部矿工 + 对手
    commit = Blake3(session ‖ E ‖ player ‖ payloads[K] ‖ nonce)
-   窗口关闭，矿工互相补齐缺失 commit（模拟网络零丢包；生产可 gossip）
+   矿工收到并接受有效 commit 后沿确定性矿工环 (0→1→2→3→0) 转发给下一矿工补齐
+   （去重后每矿工每 tx 仅转发一次；测试覆盖 3/4 直连丢包由环内补齐）
 B 揭示窗口 Wr：P0/P1 广播 TX_REVEAL(E)，矿工校验承诺一致
-   超时未揭示 → 空输入入块并记违规一次（每玩家每 epoch 只记一次）
+   有效 reveal 同样沿矿工环转发补齐；超时未揭示 → 空输入入块并记违规一次（每玩家每 epoch 只记一次）
 C 出块：proposer = (E + view) mod 4
    执行 K 帧（DuelCore）→ new_state_root；构造 commit_root/reveal_root 并签名 BlockHeader 广播
 D 验证投票：其余 3 矿工独立执行同一批 Tx，比对 new_state_root
@@ -135,10 +136,11 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | VoteCollect 出现 2:2（4 票且 approve<3）或超时 | 立即/超时 `_rotateView(reason)`：`view+1` 重试同 epoch；`view > maxView` → `FrozenAudit`，构造 `EndBlock(result=1)` 并使用本机签名广播，合并 ≥3 签名后 `Done` |
 | `_onEndBlock` | 结算阶段合并部分签名；非结算阶段只接受已有 ≥3 签名的 EndBlock；≥3 后 `Done`，写入 `endBlockFinal/endBlockFinalDecoded` |
 | `_onSyncReq/_onSyncResp` | 从 `fromEpoch` 起返回区块；接收方逐块验签/验根/执行补齐并 `_beginEpoch`，篡改块被拒绝不污染状态 |
+| 玩家 Tx 接收 | CommitWindow 仅接受 session/epoch 匹配且签名有效的新 `TX_COMMIT`；RevealWindow 仅接受匹配承诺的新 `TX_REVEAL`；turn-based 模式在 CommitWindow 直接接收 `TX_REVEAL`。重复/过期/非法 tx 只计数丢弃。首个被接受的 tx 调用 `_relayPlayerTx` 沿矿工环转发一次给下一矿工（`gossipRelayed` 统计），在窗口内补齐直连丢包 |
 | 心跳 `0x08` | 周期性广播（间隔 `max(20, heartbeatTimeoutMs / 3)`）；`isPeerOffline(minerId, now)` 基于 `lastSeen` 与 `heartbeatTimeoutMs` 判定 |
 | `observeOnly` | 阶段 2 只存证模式：节点照常参与窗口/接收块并本地执行，但不投票、不确认 |
 
-违规计量：每玩家每 epoch 每类只记一次；`invalid_input` / `malformed_payload` / `missing_reveal` / `invalid_reveal` 进入 `violations` 和 `playerStreaks`；同一玩家连续 5 个 epoch 违规触发 `faults` 的 `player_audit_triggered`（对应账本侧 `markPlayerViolation` 可由调用方记录）。
+违规计量：每玩家每 epoch 每类只记一次；`invalid_input` / `malformed_payload` / `missing_reveal` / `invalid_reveal` 进入 `violations` 和 `playerStreaks`；同一玩家连续 5 个 epoch 违规时（`playerStreaks === 5`）记录一次 `faults.player_audit_triggered`。构造 `MinerNode` 可传 `onViolation(rec)` / `onPlayerAudit(fault)` 回调（回调异常被隔离，不影响共识）。`audit.js` 的 `collectPlayerViolations/collectPlayerAudits` 聚合全部矿工观测，`reportViolationsToLedger(ledger, sessionId, nodes)` 幂等写入账本违规标记并在 5 连时追加 `audit_required` 标记（只标记、不扣代币）；`chain-demo` 在结算前自动上报（正常对局为 0 条）。
 
 ## 9. 区块与状态根
 
@@ -165,6 +167,8 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 
 `encodePlayerPayload(frames, k)` 把 K 个 frame 的玩家动作帧编为 canonical 字节；`executeDuelEpoch(baseState, {k, playerPayloads, epoch})` 克隆状态并逐帧执行，返回 `state/stateRoot/finished/resultCode/winner/results/inputErrors`；畸形 payload 不抛异常，按空输入处理并记录 `inputErrors[pid]`（矿工转为 `malformed_payload` 违规），保证恶意输入不会卡死共识。
 
+确定性 harness 拆分为纯模块：`planner.js`（`planEpochPayloads`，仅依赖 `core/state/rng/fixed/bytes/blake3`，无 `node:crypto`）与 `determinism.js`（`runCoreGame/runDeterminism`），Node CLI 与浏览器页面导入同一份源码，输出同一个 SHA/BLAKE3 digest；这样浏览器/WebView 运行时无需重新实现内核。
+
 ## 11. 玩家侧同步与回滚
 
 `ChainClient({genesis, verify, minerPubKeys?, engine, mismatchThreshold=5, onAnomaly})`：
@@ -189,6 +193,7 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | 信令 | 现有轻量 HTTP 信令（长轮询游标）只交换端点，不存链状态，掉线不影响链裁决逻辑 |
 | 时钟 | 链不依赖 NTP；窗口由 RTT/EWMA 估计（生产可用消息往返时间喂给 `EpochTuner/adaptWindow`） |
 | 完整性 | 所有消息验签（Ed25519）；session/epoch 不匹配、重复票、非矿工投票、过期票直接丢弃并计数 `dropped`；`SYNC_RESP` 逐块验签/验根/执行 |
+| 窗口内 Tx 补齐 | 应用层矿工环 gossip：矿工接受有效 `TX_COMMIT`/`TX_REVEAL` 后向环上下一矿工定向转发（`send(bytes,{to})`）。单个矿工收到玩家直连广播即可启动整环传播；重复消息被去重丢弃，避免转发放大。它解决玩家→矿工直连丢包；矿工间链路本身仍依赖传输层可靠性，传输层重传未实现（见能力边界） |
 
 ## 13. 矿工选择与质押
 
@@ -225,7 +230,7 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | EndBlock | 汇总全部 RewardRecord + 手续费，≥3 矿工签名才生效；`LedgerService.settleSession` 检查：session 状态、session_id、EndBlock 验签（≥3 个不同会话矿工）、result∈{0,1,2}、`totalFee == session.totalFee`、每项奖励矿工属于会话且不重复、奖励总额 ≤ `escrowRemaining`、`computeRewardsRoot(rewards) == rewardsRoot`、区块头链连续性（长度/逐块验签/prev_state_root 衔接/last header hash == last_block_hash） |
 | 幂等 | 幂等键 `${sessionId}:${lastEpoch}:${lastBlockHash}`；重复提交返回 `{duplicate:true, settlement}` 不重复入账；同一 key 不同 EndBlock 字节或已结算后不同 tip → `ALREADY_SETTLED`；重复请求带不同奖励列表 → `REWARDS_ROOT_MISMATCH` |
 | 审计冻结 | `result=1`（FrozenAudit）的 EndBlock 仍结算：已确认 epoch 的奖励照发；若尚无确认块则允许空 headers 且 `lastEpoch==0 && lastBlockHash==genesisHash`（零奖励）；账本只收手续费/释放托管，不没收矿工已得奖励 |
-| 玩家作弊 | `markPlayerViolation(sessionId, {playerId, kind, epoch, evidence})` 在账本标记违规（WAL 持久化、幂等、不扣代币）；本局判负由调用方/结算元数据 `result` 体现；`markPlayerViolation` 禁止 pending 状态且校验 playerId∈{0,1} |
+| 玩家作弊 | `markPlayerViolation(sessionId, {playerId, kind, epoch, evidence})` 在账本标记违规（WAL 持久化、幂等、不扣代币）；`audit.js` 自动聚合 4 矿工违规观测并上报，连续 5 个 epoch 追加 `audit_required` 标记；本局判负由调用方/结算元数据 `result` 体现；`markPlayerViolation` 禁止 pending 状态且校验 playerId∈{0,1} |
 | 手续费 | 手续费记账为 `feesCollected/totalFee`，不发放给矿工（奖励只来自 escrow 预算） |
 
 ### 14.3 账本服务接口
@@ -236,7 +241,7 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 
 HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health`；`POST /accounts`（admin）；`GET /accounts/:64hex`；`POST /sessions`（admin）；`GET /sessions/:32hex`；`POST /sessions/:id/activate|bind-genesis|violations|settle`（admin，请求头 `x-ledger-admin-token` 非空时必须匹配）；错误映射 400/402/403/404/409。入口 `scripts/chain-ledger-server.mjs` 环境变量：`P2P_LEDGER_PORT`（默认 8790）、`P2P_LEDGER_HOST`、`P2P_LEDGER_WAL`（默认 `data/ledger.wal.jsonl`）、`P2P_LEDGER_ADMIN_TOKEN`、`P2P_LEDGER_SEED`。
 
-部署边界：文档 §14.3 生产为 3 副本 Raft + Postgres；参考实现为单实例 + JSONL WAL（重启回放、幂等结算），其确定性事件状态机可作为 Raft 状态机复制到 Postgres 而不改记账规则。`cancelSession`/过期退款未实现（不在 v2.0 必选范围，作为后续运营接口可加）。
+部署与备份：文档 §14.3 生产为 3 副本 Raft + Postgres，最小可行方案为单机 + WAL + 日备份；本实现采用单实例 + JSONL WAL（重启回放、幂等结算）+ `src/chain/ledger-backup.js` 与 `scripts/chain-ledger-backup.mjs` 备份工具。`backup <wal> <out.json>` 生成自包含清单 `{format:"pummel-chain.ledger-backup", version:1, createdAt, digestAlgo:"blake3", walDigest, walBytes, eventCount, seq, stats, walText}`；`verify <backup.json>` 重新计算 BLAKE3、校验 JSONL seq 连续，并通过临时 `LedgerService` 完整重放验证 eventCount/seq/walBytes 与 stats（账户/会话/结算/手续费总额/罚没总额/账本公钥）全部一致；`restore <backup.json> <wal> [--force]` 拒绝覆盖已有 WAL（除非 `--force`）。可用 cron/计划任务每日执行备份。其确定性事件状态机可作为 Raft 状态机复制到 Postgres 而不改记账规则；`cancelSession`/过期退款未实现（不在 v2.0 必选范围，作为后续运营接口可加）。
 
 ## 15. 异常与容错矩阵
 
@@ -248,8 +253,8 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | 2:2 僵局 | 票数统计 4 票且 approve<3 | 立即 `view+1` 重试，禁止强行多数确认（测试覆盖） |
 | 玩家未揭示 | RevealWindow 超时 | 按空输入入块，记违规；不阻塞确认（测试覆盖） |
 | 玩家承诺不一致/伪造手牌 proof | reveal 校验 / core `invalid` | 丢弃该输入为空，记 `invalid_reveal`/`invalid_input`，不确认非法状态（测试覆盖） |
-| 玩家连续作恶 | `playerStreaks >= 5` | 写 `faults: player_audit_triggered`；账本可用 `markPlayerViolation` 标记（测试覆盖矿工侧 5 次审计 + 账本侧标记） |
-| 矿工间 Tx 不一致 | `reveal_root` 不符 / 缺少揭示 | 窗口内以可靠模拟网络补齐；真实部署可由矿工互相 gossip commit/reveal 补齐；缺失按空输入 |
+| 玩家连续作恶 | `playerStreaks === 5` | 写一次 `faults: player_audit_triggered` 并触发 `onPlayerAudit`；`audit.js` 聚合后写入账本违规及 `audit_required` 标记（测试覆盖矿工侧 5 次审计 + 账本侧幂等上报且不扣币） |
+| 矿工间 Tx 不一致 | `reveal_root` 不符 / 缺少揭示 / 直接丢包 | 矿工收到有效 `TX_COMMIT`/`TX_REVEAL` 后沿确定性矿工环转发给下一矿工补齐（测试覆盖 3/4 玩家直连丢包）；若所有矿工均未收到，缺失按空输入与违规处理 |
 | 网络分区 | 心跳失效 / 消息丢失 | 链停滞不确认；恢复后 SYNC 补齐；`SimNetwork` 支持 `partitionFn/offline/dropFn`（测试覆盖丢票/离线/SYNC 篡改） |
 | 账本不可用/拒付 | HTTP 错误/超时 | 可审查但无法篡改数额；矿工内存奖励保留直到合法 EndBlock 提交；客户端可离线上报证据 |
 
@@ -277,10 +282,11 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | BlockHeader / Vote / TX_COMMIT / TX_REVEAL（空 payload）/ EndBlock（3 签） | 214 B / 120 B / 119 B / 105 B / 291 B |
 | 单节点每 epoch 上行估算（`estimateEpochBandwidth({k:5,payloadBytes:8})`） | 1318 B（含 commit+reveal×2、header、4 votes、均摊 heartbeat、10% 帧开销） |
 | 5 epochs/s 带宽估算 | ≈52.72 kbps（落在文档 50–60 kbps 预算内） |
+| 窗口内 Tx 补齐开销 | 矿工环 gossip 每个被接受的玩家 tx 只向下一矿工转发 1 份（每矿工每 epoch 最多 2 份 commit + 2 份 reveal 的定向转发）；不采用全量广播，避免 3× 放大 |
 | 瓶颈 | RTT 次数，非带宽 |
 | TURN 占比阈值 | `EpochTuner.stats().turnShare > 0.3` → `shouldDegrade=true` |
 
-调优流程（`EpochTuner`）：每 epoch 埋点 `wcActualMs / wrActualMs / tVoteQuorumMs / tEpochMs / oneWayMs / transport`；统计 `ewmaOneWayMs / p99OneWayMs / turnShare / recommendedWindowMs`；`recommendNext()` 按 `W=clamp(1.5×EWMA,20,150)` 与公式反算下一局创世参数；局中只调用 `adaptWindow` 调窗口不调 K。`chain-determinism.mjs` 实测 1000 局（k=4，salt=ci）耗时约 5s（本机 Windows），产生 8202 epochs / 32808 frames，digest 见 §18。
+调优流程（`EpochTuner`）：每 epoch 埋点 `wcActualMs / wrActualMs / tVoteQuorumMs / tEpochMs / oneWayMs / transport`；统计 `ewmaOneWayMs / p99OneWayMs / turnShare / recommendedWindowMs`；`recommendNext()` 按 `W=clamp(1.5×EWMA,20,150)` 与公式反算下一局创世参数；局中只调用 `adaptWindow` 调窗口不调 K。`chain-determinism.mjs` 实测 1000 局（k=4，salt=ci）耗时约 5s（本机 Windows），产生 8202 epochs / 32808 frames，digest 见 §18；同参数无头 Chrome（Web 运行时）实测约 4.9s，digest 相同。
 
 ## 18. 测试与验收
 
@@ -290,18 +296,18 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | --- | --- |
 | `chain-crypto.test.mjs` | Blake3/Ed25519/ChaCha20 官方向量；canonical bytes；Q32.32 定点与三角；Merkle/卡片承诺/分片根；定长消息布局与签名域；EndBlock 部分签名合并；FeeRecord+genesis 往返；sync/heartbeat；params 场景公式/窗口 clamp/回合制/调优器 |
 | `chain-core.test.mjs` | 初始状态仅哈希且确定（I6）；分片根定位；出牌/抽牌/过牌/伪装 proof 拒绝/非当前玩家输入忽略；K 帧脚本；畸形 payload 转空输入与违规；完整确定性决斗与重复根一致；卡牌效果定点确定性 |
-| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；占位测试名按实际断言执行 |
-| `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等 |
+| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；矿工环 gossip 补齐（P0/P1 各 3/4 玩家直连 commit+reveal 丢包由环内传播补齐并确认原输入） |
+| `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等；审计聚合/回调/5 连阈值/账本幂等上报；WAL 备份清单/摘要校验/完整重放/恢复/篡改拒绝 |
 | `chain-selection.test.mjs` | 混合提名 2+2、seed 公式确定性、单方改 nonce 改 seed、按公钥 hex 提名；质押门槛、一实体一席（公钥/支付账户/ASN）、玩家与其账户排除、重复提名拒绝、候选不足；连续提名冲突边界（≤3 允许，第 4 次拒绝/剔除，自定义 maxConsecutive）；信誉+质押加权抽样频率；攻击概率表；双签证据校验与账本罚没联动 |
 | `chain-client.test.mjs` | 顺序逐块校验与节点 tip 一致、重复跳块、gap 触发 needsSync 后 syncFromBlocks 补齐；payload/commit/签名篡改拒绝并停止同步保留前缀；proposer/prev_root/state_root 错误处理；预测本地渲染/回滚/确认时丢弃预测；连续 5 次不一致触发 anomaly/onAnomaly 且之后好块仍可应用；1 矿工离线 view=1 `(epoch+view)%4` 校验 |
 | `chain-replay.test.mjs` | replay 构建/JSON 往返/verify 全链路；创世、块 payload/签名/伪造重签 state_root、EndBlock 签名/rewards_root/total_fee 篡改拒绝；fork 定位首分叉 epoch 并给出差异分片（非占位）；同链/长度分叉/创世分叉/无效链；parse 各种非法/超大/超多块；CLI verify/fork 退出码 0/1/2 与 JSON |
-| `chain-integration.test.mjs` | `runChainDemo` 端到端全断言（8 席位池混合选 4、创世、6+ epoch 决斗、EndBlock 签名数、账本结算/托余额/手续费/幂等、客户端零差异、replayCheck、托管不足拒绝）；demo CLI 与 `examples/chain-demo-replay.json` 校验；determinism CLI 重复运行同 digest（core+consensus）且换 salt 不同；`chain-ledger-server` CLI 启动/health/鉴权/账户 WAL 落盘/优雅停止 |
+| `chain-integration.test.mjs` | `runChainDemo` 端到端全断言（8 席位池混合选 4、创世、6+ epoch 决斗、EndBlock 签名数、账本结算/托余额/手续费/幂等、审计上报 0 条、客户端零差异、replayCheck、托管不足拒绝）；demo CLI 与 `examples/chain-demo-replay.json` 校验；determinism CLI 重复运行同 digest（core+consensus）且换 salt 不同；`chain-ledger-server` CLI 启动/health/鉴权/账户 WAL 落盘/优雅停止；`chain-ledger-backup` CLI backup/verify/restore/--force/篡改检测/退出码 |
 
 验收阶段对照：
 
 | 阶段 | 文档内容 | 当前状态 |
 | --- | --- | --- |
-| 0 | 确定性回放：三端 1000 局 `state_root` 零差异 | CI 新增 `lockstep-chain-determinism` 矩阵（ubuntu/windows/macos）跑 `--games=1000 --k=4 --salt=ci --consensus-games=1 --expect=<core> --expect-consensus=<cons>`；本机已得到 core digest `06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d`、consensus digest `5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33`。Android/Web 运行时尚未接入该脚本（JS 内核同构，但需要在对应宿主跑 1000 局并由 CI 汇总）|
+| 0 | 确定性回放：三端 1000 局 `state_root` 零差异 | CI 的 `lockstep-chain-determinism` 矩阵（ubuntu/windows/macos）跑 Node `--games=1000 --k=4 --salt=ci --consensus-games=1 --expect=<core> --expect-consensus=<cons>`；主 job 追加无头 Chrome 步骤 `scripts/chain-browser-determinism.mjs` 在浏览器 Web 运行时跑同 1000 局并断言相同 core digest。本机实测 Node 与 Chrome 均得 core digest `06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d`，consensus digest `5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33`。Android 原生/WebView 自动化门禁尚未接入（WebView 可直接加载同一纯 JS harness，但本仓库无 Android 宿主） |
 | 1 | 双人直连：打洞成功率 >85%，RTT P95 <80ms | 既有派对游戏有浏览器 WebRTC/E2E 与信令/STUN；**锁步链消息接入真实 WebRTC/QUIC 尚未完成**，当前用 `SimNetwork` 验证协议与容错；阶段 1 真实网络指标待联调 |
 | 2 | 4 矿工只存证不投票两周，分歧日志可分三类 | `observeOnly` 模式与 `classifyDivergence`（network/determinism_bug/cheat）已实现并模拟测试；两周线上观察需真实部署 |
 | 3 | 开启实时 BFT：2:2 僵局率 <5%，轮换稳定打破 | FSM + 投票 + view 轮换 + FrozenAudit 已实现并测试（2:2/黑屏/离线/恶意 proposer）；真实网络僵局率需阶段 1 部署后实测 |
@@ -326,11 +332,11 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 
 | 里程碑 | 内容 | 产出 / 状态 |
 | --- | --- | --- |
-| M0 | 确定性内核 + 回放工具 | `core/fixed/rng/state/protocol/core.js`、`replay.js`、`chain-replay.mjs`、`chain-determinism.mjs`；单机测试与 1000 局 digest 门禁完成；三端 CI 矩阵已配置（Android/Web 运行时待接） |
+| M0 | 确定性内核 + 回放工具 | `core/fixed/rng/state/protocol/core/planner/determinism.js`、`replay.js`、`chain-replay.mjs`、`chain-determinism.mjs`、`chain-browser-determinism.mjs`；单机测试、跨 OS Node 矩阵与无头 Chrome Web 运行时 1000 局 digest 门禁完成；Android 原生运行时待接 |
 | M1 | QUIC + ICE 双人直连 | 协议与模拟网络、既有 P2P WebRTC/STUN/TURN 基础设施已具备；**链消息真实 QUIC/ICE 绑定未实现**（能力边界） |
 | M2 | 矿工 FSM + 只存证模式 | `consensus.js` `observeOnly`、`classifyDivergence`、分歧日志；模拟测试完成；两周观察待真实部署 |
 | M3 | 开启 BFT 投票 + 矿工选择 | `consensus.js` 完整 FSM、`miner-select.js` 混合提名/质押/罚没证据；测试完成 |
-| M4 | 账本服务 + EndBlock 结算 | `ledger.js` + WAL + `ledger-http.js` + `chain-ledger-server.mjs` + 全量账本测试；单实例可运行，Raft/Postgres 为部署替换项 |
+| M4 | 账本服务 + EndBlock 结算 | `ledger.js` + WAL + `ledger-http.js` + `ledger-backup.js` + `chain-ledger-server.mjs` + `chain-ledger-backup.mjs` + 全量账本/备份测试；单实例可运行且支持自包含备份校验恢复（最小可行方案），Raft/Postgres 为部署替换项 |
 
 ## 22. 未决项决策与能力边界
 
@@ -343,12 +349,11 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 
 能力边界（明确未实现，不是隐藏缺陷）：
 
-1. **真实网络层**：`SimNetwork` 是进程内模拟器；未实现 QUIC(quinn)/KCP、Pion/webrtc-rs、coturn 集成到链消息、ICE 30s 重探测调度。生产接入方式：实现与 `SimNetwork` 相同的 `send(bytes, opts)` / 消息回调接口，把 `MinerNode.send` 与 `handleMessage` 接到现有 `PartyMesh` WebRTC DataChannel 或 QUIC 流；信令层只交换端点不影响状态机。
-2. **账本高可用**：单实例 + JSONL WAL；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。未实现 session 过期/取消退款运营接口。
-3. **阶段 0 三端运行时**：CI 已配置 Windows/macOS/Linux 桌面 Node 同 digest 断言；Android/Web 运行时（Rust cdylib/WASM 或浏览器端纯 JS）未接入 1000 局脚本与跨端汇总。
-4. **真实矿工池/实名/保证金**：`miner-select.js` 提供算法约束与证据校验，但未接入真实身份 KYC、支付账户冻结或链上托管；保证金为账本积分记录。
-5. **矿工间 Tx 补齐 gossip**：参考实现假定可靠网络（`SimNetwork` 可靠有序），未单独实现矿工在窗口内互相转发缺失 commit/reveal 的 gossip 协议；真实丢包网络下应补一个窗口内重传/转发层，缺失仍按空输入与违规处理。
-6. **状态机边界**：`FrozenAudit/Done` 后的迟到消息、账本拒绝后的重试/人工仲裁流程未做完整运营状态机；`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。
+1. **真实网络层**：`SimNetwork` 是进程内模拟器；未实现 QUIC(quinn)/KCP、Pion/webrtc-rs、coturn 集成到链消息、ICE 30s 重探测调度。窗口内 miner-to-miner tx 补齐是应用层矿工环定向转发（单跳，每 tx 每矿工最多转发一次），假定矿工间链路可靠；若矿工间转发链路也丢包，没有传输层重传（缺失仍按空输入与违规处理）。生产接入方式：实现与 `SimNetwork` 相同的 `send(bytes, opts)` / 消息回调接口，把 `MinerNode.send` 与 `handleMessage` 接到现有 `PartyMesh` WebRTC DataChannel 或 QUIC 流；信令层只交换端点不影响状态机。
+2. **账本高可用**：单实例 + JSONL WAL + 自包含备份/校验/恢复工具（日备份可配 cron）；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。未实现 session 过期/取消退款运营接口。
+3. **阶段 0 运行时**：CI 已配置 Windows/macOS/Linux 桌面 Node 同 digest 断言，并在主 job 用无头 Chrome 验证 Web 运行时 1000 局同 digest（`chain-browser-determinism.mjs`）；Android 原生/WebView 宿主与自动化门禁未接入（纯 JS harness 可直接复用）。
+4. **真实矿工池/实名/保证金**：`miner-select.js` 提供算法约束与证据校验，未接入真实身份 KYC、支付账户冻结或链上托管；保证金为账本积分记录。
+5. **状态机边界**：`FrozenAudit/Done` 后的迟到消息、账本拒绝后的重试/人工仲裁流程未做完整运营状态机；`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负及奖金处置仍由结算调用方/运营依据违规与 `audit_required` 记录执行。
 
 ---
 
@@ -369,9 +374,19 @@ node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-game
   --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d \
   --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
 
+# Web 运行时确定性门禁（本机无头 Chrome/Edge + CDP，与 Node 同 digest；--chrome 可指定可执行文件）
+npm run chain:determinism:browser
+node scripts/chain-browser-determinism.mjs --games=1000 --k=4 --salt=ci \
+  --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d
+
 # 离线回放验证 / 分叉复现（fork 发现分叉以退出码 2 表示）
 npm run chain:replay -- verify examples/chain-demo-replay.json
 node scripts/chain-replay.mjs fork a.json b.json
+
+# 账本 WAL 备份 / 校验 / 恢复（错误退出码 1，用法错误 2；restore 默认拒绝覆盖，--force 才覆盖）
+npm run chain:backup -- backup data/ledger.wal.jsonl backup.json
+npm run chain:backup -- verify backup.json
+npm run chain:backup -- restore backup.json data/ledger.wal.jsonl --force
 
 # 启动单实例账本 HTTP 服务（单实例 + JSONL WAL）
 P2P_LEDGER_PORT=8790 P2P_LEDGER_WAL=data/ledger.wal.jsonl P2P_LEDGER_ADMIN_TOKEN=change-me \
@@ -395,10 +410,10 @@ P2P_LEDGER_PORT=8790 P2P_LEDGER_WAL=data/ledger.wal.jsonl P2P_LEDGER_ADMIN_TOKEN
 ## 关键文件索引
 
 - `src/chain/bytes.js`、`blake3.js`、`keys.js`、`fixed.js`、`rng.js`、`state.js`
-- `src/chain/protocol.js`、`params.js`、`core.js`、`consensus.js`、`simulation.js`
-- `src/chain/miner-select.js`、`ledger.js`、`ledger-http.js`
+- `src/chain/protocol.js`、`params.js`、`core.js`、`planner.js`、`determinism.js`、`consensus.js`、`simulation.js`
+- `src/chain/audit.js`、`miner-select.js`、`ledger.js`、`ledger-backup.js`、`ledger-http.js`
 - `src/chain/client.js`、`replay.js`
-- `scripts/chain-demo.mjs`、`chain-determinism.mjs`、`chain-replay.mjs`、`chain-ledger-server.mjs`
+- `scripts/chain-demo.mjs`、`chain-determinism.mjs`、`chain-browser-determinism.mjs`、`chain-replay.mjs`、`chain-ledger-server.mjs`、`chain-ledger-backup.mjs`
 - `examples/chain-demo-replay.json`
 - `tests/chain-crypto.test.mjs`、`chain-core.test.mjs`、`chain-consensus.test.mjs`、`chain-ledger.test.mjs`、`chain-selection.test.mjs`、`chain-client.test.mjs`、`chain-replay.test.mjs`、`chain-integration.test.mjs`、`chain-helpers.mjs`（辅助模块，非测试文件）
-- CI：`.github/workflows/ci.yml`（单元/集成测试 + `lockstep-chain-determinism` 跨 OS 矩阵）
+- CI：`.github/workflows/ci.yml`（单元/集成测试 + 主 job 无头 Chrome Web 确定性门禁 + `lockstep-chain-determinism` 跨 OS 矩阵）

@@ -9,11 +9,19 @@ import { makeSigner, verifyBytes } from '../src/chain/keys.js';
 import { LedgerService, LedgerError } from '../src/chain/ledger.js';
 import { createLedgerHttpServer } from '../src/chain/ledger-http.js';
 import {
+  createLedgerBackup, verifyLedgerBackup, restoreLedgerBackup,
+} from '../src/chain/ledger-backup.js';
+import {
   END_RESULT, PROTOCOL_VERSION, signEndBlock, decodeEndBlock, verifyFeeRecord, signFeeRecord, computeRewardsRoot,
 } from '../src/chain/protocol.js';
 import { createSimulation, deterministicKey } from '../src/chain/simulation.js';
+import { encodePlayAction, encodePlayerPayload } from '../src/chain/core.js';
+import {
+  collectPlayerViolations, collectPlayerAudits, reportViolationsToLedger,
+} from '../src/chain/audit.js';
 import {
   makeLedgerBackedGame, settleGame, finishPlannedGame, baseParams, bytesToHex as hexOut,
+  submitEpochZeroLatency, nonceFor,
 } from './chain-helpers.mjs';
 
 test('ledger-backed game: atomic fees/escrow, EndBlock settlement, idempotency, balances', () => {
@@ -431,5 +439,140 @@ test('ledger HTTP service: health, admin token, account create, settle, session 
     assert.equal(r.status, 404);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+test('audit: miner-observed violations aggregate across nodes, trigger 5-epoch audit, and report to ledger without fines', () => {
+  const game = makeLedgerBackedGame({ params: baseParams({ k: 2 }) });
+  const sim = game.sim;
+  sim.start(0);
+  const leafHex = sim.initialState.hands[0][0];
+  const opening = sim.leafOpenings.get(leafHex);
+  const forgedProof = {
+    ...opening.proof,
+    siblings: opening.proof.siblings.map((s, i) => (i === 0 ? blake3(utf8('forged-sibling')) : s)),
+  };
+  const forgedPayload = encodePlayerPayload([
+    encodePlayAction({ slot: 0, index: opening.index, cardId: opening.cardId, nonce: opening.nonce, proof: forgedProof }),
+  ], 2);
+  const emptyPayload = encodePlayerPayload([], 2);
+  const observed = [];
+  const audits = [];
+  for (const node of sim.nodes) {
+    node.onViolation = (v) => { if (v.playerId === 0) observed.push(v); };
+    node.onPlayerAudit = (a) => audits.push(a);
+  }
+  for (let epoch = 0; epoch < 5; epoch += 1) {
+    submitEpochZeroLatency(sim, [forgedPayload, emptyPayload], { nonces: [nonceFor(epoch, 0, 'audit'), nonceFor(epoch, 1, 'audit')] });
+  }
+  assert.equal(observed.length, sim.nodes.length * 5, 'each miner records one invalid_input per epoch');
+  assert.equal(audits.length, sim.nodes.length, 'threshold trips once per miner at streak 5');
+  assert.ok(audits.every((a) => a.playerId === 0 && a.streak === 5 && a.epoch === 4));
+
+  const agg = collectPlayerViolations(sim.nodes);
+  assert.equal(agg.length, 5);
+  assert.ok(agg.every((v) => v.playerId === 0 && v.kind === 'invalid_input' && v.observations === 4 && v.miners.length === 4));
+  assert.ok(agg.every((v) => v.reasons.some((r) => /proof/.test(r))));
+  const aggAudits = collectPlayerAudits(sim.nodes);
+  assert.equal(aggAudits.length, 1);
+  assert.equal(aggAudits[0].epoch, 4);
+  assert.equal(aggAudits[0].streak, 5);
+  assert.deepEqual(aggAudits[0].miners, [0, 1, 2, 3]);
+
+  const balancesBefore = {
+    p0: game.ledger.getAccount(game.p0.publicKey).balance,
+    p1: game.ledger.getAccount(game.p1.publicKey).balance,
+  };
+  const report = reportViolationsToLedger(game.ledger, game.sessionId, sim.nodes);
+  assert.equal(report.violations.length, 5);
+  assert.equal(report.audits.length, 1);
+  assert.equal(report.reported, 6, '5 violation marks + 1 audit_required mark');
+  assert.equal(report.duplicates, 0);
+  let view = game.ledger.getSession(game.sessionId);
+  assert.equal(view.playerViolations.length, 6);
+  assert.equal(view.playerViolations.filter((v) => v.kind === 'invalid_input').length, 5);
+  assert.equal(view.playerViolations.filter((v) => v.kind === 'audit_required').length, 1);
+  assert.deepEqual(game.ledger.getAccount(game.p0.publicKey).balance, balancesBefore.p0, 'violations never fine the player');
+  assert.deepEqual(game.ledger.getAccount(game.p1.publicKey).balance, balancesBefore.p1);
+
+  // Re-reporting the same observations from all miners is idempotent.
+  const again = reportViolationsToLedger(game.ledger, game.sessionId, sim.nodes);
+  assert.equal(again.reported, 0);
+  assert.equal(again.duplicates, 6);
+  view = game.ledger.getSession(game.sessionId);
+  assert.equal(view.playerViolations.length, 6);
+  assert.deepEqual(game.ledger.getAccount(game.p0.publicKey).balance, balancesBefore.p0);
+});
+
+test('ledger WAL backup: self-contained manifest, digest/event replay verification, restore and tamper rejection', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-backup-'));
+  try {
+    const walPath = path.join(dir, 'ledger.wal.jsonl');
+    const game = makeLedgerBackedGame({ walPath });
+    settleGame(game);
+    const original = new LedgerService({ walPath });
+    assert.equal(original.getSession(game.sessionId).status, 'settled');
+
+    const outPath = path.join(dir, 'backup', 'ledger.backup.json');
+    const created = createLedgerBackup({ walPath, outPath, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(created.ok, true);
+    assert.equal(created.eventCount, original.events.length);
+    assert.equal(created.seq, original.seq);
+    assert.match(created.walDigest, /^[0-9a-f]{64}$/);
+    assert.equal(created.walBytes, fs.statSync(walPath).size);
+
+    const verified = verifyLedgerBackup(outPath);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.format, 'pummel-chain.ledger-backup');
+    assert.equal(verified.eventCount, original.events.length);
+    assert.equal(verified.seq, original.seq);
+    assert.equal(verified.walDigest, created.walDigest);
+    assert.equal(verified.stats.ledgerPubkey, original.ledgerKey.publicKeyHex);
+    assert.equal(verified.stats.settlements, 1);
+
+    const restoredWal = path.join(dir, 'restored', 'ledger.wal.jsonl');
+    const restoredInfo = restoreLedgerBackup({ backupPath: outPath, walPath: restoredWal });
+    assert.equal(restoredInfo.ok, true);
+    assert.equal(restoredInfo.eventCount, original.events.length);
+    const restored = new LedgerService({ walPath: restoredWal });
+    assert.equal(restored.events.length, original.events.length);
+    assert.equal(restored.getAccount(game.p0.publicKey).balance, 990n);
+    assert.equal(restored.getAccount(game.p1.publicKey).balance, 95n);
+    assert.equal(restored.getSession(game.sessionId).status, 'settled');
+    assert.equal(restored.getSession(game.sessionId).escrowRemaining, original.getSession(game.sessionId).escrowRemaining);
+    assert.equal(restored.settlements.size, 1);
+
+    // refuses silent overwrite, allows explicit force with identical bytes
+    assert.throws(() => restoreLedgerBackup({ backupPath: outPath, walPath: restoredWal }), (e) => e.code === 'WAL_EXISTS');
+    assert.equal(restoreLedgerBackup({ backupPath: outPath, walPath: restoredWal, overwrite: true }).ok, true);
+
+    // tampering the WAL text without matching digest is rejected
+    const manifest = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+    const tamperedDigestPath = path.join(dir, 'tampered-digest.json');
+    fs.writeFileSync(tamperedDigestPath, JSON.stringify({ ...manifest, walText: `${manifest.walText}\n` }));
+    assert.throws(() => verifyLedgerBackup(tamperedDigestPath), (e) => e.code === 'BACKUP_DIGEST_MISMATCH');
+
+    // manifest metadata must match the replayed WAL
+    const tamperedStatsPath = path.join(dir, 'tampered-stats.json');
+    fs.writeFileSync(tamperedStatsPath, JSON.stringify({ ...manifest, stats: { ...manifest.stats, settlements: 99 } }));
+    assert.throws(() => verifyLedgerBackup(tamperedStatsPath), (e) => e.code === 'BACKUP_META_MISMATCH');
+
+    // even with a recomputed digest, a corrupted event fails full ledger replay
+    const corruptedText = manifest.walText.replace('"type":"account_create"', '"type":"account_create_corrupt"');
+    assert.notEqual(corruptedText, manifest.walText);
+    const corruptedDigestPath = path.join(dir, 'tampered-event.json');
+    fs.writeFileSync(corruptedDigestPath, JSON.stringify({
+      ...manifest, walText: corruptedText,
+      walDigest: bytesToHex(blake3(utf8(corruptedText))),
+      walBytes: Buffer.byteLength(corruptedText, 'utf8'),
+    }));
+    assert.throws(() => verifyLedgerBackup(corruptedDigestPath), (e) => e.code === 'WAL_INVALID');
+
+    // bad manifest shape / missing file
+    assert.throws(() => verifyLedgerBackup(path.join(dir, 'missing.json')), (e) => e.code === 'BACKUP_INVALID');
+    const wrongFormat = path.join(dir, 'wrong-format.json');
+    fs.writeFileSync(wrongFormat, JSON.stringify({ format: 'other', version: 1, walText: '' }));
+    assert.throws(() => verifyLedgerBackup(wrongFormat), (e) => e.code === 'BACKUP_INVALID');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -7,11 +7,13 @@ import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runChainDemo } from '../scripts/chain-demo.mjs';
+import { LedgerService } from '../src/chain/ledger.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEMO_CLI = path.join(REPO_ROOT, 'scripts', 'chain-demo.mjs');
 const DETERMINISM_CLI = path.join(REPO_ROOT, 'scripts', 'chain-determinism.mjs');
 const LEDGER_SERVER = path.join(REPO_ROOT, 'scripts', 'chain-ledger-server.mjs');
+const BACKUP_CLI = path.join(REPO_ROOT, 'scripts', 'chain-ledger-backup.mjs');
 const EXAMPLE_REPLAY = path.join(REPO_ROOT, 'examples', 'chain-demo-replay.json');
 
 test('runChainDemo: full session -> selection -> genesis -> BFT duel -> EndBlock -> ledger -> client -> replay', () => {
@@ -188,6 +190,68 @@ test('chain-ledger-server CLI: boots with WAL, serves /health, stops cleanly', a
       const t = setTimeout(() => { try { child.kill(); } catch {} resolve(); }, 3000);
       child.once('exit', () => { clearTimeout(t); resolve(); });
     });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test('chain-ledger-backup CLI: backup/verify/restore round-trip, tamper detection and exit codes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-backup-cli-'));
+  try {
+    const walPath = path.join(dir, 'ledger.wal.jsonl');
+    const pub = '11'.repeat(32);
+    const ledger = new LedgerService({ walPath });
+    ledger.createAccount(pub, { balance: 5n });
+    ledger.deposit(pub, 3n);
+    ledger.addStake(pub, 2n);
+
+    const backupPath = path.join(dir, 'backup.json');
+    const b = spawnSync(process.execPath, [BACKUP_CLI, 'backup', walPath, backupPath, '--at=2026-02-03T04:05:06.000Z'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(b.status, 0, b.stderr || b.stdout);
+    const bJson = JSON.parse(b.stdout);
+    assert.equal(bJson.ok, true);
+    assert.equal(bJson.eventCount, 3);
+    assert.equal(bJson.seq, 3);
+    assert.equal(bJson.walDigest.length, 64);
+
+    const v = spawnSync(process.execPath, [BACKUP_CLI, 'verify', backupPath], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(v.status, 0, v.stderr || v.stdout);
+    const vJson = JSON.parse(v.stdout);
+    assert.equal(vJson.ok, true);
+    assert.equal(vJson.eventCount, 3);
+    assert.equal(vJson.createdAt, '2026-02-03T04:05:06.000Z');
+    assert.equal(vJson.walDigest, bJson.walDigest);
+    assert.equal(vJson.walText, undefined, 'verify summary must not dump the whole WAL');
+
+    const restoredWal = path.join(dir, 'restored.wal.jsonl');
+    const r = spawnSync(process.execPath, [BACKUP_CLI, 'restore', backupPath, restoredWal], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.equal(JSON.parse(r.stdout).ok, true);
+    const restored = new LedgerService({ walPath: restoredWal });
+    assert.equal(restored.getAccount(pub).balance, 6n);
+    assert.equal(restored.getAccount(pub).staked, 2n);
+    assert.equal(restored.events.length, 3);
+
+    // existing file -> fail with JSON ok=false, --force overwrites
+    const r2 = spawnSync(process.execPath, [BACKUP_CLI, 'restore', backupPath, restoredWal], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(r2.status, 1, r2.stderr || r2.stdout);
+    assert.equal(JSON.parse(r2.stdout).error, 'WAL_EXISTS');
+    const r3 = spawnSync(process.execPath, [BACKUP_CLI, 'restore', backupPath, restoredWal, '--force'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(r3.status, 0, r3.stderr || r3.stdout);
+
+    // tampered manifest -> verify exit 1
+    const manifest = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+    const tamperedPath = path.join(dir, 'tampered.json');
+    fs.writeFileSync(tamperedPath, JSON.stringify({ ...manifest, walText: manifest.walText.replace('"reputation":0', '"reputation":9') }));
+    const tv = spawnSync(process.execPath, [BACKUP_CLI, 'verify', tamperedPath], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(tv.status, 1, tv.stderr || tv.stdout);
+    assert.equal(JSON.parse(tv.stdout).error, 'BACKUP_DIGEST_MISMATCH');
+
+    // missing WAL on backup -> exit 1; bad usage -> exit 2
+    const missing = spawnSync(process.execPath, [BACKUP_CLI, 'backup', path.join(dir, 'nope.wal'), path.join(dir, 'x.json')], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(missing.status, 1);
+    assert.equal(JSON.parse(missing.stdout).error, 'NO_WAL');
+    const usage = spawnSync(process.execPath, [BACKUP_CLI, 'bogus'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(usage.status, 2);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

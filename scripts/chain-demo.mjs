@@ -19,6 +19,7 @@ import { aggregateRewards, PHASE } from '../src/chain/consensus.js';
 import { duelStateRoot } from '../src/chain/core.js';
 import { ChainClient } from '../src/chain/client.js';
 import { buildChainReplay, replayChain, parseChainReplay } from '../src/chain/replay.js';
+import { reportViolationsToLedger } from '../src/chain/audit.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -148,6 +149,9 @@ export function runChainDemo({
   const headers = tip.chain.map((b) => b.headerBytes);
   const rewards = aggregateRewards(tip.rewards);
   if (!tip.endBlockFinal) throw new Error('EndBlock missing');
+  // Miners report any locally observed player violations to the ledger (marks only, no fines;
+  // idempotent across the 4 miners' observations). A clean game reports zero entries.
+  const violationReport = reportViolationsToLedger(ledger, ledgerSession.sessionId, nodes);
   const settlement = ledger.settleSession(ledgerSession.sessionId, {
     endBlock: tip.endBlockFinal, rewards, headers,
   });
@@ -192,9 +196,15 @@ export function runChainDemo({
       sessionStatus: finalSession.status,
       escrowRemaining: finalSession.escrowRemaining,
       feesCollected: finalSession.feesCollected,
+      playerViolations: finalSession.playerViolations.length,
       player0Balance: ledger.getAccount(p0.publicKey).balance.toString(),
       player1Balance: ledger.getAccount(p1.publicKey).balance.toString(),
       eventCount: ledger.events.length,
+    },
+    audit: {
+      violationsObserved: violationReport.violations.length,
+      violationsReported: violationReport.reported,
+      auditsFlagged: violationReport.audits.length,
     },
     client: {
       confirmedEpoch: client.confirmedEpoch,

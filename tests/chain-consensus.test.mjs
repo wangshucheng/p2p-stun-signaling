@@ -423,6 +423,45 @@ test('turn-based fast path: single direct reveal window (no commit-reveal), comm
   }
 });
 
+test('gossip: ring relay heals dropped player commit/reveal deliveries within the window', () => {
+  // P0's direct tx only reaches miner 0; P1's only reaches miner 2. The deterministic miner
+  // ring (0→1→2→3→0) must propagate each tx around the ring before the windows close.
+  const dropFn = (from, to, buf) => {
+    if (from !== 'player0' && from !== 'player1') return false;
+    if (buf[1] !== MSG.TX_COMMIT && buf[1] !== MSG.TX_REVEAL) return false;
+    if (from === 'player0' && to !== 0) return true;
+    if (from === 'player1' && to !== 2) return true;
+    return false;
+  };
+  const sim = makeSim({ params: { k: 2 }, dropFn });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'gossip'), nonceFor(0, 1, 'gossip')];
+  sim.submitCommit(0, 0, plan.payloads[0], nonces[0]);
+  sim.submitCommit(0, 1, plan.payloads[1], nonces[1]);
+  // Every miner must hold both commits even though direct delivery to half of them was dropped.
+  for (const n of sim.nodes) {
+    assert.ok(n.commits[0], `miner ${n.id} missing P0 commit`);
+    assert.ok(n.commits[1], `miner ${n.id} missing P1 commit`);
+  }
+  sim.advanceTo(sim.net.now + sim.params.wcMs + 1);
+  sim.submitReveal(0, 0, plan.payloads[0], nonces[0]);
+  sim.submitReveal(0, 1, plan.payloads[1], nonces[1]);
+  for (const n of sim.nodes) {
+    assert.ok(n.reveals[0], `miner ${n.id} missing P0 reveal`);
+    assert.ok(n.reveals[1], `miner ${n.id} missing P1 reveal`);
+    assert.ok(n.gossipRelayed >= 4);
+  }
+  sim.advanceTo(sim.net.now + sim.params.wrMs + 1);
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 1);
+    assert.equal(n.epoch, 1);
+    assert.deepEqual(n.chain[0].payloads.map((p) => bytesToHex(p)), plan.payloads.map((p) => bytesToHex(p)));
+    assert.equal(bytesToHex(n.tipStateRoot), bytesToHex(duelStateRoot(plan.nextState)));
+    assert.equal(n.violations.length, 0);
+  }
+});
+
 test('heartbeats update liveness, offline peer detection after timeout, adaptive window keeps K fixed', () => {
   const sim = makeSim({ params: { k: 3, wcMs: 5000, wrMs: 5000, heartbeatTimeoutMs: 100 } });
   sim.start(0);

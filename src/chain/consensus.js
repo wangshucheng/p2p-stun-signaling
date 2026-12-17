@@ -95,6 +95,7 @@ export class MinerNode {
   constructor({
     id, sign, verify, genesis, send = () => {}, now = 0, engine = defaultEngine,
     observeOnly = false, onBlock = null, onEndBlock = null, onDivergence = null,
+    onViolation = null, onPlayerAudit = null,
   }) {
     if (!genesis) throw new Error('genesis required');
     this.id = id;
@@ -108,6 +109,8 @@ export class MinerNode {
     this.onBlock = onBlock;
     this.onEndBlock = onEndBlock;
     this.onDivergence = onDivergence;
+    this.onViolation = onViolation;
+    this.onPlayerAudit = onPlayerAudit;
 
     this.sessionId = fixed16(genesis.sessionId, 'sessionId');
     this.params = { ...genesis.params };
@@ -146,6 +149,7 @@ export class MinerNode {
     this.faults = [];
     this.divergences = [];
     this.dropped = { duplicates: 0, invalid: 0, stale: 0 };
+    this.gossipRelayed = 0;
     this.started = false;
     this.finished = false;
     this.frozenReason = null;
@@ -220,8 +224,15 @@ export class MinerNode {
     this.lastViolationEpoch[playerId] = this.epoch;
     const rec = { epoch: this.epoch, playerId, kind, reason };
     this.violations.push(rec);
-    if (this.playerStreaks[playerId] >= 5) {
-      this.faults.push({ minerId: this.id, epoch: this.epoch, playerId, kind: 'player_audit_triggered', streak: this.playerStreaks[playerId] });
+    if (this.onViolation) {
+      try { this.onViolation({ ...rec, minerId: this.id }); } catch { /* observer errors must not affect consensus */ }
+    }
+    if (this.playerStreaks[playerId] === 5) {
+      const audit = { minerId: this.id, epoch: this.epoch, playerId, kind: 'player_audit_triggered', streak: this.playerStreaks[playerId] };
+      this.faults.push(audit);
+      if (this.onPlayerAudit) {
+        try { this.onPlayerAudit(audit); } catch { /* observer errors must not affect consensus */ }
+      }
     }
   }
 
@@ -256,6 +267,7 @@ export class MinerNode {
       faults: this.faults.length,
       divergences: this.divergences.length,
       dropped: { ...this.dropped },
+      gossipRelayed: this.gossipRelayed,
       frozenReason: this.frozenReason,
       endBlock: this.endBlockFinal ? bytesToHex(this.endBlockFinal) : null,
     };
@@ -426,6 +438,25 @@ export class MinerNode {
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     this.commits[tx.playerId] = { commit: tx.commit, raw: bytes.slice() };
+    this._relayPlayerTx(bytes);
+  }
+
+  /**
+   * Miner-to-miner gossip within the active window (§7 A/B, §15 "窗口内补传"): once a miner
+   * accepts a valid player commit/reveal it forwards the exact signed bytes to the next miner
+   * in a deterministic ring (id order). Any single miner that received the player broadcast
+   * directly seeds the whole ring, so dropped player→miner deliveries for other miners are
+   * healed inside the window while each miner sends only one relayed copy per tx (bounded
+   * overhead). Duplicates are rejected before reaching here, so relay loops terminate at the
+   * originating miner.
+   */
+  _relayPlayerTx(bytes) {
+    this.gossipRelayed += 1;
+    const idx = this.minerIds.indexOf(this.id);
+    if (idx < 0) return;
+    const nextId = this.minerIds[(idx + 1) % this.minerIds.length];
+    if (nextId === this.id) return;
+    this.send(bytes, { to: nextId });
   }
 
   _onReveal(bytes) {
@@ -444,6 +475,7 @@ export class MinerNode {
       if (this.phase !== PHASE.CommitWindow) { this.dropped.stale += 1; return; }
       if (this.directReveals[tx.playerId]) { this.dropped.duplicates += 1; return; }
       this.directReveals[tx.playerId] = { payload: tx.payload.slice(), nonce: tx.nonce.slice() };
+      this._relayPlayerTx(bytes);
       return;
     }
 
@@ -458,6 +490,7 @@ export class MinerNode {
       return;
     }
     this.reveals[tx.playerId] = { payload: tx.payload.slice(), nonce: tx.nonce.slice() };
+    this._relayPlayerTx(bytes);
   }
 
   // -------------------------------------------------------------------------
