@@ -20,7 +20,7 @@ import {
   decodeTxCommit, decodeTxReveal, computeCommitHash, computeCommitRoot, computeRevealRoot,
   EMPTY_PAYLOAD, EMPTY_NONCE,
   decodeEndBlock, encodeEndBlock, encodeEndBlockPreimage, verifyEndBlock, computeRewardsRoot,
-  encodeSyncReq, encodeSyncResp, decodeSync,
+  encodeSyncReq, encodeSyncResp, decodeSync, MAX_SYNC_PAGE_BLOCKS,
   signHeartbeat, decodeHeartbeat,
   fixed16, fixed32, bytesToHex, hexToBytes, bytesEqual,
 } from './protocol.js';
@@ -47,6 +47,11 @@ export const PHASE = {
 export const PHASE_NAME = Object.fromEntries(Object.entries(PHASE).map(([k, v]) => [v, k]));
 
 const MAX_PAYLOAD_BYTES = 16384;
+
+export const DEFAULT_SYNC_PAGE_SIZE = 16;
+export const DEFAULT_SYNC_MAX_RETRIES = 3;
+export const DEFAULT_SYNC_RETRY_MS = 100;
+export const DEFAULT_SYNC_MAX_PAGES = 256;
 
 export const defaultEngine = {
   execute(baseState, { epoch, k, playerPayloads }) {
@@ -96,8 +101,16 @@ export class MinerNode {
     id, sign, verify, genesis, send = () => {}, now = 0, engine = defaultEngine,
     observeOnly = false, onBlock = null, onEndBlock = null, onDivergence = null,
     onViolation = null, onPlayerAudit = null,
+    syncPageSize = DEFAULT_SYNC_PAGE_SIZE, syncMaxRetries = DEFAULT_SYNC_MAX_RETRIES,
+    syncRetryMs = DEFAULT_SYNC_RETRY_MS, syncMaxPages = DEFAULT_SYNC_MAX_PAGES,
   }) {
     if (!genesis) throw new Error('genesis required');
+    if (!Number.isInteger(syncPageSize) || syncPageSize < 1 || syncPageSize > MAX_SYNC_PAGE_BLOCKS) {
+      throw new RangeError(`syncPageSize must be an integer in 1..${MAX_SYNC_PAGE_BLOCKS}`);
+    }
+    if (!Number.isInteger(syncMaxRetries) || syncMaxRetries < 0) throw new RangeError('syncMaxRetries must be a non-negative integer');
+    if (!Number.isInteger(syncRetryMs) || syncRetryMs < 1) throw new RangeError('syncRetryMs must be a positive integer');
+    if (!Number.isInteger(syncMaxPages) || syncMaxPages < 1) throw new RangeError('syncMaxPages must be a positive integer');
     this.id = id;
     this.sign = sign;
     this.verify = verify;
@@ -111,6 +124,10 @@ export class MinerNode {
     this.onDivergence = onDivergence;
     this.onViolation = onViolation;
     this.onPlayerAudit = onPlayerAudit;
+    this.syncPageSize = syncPageSize;
+    this.syncMaxRetries = syncMaxRetries;
+    this.syncRetryMs = syncRetryMs;
+    this.syncMaxPages = syncMaxPages;
 
     this.sessionId = fixed16(genesis.sessionId, 'sessionId');
     this.params = { ...genesis.params };
@@ -153,6 +170,12 @@ export class MinerNode {
     this.gossipRetransmits = 0;
     this.gossipPending = new Map();
     this.finalityResends = 0;
+    this.syncRequests = 0;
+    this.syncResponses = 0;
+    this.syncRetries = 0;
+    this.syncFailures = 0;
+    this._lastSyncReqMeta = null;
+    this.sync = this._emptySyncState();
     this.started = false;
     this.finished = false;
     this.frozenReason = null;
@@ -161,6 +184,33 @@ export class MinerNode {
     this.lastSeen = new Map();
     this._resetEpochState();
     this._resetEndBlockState();
+  }
+
+  _emptySyncState() {
+    return {
+      active: false,
+      peerId: null,
+      maxBlocks: this.syncPageSize,
+      requestedEpoch: null,
+      retries: 0,
+      pages: 0,
+      lastRequestAt: null,
+      lastResponseAt: null,
+      awaiting: false,
+      completed: false,
+      failed: false,
+      lastError: null,
+    };
+  }
+
+  syncState() {
+    return {
+      ...this.sync,
+      syncRequests: this.syncRequests,
+      syncResponses: this.syncResponses,
+      syncRetries: this.syncRetries,
+      syncFailures: this.syncFailures,
+    };
   }
 
   _resetEpochState() {
@@ -274,6 +324,13 @@ export class MinerNode {
       gossipRelayed: this.gossipRelayed,
       gossipRetransmits: this.gossipRetransmits,
       finalityResends: this.finalityResends,
+      syncActive: this.sync.active,
+      syncAwaiting: this.sync.awaiting,
+      syncRequests: this.syncRequests,
+      syncResponses: this.syncResponses,
+      syncRetries: this.syncRetries,
+      syncPages: this.sync.pages,
+      syncFailures: this.syncFailures,
       frozenReason: this.frozenReason,
       endBlock: this.endBlockFinal ? bytesToHex(this.endBlockFinal) : null,
     };
@@ -293,6 +350,10 @@ export class MinerNode {
   tick(now) {
     this.now = Math.max(this.now, now);
     if (!this.started || this.finished) return;
+    if (this.sync.active && this.sync.awaiting) {
+      this._maybeRetrySync();
+      return;
+    }
     if (this.now - this.lastHeartbeatAt >= Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3))) {
       this.lastHeartbeatAt = this.now;
       this._sendHeartbeat();
@@ -827,6 +888,7 @@ export class MinerNode {
         this.endBlockFinalDecoded = block;
         this.phase = PHASE.Done;
         this.finished = true;
+        this._closeSyncSessionOnFinish();
         if (this.onEndBlock) this.onEndBlock(this.endBlockFinal, block);
       }
     }
@@ -851,6 +913,7 @@ export class MinerNode {
     this.endBlockFinalDecoded = decoded;
     this.phase = PHASE.Done;
     this.finished = true;
+    this._closeSyncSessionOnFinish();
     if (this.onEndBlock) this.onEndBlock(bytes, decoded);
   }
 
@@ -884,8 +947,100 @@ export class MinerNode {
     return last === undefined || now - last > this.params.heartbeatTimeoutMs;
   }
 
-  makeSyncReq() {
-    return encodeSyncReq({ sessionId: this.sessionId, epoch: this.chain.length });
+  makeSyncReq({ maxBlocks = this.syncPageSize, epoch = this.chain.length } = {}) {
+    const req = encodeSyncReq({ sessionId: this.sessionId, epoch, maxBlocks });
+    const effectiveMax = maxBlocks === null || maxBlocks === undefined ? null : maxBlocks;
+    this._lastSyncReqMeta = { epoch, maxBlocks: effectiveMax };
+    return req;
+  }
+
+  /** Start a managed sync session with one peer: single-flight paging plus bounded retries. */
+  requestSync(peerId, { maxBlocks = this.syncPageSize, fromEpoch = this.chain.length } = {}) {
+    if (!this.started || this.finished) return null;
+    if (peerId === null || peerId === undefined || peerId === this.id) return null;
+    if (!Number.isInteger(fromEpoch) || fromEpoch < 0 || fromEpoch > this.chain.length) {
+      throw new RangeError(`fromEpoch must be an integer in 0..${this.chain.length}`);
+    }
+    if (!Number.isInteger(maxBlocks) || maxBlocks < 1 || maxBlocks > MAX_SYNC_PAGE_BLOCKS) {
+      throw new RangeError(`maxBlocks must be an integer in 1..${MAX_SYNC_PAGE_BLOCKS}`);
+    }
+    const req = encodeSyncReq({ sessionId: this.sessionId, epoch: fromEpoch, maxBlocks });
+    this.sync = {
+      active: true,
+      peerId,
+      maxBlocks,
+      requestedEpoch: fromEpoch,
+      retries: 0,
+      pages: 0,
+      lastRequestAt: this.now,
+      lastResponseAt: null,
+      awaiting: true,
+      completed: false,
+      failed: false,
+      lastError: null,
+    };
+    this._lastSyncReqMeta = { epoch: fromEpoch, maxBlocks };
+    this.syncRequests += 1;
+    this.send(req, { to: peerId });
+    return req;
+  }
+
+  _maybeRetrySync() {
+    const s = this.sync;
+    if (!s.active || !s.awaiting) return;
+    if (this.now - s.lastRequestAt < this.syncRetryMs) return;
+    if (s.retries >= this.syncMaxRetries) {
+      this._failSync('retry_exhausted');
+      return;
+    }
+    s.retries += 1;
+    s.lastRequestAt = this.now;
+    this.syncRetries += 1;
+    this.syncRequests += 1;
+    const req = encodeSyncReq({ sessionId: this.sessionId, epoch: s.requestedEpoch, maxBlocks: s.maxBlocks });
+    this.send(req, { to: s.peerId });
+  }
+
+  _failSync(reason) {
+    this.syncFailures += 1;
+    const s = this.sync;
+    if (s.active && s.awaiting) {
+      s.failed = true;
+      s.completed = false;
+      s.lastError = reason;
+      s.lastResponseAt = this.now;
+      s.active = false;
+      s.awaiting = false;
+    } else {
+      this.sync = {
+        ...this._emptySyncState(),
+        failed: true,
+        lastError: reason,
+        lastResponseAt: this.now,
+      };
+    }
+    this._afterSyncSettled();
+  }
+
+  _afterSyncSettled() {
+    if (this.finished) return;
+    if (this.phase === PHASE.Done || this.phase === PHASE.EndSettlement || this.phase === PHASE.FrozenAudit) return;
+    if (this.chain.length > this.epoch) {
+      this.epoch = this.chain.length;
+      this._beginEpoch();
+    }
+  }
+
+  _closeSyncSessionOnFinish() {
+    const s = this.sync;
+    if (!s.active && !s.awaiting) return;
+    s.active = false;
+    s.awaiting = false;
+    s.lastResponseAt = this.now;
+    if (!s.failed) {
+      s.completed = true;
+      s.lastError = null;
+    }
   }
 
   _currentEndBlockBytes() {
@@ -897,52 +1052,142 @@ export class MinerNode {
 
   _onSyncReq(msg, fromId) {
     if (fromId === null || fromId === undefined) return;
-    if (!bytesEqual(msg.sessionId, this.sessionId)) return;
-    const from = Math.max(0, Number(msg.data && msg.data.fromEpoch) || 0);
-    const blocks = this.chain.slice(from).map((b) => ({
+    if (msg.version !== PROTOCOL_VERSION) { this.dropped.invalid += 1; return; }
+    if (!bytesEqual(msg.sessionId, this.sessionId)) { this.dropped.stale += 1; return; }
+    const data = msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data) ? msg.data : null;
+    if (!data) { this.dropped.invalid += 1; return; }
+    const rawFrom = data.fromEpoch;
+    if (!Number.isInteger(rawFrom) || rawFrom < 0 || rawFrom > 0xffffffff || msg.epoch !== rawFrom) {
+      this.dropped.invalid += 1;
+      return;
+    }
+    let requested = this.syncPageSize;
+    if (data.maxBlocks !== undefined && data.maxBlocks !== null) {
+      if (!Number.isInteger(data.maxBlocks) || data.maxBlocks < 1 || data.maxBlocks > 0xffffffff) {
+        this.dropped.invalid += 1;
+        return;
+      }
+      requested = Math.min(data.maxBlocks, this.syncPageSize);
+    }
+    const limit = Math.max(1, Math.min(requested, MAX_SYNC_PAGE_BLOCKS));
+    const from = rawFrom;
+    const page = this.chain.slice(from, from + limit);
+    const to = from + page.length;
+    const more = to < this.chain.length;
+    const eb = this._currentEndBlockBytes();
+    const blocks = page.map((b) => ({
       epoch: b.epoch,
       view: b.view,
       header: bytesToHex(b.headerBytes),
       payloads: b.payloads.map((p) => bytesToHex(p)),
       commits: b.commits.map((c) => bytesToHex(c)),
     }));
-    const eb = this._currentEndBlockBytes();
     const raw = encodeSyncResp({
       sessionId: this.sessionId,
       epoch: from,
       blocks,
-      endBlock: eb ? bytesToHex(eb) : null,
+      endBlock: !more && eb ? bytesToHex(eb) : null,
+      more,
+      nextEpoch: to,
     });
     this.send(raw, { to: fromId });
   }
 
   _onSyncResp(msg, fromId = null) {
-    if (!bytesEqual(msg.sessionId, this.sessionId)) return;
-    const blocks = msg.data && Array.isArray(msg.data.blocks) ? msg.data.blocks : [];
-    let reachedEnd = false;
+    if (msg.version !== PROTOCOL_VERSION) { this.dropped.invalid += 1; return; }
+    if (!bytesEqual(msg.sessionId, this.sessionId)) { this.dropped.stale += 1; return; }
+    const data = msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data) ? msg.data : null;
+    if (!data || !Array.isArray(data.blocks)) {
+      this.dropped.invalid += 1;
+      this._failSync('malformed_response');
+      return;
+    }
+    const blocks = data.blocks;
+    const hasMore = Object.prototype.hasOwnProperty.call(data, 'more');
+    const more = hasMore ? data.more : false;
+    const hasNext = Object.prototype.hasOwnProperty.call(data, 'nextEpoch');
+    if (hasMore && typeof data.more !== 'boolean') {
+      this.dropped.invalid += 1;
+      this._failSync('invalid_more_flag');
+      return;
+    }
+    if (hasNext && (!Number.isInteger(data.nextEpoch) || data.nextEpoch < 0 || data.nextEpoch > 0xffffffff)) {
+      this.dropped.invalid += 1;
+      this._failSync('invalid_next_epoch');
+      return;
+    }
+    if (blocks.length > MAX_SYNC_PAGE_BLOCKS) {
+      this.dropped.invalid += 1;
+      this._failSync('page_too_large');
+      return;
+    }
+    const expectedNext = msg.epoch + blocks.length;
+    if (hasNext && data.nextEpoch !== expectedNext) {
+      this.dropped.invalid += 1;
+      this._failSync('next_epoch_mismatch');
+      return;
+    }
+    if (more) {
+      if (blocks.length === 0) {
+        this.dropped.invalid += 1;
+        this._failSync('empty_non_final_page');
+        return;
+      }
+      if (!hasNext) {
+        this.dropped.invalid += 1;
+        this._failSync('missing_next_epoch');
+        return;
+      }
+      if (typeof data.endBlock === 'string' && data.endBlock.length > 0) {
+        this.dropped.invalid += 1;
+        this._failSync('endblock_on_partial_page');
+        return;
+      }
+    }
+    const s = this.sync;
+    const awaiting = s.active && s.awaiting;
+    if (awaiting) {
+      if (fromId !== null && fromId !== undefined && fromId !== s.peerId) {
+        this.dropped.stale += 1;
+        return;
+      }
+      if (msg.epoch !== s.requestedEpoch) {
+        this.dropped.stale += 1;
+        return;
+      }
+    }
+
+    const startLen = this.chain.length;
+    let blockError = null;
     for (const rec of blocks) {
+      if (!rec || typeof rec !== 'object') { blockError = 'invalid_block_record'; break; }
       const epoch = Number(rec.epoch);
+      if (!Number.isInteger(epoch) || epoch < 0) { blockError = 'invalid_block_epoch'; break; }
       if (epoch < this.chain.length) continue;
-      if (epoch !== this.chain.length) break;
+      if (epoch !== this.chain.length) { blockError = 'block_epoch_gap'; break; }
       let headerBytes, header, payloads, commits;
       try {
+        if (!Array.isArray(rec.payloads) || rec.payloads.length !== 2 || !Array.isArray(rec.commits) || rec.commits.length !== 2) {
+          blockError = 'malformed_block';
+          break;
+        }
         headerBytes = hexToBytes(rec.header);
         header = decodeBlockHeader(headerBytes);
         payloads = [hexToBytes(rec.payloads[0] || ''), hexToBytes(rec.payloads[1] || '')];
         commits = [hexToBytes(rec.commits[0] || ''), hexToBytes(rec.commits[1] || '')];
-      } catch { break; }
-      if (header.epoch !== epoch || !bytesEqual(header.sessionId, this.sessionId)) break;
+      } catch { blockError = 'malformed_block'; break; }
+      if (header.epoch !== epoch || !bytesEqual(header.sessionId, this.sessionId)) { blockError = 'bad_block_header'; break; }
       const proposer = this.minerIds[(epoch + Number(rec.view || 0)) % this.minerIds.length];
-      if (header.proposerId !== proposer) break;
-      if (!this.verify(this.minerPubKeys[proposer], headerPreimageFromBytes(headerBytes), header.sig)) break;
-      if (!bytesEqual(header.prevStateRoot, this.tipStateRoot)) break;
-      if (!bytesEqual(header.commitRoot, computeCommitRoot(this.sessionId, epoch, commits))) break;
-      if (!bytesEqual(header.revealRoot, computeRevealRoot(payloads))) break;
+      if (header.proposerId !== proposer) { blockError = 'bad_block_proposer'; break; }
+      if (!this.verify(this.minerPubKeys[proposer], headerPreimageFromBytes(headerBytes), header.sig)) { blockError = 'bad_block_signature'; break; }
+      if (!bytesEqual(header.prevStateRoot, this.tipStateRoot)) { blockError = 'block_prev_root_mismatch'; break; }
+      if (!bytesEqual(header.commitRoot, computeCommitRoot(this.sessionId, epoch, commits))) { blockError = 'block_commit_root_mismatch'; break; }
+      if (!bytesEqual(header.revealRoot, computeRevealRoot(payloads))) { blockError = 'block_reveal_root_mismatch'; break; }
       let exec;
       try {
         exec = this.engine.execute(cloneDuelState(this.coreState), { epoch, k: this.k, playerPayloads: payloads });
-      } catch { break; }
-      if (!bytesEqual(exec.stateRoot, header.newStateRoot)) break;
+      } catch { blockError = 'block_execution_failed'; break; }
+      if (!bytesEqual(exec.stateRoot, header.newStateRoot)) { blockError = 'block_state_root_mismatch'; break; }
       const block = {
         epoch, view: Number(rec.view || 0), headerBytes, header, hash: headerHash(headerBytes),
         stateRoot: header.newStateRoot.slice(), payloads, commits,
@@ -960,22 +1205,90 @@ export class MinerNode {
         this._resetEpochState();
         this.phase = PHASE.EndSettlement;
         this._startEndBlock(block.resultCode);
-        reachedEnd = true;
         break;
       }
     }
-    const ebHex = msg.data && typeof msg.data.endBlock === 'string' ? msg.data.endBlock : null;
+    if (blockError) {
+      this.dropped.invalid += 1;
+      this._failSync(blockError);
+      return;
+    }
+    if (more && this.chain.length <= startLen) {
+      this.dropped.invalid += 1;
+      this._failSync('non_progressing_page');
+      return;
+    }
+    if (more && this.chain.length !== data.nextEpoch) {
+      this.dropped.invalid += 1;
+      this._failSync('next_epoch_mismatch');
+      return;
+    }
+
+    this.syncResponses += 1;
+    if (awaiting) {
+      s.pages += 1;
+      s.lastResponseAt = this.now;
+    }
+
+    if (more) {
+      if (fromId === null || fromId === undefined) {
+        this._failSync('missing_peer');
+        return;
+      }
+      let session = awaiting ? s : null;
+      if (!session) {
+        const meta = this._lastSyncReqMeta && this._lastSyncReqMeta.epoch === msg.epoch ? this._lastSyncReqMeta : null;
+        const metaMax = meta && Number.isInteger(meta.maxBlocks) ? meta.maxBlocks : this.syncPageSize;
+        session = {
+          active: true,
+          peerId: fromId,
+          maxBlocks: metaMax,
+          requestedEpoch: msg.epoch,
+          retries: 0,
+          pages: 1,
+          lastRequestAt: this.now,
+          lastResponseAt: this.now,
+          awaiting: true,
+          completed: false,
+          failed: false,
+          lastError: null,
+        };
+        this.sync = session;
+      }
+      if (session.pages >= this.syncMaxPages) {
+        this.dropped.invalid += 1;
+        this._failSync('too_many_pages');
+        return;
+      }
+      const nextEpoch = this.chain.length;
+      session.active = true;
+      session.awaiting = true;
+      session.requestedEpoch = nextEpoch;
+      session.retries = 0;
+      session.lastRequestAt = this.now;
+      session.lastError = null;
+      const req = encodeSyncReq({ sessionId: this.sessionId, epoch: nextEpoch, maxBlocks: session.maxBlocks });
+      this._lastSyncReqMeta = { epoch: nextEpoch, maxBlocks: session.maxBlocks };
+      this.syncRequests += 1;
+      this.send(req, { to: session.peerId });
+      return;
+    }
+
+    const ebHex = typeof data.endBlock === 'string' ? data.endBlock : null;
     if (ebHex) {
       let eb = null;
       try { eb = hexToBytes(ebHex); } catch { this.dropped.invalid += 1; }
       if (eb) this._onEndBlock(eb, fromId);
     }
-    if (reachedEnd) return;
-    if (this.phase === PHASE.Done || this.phase === PHASE.EndSettlement || this.phase === PHASE.FrozenAudit) return;
-    if (this.chain.length > this.epoch) {
-      this.epoch = this.chain.length;
-      this._beginEpoch();
+    if (awaiting) {
+      s.active = false;
+      s.awaiting = false;
+      s.completed = true;
+      s.failed = false;
+      s.lastError = null;
+      s.lastResponseAt = this.now;
     }
+    this._afterSyncSettled();
   }
 
   // -------------------------------------------------------------------------

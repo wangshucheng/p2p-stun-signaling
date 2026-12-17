@@ -21,7 +21,8 @@
  *                     escrow_ref(str u16) | initial_state(u32 len + bytes) |
  *                     miner_sig_count(1) | n*(miner_id1 + sig64)
  *  Sync 0x06:         version(1) | type(1) | subtype(1: 0 req / 1 resp) | session_id(16) |
- *                     epoch(4) | payload_len(4) | payload
+ *                     epoch(4) | payload_len(4) | payload (JSON):
+ *                     req {fromEpoch,maxBlocks?} / resp {blocks,endBlock?,more?,nextEpoch?}
  *  Heartbeat 0x08:    version(1) | type(1) | session_id(16) | epoch(4) | view(1) |
  *                     phase(1) | miner_id(1) | tip_hash(32) | sig(64)
  */
@@ -571,22 +572,50 @@ export function verifyGenesis(genesis, verifyFn, quorum = 3) {
 // Sync / Heartbeat
 // ---------------------------------------------------------------------------
 
-export function encodeSyncReq({ sessionId, epoch = 0 }) {
+export const MAX_SYNC_PAGE_BLOCKS = 256;
+export const MAX_SYNC_PAYLOAD_BYTES = 256 * 1024;
+
+export function encodeSyncReq({ sessionId, epoch = 0, maxBlocks = null }) {
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new RangeError('invalid sync epoch');
+  const data = { fromEpoch: epoch };
+  if (maxBlocks !== null && maxBlocks !== undefined) {
+    if (!Number.isInteger(maxBlocks) || maxBlocks < 1 || maxBlocks > MAX_SYNC_PAGE_BLOCKS) {
+      throw new RangeError(`maxBlocks must be an integer in 1..${MAX_SYNC_PAGE_BLOCKS}`);
+    }
+    data.maxBlocks = maxBlocks;
+  }
   const w = new ByteWriter();
   w.u8(PROTOCOL_VERSION).u8(MSG.SYNC).u8(SYNC_SUBTYPE.REQ);
   w.fixed(sessionId, 16, 'sessionId').u32(epoch);
-  const payload = utf8(JSON.stringify({ fromEpoch: epoch }));
+  const payload = utf8(JSON.stringify(data));
   w.u32(payload.length).bytes(payload);
   return w.finish();
 }
 
-export function encodeSyncResp({ sessionId, epoch = 0, blocks = [], endBlock = null }) {
+export function encodeSyncResp({
+  sessionId, epoch = 0, blocks = [], endBlock = null, more = null, nextEpoch = null,
+}) {
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new RangeError('invalid sync epoch');
+  if (!Array.isArray(blocks)) throw new TypeError('sync blocks must be an array');
+  if (blocks.length > MAX_SYNC_PAGE_BLOCKS) throw new RangeError(`sync page exceeds ${MAX_SYNC_PAGE_BLOCKS} blocks`);
+  const hasMore = more !== null && more !== undefined;
+  if (hasMore && typeof more !== 'boolean') throw new TypeError('sync more must be a boolean');
+  if (nextEpoch !== null && nextEpoch !== undefined) {
+    if (!Number.isInteger(nextEpoch) || nextEpoch < 0 || nextEpoch > 0xffffffff) throw new RangeError('invalid sync nextEpoch');
+  }
+  if (hasMore && more === true) {
+    if (nextEpoch === null || nextEpoch === undefined) throw new RangeError('nextEpoch required when more=true');
+    if (typeof endBlock === 'string' && endBlock.length > 0) throw new RangeError('endBlock not allowed on non-final sync page');
+  }
+  const data = { blocks };
+  if (typeof endBlock === 'string' && endBlock.length > 0) data.endBlock = endBlock;
+  if (hasMore) data.more = more;
+  if (nextEpoch !== null && nextEpoch !== undefined) data.nextEpoch = nextEpoch;
+  const payload = utf8(canonicalJson(data));
+  if (payload.length > MAX_SYNC_PAYLOAD_BYTES) throw new RangeError('sync payload too large');
   const w = new ByteWriter();
   w.u8(PROTOCOL_VERSION).u8(MSG.SYNC).u8(SYNC_SUBTYPE.RESP);
   w.fixed(sessionId, 16, 'sessionId').u32(epoch);
-  const data = { blocks };
-  if (typeof endBlock === 'string' && endBlock.length > 0) data.endBlock = endBlock;
-  const payload = utf8(canonicalJson(data));
   w.u32(payload.length).bytes(payload);
   return w.finish();
 }
@@ -600,6 +629,7 @@ export function decodeSync(bytes) {
   const sessionId = r.fixed(16, 'sessionId');
   const epoch = r.u32();
   const len = r.u32();
+  if (len > MAX_SYNC_PAYLOAD_BYTES) throw new RangeError('sync payload too large');
   const payload = r.fixed(len, 'sync payload');
   r.expectEnd('sync');
   let data = null;

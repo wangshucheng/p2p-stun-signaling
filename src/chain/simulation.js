@@ -118,6 +118,7 @@ export function createSimulation({
   feeCreate = 10n, feeJoin = 5n, escrowRef = 'escrow-demo', observeOnly = false,
   engine = defaultEngine, latencyMs = 0, dropFn = null, partitionFn = null, latencyFn = null,
   playerKeys = null, minerKeys = null, rulesHash = null, network = null,
+  syncPageSize = undefined, syncMaxRetries = undefined, syncRetryMs = undefined, syncMaxPages = undefined,
 } = {}) {
   const pErrs = validateChainParams(params);
   if (pErrs.length) throw new Error(`invalid params: ${pErrs.join('; ')}`);
@@ -192,6 +193,10 @@ export function createSimulation({
       now: 0,
       engine,
       observeOnly,
+      syncPageSize,
+      syncMaxRetries,
+      syncRetryMs,
+      syncMaxPages,
     });
     net.add(node);
     return node;

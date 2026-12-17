@@ -39,7 +39,7 @@
 | v2.0 分层 | 本仓库文件 | 说明 |
 | --- | --- | --- |
 | `core-deterministic/` | `src/chain/{fixed,rng,state,core,planner,determinism}.js` | 决斗内核：定点、ChaCha20、手牌哈希承诺/分片状态根、K 帧执行；纯 JS 规划器与 1000 局确定性 harness（Node 与浏览器同源） |
-| `consensus/` | `src/chain/consensus.js`、`src/chain/simulation.js` | 矿工 FSM、投票/轮换/冻结审计、EndBlock、心跳/SYNC、创世组装、玩家 tx 构造、窗口内矿工环 gossip 补齐、模拟网络 |
+| `consensus/` | `src/chain/consensus.js`、`src/chain/simulation.js` | 矿工 FSM、投票/轮换/冻结审计、EndBlock、心跳/SYNC 分页与有界重试、创世组装、玩家 tx 构造、窗口内矿工环 gossip 补齐、模拟网络 |
 | `net/` | `src/chain/{bytes,blake3,keys,protocol,transport}.js` + `simulation.js` 的 `SimNetwork` + `public/js/net/mesh.js` | canonical 编解码、哈希、Ed25519、定长消息、进程内可靠性模拟网络；`MeshChainTransport` 把链二进制消息封装为 JSON 十六进制分片走现有 `PartyMesh`（DataChannel/relay）并负责重组、资源限额与重连清理；`PartyMesh.subscribe()` 支持额外监听且隔离监听异常 |
 | `ledger/` | `src/chain/{ledger,ledger-http,ledger-backup,miner-select,audit}.js` | 账户/质押/罚没/托管/结算/WAL/HTTP、WAL 自包含备份校验恢复、混合提名矿工选择、跨矿工违规聚合与账本上报 |
 | `client/` | `src/chain/client.js` | 玩家端主链校验、重放、回滚、预测渲染、连续 5 次不一致审计 |
@@ -72,7 +72,7 @@
 | `TX_REVEAL` | 105+N B | `version1 + type1(0x03) + session16 + epoch4 + player_id1 + payload_len2 + payload N + nonce16 + sig64` | `bytes[0..41+N)` |
 | `EndBlock` | 96+n×65 B | `version1 + type1(0x07) + session16 + last_epoch4 + last_block_hash32 + rewards_root32 + total_fee8 + result1 + miner_sig_count1 + n×(miner_id1 + sig64)` | 前 95 B（不含 sig_count 与签名字段，支持部分签名合并） |
 | `Heartbeat` | 121 B | `version1 + type1(0x08) + session16 + epoch4 + view1 + phase1 + minerId1 + tipHash32 + sig64` | 前 57 B（`version..tipHash`） |
-| `SYNC_REQ/RESP` | 变长 | `version1 + type1(0x06) + subtype1(REQ=0/RESP=1) + session16 + epoch4 + payload_len u32 + payload`；payload 为 UTF-8 JSON：REQ `{fromEpoch}`、RESP canonicalJson `{blocks:[{epoch,view,header(hex),payloads(hex[]),commits(hex[])}], endBlock?(hex)}`；`endBlock` 在响应方已有最终块或部分 EndBlock 时附带（Done 节点返回 `endBlockFinal`，结算阶段返回当前部分合并块） | 无独立签名；每个块在接收方逐块验签/验根/重放（header、payload、commits 与原块校验一致），`endBlock` 走 `_onEndBlock` 验签/字段/确认 tip 校验 |
+| `SYNC_REQ/RESP` | 变长 | `version1 + type1(0x06) + subtype1(REQ=0/RESP=1) + session16 + epoch4 + payload_len u32 + payload`；payload 为 UTF-8 JSON：REQ `{fromEpoch, maxBlocks?}`、RESP canonicalJson `{blocks:[{epoch,view,header(hex),payloads(hex[]),commits(hex[])}], endBlock?(hex), more?, nextEpoch?}`。`maxBlocks` 1..256（`MAX_SYNC_PAGE_BLOCKS`），响应方按自身 `syncPageSize`（默认 16）再钳制；`more=true` 表示非末页且 `nextEpoch = epoch + blocks.length`、禁止携带 `endBlock`；`more=false`/旧格式为末页，`endBlock` 仅在末页附带（Done 节点返回 `endBlockFinal`，结算阶段返回当前部分合并块）；`MAX_SYNC_PAYLOAD_BYTES=256KB`，decode 超限直接拒绝 | 无独立签名；每个块在接收方逐块验签/验根/重放（header、payload、commits 与原块校验一致）；分页元数据在应用区块前校验（`more/nextEpoch/endBlock/blocks 上限/页起始 epoch`），失败计 `dropped.invalid` 与 `syncFailures`；`endBlock` 走 `_onEndBlock` 验签/字段/确认 tip 校验；旧版无 `more/nextEpoch` 的整包响应仍兼容 |
 
 `vote_type`: 0=`APPROVE`，1=`REJECT`。`EndBlock.result`: 0=正常，1=审计冻结，2=平局。`FeeRecord` 未单列为消息类型，但作为创世块内嵌 109 B 结构：`pubkey32 + kind1(0=CREATE,1=JOIN) + amount u64 + nonce u32 + sig64`，签名域为 `"pummel-chain.session-fee.v1" ‖ session16 ‖ player_id1 ‖ kind1 ‖ amount u64 ‖ nonce u32`。
 
@@ -135,8 +135,8 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | VoteCollect 内 APPROVE ≥ 3 | `_confirmPendingBlock()`：入链、更新 `tipStateRoot/coreState`、记录 proposer 的 `RewardRecord`、`epoch+1, view=0`；若执行 `finished` 则进入 `EndSettlement` 并启动 EndBlock 签名收集 |
 | VoteCollect 出现 2:2（4 票且 approve<3）或超时 | 立即/超时 `_rotateView(reason)`：`view+1` 重试同 epoch；`view > maxView` → `FrozenAudit`，构造 `EndBlock(result=1)` 并使用本机签名广播，合并 ≥3 签名后 `Done` |
 | `_onEndBlock` | 结算阶段合并部分签名；非结算阶段只接受已有 ≥3 签名且 `last_epoch/last_block_hash` 匹配本地已确认 tip 的 EndBlock（不匹配按 `stale` 丢弃，禁止无链跳 Done）；≥3 后 `Done`，写入 `endBlockFinal/endBlockFinalDecoded`。`Done` 后收到同字段但有效签名不足 3 的部分 EndBlock 时向来源矿工单播重发缓存 `endBlockFinal`（`finalityResends` 计数）；同字段达标块计 `duplicates`；字段冲突的合法签名块写 `conflicting_endblock_after_done` 分歧并计 `invalid` |
-| `_onSyncReq/_onSyncResp` | 从 `fromEpoch` 起返回区块；若本机已有最终块或部分 EndBlock 则随响应附带 `endBlock`；接收方逐块验签/验根/执行补齐并 `_beginEpoch`，遇到结束块启动结算并消费响应中的 `endBlock`，使断线矿工经一个 Done 矿工的 SYNC 响应即可追平至 `Done`；篡改块/不匹配 tip 的最终块被拒绝不污染状态 |
-| Done 后控制面 | `handleMessage` 在 `finished` 后不再全量早退：仍响应 `SYNC_REQ`（链+最终 EndBlock）、处理 `END_BLOCK`（单播回发/重复/冲突分歧）与 `HEARTBEAT`（更新 `lastSeen`）；迟到的 `BLOCK_HEADER`/`TX_COMMIT`/`TX_REVEAL`/`VOTE`/`SYNC_RESP` 只累计 `dropped.late`，不改变链、状态根、奖励或阶段 |
+| `_onSyncReq/_onSyncResp` | 响应方从 `fromEpoch` 起按页切片（默认 `syncPageSize=16`，请求 `maxBlocks` 只能进一步缩小，不能放大；单页最多 256 块），`more=true` 时返回 `nextEpoch` 且仅在末页附带 `endBlock`；`MinerNode.requestSync(peerId, { maxBlocks, fromEpoch })` 启动单飞分页同步，收页后按 `nextEpoch` 自动续拉下一页，`makeSyncReq()` 兼容手动一次请求并默认带 `maxBlocks`。接收方在应用区块前校验分页元数据、块数与 `more/nextEpoch/endBlock` 组合，再逐块验签/验根/执行；遇到结束块启动结算并消费末页 `endBlock`，使断线矿工经 Done/在线矿工的分页 `SYNC_RESP` 追平至 `Done`。同步等待期间 `tick` 只处理重试/自动续页（暂停窗口超时与心跳动作），失败或完成后 `_afterSyncSettled` 从链尖继续；`syncRetryMs`（默认 100ms）与 `syncMaxRetries`（默认 3）限制每页重试，`syncMaxPages`（默认 256）限制最多页数；耗尽或坏响应计 `syncFailures` 并可在后续 `requestSync` 重新开始；`stats()/syncState()` 暴露 `syncRequests/syncResponses/syncRetries/syncFailures/syncActive/syncAwaiting/syncPages`；旧版整包响应仍被接受；篡改块/不匹配 tip 的最终块被拒绝不污染状态 |
+| Done 后控制面 | `handleMessage` 在 `finished` 后不再全量早退：仍响应 `SYNC_REQ`（按页返回链+末页 `endBlockFinal`）、处理 `END_BLOCK`（单播回发/重复/冲突分歧）与 `HEARTBEAT`（更新 `lastSeen`）；迟到的 `BLOCK_HEADER`/`TX_COMMIT`/`TX_REVEAL`/`VOTE`/`SYNC_RESP` 只累计 `dropped.late`，不改变链、状态根、奖励或阶段；节点进入 `Done` 时关闭未完成的同步会话 |
 | 玩家 Tx 接收 | CommitWindow 仅接受 session/epoch 匹配且签名有效的新 `TX_COMMIT`；RevealWindow 仅接受匹配承诺的新 `TX_REVEAL`；turn-based 模式在 CommitWindow 直接接收 `TX_REVEAL`。重复/过期/非法 tx 只计数丢弃。首个被接受的 tx 调用 `_relayPlayerTx` 沿矿工环转发给下一矿工（`gossipRelayed` 统计），并在同一窗口内按有界计划重传（`gossipRetransmits` 统计，最多 3 次、窗口关闭即清空），补齐玩家直连与矿工间链路的偶发丢包 |
 | 心跳 `0x08` | 周期性广播（间隔 `max(20, heartbeatTimeoutMs / 3)`）；`isPeerOffline(minerId, now)` 基于 `lastSeen` 与 `heartbeatTimeoutMs` 判定 |
 | `observeOnly` | 阶段 2 只存证模式：节点照常参与窗口/接收块并本地执行，但不投票、不确认 |
@@ -190,11 +190,11 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | --- | --- |
 | 传输 | `SimNetwork`（`simulation.js`）：支持 `latencyMs/latencyFn/dropFn/partitionFn/offline`、广播/定向投递、`deliverDue(now)`、按虚拟时钟推进；网络模拟下消息可靠有序（可注入丢包/分区/离线用于容错测试） |
 | 打洞/STUN/TURN | 既有派对游戏的 `src/server/` 信令 + coturn 临时凭证 + `src/stun/` STUN 服务已实现浏览器 WebRTC 直连/中继；`MeshChainTransport`（`src/chain/transport.js`）已能把链二进制消息通过现有 `PartyMesh` 的 DataChannel/relay JSON 通道分片收发（见下），但**页面主流程尚未实例化 `MinerNode` 接入 `PartyMesh`**，仍无 QUIC 实现与 ICE 30s 重探测调度 |
-| PartyMesh 链消息适配层 | `MeshChainTransport`：任意链二进制消息包为 `__chainMsg` JSON 信封，按默认 2048 原始字节切十六进制分片（每片 JSON ≈4.2KB，低于默认 `maxSignalBytes=16KB` / `maxRelayBytes=32KB`），通过 `mesh.sendTo(peerId, envelope)` 按 peer 串行发送，记录 DC/relay 次数；发送异常计数且不阻断后续队列；广播时房主用 `PartyMesh.sendBroadcast`（每片一次），guest 因 `sendBroadcast` 仅达房主而改为向所有映射 peer 定向扇出；接收端校验版本/编号/分片数/总长/hex，在默认 `maxMessageBytes=256KB`、`maxFragments=128`、`maxInFlight=64`、`fragmentTtlMs=30s` 内重组（空消息 = 1 个空片）；坏片/冲突片/超限/过期/驱逐计数丢弃，非链 JSON 直接忽略；`peerIds` 由调用方维护逻辑矿工 id ↔ mesh peerId；`link false`/`reset`/`bye`/`peer-left` 清空该 peer 未完成缓冲并触发 `peer-down`，`link true` 触发 `peer-up`（供上层重发 `SYNC_REQ`）。**边界**：这是应用层分片与重连清理，不含 ACK/重传/分页/流控；真实 WebRTC 分片吞吐仍受每 peer `signal` 20 次/秒限流约束（256KB=128 片按限流约 6.4s），大 `SYNC_RESP` 真实部署需分页或提高配额；重连后链层不会自动重传已发消息 |
+| PartyMesh 链消息适配层 | `MeshChainTransport`：任意链二进制消息包为 `__chainMsg` JSON 信封，按默认 2048 原始字节切十六进制分片（每片 JSON ≈4.2KB，低于默认 `maxSignalBytes=16KB` / `maxRelayBytes=32KB`），通过 `mesh.sendTo(peerId, envelope)` 按 peer 串行发送，记录 DC/relay 次数；发送异常计数且不阻断后续队列；广播时房主用 `PartyMesh.sendBroadcast`（每片一次），guest 因 `sendBroadcast` 仅达房主而改为向所有映射 peer 定向扇出；接收端校验版本/编号/分片数/总长/hex，在默认 `maxMessageBytes=256KB`、`maxFragments=128`、`maxInFlight=64`、`fragmentTtlMs=30s` 内重组（空消息 = 1 个空片）；坏片/冲突片/超限/过期/驱逐计数丢弃，非链 JSON 直接忽略；`peerIds` 由调用方维护逻辑矿工 id ↔ mesh peerId；`link false`/`reset`/`bye`/`peer-left` 清空该 peer 未完成缓冲并触发 `peer-down`，`link true` 触发 `peer-up`（供上层重发 `SYNC_REQ`/调用 `requestSync`）。**边界**：这是应用层分片与重连清理，本身不含 ACK/重传/分页/流控；链层 `SYNC` 协议已提供分页（默认 16 块/页）、单飞续页与有界重试；真实 WebRTC 分片吞吐仍受每 peer `signal` 20 次/秒限流约束（256KB=128 片按限流约 6.4s），大消息应通过 `syncPageSize` 控制页大小；重连后链层不会自动重传已发消息，也不会自动发 `SYNC_REQ`（需上层调用 `requestSync` 或自行发请求） |
 | 重探测 | 文档建议每 30s 重探回切直连；当前由既有 WebRTC 层负责（链参考实现不含 ICE 重探测调度） |
 | 信令 | 现有轻量 HTTP 信令（长轮询游标）只交换端点，不存链状态，掉线不影响链裁决逻辑 |
 | 时钟 | 链不依赖 NTP；窗口由 RTT/EWMA 估计（生产可用消息往返时间喂给 `EpochTuner/adaptWindow`） |
-| 完整性 | 所有消息验签（Ed25519）；session/epoch 不匹配、重复票、非矿工投票、过期票直接丢弃并计数 `dropped`；`SYNC_RESP` 逐块验签/验根/执行 |
+| 完整性 | 所有消息验签（Ed25519）；session/epoch 不匹配、重复票、非矿工投票、过期票直接丢弃并计数 `dropped`；`SYNC_RESP` 先校验分页元数据（`more/nextEpoch/endBlock` 组合、页起始 epoch、单页 ≤256 块、总 payload ≤256KB），再逐块验签/验根/执行；元数据或坏块直接失败并保留已验证前缀 |
 | 窗口内 Tx 补齐 | 应用层矿工环 gossip：矿工接受有效 `TX_COMMIT`/`TX_REVEAL` 后向环上下一矿工定向转发（`send(bytes,{to})`），并在当前窗口内按 `max(1, min(20, floor(windowMs/4)))` 间隔最多重传 3 次（无 ACK，靠接收端 dedupe 去重；进入下一阶段或 epoch 时 `gossipPending` 清空）。单个矿工收到玩家直连广播即可启动整环传播；也容忍矿工间转发链路偶发丢包（测试覆盖 0→1 链路首次 commit/reveal 双丢）。若重传后仍所有尝试均丢，缺失仍按空输入与违规处理；仍无传输层 ACK/重传 |
 
 ## 13. 矿工选择与质押
@@ -251,7 +251,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 
 | 故障 | 检测 | 处置（实现/测试） |
 | --- | --- | --- |
-| 1 矿工掉线 | 心跳超时 / 投票缺席 | 剩余 3 人继续（f=0）；离线者为 proposer 时 view 轮换；离线者恢复后 `SYNC_REQ/RESP` 逐块补齐并附带最终 EndBlock 追平至 `Done`（测试覆盖） |
+| 1 矿工掉线 | 心跳超时 / 投票缺席 | 剩余 3 人继续（f=0）；离线者为 proposer 时 view 轮换；离线者恢复后 `requestSync` 单飞分页拉取 `SYNC_RESP`（默认 16 块/页、末页附最终 EndBlock）逐块补齐追平至 `Done`（测试覆盖分页/续页/丢包重试/重试耗尽） |
 | 2 矿工掉线 | 票数不足 3 | view 轮换超 `maxView` → `FrozenAudit`，生成 `result=1` 的 EndBlock，已确认 epoch 奖励保留（测试覆盖） |
 | proposer 掉线/作恶 | 提案超时 / 其余矿工 REJECT | `view+1` 换 proposer；坏签名/错根/伪造状态根投 REJECT 并写 `divergences`（`cheat`/`determinism_bug`）与 `faults`（测试覆盖） |
 | 2:2 僵局 | 票数统计 4 票且 approve<3 | 立即 `view+1` 重试，禁止强行多数确认（测试覆盖） |
@@ -261,10 +261,10 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | 矿工间 Tx 不一致 | `reveal_root` 不符 / 缺少揭示 / 直接或矿工转发丢包 | 矿工收到有效 `TX_COMMIT`/`TX_REVEAL` 后沿确定性矿工环转发给下一矿工补齐，并在窗口内最多重传 3 次（测试覆盖 3/4 玩家直连丢包与 0→1 矿工链路首次 commit/reveal 双丢）；若所有尝试仍丢失，缺失按空输入与违规处理 |
 | 会话取消/超时未结算 | 管理员调用 cancel / `expireSessions` 扫描 | pending 只改状态；active 原子退还 host 托管余额+创建费与 player1 加入费；WAL `session_cancel` 重放一致；已结算拒绝取消（测试覆盖账本与 HTTP） |
 | FrozenAudit 后剩余托管处置 | 管理员开仲裁案并提交分配提案 | 仅 `result=1` 已结算会话可开案；提案金额总和必须等于剩余 escrow 且收款人限于会话参与者；timelock 内可撤销/重开，期满显式 finalize 原子入账并将 escrow 归零；账本、WAL 重载、备份校验与 HTTP 路由测试覆盖 |
-| 网络分区 | 心跳失效 / 消息丢失 | 链停滞不确认；恢复后 SYNC 补齐；`SimNetwork` 支持 `partitionFn/offline/dropFn`（测试覆盖丢票/离线/SYNC 篡改） |
+| 网络分区 | 心跳失效 / 消息丢失 | 链停滞不确认；恢复后 SYNC 分页补齐；`requestSync` 在 `syncRetryMs` 后重发当前页，最多 `syncMaxRetries` 次，耗尽计 `syncFailures` 并可由调用方重启；`SimNetwork` 支持 `partitionFn/offline/dropFn`（测试覆盖丢票/离线/SYNC 篡改/丢请求与响应重试） |
 | 链消息大于中继单包 / 分片乱序重复 | `MeshChainTransport` 分片编号/长度/hex 校验 | 默认 2048B 原始字节分片（JSON ≈4.2KB）低于现有 relay 32KB/signal 16KB 上限；乱序按索引重组、重复去重、坏片/冲突/超限/过期计数并丢弃（测试覆盖） |
-| WebRTC/relay 链路断开或重置 | `PartyMesh` `link open=false` / `reset` / `bye` / `peer-left` | 清空该 peer 未完整重组缓冲并触发 `peer-down`；链路重开触发 `peer-up`；链层需自行重发 `SYNC_REQ`，不自动重传已提交消息；`PartyMesh.subscribe()` 允许适配器与原 `onEvent` 并行订阅（测试覆盖） |
-| 矿工错过终局 / Done 后迟到消息 | 仅有最终 EndBlock 或恢复后补拉 | 未执行到最终 tip 的节点收到凭空最终 EndBlock 按 `stale` 拒绝（不跳过链）；落后矿工向 Done 矿工发 `SYNC_REQ` 一次拿到缺失区块+`endBlockFinal`，逐块验证并进入 `Done`；Done 节点对迟到部分 EndBlock 单播回发最终块，迟到投票/输入/区块头/同步响应只计 `dropped.late`，冲突终局块记 `conflicting_endblock_after_done`（测试覆盖） |
+| WebRTC/relay 链路断开或重置 | `PartyMesh` `link open=false` / `reset` / `bye` / `peer-left` | 清空该 peer 未完整重组缓冲并触发 `peer-down`；链路重开触发 `peer-up`；链层不会自动重传已提交消息或自动发 `SYNC_REQ`，上层可在 `peer-up` 后调用 `requestSync` 重启分页同步；`PartyMesh.subscribe()` 允许适配器与原 `onEvent` 并行订阅（测试覆盖） |
+| 矿工错过终局 / Done 后迟到消息 | 仅有最终 EndBlock 或恢复后补拉 | 未执行到最终 tip 的节点收到凭空最终 EndBlock 按 `stale` 拒绝（不跳过链）；落后矿工通过 `requestSync`/`makeSyncReq` 从 Done 矿工分页拉取缺失区块（默认每页 16 块，末页附 `endBlockFinal`），逐页验证续拉并进入 `Done`；Done 节点对迟到部分 EndBlock 单播回发最终块，迟到投票/输入/区块头/同步响应只计 `dropped.late`，冲突终局块记 `conflicting_endblock_after_done`（测试覆盖） |
 | 账本不可用/拒付 | HTTP 错误/超时 | 可审查但无法篡改数额；矿工内存奖励保留直到合法 EndBlock 提交；客户端可离线上报证据 |
 
 ## 16. 攻击面与防护
@@ -292,7 +292,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | 单节点每 epoch 上行估算（`estimateEpochBandwidth({k:5,payloadBytes:8})`） | 1318 B（含 commit+reveal×2、header、4 votes、均摊 heartbeat、10% 帧开销） |
 | 5 epochs/s 带宽估算 | ≈52.72 kbps（落在文档 50–60 kbps 预算内） |
 | 窗口内 Tx 补齐开销 | 矿工环 gossip 每个被接受的玩家 tx 初始向下一矿工转发 1 份，窗口内最多再重传 3 次（最坏每 tx 4 份定向发送：每矿工每 epoch 最多 2 commit + 2 reveal，即单节点每 epoch 最坏 16 份小消息；正常无丢包时仍会按计划重传并被接收端去重，属有界冗余，不采用全量广播避免 3× 扇出放大） |
-| PartyMesh 封装开销（默认） | 2048B 原始片 → 4096 hex 字符 + JSON 信封 ≈4.2KB，低于默认 `maxSignalBytes=16KB` 与 `maxRelayBytes=32KB`；默认单消息上限 256KB=128 片；大消息经信令 relay 时受每 peer `signal` 20 次/秒令牌桶限制（128 片约 6.4s），尚未分页/流控；适配层不改变链消息内容与确定性 |
+| PartyMesh 封装开销（默认） | 2048B 原始片 → 4096 hex 字符 + JSON 信封 ≈4.2KB，低于默认 `maxSignalBytes=16KB` 与 `maxRelayBytes=32KB`；默认单消息上限 256KB=128 片；链层 `SYNC_RESP` 默认按 16 块/页分页（`syncPageSize` 1..256 可配，单页 payload ≤256KB），由 `requestSync` 单飞续页并提供有界重试；每页经信令 relay 仍受每 peer `signal` 20 次/秒令牌桶限制（例如 128 片约 6.4s），默认小页显著降低单帧等待；适配层不分页且不改变链消息内容与确定性 |
 | 瓶颈 | RTT 次数，非带宽 |
 | TURN 占比阈值 | `EpochTuner.stats().turnShare > 0.3` → `shouldDegrade=true` |
 
@@ -306,8 +306,9 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | --- | --- |
 | `chain-crypto.test.mjs` | Blake3/Ed25519/ChaCha20 官方向量；canonical bytes；Q32.32 定点与三角；Merkle/卡片承诺/分片根；定长消息布局与签名域；EndBlock 部分签名合并；FeeRecord+genesis 往返；sync/heartbeat；params 场景公式/窗口 clamp/回合制/调优器 |
 | `chain-core.test.mjs` | 初始状态仅哈希且确定（I6）；分片根定位；出牌/抽牌/过牌/伪装 proof 拒绝/非当前玩家输入忽略；K 帧脚本；畸形 payload 转空输入与违规；完整确定性决斗与重复根一致；卡牌效果定点确定性 |
-| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；矿工环 gossip 补齐（P0/P1 各 3/4 玩家直连 commit+reveal 丢包由环内传播补齐并确认原输入）；有界重传补齐矿工间链路首次 commit/reveal 丢包（`gossipRetransmits` 计数）；Done 后控制面与迟到消息（`dropped.late`、心跳更新、部分 EndBlock 触发单播回发最终块、同字段重复计数、冲突字段记 `conflicting_endblock_after_done` 且状态不变）；断线矿工通过 Done 矿工的 `SYNC_RESP`（blocks+`endBlockFinal`）一次追平至 Done，且不匹配本地 tip 的最终 EndBlock 被 `stale` 拒绝 |
+| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；矿工环 gossip 补齐（P0/P1 各 3/4 玩家直连 commit+reveal 丢包由环内传播补齐并确认原输入）；有界重传补齐矿工间链路首次 commit/reveal 丢包（`gossipRetransmits` 计数）；Done 后控制面与迟到消息（`dropped.late`、心跳更新、部分 EndBlock 触发单播回发最终块、同字段重复计数、冲突字段记 `conflicting_endblock_after_done` 且状态不变）；断线矿工通过 Done 矿工的 `SYNC_RESP`（blocks+`endBlockFinal`）追平至 Done（链长在默认 16 块/页内为单页；多页分页与重试由 `chain-sync.test.mjs` 覆盖），且不匹配本地 tip 的最终 EndBlock 被 `stale` 拒绝 |
 | `chain-transport.test.mjs` | `MeshChainTransport` 大消息分片与乱序/重复重组、空消息、非链消息忽略；host 广播/guest 定向扇出路由、DC/relay 计数、未知/自身/超大目标与非法输入、发送失败后队列恢复；畸形/恶意分片（版本/编号/长度/hex/空片/越界/元数据冲突/总量不符）拒绝、在途上限驱逐、TTL 过期；link close/reset/peer-left/bye 清理与 `peer-down/peer-up` 事件；真实 `PartyMesh.subscribe()` 事件分发与 reset 清理、detach/attach、真实 genesis 二进制经 relay 事件重组往返 |
+| `chain-sync.test.mjs` | SYNC 分页协议元数据编码/解码与非法 `epoch/maxBlocks/more/nextEpoch/endBlock/页大小/超大 payload` 拒绝；`syncPageSize/syncMaxRetries/syncRetryMs/syncMaxPages` 选项校验与默认值、`syncState()/stats()` 计数；Done 矿工按 `syncPageSize=4` 钳制大 `maxBlocks` 并单飞续页拉完 11 块 + 末页 EndBlock 至 Done（页大小/续页请求数/响应数/`syncRetries/syncFailures`）；丢请求与丢响应后的有界重试并完成剩余分页；重试耗尽记 `retry_exhausted`、暂停/失败状态与后续 `requestSync` 重启恢复；恶意分页（`nextEpoch` 不匹配、非末页携带 `endBlock`、超过 256 块、坏块头）在应用前/失败时关闭且不污染链/EndBlock，旧版无分页字段整包响应仍可补齐 |
 | `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等；取消/过期退款（pending/active 原子退款、幂等、已结算拒绝、WAL 重载、`expireSessions` 双 TTL、HTTP cancel 与 maintenance 路由）；FrozenAudit 仲裁（资格校验、open/propose/timelock/cancel/重开 attempt+1/finalize、分配校验与参与者限制、幂等与终态、WAL 重载/备份校验、HTTP admin 路由与错误码）；审计聚合/回调/5 连阈值/账本幂等上报；WAL 备份清单/摘要校验/完整重放/恢复/篡改拒绝 |
 | `chain-selection.test.mjs` | 混合提名 2+2、seed 公式确定性、单方改 nonce 改 seed、按公钥 hex 提名；质押门槛、一实体一席（公钥/支付账户/ASN）、玩家与其账户排除、重复提名拒绝、候选不足；连续提名冲突边界（≤3 允许，第 4 次拒绝/剔除，自定义 maxConsecutive）；信誉+质押加权抽样频率；攻击概率表；双签证据校验与账本罚没联动 |
 | `chain-client.test.mjs` | 顺序逐块校验与节点 tip 一致、重复跳块、gap 触发 needsSync 后 syncFromBlocks 补齐；payload/commit/签名篡改拒绝并停止同步保留前缀；proposer/prev_root/state_root 错误处理；预测本地渲染/回滚/确认时丢弃预测；连续 5 次不一致触发 anomaly/onAnomaly 且之后好块仍可应用；1 矿工离线 view=1 `(epoch+view)%4` 校验 |
@@ -344,7 +345,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | 里程碑 | 内容 | 产出 / 状态 |
 | --- | --- | --- |
 | M0 | 确定性内核 + 回放工具 | `core/fixed/rng/state/protocol/core/planner/determinism.js`、`replay.js`、`chain-replay.mjs`、`chain-determinism.mjs`、`chain-browser-determinism.mjs`；单机测试、跨 OS Node 矩阵与无头 Chrome Web 运行时 1000 局 digest 门禁完成；Android 原生运行时待接 |
-| M1 | QUIC + ICE 双人直连 | 协议与模拟网络、既有 P2P WebRTC/STUN/TURN 基础设施与 `MeshChainTransport`（链消息经 `PartyMesh` DataChannel/relay JSON 分片收发、重组与重连清理）已具备并有单测；**页面端真实矿工接入、QUIC 与 ICE 30s 重探测未实现**（能力边界） |
+| M1 | QUIC + ICE 双人直连 | 协议与模拟网络、既有 P2P WebRTC/STUN/TURN 基础设施与 `MeshChainTransport`（链消息经 `PartyMesh` DataChannel/relay JSON 分片收发、重组与重连清理）已具备并有单测；`SYNC` 分页、单飞流控与有界重试已实现并有专项测试；**页面端真实矿工接入、QUIC 与 ICE 30s 重探测未实现**（能力边界） |
 | M2 | 矿工 FSM + 只存证模式 | `consensus.js` `observeOnly`、`classifyDivergence`、分歧日志；模拟测试完成；两周观察待真实部署 |
 | M3 | 开启 BFT 投票 + 矿工选择 | `consensus.js` 完整 FSM、`miner-select.js` 混合提名/质押/罚没证据；测试完成 |
 | M4 | 账本服务 + EndBlock 结算 | `ledger.js` + WAL + `ledger-http.js` + `ledger-backup.js` + `chain-ledger-server.mjs` + `chain-ledger-backup.mjs` + 全量账本/备份测试；单实例可运行，支持自包含备份校验恢复（最小可行方案）、取消/过期退款运营接口（cancel + expire-sessions）与 FrozenAudit 后人工仲裁状态机（open/propose/timelock/finalize/cancel + HTTP 路由），Raft/Postgres 为部署替换项 |
@@ -360,18 +361,18 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 
 能力边界（明确未实现，不是隐藏缺陷）：
 
-1. **真实网络层**：`SimNetwork` 是进程内模拟器；已新增 `MeshChainTransport`（`src/chain/transport.js`）把链二进制消息封装为 JSON 十六进制分片走现有 `PartyMesh` 的 DataChannel/relay（支持重组、资源上限、坏片丢弃与链路断开清缓冲/`peer-down`/`peer-up`），但**尚未在页面主流程中实例化 `MinerNode` 并接入 `PartyMesh`**，也未实现 QUIC(quinn)/KCP、ICE 30s 重探测调度、传输层 ACK/自动重传、分片分页/流控；链路恢复后仍需链层自行发 `SYNC_REQ`。窗口内 miner-to-miner tx 补齐是应用层矿工环定向转发 + 有界重传（每 tx 初始 1 次 + 窗口内最多 3 次重传，无 ACK；靠接收端 dedupe 去重），不是传输层可靠重传：若连续 4 次全部丢失或窗口过短，缺失仍按空输入与违规处理。生产接入：用 `new MeshChainTransport({ mesh, localId, peerIds, onMessage })` 接 `PartyMesh`，将 `MinerNode.send(bytes, { to })` 转发到 `transport.send(bytes, { to })`，`onMessage(bytes, fromId)` 交给 `node.handleMessage(bytes, fromId)`（逻辑矿工 id ↔ mesh peerId 映射由调用方维护，运行中不动态更新），或替换为 QUIC 流实现相同接口。信令层只交换端点不影响状态机。
+1. **真实网络层**：`SimNetwork` 是进程内模拟器；已新增 `MeshChainTransport`（`src/chain/transport.js`）把链二进制消息封装为 JSON 十六进制分片走现有 `PartyMesh` 的 DataChannel/relay（支持重组、资源上限、坏片丢弃与链路断开清缓冲/`peer-down`/`peer-up`），但**尚未在页面主流程中实例化 `MinerNode` 并接入 `PartyMesh`**，也未实现 QUIC(quinn)/KCP、ICE 30s 重探测调度、传输层 ACK/自动重传；链层 `SYNC` 已实现协议级分页（默认 `syncPageSize=16` 块/页、单页最多 256 块）、单飞续页流控与有界重试（`requestSync`，默认 `syncRetryMs=100ms`、`syncMaxRetries=3`、`syncMaxPages=256`，失败计 `syncFailures` 且需调用方显式重启）；适配层本身不分页，链路恢复后也不会自动发 `SYNC_REQ` 或自动重传已发消息。窗口内 miner-to-miner tx 补齐是应用层矿工环定向转发 + 有界重传（每 tx 初始 1 次 + 窗口内最多 3 次重传，无 ACK；靠接收端 dedupe 去重），不是传输层可靠重传：若连续 4 次全部丢失或窗口过短，缺失仍按空输入与违规处理。生产接入：用 `new MeshChainTransport({ mesh, localId, peerIds, onMessage })` 接 `PartyMesh`，将 `MinerNode.send(bytes, { to })` 转发到 `transport.send(bytes, { to })`，`onMessage(bytes, fromId)` 交给 `node.handleMessage(bytes, fromId)`（逻辑矿工 id ↔ mesh peerId 映射由调用方维护，运行中不动态更新），或替换为 QUIC 流实现相同接口。信令层只交换端点不影响状态机。
 2. **账本高可用**：单实例 + JSONL WAL + 自包含备份/校验/恢复工具（日备份可配 cron）+ 取消/过期退款运营接口（`cancelSession`/`expireSessions`/HTTP cancel 与 maintenance 路由，过期扫描需外部定时任务调用）+ FrozenAudit 后人工仲裁状态机（`openArbitration`/`proposeArbitration`/`finalizeArbitration`/`cancelArbitration` 与 HTTP 路由，timelock 期满需显式 finalize）；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。
 3. **阶段 0 运行时**：CI 已配置 Windows/macOS/Linux 桌面 Node 同 digest 断言，并在主 job 用无头 Chrome 验证 Web 运行时 1000 局同 digest（`chain-browser-determinism.mjs`）；Android 原生/WebView 宿主与自动化门禁未接入（纯 JS harness 可直接复用）。
 4. **真实矿工池/实名/保证金**：`miner-select.js` 提供算法约束与证据校验，未接入真实身份 KYC、支付账户冻结或链上托管；保证金为账本积分记录。
-5. **状态机边界**：`Done` 后不再是完全忽略：已实现控制面（响应 `SYNC_REQ` 返回链+最终/部分 EndBlock、迟到部分 EndBlock 单播回发最终块、心跳更新 `lastSeen`、迟到 tx/投票/区块头/同步响应计 `dropped.late` 且不改状态、冲突 EndBlock 记 `conflicting_endblock_after_done`），但**未实现** Done 节点的主动推送/持久化重传队列或传输层可靠重连——落后矿工仍需自行发起 `SYNC_REQ`（`SYNC_RESP` 为一次性全量返回，无分页/压缩/流控）；FrozenAudit 后的剩余托管处置已提供账本人工仲裁运营状态机（`open → proposed → finalized`，`open/proposed → cancelled → 重新 open`；默认 1 小时 timelock；提案须把 `escrowRemaining` 精确分配给 host/player1/4 矿工；仅由 admin HTTP/API 触发），但**未实现**独立仲裁员身份/裁决签名、玩家链上申诉或去中心化争议法庭、自动化裁决策略；仲裁只分配已结算 FrozenAudit 会话的剩余 escrow，不更改 `result`、已入账手续费或已发矿工奖励，timelock 期满也不会自动打款，需运营显式 finalize。账本拒绝后的重试仍需调用方处理。`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负仍由结算调用方/运营依据违规与 `audit_required` 记录在结算时体现。
+5. **状态机边界**：`Done` 后不再是完全忽略：已实现控制面（响应 `SYNC_REQ` 按页返回链+末页最终/部分 EndBlock、迟到部分 EndBlock 单播回发最终块、心跳更新 `lastSeen`、迟到 tx/投票/区块头/同步响应计 `dropped.late` 且不改状态、冲突 EndBlock 记 `conflicting_endblock_after_done`），且 `SYNC_REQ/RESP` 已支持分页（默认 16 块/页、`more/nextEpoch`、仅末页带 `endBlock`）、单飞续页流控与有界重试（`requestSync`，失败计 `syncFailures`，可重启），但**未实现** Done 节点的主动推送/持久化重传队列或传输层可靠重连——落后矿工仍需自行发起 `requestSync`/`SYNC_REQ`；`SYNC_RESP` 无压缩；FrozenAudit 后的剩余托管处置已提供账本人工仲裁运营状态机（`open → proposed → finalized`，`open/proposed → cancelled → 重新 open`；默认 1 小时 timelock；提案须把 `escrowRemaining` 精确分配给 host/player1/4 矿工；仅由 admin HTTP/API 触发），但**未实现**独立仲裁员身份/裁决签名、玩家链上申诉或去中心化争议法庭、自动化裁决策略；仲裁只分配已结算 FrozenAudit 会话的剩余 escrow，不更改 `result`、已入账手续费或已发矿工奖励，timelock 期满也不会自动打款，需运营显式 finalize。账本拒绝后的重试仍需调用方处理。`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负仍由结算调用方/运营依据违规与 `audit_required` 记录在结算时体现。
 
 ---
 
 ## 运行命令
 
 ```bash
-# 全量测试（包含原 96 项 + 链测试 75 项 = 171 项）
+# 全量测试（包含原 96 项 + 链测试 81 项 = 177 项）
 npm test
 npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"
 
@@ -433,5 +434,5 @@ P2P_LEDGER_PORT=8790 P2P_LEDGER_WAL=data/ledger.wal.jsonl P2P_LEDGER_ADMIN_TOKEN
 - `src/chain/client.js`、`replay.js`
 - `scripts/chain-demo.mjs`、`chain-determinism.mjs`、`chain-browser-determinism.mjs`、`chain-replay.mjs`、`chain-ledger-server.mjs`、`chain-ledger-backup.mjs`
 - `examples/chain-demo-replay.json`
-- `tests/chain-crypto.test.mjs`、`chain-core.test.mjs`、`chain-consensus.test.mjs`、`chain-transport.test.mjs`、`chain-ledger.test.mjs`、`chain-selection.test.mjs`、`chain-client.test.mjs`、`chain-replay.test.mjs`、`chain-integration.test.mjs`、`chain-helpers.mjs`（辅助模块，非测试文件）
+- `tests/chain-crypto.test.mjs`、`chain-core.test.mjs`、`chain-consensus.test.mjs`、`chain-transport.test.mjs`、`chain-sync.test.mjs`、`chain-ledger.test.mjs`、`chain-selection.test.mjs`、`chain-client.test.mjs`、`chain-replay.test.mjs`、`chain-integration.test.mjs`、`chain-helpers.mjs`（辅助模块，非测试文件）
 - CI：`.github/workflows/ci.yml`（单元/集成测试 + 主 job 无头 Chrome Web 确定性门禁 + `lockstep-chain-determinism` 跨 OS 矩阵）
