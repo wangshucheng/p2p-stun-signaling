@@ -417,10 +417,25 @@ async function main() {
 
     // Advance play (host seat -> guest1 seat -> ...) until it is Carol's (relay-only) turn.
     let atCarol = false;
-    for (let guard = 0; guard < 8; guard += 1) {
+    for (let guard = 0; guard < 16; guard += 1) {
       const s = await summary(host);
       if (s.currentSeat === seatCarol && s.turnPhase === 'roll' && !s.mg) { atCarol = true; break; }
-      if (s.mg || s.turnPhase === 'minigame' || s.phase !== 'playing') break;
+      if (s.phase !== 'playing') break;
+      if (s.mg || s.turnPhase === 'minigame') {
+        // A mid-round minigame tile interrupted turn order (random board outcome): let it
+        // run to completion with idle inputs, dismiss the result overlay, then keep going.
+        console.log('  info - mid-round minigame interrupted turn order; waiting for it to finish');
+        await waitFor(async () => {
+          const x = await summary(host);
+          return !x.mg && x.turn !== 'minigame';
+        }, { label: 'interrupted minigame finished', timeout: 70000, interval: 400 });
+        await host.eval(`(() => { const b = document.querySelector('#result-overlay button'); if (b) b.click(); return true; })()`);
+        await waitFor(async () => {
+          const x = await summary(host);
+          return x.turn === 'roll' || x.turn === 'shop';
+        }, { label: 'turn resumed after interrupted minigame', timeout: 6000 });
+        continue;
+      }
       const ok = await driveTurn();
       if (!ok) break;
     }

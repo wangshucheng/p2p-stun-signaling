@@ -13,6 +13,8 @@
     "stun": "node src/stun/stun-server.js",
     "stun:self-test": "node src/stun/stun-server.js --self-test",
     "build:site": "node scripts/build-site.mjs",
+    "lint": "node scripts/lint.mjs",
+    "typecheck": "tsc -p jsconfig.json",
     "signaling:test": "node scripts/signal-test.mjs",
     "e2e:browser": "node scripts/e2e-browser.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",

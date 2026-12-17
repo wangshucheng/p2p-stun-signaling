@@ -31,6 +31,41 @@ function base64Etag(buf) {
   return '"' + crypto.createHash('sha1').update(buf).digest('base64url').slice(0, 20) + '"';
 }
 
+const CID_COOKIE = 'p2p_cid';
+const CID_MAX_AGE_SEC = 30 * 24 * 3600;
+
+function parseCookies(header) {
+  const out = {};
+  if (typeof header !== 'string' || !header) return out;
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i <= 0) continue;
+    const key = part.slice(0, i).trim();
+    const val = part.slice(i + 1).trim();
+    if (key && !(key in out)) out[key] = val;
+  }
+  return out;
+}
+
+function signCid(secret, cid) {
+  const mac = crypto.createHmac('sha256', secret).update('cid:' + cid).digest('base64url').slice(0, 22);
+  return cid + '.' + mac;
+}
+
+function verifyCid(secret, value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const i = value.indexOf('.');
+  if (i <= 0) return null;
+  const cid = value.slice(0, i);
+  const mac = value.slice(i + 1);
+  if (!/^[a-f0-9]{16,64}$/.test(cid)) return null;
+  const expected = signCid(secret, cid).slice(i + 1);
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  return cid;
+}
+
 export function createApp(config, { logger, now = () => Date.now(), secret } = {}) {
   const log = logger || createLogger(config.log);
   const tokenSecret = secret || config.server.secret || crypto.randomBytes(32).toString('hex');
@@ -43,6 +78,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   const limiter = new TokenBucketLimiter({ now });
   limiter.configure(buildLimiterConfig(config.rateLimit));
   const startedAt = now();
+  let rateLimitedTotal = 0;
   const allowedOrigins = new Set(config.server.cors.allowedOrigins || []);
 
   function sendJson(req, res, status, payload, extraHeaders = {}) {
@@ -64,9 +100,36 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   function getIp(req) {
     if (config.server.trustProxy) {
       const xff = req.headers['x-forwarded-for'];
-      if (typeof xff === 'string' && xff.length) return xff.split(',')[0].trim();
+      if (typeof xff === 'string' && xff.length) {
+        // With N trusted proxies appended by the edge, the client address is the Nth entry
+        // from the right; entries further left are client-supplied and spoofable.
+        const hops = Math.max(1, Number(config.server.trustedProxyHops) || 1);
+        const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+        if (parts.length) return parts[Math.max(0, parts.length - hops)];
+      }
     }
     return req.socket.remoteAddress || 'unknown';
+  }
+
+  /** Stable, server-signed browser identity (HttpOnly cookie); used as an extra ban key. */
+  function resolveCid(req, res) {
+    const cookies = parseCookies(req.headers.cookie);
+    const existing = verifyCid(tokenSecret, cookies[CID_COOKIE]);
+    if (existing) return existing;
+    const cid = crypto.randomBytes(8).toString('hex');
+    // A cross-origin frontend (API on another site) only receives the cookie when it is
+    // SameSite=None; Secure and the fetch used credentials:'include' (CORS echoes the origin
+    // plus Access-Control-Allow-Credentials). Same-origin keeps the stricter Lax default.
+    let crossSite = false;
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin) {
+      try { crossSite = new URL(origin).host !== String(req.headers.host || ''); } catch { crossSite = false; }
+    }
+    const https = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted;
+    const secure = https || crossSite ? '; Secure' : '';
+    const sameSite = crossSite ? 'None' : 'Lax';
+    res.setHeader('Set-Cookie', `${CID_COOKIE}=${signCid(tokenSecret, cid)}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${CID_MAX_AGE_SEC}${secure}`);
+    return cid;
   }
 
   function readJsonBody(req, { allowPlain = false } = {}) {
@@ -119,13 +182,36 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     return { payload, room, peer };
   }
 
-  function checkRate(req, res, bucket) {
+  /**
+   * Consume one token from `bucket`. `key` defaults to the client IP (unauthenticated routes);
+   * authenticated routes pass `peer:<peerId>` so players behind the same NAT never share
+   * steady-state poll/signal budgets.
+   */
+  function checkRate(req, res, bucket, key = null) {
     if (!config.rateLimit.enabled) return true;
-    const result = limiter.consume(bucket, getIp(req));
+    const result = limiter.consume(bucket, key || getIp(req));
     if (result.allowed) return true;
+    rateLimitedTotal += 1;
     const retryAfter = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
     sendError(req, res, 429, 'RATE_LIMITED', 'too many requests, slow down', { 'Retry-After': String(retryAfter) });
     return false;
+  }
+
+  const peerKey = (peer) => 'peer:' + peer.peerId;
+
+  /**
+   * Authenticate a bearer token. Invalid/missing tokens are charged to the per-IP `ip` bucket
+   * before the 401/404 is returned, so token guessing is still rate limited; valid traffic is
+   * NOT charged to the shared IP bucket (each authenticated endpoint uses the peer-keyed buckets).
+   * Returns null when a 429 response was already sent.
+   */
+  function authenticateForApi(req, res, { body = null } = {}) {
+    try {
+      return authenticate(req, { body });
+    } catch (err) {
+      if (!checkRate(req, res, 'ip')) return null;
+      throw err;
+    }
   }
 
   function issueToken(room, peer) {
@@ -153,6 +239,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   /* ----------------------------- API handlers ----------------------------- */
 
   async function handleCreateRoom(req, res) {
+    if (!checkRate(req, res, 'ip')) return;
     if (!checkRate(req, res, 'roomCreate')) return;
     const body = await readJsonBody(req);
     const hostName = validateName(body.name, { fallback: '房主' });
@@ -160,11 +247,14 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     const roomName = validateName(body.roomName, { fallback: hostName + '的派对' });
     const password = typeof body.password === 'string' ? body.password.slice(0, 32) : '';
     const maxPeers = body.maxPeers === undefined ? undefined : Number(body.maxPeers);
+    const cid = resolveCid(req, res);
     const { room, peer } = rooms.createRoom({
       name: roomName, roomName, hostName, playerId,
       isPublic: body.public !== false,
       password,
       maxPeers: maxPeers === undefined ? undefined : Math.floor(maxPeers),
+      cid,
+      ip: getIp(req),
     });
     const token = issueToken(room, peer);
     log.info(`room created ${room.id} by ${peer.name} (${peer.peerId})`);
@@ -172,6 +262,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       ok: true,
       room: rooms.roomSummary(room),
       peerId: peer.peerId,
+      role: peer.role,
       token,
       peers: rooms.publicPeers(room),
       hostPeerId: room.hostPeerId,
@@ -181,18 +272,22 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   }
 
   async function handleJoinRoom(req, res, roomId) {
+    if (!checkRate(req, res, 'ip')) return;
     if (!checkRate(req, res, 'join')) return;
     const body = await readJsonBody(req);
     const name = validateName(body.name, { fallback: '玩家' });
     const playerId = validatePlayerId(body.playerId);
     const password = typeof body.password === 'string' ? body.password : '';
-    const { room, peer } = rooms.joinRoom(roomId, { name, playerId, password });
+    const spectator = body.spectator === true || body.spectator === 'true';
+    const cid = resolveCid(req, res);
+    const { room, peer } = rooms.joinRoom(roomId, { name, playerId, password, spectator, ip: getIp(req), cid });
     const token = issueToken(room, peer);
     log.info(`peer joined room ${room.id}: ${peer.name} (${peer.peerId})`);
     sendJson(req, res, 200, {
       ok: true,
       room: rooms.roomSummary(room),
       peerId: peer.peerId,
+      role: peer.role,
       token,
       peers: rooms.publicPeers(room),
       hostPeerId: room.hostPeerId,
@@ -202,14 +297,17 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   }
 
   async function handleSignal(req, res) {
-    if (!checkRate(req, res, 'signal')) return;
     const body = await readJsonBody(req);
-    const { room, peer } = authenticate(req, { body });
+    const auth = authenticateForApi(req, res, { body });
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (!checkRate(req, res, 'signal', peerKey(peer))) return;
     const type = String(body.type || '');
     const to = body.to ? String(body.to) : null;
     if (body.data !== undefined && body.data !== null) {
-      const raw = JSON.stringify(body.data);
-      if (raw.length > config.limits.maxBodyBytes) throw new RoomError(413, 'DATA_TOO_LARGE', 'signal data too large');
+      const bytes = Buffer.byteLength(JSON.stringify(body.data), 'utf8');
+      const limit = type === 'relay' ? config.limits.maxRelayBytes : config.limits.maxSignalBytes;
+      if (bytes > limit) throw new RoomError(413, 'DATA_TOO_LARGE', `signal data too large (${bytes} > ${limit} bytes)`);
     }
     const message = rooms.signal(room, peer.peerId, type, to, body.data === undefined ? null : body.data);
     peer.lastSeen = now();
@@ -218,14 +316,20 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
 
   async function handleLeave(req, res) {
     const body = await readJsonBody(req, { allowPlain: true });
-    const { room, peer } = authenticate(req, { body });
+    const auth = authenticateForApi(req, res, { body });
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (!checkRate(req, res, 'ip', peerKey(peer))) return;
     rooms.leave(room.id, peer.peerId, 'left');
     sendJson(req, res, 200, { ok: true });
   }
 
   async function handleKick(req, res, roomId) {
     const body = await readJsonBody(req);
-    const { room, peer } = authenticate(req, { body });
+    const auth = authenticateForApi(req, res, { body });
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (!checkRate(req, res, 'ip', peerKey(peer))) return;
     if (room.id !== normalizeRoomId(roomId)) throw new RoomError(403, 'FORBIDDEN', 'token is for another room');
     // authenticate ignores player-level; rooms.kick verifies host identity
     rooms.kick(room.id, peer.peerId, String(body.peerId || ''));
@@ -234,7 +338,10 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
 
   async function handlePatchRoom(req, res, roomId) {
     const body = await readJsonBody(req);
-    const { room, peer } = authenticate(req, { body });
+    const auth = authenticateForApi(req, res, { body });
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (!checkRate(req, res, 'ip', peerKey(peer))) return;
     if (room.id !== normalizeRoomId(roomId)) throw new RoomError(403, 'FORBIDDEN', 'token is for another room');
     const patch = {};
     if (body.name !== undefined) patch.name = validateName(body.name, { fallback: room.name });
@@ -244,9 +351,38 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     sendJson(req, res, 200, { ok: true, room: rooms.roomSummary(updated) });
   }
 
+  /** Host uploads its latest authoritative snapshot (throttled client-side; memory only). */
+  async function handleSaveCheckpoint(req, res, roomId) {
+    const body = await readJsonBody(req);
+    const auth = authenticateForApi(req, res, { body });
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (room.id !== normalizeRoomId(roomId)) throw new RoomError(403, 'FORBIDDEN', 'token is for another room');
+    const k = peerKey(peer);
+    if (!checkRate(req, res, 'ip', k)) return;
+    if (!checkRate(req, res, 'checkpoint', k)) return;
+    const saved = rooms.saveCheckpoint(room.id, peer.peerId, body.state);
+    sendJson(req, res, 200, { ok: true, ...saved });
+  }
+
+  function handleGetCheckpoint(req, res, roomId) {
+    const auth = authenticateForApi(req, res);
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (room.id !== normalizeRoomId(roomId)) throw new RoomError(403, 'FORBIDDEN', 'token is for another room');
+    if (!checkRate(req, res, 'ip', peerKey(peer))) return;
+    const cp = rooms.getCheckpoint(room.id, peer.peerId);
+    if (!cp) throw new RoomError(404, 'NO_CHECKPOINT', 'no checkpoint saved for this host session');
+    sendJson(req, res, 200, { ok: true, checkpoint: { state: cp.state, savedAt: cp.savedAt, lastEventId: cp.lastEventId } });
+  }
+
   function handlePoll(req, res, url) {
-    if (!checkRate(req, res, 'poll')) return;
-    const { room, peer } = authenticate(req);
+    const auth = authenticateForApi(req, res);
+    if (!auth) return;
+    const { room, peer } = auth;
+    const k = peerKey(peer);
+    if (!checkRate(req, res, 'ip', k)) return;
+    if (!checkRate(req, res, 'poll', k)) return;
     const hasSince = url.searchParams.has('since');
     const since = Number(url.searchParams.get('since'));
     const wait = Number(url.searchParams.get('wait') || 0);
@@ -254,8 +390,12 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   }
 
   function handleIce(req, res) {
-    if (!checkRate(req, res, 'ice')) return;
-    const { payload } = authenticate(req);
+    const auth = authenticateForApi(req, res);
+    if (!auth) return;
+    const { payload, peer } = auth;
+    const k = peerKey(peer);
+    if (!checkRate(req, res, 'ip', k)) return;
+    if (!checkRate(req, res, 'ice', k)) return;
     const iceServers = buildIceServers(config.ice, { userId: payload.playerId, nowMs: now() });
     const turn = config.ice.turn || {};
     sendJson(req, res, 200, {
@@ -321,9 +461,10 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
       if (res.originAllowed) {
         res.setHeader('Access-Control-Allow-Origin', res.originAllowed);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Headers', 'authorization, content-type');
-        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,OPTIONS');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,OPTIONS');
       }
       if (config.server.securityHeaders !== false) {
         const connect = ["'self'", ...(config.server.csp.connectSrc || [])].join(' ');
@@ -336,11 +477,28 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       }
 
       if (route.startsWith('/api/')) {
-        if (!checkRate(req, res, 'ip')) return;
+        // Unauthenticated endpoints are limited per IP. Authenticated endpoints authenticate
+        // first and then consume peer-keyed buckets (invalid tokens are still charged to the
+        // per-IP bucket inside authenticateForApi).
         if (route === '/api/health' && req.method === 'GET') {
-          return sendJson(req, res, 200, { ok: true, app: 'pummel-p2p', version: APP_VERSION, uptimeSec: Math.round((now() - startedAt) / 1000), rooms: rooms.size });
+          if (!checkRate(req, res, 'ip')) return;
+          const stats = rooms.stats();
+          return sendJson(req, res, 200, {
+            ok: true, app: 'pummel-p2p', version: APP_VERSION,
+            uptimeSec: Math.round((now() - startedAt) / 1000),
+            rooms: rooms.size,
+            peers: stats.peers,
+            players: stats.players,
+            spectators: stats.spectators,
+            activePolls: stats.waiters,
+            historyMessages: stats.historyMessages,
+            historyBytes: stats.historyBytes,
+            checkpoints: stats.checkpoints,
+            rateLimited: rateLimitedTotal,
+          });
         }
         if (route === '/api/config' && req.method === 'GET') {
+          if (!checkRate(req, res, 'ip')) return;
           return sendJson(req, res, 200, {
             ok: true, app: 'pummel-p2p', version: APP_VERSION,
             maxPeers: config.limits.maxPeersPerRoom,
@@ -352,6 +510,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
           });
         }
         if (route === '/api/rooms' && req.method === 'GET') {
+          if (!checkRate(req, res, 'ip')) return;
           return sendJson(req, res, 200, { ok: true, rooms: rooms.listRooms(), maxPeers: config.limits.maxPeersPerRoom });
         }
         if (route === '/api/rooms' && req.method === 'POST') return await handleCreateRoom(req, res);
@@ -364,8 +523,12 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
         }
         m = /^\/api\/rooms\/([A-Za-z0-9_-]{1,32})\/kick$/.exec(route);
         if (m && req.method === 'POST') return await handleKick(req, res, m[1]);
+        m = /^\/api\/rooms\/([A-Za-z0-9_-]{1,32})\/checkpoint$/.exec(route);
+        if (m && req.method === 'PUT') return await handleSaveCheckpoint(req, res, m[1]);
+        if (m && req.method === 'GET') return handleGetCheckpoint(req, res, m[1]);
         m = /^\/api\/rooms\/([A-Za-z0-9_-]{1,32})$/.exec(route);
         if (m && req.method === 'GET') {
+          if (!checkRate(req, res, 'ip')) return;
           const room = rooms.getRoom(m[1]);
           if (!room) return sendError(req, res, 404, 'ROOM_NOT_FOUND', 'room not found');
           return sendJson(req, res, 200, { ok: true, room: rooms.roomSummary(room), peers: rooms.publicPeers(room), hostPeerId: room.hostPeerId });
@@ -378,12 +541,16 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
         if (route === '/api/ice' && req.method === 'GET') return handleIce(req, res);
         // Session resume: lets a refreshed guest validate its stored token and restore peer identity.
         if (route === '/api/session' && req.method === 'GET') {
-          const { room, peer } = authenticate(req);
+          const auth = authenticateForApi(req, res);
+          if (!auth) return;
+          const { room, peer } = auth;
+          if (!checkRate(req, res, 'ip', peerKey(peer))) return;
           peer.lastSeen = now();
           return sendJson(req, res, 200, {
             ok: true,
             room: rooms.roomSummary(room),
             peerId: peer.peerId,
+            role: peer.role,
             peers: rooms.publicPeers(room),
             hostPeerId: room.hostPeerId,
             seq: room.seq,

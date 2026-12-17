@@ -47,6 +47,7 @@ export function applyEnv(cfg, env) {
   if (has('P2P_SECRET')) out.server.secret = String(env.P2P_SECRET);
   num('P2P_TOKEN_TTL_SEC', (v) => { out.server.tokenTtlSec = v; }, { min: 60, max: 31536000 });
   if (has('P2P_TRUST_PROXY')) out.server.trustProxy = toBool(env.P2P_TRUST_PROXY);
+  num('P2P_TRUST_PROXY_HOPS', (v) => { out.server.trustedProxyHops = v; }, { min: 1, max: 10 });
   if (has('P2P_CORS_ORIGINS')) out.server.cors.allowedOrigins = toList(env.P2P_CORS_ORIGINS);
   if (has('P2P_CSP_CONNECT_SRC')) out.server.csp.connectSrc = toList(env.P2P_CSP_CONNECT_SRC);
   if (has('P2P_STUN_URLS')) out.ice.stunUrls = toList(env.P2P_STUN_URLS);
@@ -59,6 +60,15 @@ export function applyEnv(cfg, env) {
   num('P2P_MAX_PEERS', (v) => { out.limits.maxPeersPerRoom = v; out.limits.defaultMaxPeers = Math.min(out.limits.defaultMaxPeers, v); }, { min: 2, max: 8 });
   num('P2P_MAX_ROOMS', (v) => { out.limits.maxRooms = v; }, { min: 1, max: 100000 });
   num('P2P_MAX_BODY_BYTES', (v) => { out.limits.maxBodyBytes = v; }, { min: 256, max: 1048576 });
+  num('P2P_MAX_SIGNAL_BYTES', (v) => { out.limits.maxSignalBytes = v; }, { min: 512, max: 1048576 });
+  num('P2P_MAX_RELAY_BYTES', (v) => { out.limits.maxRelayBytes = v; }, { min: 512, max: 1048576 });
+  num('P2P_MAX_HISTORY_BYTES', (v) => { out.limits.maxHistoryBytes = v; }, { min: 4096, max: 67108864 });
+  num('P2P_MAX_CHECKPOINT_BYTES', (v) => { out.limits.maxCheckpointBytes = v; }, { min: 1024, max: 262144 });
+  num('P2P_MAX_SPECTATORS', (v) => { out.limits.maxSpectatorsPerRoom = v; }, { min: 0, max: 32 });
+  if (has('P2P_BAN_BY_IP')) {
+    const raw = String(env.P2P_BAN_BY_IP).trim().toLowerCase();
+    out.limits.banByIp = raw === 'auto' ? 'auto' : toBool(raw);
+  }
   if (has('P2P_LOG_LEVEL')) out.log.level = String(env.P2P_LOG_LEVEL);
   if (has('P2P_LOG_JSON')) out.log.json = toBool(env.P2P_LOG_JSON);
   num('P2P_STUN_PORT', (v) => { out.stun.port = v; }, { min: 0, max: 65535 });
@@ -75,12 +85,20 @@ export function validateConfig(cfg) {
   if (typeof s.secret !== 'string') fail('server.secret must be a string');
   toInt(s.port, 'server.port', { min: 0, max: 65535 });
   toInt(s.tokenTtlSec, 'server.tokenTtlSec', { min: 60, max: 31536000 });
+  toInt(s.trustedProxyHops ?? 1, 'server.trustedProxyHops', { min: 1, max: 10 });
   if (!Array.isArray(s.cors?.allowedOrigins)) fail('server.cors.allowedOrigins must be an array');
   const l = cfg.limits;
   if (!l) fail('limits section missing');
   toInt(l.maxBodyBytes, 'limits.maxBodyBytes', { min: 256, max: 1048576 });
+  toInt(l.maxSignalBytes ?? 16384, 'limits.maxSignalBytes', { min: 512, max: 1048576 });
+  toInt(l.maxRelayBytes ?? 32768, 'limits.maxRelayBytes', { min: 512, max: 1048576 });
+  toInt(l.maxHistoryBytes ?? 2097152, 'limits.maxHistoryBytes', { min: 4096, max: 67108864 });
+  toInt(l.maxCheckpointBytes ?? 49152, 'limits.maxCheckpointBytes', { min: 1024, max: 262144 });
+  if ((l.maxCheckpointBytes ?? 49152) > l.maxBodyBytes) fail('limits.maxCheckpointBytes must not exceed limits.maxBodyBytes');
+  if (!(l.banByIp === true || l.banByIp === false || l.banByIp === 'auto')) fail('limits.banByIp must be true, false or "auto"');
   toInt(l.maxPeersPerRoom, 'limits.maxPeersPerRoom', { min: 2, max: 8 });
   toInt(l.defaultMaxPeers, 'limits.defaultMaxPeers', { min: 2, max: l.maxPeersPerRoom });
+  toInt(l.maxSpectatorsPerRoom ?? 4, 'limits.maxSpectatorsPerRoom', { min: 0, max: 32 });
   toInt(l.maxRooms, 'limits.maxRooms', { min: 1, max: 100000 });
   toInt(l.maxHistory, 'limits.maxHistory', { min: 10, max: 10000 });
   toInt(l.maxWaitMs, 'limits.maxWaitMs', { min: 100, max: 60000 });
@@ -88,7 +106,7 @@ export function validateConfig(cfg) {
   toInt(l.sweepIntervalMs, 'limits.sweepIntervalMs', { min: 500, max: 600000 });
   toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
   if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
-  for (const name of ['ip', 'roomCreate', 'join', 'poll', 'signal', 'ice']) {
+  for (const name of ['ip', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint']) {
     const b = cfg.rateLimit[name];
     if (!b) fail(`rateLimit.${name} missing`);
     toInt(b.capacity, `rateLimit.${name}.capacity`, { min: 1 });

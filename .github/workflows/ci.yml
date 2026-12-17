@@ -18,6 +18,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Lint (syntax, imports, DOM sinks)
+        run: npm run lint
       - name: Unit & integration tests (node:test)
         run: npm test
       - name: Signaling end-to-end smoke

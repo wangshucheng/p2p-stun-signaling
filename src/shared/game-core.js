@@ -25,7 +25,7 @@ export const DEFAULT_SETTINGS = {
  * Every state change emits an event (for UI animation / logs) and state mutations.
  */
 export class GameCore {
-  constructor({ settings = {}, seed } = {}) {
+  constructor({ settings = {}, seed = undefined } = {}) {
     this.seed = (Number(seed) >>> 0) || ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
     this.rng = new RNG(this.seed);
     this.state = {

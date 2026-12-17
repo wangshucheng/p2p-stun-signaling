@@ -5,6 +5,8 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
     this.data = data || null;
+    /** Seconds from the Retry-After header on 429 responses, or 0. @type {number} */
+    this.retryAfterSec = 0;
   }
 }
 
@@ -26,7 +28,8 @@ export class ApiClient {
     this.token = token || null;
   }
 
-  async request(method, path, { body, token, signal, rawBody, headers = {}, keepToken = true } = {}) {
+  async request(method, path, { body = undefined, token = undefined, signal = undefined, rawBody = undefined, headers = {}, keepToken = true, keepalive = false } = {}) {
+    /** @type {Record<string, string>} */
     const h = { ...headers };
     const tok = token !== undefined ? token : (keepToken ? this.token : null);
     if (tok) h.Authorization = 'Bearer ' + tok;
@@ -40,7 +43,9 @@ export class ApiClient {
     }
     let res;
     try {
-      res = await fetch(this.base + path, { method, headers: h, body: payload, signal });
+      // 'include' lets a cross-origin frontend (allowedOrigins + Allow-Credentials) receive and
+      // send the signed p2p_cid identity cookie; same-origin behaves identically.
+      res = await fetch(this.base + path, { method, headers: h, body: payload, signal, credentials: 'include', keepalive });
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
       throw new ApiError(0, 'NETWORK', '无法连接服务器，请检查网络后重试');
@@ -50,7 +55,10 @@ export class ApiClient {
     if (text) { try { data = JSON.parse(text); } catch { data = null; } }
     if (!res.ok) {
       const e = (data && data.error) || {};
-      throw new ApiError(res.status, e.code || 'HTTP_' + res.status, e.message || res.statusText || '请求失败', data);
+      const err = new ApiError(res.status, e.code || 'HTTP_' + res.status, e.message || res.statusText || '请求失败', data);
+      const retryAfter = Number(res.headers.get('retry-after'));
+      if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfterSec = retryAfter;
+      throw err;
     }
     return data;
   }
@@ -64,6 +72,15 @@ export class ApiClient {
   joinRoom(roomId, body) { return this.request('POST', '/api/rooms/' + encodeURIComponent(roomId) + '/join', { body, token: null }); }
   patchRoom(roomId, body) { return this.request('PATCH', '/api/rooms/' + encodeURIComponent(roomId), { body }); }
   kick(roomId, peerId) { return this.request('POST', '/api/rooms/' + encodeURIComponent(roomId) + '/kick', { body: { peerId } }); }
+
+  /** Host-only: upload the latest authoritative snapshot (server-anchored restore checkpoint). */
+  saveCheckpoint(roomId, state, opts = {}) {
+    return this.request('PUT', '/api/rooms/' + encodeURIComponent(roomId) + '/checkpoint', { body: { state }, keepalive: !!opts.keepalive });
+  }
+  /** Host-only: read back the checkpoint saved by this host session (404 NO_CHECKPOINT when none). */
+  getCheckpoint(roomId) {
+    return this.request('GET', '/api/rooms/' + encodeURIComponent(roomId) + '/checkpoint');
+  }
 
   poll(since, waitMs, signal) {
     return this.request('GET', `/api/poll?since=${encodeURIComponent(since)}&wait=${encodeURIComponent(waitMs)}`, { signal });

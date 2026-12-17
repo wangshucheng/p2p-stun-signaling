@@ -4,8 +4,9 @@
 
 ```
 ┌──────────────────────────── 浏览器 A（房主 Host）────────────────────────────┐
-│ public/js/main.js  (App 控制器：首页 / 大厅 / 派对视图 / rAF 渲染循环)        │
-│   ├─ js/net/api.js        REST 客户端（Bearer 令牌、超时、错误归一化）          │
+│ public/js/main.js  (App 控制器：身份 / API+Mesh / 刷新恢复 / 房主离开接管 / 委托 UI)  │
+│   ├─ js/ui/{dom,home,lobby,party,replay}.js  首页 / 大厅 / 派对视图 / 回放（纯 DOM 构造）  │
+│   ├─ js/net/api.js        REST 客户端（Bearer 令牌、超时、错误归一化、Retry-After）      │
 │   ├─ js/net/mesh.js       PartyMesh：长轮询 + WebRTC 星型网 + relay 回退       │
 │   ├─ js/game/online-session.js  OnlineHostSession                             │
 │   │      └─ 权威 GameCore（/shared/game-core.js） + 小游戏模拟器（rAF 定步长）  │
@@ -38,7 +39,7 @@
 | `auth.js` | 令牌 | `v1.<base64url(JSON payload)>.<base64url(HMAC-SHA256)>`；payload `{sub:peerId, room, playerId, name, iat, exp}`；`verifyToken` 用 `crypto.timingSafeEqual` 并校验过期与字段类型 |
 | `rate-limit.js` | 限流 | `TokenBucketLimiter`：`Map<bucket, Map<key, {tokens, updatedAt}>>`，`consume` 返回 `{allowed, remaining, retryAfterMs}`；周期性 `sweep` 清理空闲桶，`unref` 定时器不阻塞退出 |
 | `turn.js` | ICE/TURN | `makeEphemeralTurnCredential`：`username = <expiry>:<userId>`，`credential = base64(HMAC-SHA1(secret, username))`（coturn `use-auth-secret` 标准）；静态用户名/密码作为回退；`buildIceServers` 组装 `RTCIceServer[]` |
-| `rooms.js` | 房间与信令状态 | `RoomManager`：房间 6 位大写码；`peers: Map<peerId, peer>`；`history`（上限 `maxHistory`）+ 单调 `seq`；长轮询 waiter 每 peer 至多一个，新 poll 到来先 `_wake` 旧响应避免悬挂；`leave`/`kick`/超时清理都会广播 `peer-left`，房主离开触发 `host-changed`；`kick` 记入 `banned` 10 分钟；sweeper 定期清理超时成员与空闲房间 |
+| `rooms.js` | 房间与信令状态 | `RoomManager`：房间 6 位大写码；`peers: Map<peerId, peer>`（`role: player|spectator`、`cid`、`ip` 仅服务端保存）；`history`（条数上限 `maxHistory` + 总字节预算 `maxHistoryBytes`，超出先淘汰最旧）+ 单调 `seq`；长轮询 waiter 每 peer 至多一个，新 poll 到来先 `_wake` 旧响应避免悬挂；`leave`/`kick`/超时清理都会广播 `peer-left`，房主离开触发 `host-changed`；`kick` 按目标成员加入时记录的 `playerId` + 签名身份 `cid`（+ 可选 `ip`，`limits.banByIp`）记入 `banned` `banMs`；房主选举优先有座位的玩家、其次观战者；`joinRoom` 支持 `spectator`（观战位独立上限 `maxSpectatorsPerRoom`，不占玩家座位）；`stats()` 提供健康指标；sweeper 定期清理超时成员与空闲房间 |
 | `http-app.js` | HTTP 层 | `createApp(config, {logger, now, secret})` 返回 `{server, rooms, limiter, config, close, log}`；路由表、`authenticate`（Bearer 头或 body.token，校验令牌 ↔ 在线 peer ↔ playerId 一致）、`checkRate`（429 + `Retry-After`）、`readJsonBody`（Content-Type 校验 415、体积上限 413 不销毁连接、JSON 对象校验 400）、静态文件 ETag/304 与路径穿越防护、全局安全头与 CSP、CORS 白名单（OPTIONS 非白名单 403） |
 | `server.js` | 入口 | `startServer(config)`；SIGINT/SIGTERM 优雅退出；启动日志输出 STUN/TURN 配置状态 |
 | `stun/stun-server.js` | 独立 STUN | RFC 5389 Binding Request/Response，XOR-MAPPED-ADDRESS 编解码；IPv4/IPv6（`family=6` 默认绑定 `::`）；per-IP 令牌桶；统计 `requests/replied/ignored/rateLimited/sendErrors`；导出 `createStunServer/runSelfTest/...` 供测试与 CLI 使用 |
@@ -54,7 +55,7 @@
 
 - **拓扑**：房主为中心。访客在 `_applyTopology` 中发现自己不是房主且尚无到房主的链路时，创建 `RTCPeerConnection` + 有序可靠 DataChannel `party`，发出 offer；房主收到 offer 后创建连接、回 answer，并通过 `ondatachannel` 接管 DataChannel。
 - **信令通道**：`/api/signal` 的 `offer/answer/candidate` 定向发送；`relay` 用于 DataChannel 未就绪时承载业务消息（定向或广播）。
-- **发送策略**：`sendTo(peerId, data, { forceRelay })` 默认优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`forceRelay: true` 强制走信令中继（用于刷新后补齐 `sync`，避免 DataChannel 刚打开时的首包竞态）；`sendBroadcast` 由房主逐成员扇出，访客发往房主。
+- **发送策略**：`sendTo(peerId, data, { forceRelay })` 默认优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`forceRelay: true` 强制走信令中继（用于刷新后补齐 `sync`，避免 DataChannel 刚打开时的首包竞态）；`sendBroadcast` 由 `planBroadcast()` 决定路径：全员 DataChannel 打开则直发；**全员都需中继时只发一条无 `to` 的广播 relay**（服务端按房间扇出，信令请求数与人数解耦）；仅部分成员需中继则只对这些成员定向 relay（避免广播重复投递给已走 DC 的成员）。访客的 `sendBroadcast` 仍只发给房主。中继发送遇 `429` 按 `Retry-After` 重试一次；`_loop` 轮询遇 `429` 同样按 `Retry-After` 退避（游标保证不丢消息）。
 - **强制纯中继模式**：`new PartyMesh({..., forceRelay:true})`（由 `?relay=1` 或 `window.__P2P_FORCE_RELAY__` 触发）跳过所有 offer/answer 建连与 DataChannel 发送，`sendTo` 一律走信令 relay；`stats()` 暴露 `{forceRelay, links, open, relayTx, relayRx}` 统计，用于调试无 TURN/对称 NAT 降级路径与 E2E 断言。
 - **启动即建连**：`start()` 在长轮询启动后立即调用 `_applyTopology`，访客第一时间向房主发 offer（不必等待下一次 `peers` 事件），刷新重连的 DataChannel 建立时间从数秒降到数百毫秒级。房主端启动时若已有其他成员，会广播 `{type:'reset'}` 通知访客丢弃旧连接；访客收到房主的 `reset` 后立刻 `_dropLink` 并重新 `_offerToHost()`（旧标签页刷新后原 RTCPeerConnection 已不存在，靠这一握手完成重协商）。
 - **ICE**：首个连接建立前请求 `/api/ice`（带令牌），拿到 STUN + 可能存在的临时 TURN 凭证；失败时仍可用空配置 + relay 兜底。
@@ -62,7 +63,7 @@
 
 ## 4. 会话模型
 
-所有会话（本地 / 线上房主 / 线上访客）向上层 UI 暴露统一接口：`mode`、`state`、`mg`（当前小游戏 `{id, index, meta, snapshot}` 或 `null`）、`mgResult`、`replay`（本地回放帧 `[{state, label}]`，最多 600 帧）、`controlledIds()`、`act(op, payload)`、`on('update'|'toast'|'sfx')`。`sfx` 事件携带本批 `GameCore` 事件数组，由 `main.js` 映射为 WebAudio 合成音效（如 `roll → dice`、`coins → coin/buy`、`minigameStart → start`、`minigameEnd → result`、`gameOver → win`），不依赖音频文件。
+所有会话（本地 / 线上房主 / 线上访客）向上层 UI 暴露统一接口：`mode`、`state`、`mg`（当前小游戏 `{id, index, meta, snapshot}` 或 `null`）、`mgResult`、`replay`（本地回放帧 `[{state, label}]`，最多 600 帧）、`controlledIds()`、`act(op, payload)`、`on('update'|'toast'|'sfx')`。`sfx` 事件携带本批 `GameCore` 事件数组，由 `ui/party.js` 的 `playEventSfx` 映射为 WebAudio 合成音效（如 `roll → dice`、`coins → coin/buy`、`minigameStart → start`、`minigameEnd → result`、`gameOver → win`），不依赖音频文件。`_recordReplay` 委托 `shared/replay.js` 的 `appendReplayFrame`。
 
 ### 本地同屏 `LocalSession`
 - 构造时按 `humans`（`h1..h4`）与 `bots`（`b1..`）建 `GameCore` 并立即 `startGame()`。
@@ -72,13 +73,13 @@
 ### 线上房主 `OnlineHostSession`
 - 以房间当前 `peers`（含自己）+ `botCount` 个机器人建 `GameCore` 并开局。
 - 每次核心状态变化 `_afterMutation()`：抽取事件 → toast + 加入待广播事件 → 必要时启动小游戏 → 调度机器人 → `_broadcastSync()`（`{k:'sync', state, events, mg}`，由 `_makeSync(events)` 生成）。
-- 小游戏期间 rAF 循环 20Hz 广播 `{k:'mgsync', mg:{id, index, snapshot}}`（仅快照，不含完整 state）；输入来自房主键盘方案 0 + 各访客 `mgInput`（按 `mgIndex` 过滤）。访客发送 `mgInput` 时按住状态按 45ms 节流，但按键按下/松开等边沿（`changed`）强制发送，避免释放帧落在节流窗口内被吞导致“粘键”。
+- 小游戏期间 rAF 循环 **10Hz**（`MG_SYNC_INTERVAL_MS = 100`）广播 `{k:'mgsync', mg:{id, index, snapshot}}`（仅快照，不含完整 state）；选择 10Hz 是为了让纯中继路径下「房主 1 条广播/100ms + 每访客约 10 次 poll/s」落在默认限流预算内（`signal` 20/s、`poll` 16/s 补充；已鉴权路由按每个 peer 独立计桶，同 NAT 的多个成员不会共享配额）。输入来自房主键盘方案 0 + 各访客 `mgInput`（按 `mgIndex` 过滤）。访客发送 `mgInput` 时按住状态由 `shouldSendMgInput` 按 45ms 节流，但按键按下/松开等边沿（`changed`）强制发送，避免释放帧落在节流窗口内被吞导致“粘键”。
 - 处理访客 `intent`（`roll/useItem/shopBuy`）时校验轮次归属（由 `GameCore` 抛 `NOT_YOUR_TURN` 等），失败回 `{k:'error'}`。
 - 成员离开：`handlePeerLeft(peerId)` 把对应对局玩家转为机器人托管并继续游戏；新成员加入：`resendSync()` 补发完整快照（中途加入者作为观战者）。`resendSync(peerId)` 带目标时以 `forceRelay: true` 经信令 relay 定向发送，供刷新恢复与 `hello` 使用；DataChannel 新开时房主主动全量 `resendSync()`。
-- 构造器支持 `restoreState`（房主刷新恢复）：跳过 `addPlayer/startGame`，把传入快照深拷贝为 `core.state`（保留棋盘、玩家、金币、道具、陷阱、回合与 `lastEventId`），随后走 `_afterMutation()` 广播 `sync`；若快照处于小游戏回合，则以同一 `minigame.id/index` 用新种子创建模拟器从 `t=0` 重启。`OnlineHostSession.canRestore(state, hostId)` 用 `isValidRestoreState` 做结构校验（phase/players 唯一且含房主/board/turn/minigame 引用有效/数值有限）。
+- 构造器支持 `restoreState`：跳过 `addPlayer/startGame`，把传入快照深拷贝为 `core.state`（保留棋盘、玩家、金币、道具、陷阱、回合与 `lastEventId`），随后走 `_afterMutation()` 广播 `sync`；若快照处于小游戏回合，则以同一 `minigame.id/index` 用新种子创建模拟器从 `t=0` 重启。`OnlineHostSession.canRestore(state, hostId)` 委托 `src/shared/restore.js` 的 `isValidRestoreState` 做**结构 + 语义**校验：phase 枚举；`settings.boardId` 合法且 `settings/board` 与 `buildBoard(boardId)` 的确定性输出**逐格一致**；2–8 名唯一 id、seat 连续、`pos∈[0,tiles)`、coins/trophies/laps/skipTurns/bonusMove 整数且限幅；`items` 全在 `ITEMS` 且 ≤ 手牌上限；`turn.phase` 必须在 `TURN_PHASE` 枚举内且对局中不允许 `idle/resolving`（这两种瞬时态一旦被注入会让房主会话永久无行动）；`turn.phase === 'minigame'` 与 `minigame` 对象互为充要条件、`minigame.id ∈ MINIGAME_IDS`；`traps` 键必须为 `[0,tiles)` 的规范数字串且 ownerId 合法；`pendingMinigame.by`/`winnerId`/`hostId` 必须是座位玩家；`finished` 时 turn 必须回到 idle 且无未清 flags。
 
 ### 对局中访客刷新重连（会话恢复）
-1. 加入成功时访客把 `{token, roomCode}` 写入 `sessionStorage['pummel-p2p.session']`；显式离开/被踢时清除。房主不写。
+1. 加入/创建成功时访客与房主都把 `{token, roomCode}` 写入 `sessionStorage['pummel-p2p.session']`（房主同样需要刷新后凭它 `/api/session` 恢复 host 身份）；显式离开/被踢时清除。
 2. 刷新时 `pagehide` 检测到可恢复访客（非房主、持有与当前 API 令牌一致的存储令牌）则**不**发 `beaconLeave`；其他情况照常离开。
 3. 启动时先 `_tryResume()`：读 `sessionStorage` → 设置临时令牌 → `GET /api/session` 校验并刷新 `lastSeen`；失败则清令牌回到首页；成功则走 `_onJoined(data, {resumed: true})` 进入原座位（同一 `peerId`）。
 4. `mesh.start()` 立即发起 offer 重建 DataChannel，同时访客向房主发 `{k:'hello'}`（DC 未开自动走 relay）；房主校验发送者是本房间成员且存在会话后调用 `resendSync(from)` 定向回发当前 `sync`。
@@ -86,27 +87,32 @@
 6. 房主端无需变更状态：peer 身份未变、未被清理则不会触发 `handlePeerLeft`，因此不会转托管。
 
 ### 对局中房主刷新（权威状态接续）
-1. 房主也会把 `{token, roomCode}` 写入 `sessionStorage`；开始/重开对局时追加 `inParty: true`。刷新时 `pagehide` 对可恢复的房主同样跳过 `beaconLeave`，服务端在 `peerStaleMs`（45s）内保留 host 身份与房间。
-2. 刷新后 `_tryResume()` 调 `GET /api/session`，返回 `hostPeerId === peerId` 且 `saved.inParty` 为真 → `_onJoined(..., {resumed:true, wasInParty:true})`：重建 mesh（立即广播 `reset` 让访客重新 offer）并进入 `_resumeHostState()`。
-3. `_resumeHostState()` 广播 `{k:'hostResume', nonce}`；仍停留在派对视图的访客用 `{k:'resumeState', nonce, state}` 强制经 relay 回传各自最新的 `OnlineGuestSession.state`。
-4. 房主在 900ms 收集窗口内按 `lastEventId`（次级 `minigameIndex`）选最靠前且通过 `OnlineHostSession.canRestore(state, hostPeerId)` 结构校验的快照；超时无有效快照（如访客已全部离开/仅机器人）则留在/回到大厅并提示。
-5. 用 `restoreState` 新建 `OnlineHostSession` 并 `showParty()`：核心状态原样接续；`_afterMutation()` 立即广播 `sync` 给所有访客，`turn.phase === 'minigame'` 时同一小游戏从 `t=0` 重启（id/index 不变），访客端由 `sync.mg` 自动切换并继续接收 `mgsync`。
-6. 房主在收集窗口期间若用户手动点了“开始游戏”，`_resumeHostState` 的定时器检测到 `session` 已存在会直接放弃恢复，不会覆盖新开局；`leaveRoom`/`showHome`/新的 `_onJoined` 会清空 `_resumeReq` 防串房。
+1. 房主也会把 `{token, roomCode}` 写入 `sessionStorage`；开始/重开对局时追加 `inParty: true`。刷新时 `pagehide` 对可恢复的房主同样跳过 `beaconLeave`，并在离开前用 `keepalive` fetch 立即冲刷一次检查点；服务端在 `peerStaleMs`（45s）内保留 host 身份与房间。
+2. **服务器检查点（权威锚点）**：房主会话每次权威状态变化（`update` 事件，即每次 `sync` 广播后）调用 `_queueCheckpoint()` → `PUT /api/rooms/:id/checkpoint {state}`，客户端按 800ms 节流（尾沿发送，请求串行不并发；`pagehide` 立即冲刷）。服务端 `RoomManager.saveCheckpoint` 仅允许当前房主写入、限制 JSON ≤ `limits.maxCheckpointBytes`（默认 48KB），只存房间内存并在房主离开/超时（`_afterHostGone`）时清空；读取同样仅限房主（`GET /api/rooms/:id/checkpoint`，无则 `404 NO_CHECKPOINT`）。这样恢复不再依赖“某个访客恰好持有快照”，零访客（仅房主 + 机器人）也能恢复。
+3. 刷新后 `_tryResume()` 调 `GET /api/session`，返回 `hostPeerId === peerId` 且 `saved.inParty` 为真 → `_onJoined(..., {resumed:true, wasInParty:true})`：重建 mesh（立即广播 `reset` 让访客重新 offer）并进入 `_resumeHostState()`。
+4. `_resumeHostState()` 同时发起两路：`GET /api/rooms/:id/checkpoint` 取回检查点；广播 `{k:'hostResume', nonce}`，仍停留在派对视图的访客用 `{k:'resumeState', nonce, state}` 强制经 relay 回传各自最新的 `OnlineGuestSession.state`，收集 900ms（每个 `from` 只保留最新一条，最多 16 条，且只接受 `lobby.peers` 中的成员）。
+5. 900ms 窗口结束时：`pickRestoreSnapshot(responses)` 先用 `isValidRestoreState` 过滤，再按**共识优先**排序——规范化 JSON 完全一致的状态由最多不同访客提交者胜出，票数相同才比 `lastEventId` 最大；同一访客重复应答只计一票。随后 `chooseRestoreState({ checkpoint, consensus })` 做最终决断：
+   - 检查点有效时**默认采用检查点**；只有 `consensus.count >= 2`（至少两名不同访客提交同一份快照）且其 `lastEventId` 严格大于检查点时才改用它（补上检查点节流窗口内最多约 800ms 的最新进度）。单个访客再大的 `lastEventId` 也无法覆盖检查点。
+   - 检查点无效/不存在时回退到共识结果（旧路径），无任何有效来源才留在/回到大厅并提示。
+6. 用 `restoreState` 新建 `OnlineHostSession` 并 `showParty()`：核心状态原样接续；`_afterMutation()` 立即向访客广播 `sync`，`_attachSession` 随即把恢复后的状态重新写入检查点；`turn.phase === 'minigame'` 时同一小游戏从 `t=0` 重启（id/index 不变），访客端由 `sync.mg` 自动切换并继续接收 `mgsync`。Toast 会区分「服务器检查点 / 队友共识 / 通用」来源。
+7. 房主在收集窗口期间若用户手动点了“开始游戏”，`_resumeHostState` 的定时器检测到 `session` 已存在会直接放弃恢复，不会覆盖新开局；`leaveRoom`/`showHome`/新的 `_onJoined` 会清空 `_resumeReq` 防串房。
 
 ### 线上访客 `OnlineGuestSession`
-- 仅接收快照并渲染；`act()` 将操作转为 `intent` 发给房主；小游戏期间由渲染循环以约 20Hz 发送 `mgInput`（空白输入不重复发送，减少中继开销）。
+- 仅接收快照并渲染；`act()` 将操作转为 `intent` 发给房主；小游戏期间由渲染循环发送 `mgInput`（`shouldSendMgInput` 45ms 节流，空白输入不重复发送，减少中继开销）。
 - 通过 `events` 中的 `minigameEnd`/`gameOver` 推导结算面板与胜利面板。
 
-### 观战（中途加入）与本地回放
-- **观战判定**：访客会话在 `state.players` 中找不到自己的 `peerId` 即视为观战者（对局中途加入、未占座位）。`main.js` 据此在标题显示「线上 · 观战 👁」、在行动面板显示「观战中…房主开始下一局后自动加入」并提前返回（不渲染掷骰/道具/商店按钮）；棋盘与小游戏覆盖层照常实时渲染，`mgInput` 不发送（找不到自己的玩家对象）。房主新成员加入或收到 `hello` 时 `resendSync` 补发快照，观战端自行进入派对视图。房主开局（含新一局）时成员即玩家，观战者自动转为正式玩家。
-- **回放记录**：三类会话维护 `replay[]`；`_recordReplay(label)` 以 `state.lastEventId + phase` 去重（同帧仅补全空 label），深拷贝当前 `state` 并附带本批事件汇总文案（`formatEvent`），超过 600 帧时丢弃最旧帧。`LocalSession._afterMutation` / `OnlineHostSession._afterMutation` 在每次权威状态变化后记录；`OnlineGuestSession.handleMessage('sync')` 在应用快照后记录。回放只含棋盘状态帧，不含小游戏过程画面。
-- **回放 UI**：`showParty` 在 `.stage` 内新增 `#replay-bar`（⏮ / ▶⏸ / ⏭ / 帧信息 / 退出回放）与顶栏 `#btn-replay`「🎬 回放」，胜利覆盖层在 `session.replay.length > 1` 时追加「观看回放」按钮。`_openReplay()` 复制帧数组、置 `this.replay = {frames, idx, playing, lastTs}` 并隐藏结算/胜利覆盖层；`_startPartyLoop` 检测到回放态时优先推进回放（自动播放约 650ms/帧）并只绘制回放帧的棋盘，屏蔽小游戏覆盖层与实时输入；`_renderAction` 提示正在回放，`_renderOverlays` 隐藏所有覆盖层；退出回放清空状态并重绘行动面板与覆盖层。回放完全本地，无协议交互。
+### 观战（中途加入 / 满员观战位）与本地回放
+- **观战判定**：访客会话在 `state.players` 中找不到自己的 `peerId` 即视为观战者（对局中途加入、未占座位，或以 `spectator:true` 加入满员房）。`ui/party.js` 据此在标题显示「线上 · 观战 👁」、在行动面板显示「观战中…房主开始下一局后自动加入」并提前返回（不渲染掷骰/道具/商店按钮）；棋盘与小游戏覆盖层照常实时渲染，`mgInput` 不发送（找不到自己的玩家对象）。房主新成员加入或收到 `hello` 时 `resendSync` 补发快照，观战端自行进入派对视图。
+- **观战位与玩家座位解耦（服务端）**：peer 记录 `role: "player" | "spectator"`。`joinRoom({ spectator: true })` 不检查玩家座位上限，只受 `limits.maxSpectatorsPerRoom`（默认 4）约束，超限返回 `409 SPECTATORS_FULL`；满员房间普通加入仍返回 `409 ROOM_FULL`。`roomSummary` 分别给出 `peers`（已占玩家座位数）、`spectators`、`totalPeers`、`full`、`spectatorFull`；`publicPeers` 暴露 `role`。房主选举优先有座位玩家，仅剩观战者时才选观战者。房主开局时座位顺序为「有座位玩家 + 观战者」，超过 `maxPeers` 的观战者保持观战（有座位者下一局自动转正）。
+- **回放记录**：三类会话维护 `replay[]`，统一调用 `appendReplayFrame(replay, state, label, 600)`（`src/shared/replay.js`）：以 `state.lastEventId + phase` 去重（同帧仅补全空 label），深拷贝当前 `state` 并附带本批事件汇总文案（`formatEvent`），超过 600 帧时丢弃最旧帧。`LocalSession._afterMutation` / `OnlineHostSession._afterMutation` 在每次权威状态变化后记录；`OnlineGuestSession.handleMessage('sync')` 在应用快照后记录。回放只含棋盘状态帧，不含小游戏过程画面。
+- **回放 UI 与导出**：`ui/party.js` 在 `.stage` 内新增 `#replay-bar`（⏮ / ▶⏸ / ⏭ / 帧信息 / ⬇ 导出 / 退出回放）与顶栏 `#btn-replay`「🎬 回放」，胜利覆盖层在 `session.replay.length > 1` 时追加「观看回放」按钮；相关逻辑在 `ui/replay.js`。`openReplay()` 复制帧数组、置 `app.replay = {frames, idx, playing, lastTs}` 并隐藏结算/胜利覆盖层；派对循环检测到回放态时优先推进回放（自动播放约 650ms/帧）并只绘制回放帧的棋盘，屏蔽小游戏覆盖层与实时输入；退出回放清空状态并重绘行动面板与覆盖层。`exportReplay()` 用 `buildReplayExport()` 生成 `{format:'pummel-p2p.replay', version:1, exportedAt, mode, room, boardId, frameCount, frames}`，Blob 下载为 `pummel-p2p-replay-<room|local>-<时间戳>.json`。回放完全本地，无协议交互。
+- **回放导入与离线查看器**：首页「🎬 回放」卡片提供 `#btn-import-replay` + 隐藏 `<input type="file" id="replay-file">`；`importReplayFile` 读取 `File.text()` 后交给 `src/shared/replay.js` 的 `parseReplayImport(text, {maxFrames=600, maxBytes=2MB})`：校验 `format === 'pummel-p2p.replay'`、`version === 1`、帧数 1..600、每帧 `state` 通过 `isValidRestoreState`（与房主恢复相同的结构 + 语义校验，防止伪造棋盘/非法字段），标签裁剪到 90 字；任何失败返回 `{ok:false, error}` 并由首页 toast「导入回放失败：…」且不改变当前屏幕。校验通过后 `showReplayViewer` 撕掉现有会话/mesh，构造只读会话桩（`mode:'replay'`，`state` 为首帧、`replay` 为全部帧、`controlledIds()` 为空、`act()` 空操作），复用 `showParty` + 派对循环绘制回放帧；`renderPartyChrome` 标题显示「回放」，`renderAction` 给出回放提示；回放条可播放/单步/再次导出（`mode` 保留原来源模式），「退出回放」或「← 离开」返回首页（`exitReplay` 检测到 `mode==='replay'` 直接 `showHome()`）。
 
 ## 5. 渲染层
 
 - `board-view.js`：`computeBoardLayout(n)` 在 `cols×rows` 网格中选取"周长 ≥ n、浪费最小且格子最接近正方形"的矩形，将 n 个格子均匀分布在矩形环上；`drawBoard` 绘制背景、环形路径、格子（图标 + 编号）、香蕉皮陷阱、玩家棋子（当前玩家脉冲光环、同名格棋子环形错位、机器人 🤖、冠军 👑）。
 - `minigame-view.js`：9 个小游戏各有一个 Canvas 渲染器，输入统一为 `{id, index, meta, snapshot}` 与 `state`（用于解析名字/座位颜色）；打地鼠按人数分栏绘制各自 3×3 地洞/准星/得分，拔河绘制巨怪、绳子位移、拔河进度条与玩家 `taps` 榜。
-- `main.js` 的派对循环按 rAF 持续绘制：回放态优先画回放帧；否则有 `mg` 时显示小游戏覆盖层并画模拟器快照，否则画棋盘；状态变化（`update` 事件）时重绘 HUD（玩家卡、行动面板、商店、目标选择、结算/胜利覆盖层）。
+- `ui/party.js` 的派对循环按 rAF 持续绘制：回放态优先画回放帧；否则有 `mg` 时显示小游戏覆盖层并画模拟器快照，否则画棋盘；状态变化（`update` 事件）时重绘 HUD（玩家卡、行动面板、商店、目标选择、结算/胜利覆盖层）。`main.js` 只负责应用编排（身份、API/Mesh、恢复/迁移、委托 UI），页面结构在 `ui/{home,lobby,party,replay}.js`，全部通过 `ui/dom.js` 的 `h()` 构造 DOM（不使用 `innerHTML`，`npm run lint` 强制检查）。
 - 移动端与音效：`#touch-controls` 内为 4 向虚拟方向键（映射 `KeyW/KeyA/KeyS/KeyD`）+ 确认键（`Space`），按钮通过 Pointer Events（`pointerdown` + `setPointerCapture`，`pointerup/pointercancel/lostpointercapture` 释放）调用 `Input.pressVirtual/releaseVirtual`，与键盘共用同一 `Input` 状态；`@media (pointer: coarse), (max-width: 760px)` 显示触控层，`@media (max-width: 760px)` 做首页单列、玩家面板横向滚动等响应式调整（`index.html` 带 `viewport`）。`public/js/game/sfx.js` 懒创建 `AudioContext`（首次 `pointerdown/keydown` 解锁），每次播放用振荡器 + 增益包络合成短音，`localStorage['pummel-p2p.muted']` 持久化静音；小游戏最后 5 秒由派对循环逐秒播放 `tick` 倒计时（`_mgTickKey/_lastTickSec` 去重）。
 
 ## 6. 并发与健壮性要点
@@ -114,6 +120,6 @@
 - 长轮询"旧 waiter 悬挂"修复：同一 peer 新 poll 到达时先完成旧响应，再挂新 waiter；`res.close` 清理 waiter。
 - 机器人定时器、rAF 句柄、长轮询 `AbortController`、DataChannel/RTCPeerConnection 均在 `destroy()/stop()/close()` 中释放。
 - `http-app.close()` 调用 `server.closeAllConnections()` 避免长轮询 keep-alive 阻塞测试/退出。
-- 房主离开对局不迁移权威状态：访客收到 `host-changed` 后回到大厅（新主机为房主），避免伪造/分叉状态；但房主**刷新**会在 45s 宽限内凭原令牌与访客快照恢复同一权威会话（见上节），超过 45s 未返回则仍按离开处理。
+- 房主**离开或超时**（`host-changed`）会迁移权威状态：新房主客户端从 `_onHostChangedInParty` 取自己 `OnlineGuestSession.state`，经 `buildHostMigrationState(state, {departedHostId})` 校验并把旧房主座位转成机器人托管（`isBot=true`、名加 `(托管)`，新快照不做 `hostId` 在座要求，观战者转任房主也能主持），然后以 `restoreState` 新建 `OnlineHostSession` 并继续留在派对视图；`_attachSession` 会把迁移后的状态写入新检查点。其余访客保持派对视图等待新房主广播 `sync`（收到即继续并提示「新房主已接管」），3 秒内无接管才回大厅提示。房主**刷新**仍在 45s 宽限内凭原令牌恢复：优先服务器检查点，其次 ≥2 访客共识且更新时的快照（见上节）。
+- 房主刷新恢复的信任边界：正常路径下检查点由上一段房主会话自己写入、仅房主可读写，单个访客伪造的快照（哪怕 `lastEventId` 极大）无法覆盖它；访客快照只有在 ≥2 名不同成员提交同一份且严格更新时才可能替代检查点，且仍经 `isValidRestoreState` 结构 + 语义校验。残余边界仅剩：检查点因故不可用（例如极短时间窗内连续崩溃且未冲刷）且恰好只有 1 名访客应答时，回退到旧的单应答信任模型；这是休闲 P2P 互信范围内的取舍，不适用于强防作弊竞技。房主恢复失败时停留在房间大厅，不会卡死。
 - 访客刷新恢复只覆盖“页面刷新/短时间重连”：`peerId` 与令牌由服务端保留，但超过 `peerStaleMs`（45s）仍无 `/api/session` 或轮询到达的成员会被清理并触发托管。
-- 房主刷新恢复的信任边界：状态快照来自访客（任何在线访客都可应答，房主只做结构与数值校验），在“玩家互信”的休闲 P2P 模型下可接受；无法防止恶意改造客户端伪造快照。房主恢复失败时停留在房间大厅，不会卡死。

@@ -5,6 +5,7 @@
     "publicDir": "public",
     "sharedDir": "src/shared",
     "trustProxy": false,
+    "trustedProxyHops": 1,
     "secret": "",
     "tokenTtlSec": 43200,
     "cors": { "allowedOrigins": [] },
@@ -12,9 +13,14 @@
   },
   "limits": {
     "maxBodyBytes": 65536,
+    "maxSignalBytes": 16384,
+    "maxRelayBytes": 32768,
+    "maxHistoryBytes": 2097152,
+    "maxCheckpointBytes": 49152,
     "maxRooms": 500,
     "defaultMaxPeers": 8,
     "maxPeersPerRoom": 8,
+    "maxSpectatorsPerRoom": 4,
     "minPeersPerRoom": 2,
     "maxHistory": 500,
     "maxWaitMs": 8000,
@@ -24,16 +30,18 @@
     "maxRoomsListed": 100,
     "nameMaxLen": 24,
     "roomNameMaxLen": 32,
-    "banMs": 600000
+    "banMs": 600000,
+    "banByIp": "auto"
   },
   "rateLimit": {
     "enabled": true,
     "ip": { "capacity": 900, "refillPerSec": 15 },
     "roomCreate": { "capacity": 20, "refillPerSec": 0.2 },
     "join": { "capacity": 60, "refillPerSec": 1 },
-    "poll": { "capacity": 400, "refillPerSec": 8 },
+    "poll": { "capacity": 600, "refillPerSec": 16 },
     "signal": { "capacity": 900, "refillPerSec": 20 },
-    "ice": { "capacity": 120, "refillPerSec": 1 }
+    "ice": { "capacity": 120, "refillPerSec": 1 },
+    "checkpoint": { "capacity": 240, "refillPerSec": 4 }
   },
   "ice": {
     "stunUrls": [

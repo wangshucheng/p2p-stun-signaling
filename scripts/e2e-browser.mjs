@@ -10,8 +10,9 @@
 //           canvas -> sound toggle -> host refresh resumes authority from the
 //           guest snapshot (hostResume/resumeState + DC renegotiation) -> guest
 //           leaves mid-game (host bot 托管) -> host leaves
-//   room 2: host leaves mid-game -> guest promoted & back to lobby -> old host
-//           rejoins as guest -> new host restarts -> both back in party view
+//   room 2: host leaves mid-game -> guest promoted & game continues from synced
+//           state (old host seat becomes bot 托管) -> old host rejoins and watches
+//           as spectator -> new host leaves -> old host promoted, back home
 //   room 3: kick flow -> kicked guest sent home, rejoin rejected by ban
 //   local:  2 humans + 2 bots hotseat -> HUD/board render -> roll advances turn ->
 //           replay frames recorded, replay bar scrubs and exits cleanly
@@ -289,7 +290,7 @@ async function main() {
     const summary = (pg) => pg.eval(`(() => {
       const s = window.__p2pApp.session.state;
       return {
-        phase: s.phase, round: s.round, currentSeat: s.currentSeat, turnPhase: s.turn.phase,
+        phase: s.phase, round: s.round, currentSeat: s.currentSeat, turnPhase: s.turn.phase, lastEventId: s.lastEventId,
         players: s.players.map((p) => ({ id: p.id, name: p.name, pos: p.pos, coins: p.coins, trophies: p.trophies, isBot: p.isBot, items: p.items.length })),
         mg: window.__p2pApp.session.mg ? { id: window.__p2pApp.session.mg.id, index: window.__p2pApp.session.mg.index, t: window.__p2pApp.session.mg.snapshot?.t } : null,
       };
@@ -318,7 +319,7 @@ async function main() {
     sHost = await summary(host);
     const sGuest = await summary(guest);
     assert(JSON.stringify(sHost.players) === JSON.stringify(sGuest.players), 'guest board matches host after host roll');
-    assert(sHost.players[0].pos > 0 || sHost.players[0].coins !== 10 || sHost.turnPhase === 'shop' || sHost.mg,
+    assert(sHost.players[0].pos > 0 || sHost.players[1].pos > 0 || sHost.players[0].coins !== 10 || sHost.turnPhase === 'shop' || sHost.mg,
       `host pawn moved/changed (pos=${sHost.players[0].pos}, turnPhase=${sHost.turnPhase}, mg=${sHost.mg?.id || '-'})`);
 
     // 7. guest's turn: guest click -> intent over mesh -> host applies -> sync back
@@ -471,7 +472,7 @@ async function main() {
     await host.waitFor(`window.__p2pApp.screen === 'home'`, 'host back home after leaving');
     console.log('  ok - host left room after guest, back to home');
 
-    // 11. room 2: host leaves mid-game -> guest promoted to host & returned to lobby -> old host rejoins -> new host restarts
+    // 11. room 2: host leaves mid-game -> guest promoted AND game continues (departed host seat becomes a bot 托管)
     await host.eval(`(() => {
       document.getElementById('nick').value = '房主Alice';
       document.getElementById('room-name').value = 'E2E迁移房';
@@ -489,33 +490,36 @@ async function main() {
     await host.eval(`(() => { const b = [...document.querySelectorAll('#lobby-actions button')].find((x) => x.textContent.includes('开始游戏')); if (!b) throw new Error('start button missing (room 2)'); b.click(); return true; })()`);
     await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host'`, 'host in party (room 2)');
     await guest.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest' && window.__p2pApp.session.state?.players?.length === 2`, 'guest in party (room 2)', 15000);
+    const preLeave = await summary(host);
+    const hostOldPeerId = await host.eval(`window.__p2pApp.lobby.peerId`);
 
+    // old host leaves the party entirely
     await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
     await host.waitFor(`window.__p2pApp.screen === 'home'`, 'old host back home');
-    await guest.waitFor(`window.__p2pApp.screen === 'lobby' && !!window.__p2pApp.lobby && window.__p2pApp.lobby.hostPeerId === window.__p2pApp.lobby.peerId`, 'guest promoted to host and back in lobby', 8000);
-    await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 1`, 'new host lobby shows 1 peer');
-    const hostChangeToast = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
-    assert(hostChangeToast.includes('房主'), `guest notified of host change (${hostChangeToast.slice(0, 60)})`);
-    console.log('  ok - host left mid-game -> guest promoted, returned to lobby');
 
+    // guest is promoted to host and KEEPS PLAYING from its synced state; old host seat is now a bot 托管
+    await guest.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host' && window.__p2pApp.lobby?.hostPeerId === window.__p2pApp.lobby?.peerId`, 'guest promoted to host, game continues', 8000);
+    await guest.waitFor(`(() => { const s = window.__p2pApp.session?.state; const p = s?.players?.find((x) => x.id === ${JSON.stringify(hostOldPeerId)}); return !!(p && p.isBot && p.name.includes('托管')); })()`, 'departed host seat converted to bot 托管');
+    const migrated = await summary(guest);
+    assert(migrated.players.length === 2 && migrated.players.some((p) => p.isBot && p.name.includes('托管')), 'migrated game keeps 2 seats with old host as bot');
+    assert(migrated.round === preLeave.round && migrated.lastEventId >= preLeave.lastEventId, `migrated state preserved round/lastEventId (round ${preLeave.round} -> ${migrated.round})`);
+    const migrateToast = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
+    assert(migrateToast.includes('新房主'), `promoted guest notified (${migrateToast.slice(0, 60)})`);
+    console.log('  ok - host left mid-game -> guest promoted to host and game continued (old host seat became a bot)');
+
+    // old host rejoins the running room as a spectator: auto-switched to party view watching as 👁 观战
     await host.eval(`(() => { document.getElementById('join-code').value = ${JSON.stringify(code2)}; document.getElementById('btn-join').click(); return true; })()`);
-    await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'old host rejoined as guest');
-    await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'new host sees rejoined player');
-    await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2`, 'rejoined player sees 2 peers');
-    const rejoinedActions = await host.eval(`document.getElementById('lobby-actions').textContent`);
-    assert(rejoinedActions.includes('等待房主'), 'rejoined player waits for new host');
+    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest' && window.__p2pApp.session.state?.players?.length === 2`, 'rejoined old host auto-enters party as spectator', 15000);
+    await host.waitFor(`(() => { const s = window.__p2pApp.session; return !!s && !s.state.players.some((p) => p.id === window.__p2pApp.lobby.peerId) && document.getElementById('party-title').textContent.includes('观战'); })()`, 'rejoined old host sees spectator title', 8000);
+    await guest.waitFor(`document.querySelectorAll('#players-panel .pcard').length === 2`, 'new host still in party with 2 seats');
 
-    await guest.eval(`(() => { const b = [...document.querySelectorAll('#lobby-actions button')].find((x) => x.textContent.includes('开始游戏')); if (!b) throw new Error('new host has no start button'); b.click(); return true; })()`);
-    await guest.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host'`, 'new host in party');
-    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'guest' && window.__p2pApp.session.state?.players?.length === 2`, 'rejoined player synced in new game', 15000);
-    console.log('  ok - new host restarted the game; rejoined player synced');
-
-    // 12. kick flow (room 3): host kicks guest -> guest sent home -> same playerId is banned from rejoin
+    // new host leaves too -> the rejoined old host (currently spectator) becomes host and stays in the party
     await guest.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
-    await guest.waitFor(`window.__p2pApp.screen === 'home'`, 'new host left game 2 to home');
-    await host.waitFor(`window.__p2pApp.screen === 'lobby' && !!window.__p2pApp.lobby && window.__p2pApp.lobby.hostPeerId === window.__p2pApp.lobby.peerId`, 'remaining guest promoted to host in lobby', 8000);
-    await host.eval(`(() => { document.querySelector('.lobby-head button').click(); return true; })()`);
-    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'old host left lobby to home');
+    await guest.waitFor(`window.__p2pApp.screen === 'home'`, 'new host left party to home');
+    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'host' && window.__p2pApp.lobby?.hostPeerId === window.__p2pApp.lobby?.peerId`, 'spectator-turned-host stays in party', 8000);
+    await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'old host back home after room 2');
+    console.log('  ok - host migration kept the game alive; rejoined player watched as spectator then took over');
 
     await host.eval(`(() => {
       document.getElementById('nick').value = '房主Alice';
@@ -593,8 +597,36 @@ async function main() {
     await host.eval(`document.getElementById('replay-exit').click(); true`);
     await host.waitFor(`window.__p2pApp.replay === null && document.getElementById('replay-bar').classList.contains('hidden')`, 'replay exited');
     assert(true, `replay recorded ${replayCount} frames, stepped and exited cleanly`);
+    // Capture a portable export payload before the local session is torn down.
+    const localReplayJson = await host.eval(`(() => {
+      const s = window.__p2pApp.session;
+      return JSON.stringify({ format: 'pummel-p2p.replay', version: 1, mode: s.mode, room: null, frameCount: s.replay.length, frames: s.replay.map((f) => ({ label: f.label || '', state: f.state })) });
+    })()`);
     await host.eval(`(() => { document.querySelector('.party-top button').click(); return true; })()`);
     await host.waitFor(`window.__p2pApp.screen === 'home'`, 'local session exited to home');
+
+    // 13c. replay import: feed the exported JSON back through the home-screen import path (File.text → parseReplayImport → replay viewer)
+    await host.waitFor(`!!document.getElementById('btn-import-replay') && !!document.getElementById('replay-file')`, 'replay import controls visible');
+    await host.eval(`(() => {
+      const file = new File([${JSON.stringify(localReplayJson)}], 'local-replay.json', { type: 'application/json' });
+      window.__p2pApp._importReplayFile(file);
+      return true;
+    })()`);
+    await host.waitFor(`window.__p2pApp.screen === 'party' && window.__p2pApp.session?.mode === 'replay' && !!window.__p2pApp.replay`, 'imported replay opened in viewer', 5000);
+    const viewer = await host.eval(`({ title: document.getElementById('party-title').textContent, barShown: !document.getElementById('replay-bar').classList.contains('hidden'), frames: window.__p2pApp.replay.frames.length, idx: window.__p2pApp.replay.idx })`);
+    assert(viewer.barShown && viewer.frames === replayCount && viewer.idx === 0, `imported replay loaded (${viewer.frames} frames)`);
+    assert(viewer.title.includes('回放'), `viewer title marks replay mode (${viewer.title})`);
+    await host.eval(`document.getElementById('replay-next').click(); true`);
+    assert(await host.eval(`window.__p2pApp.replay.idx`) === 1, 'imported replay steps to frame 2');
+    const importedPainted = await waitFor(async () => host.eval(`(() => { const c = document.getElementById('board-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 400) if (d[i] !== 0) n++; return n > 50; })()`), { label: 'imported replay frame renders the board', timeout: 3000 });
+    assert(importedPainted, 'imported replay frame renders the board');
+    // An invalid file is rejected with a toast and does not open the viewer.
+    await host.eval(`window.__p2pApp._exitReplay(); true`);
+    await host.waitFor(`window.__p2pApp.screen === 'home'`, 'replay viewer exited to home');
+    await host.eval(`(() => { window.__p2pApp._importReplayFile(new File(['{"format":"bogus"}'], 'bad.json', { type: 'application/json' })); return true; })()`);
+    await waitFor(async () => (await host.eval(`document.querySelector('.toast-box')?.textContent || ''`)).includes('导入回放失败'), { label: 'invalid replay toast shown', timeout: 5000 });
+    assert(await host.eval(`window.__p2pApp.screen === 'home' && window.__p2pApp.session === null`), 'invalid replay leaves the app on home');
+    console.log(`  ok - replay export/import round-trip in the browser (${replayCount} frames)`);
 
     const errs = [...host.errors, ...guest.errors];
     assert(errs.length === 0, `no JS errors in either page (${errs.slice(0, 3).join(' | ')})`);

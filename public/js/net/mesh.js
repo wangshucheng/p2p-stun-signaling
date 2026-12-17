@@ -1,6 +1,25 @@
 import { ApiError } from './api.js';
 
 /**
+ * Decide how one broadcast should be delivered to `targets`.
+ * - Targets with an open DataChannel get the message directly.
+ * - If every target must use the relay, ONE server-side broadcast (`relay` without `to`)
+ *   replaces N targeted POSTs, which keeps the signaling rate independent of room size.
+ * - If only some targets need the relay, send targeted relays just to those (a broadcast
+ *   would duplicate the message to the already-served DataChannel peers).
+ */
+export function planBroadcast(targets, isOpen, { forceRelay = false } = {}) {
+  const dcTargets = [];
+  const relayTargets = [];
+  for (const id of targets) {
+    if (!forceRelay && isOpen(id)) dcTargets.push(id);
+    else relayTargets.push(id);
+  }
+  const relayBroadcast = relayTargets.length > 0 && relayTargets.length === targets.length;
+  return { dcTargets, relayTargets: relayBroadcast ? [] : relayTargets, relayBroadcast };
+}
+
+/**
  * Star-topology WebRTC mesh on top of the long-poll signaling server.
  *
  * - The room host is the hub. Every guest keeps one RTCPeerConnection + reliable
@@ -11,7 +30,7 @@ import { ApiError } from './api.js';
  * - Handles join/leave/kick/host-change notifications from the poll stream.
  */
 export class PartyMesh {
-  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = () => {}, forceRelay = false }) {
+  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = (type = '', payload = null) => {}, forceRelay = false }) {
     this.api = api;
     this.peerId = peerId;
     this.hostPeerId = hostPeerId || null;
@@ -78,7 +97,11 @@ export class PartyMesh {
           this.onEvent('fatal', { err });
           break;
         }
-        await new Promise((r) => setTimeout(r, 1500));
+        // 429: honor Retry-After instead of hammering the limiter; the cursor keeps missed messages.
+        const backoffMs = err instanceof ApiError && err.status === 429
+          ? Math.min(5000, Math.max(500, (Number(err.retryAfterSec) || 1) * 1000))
+          : 1500;
+        await new Promise((r) => setTimeout(r, backoffMs));
       }
     }
   }
@@ -249,29 +272,45 @@ export class PartyMesh {
     return !!(link && link.dc && link.dc.readyState === 'open');
   }
 
+  /** Send one relay signaling message; retries once on 429 honoring Retry-After. */
+  async _relaySend(payload) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await this.api.signal(payload);
+        this.relayTx += 1;
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 429 && attempt === 0) {
+          const retryMs = Math.min(2000, Math.max(100, (Number(err.retryAfterSec) || 1) * 1000));
+          await new Promise((r) => setTimeout(r, retryMs));
+          if (!this.running) return false;
+          continue;
+        }
+        if (err instanceof ApiError && (err.status === 409 || err.status === 404) && payload.to) this._dropLink(payload.to);
+        return false;
+      }
+    }
+    return false;
+  }
+
   /**
    * Sends to a single peer over DataChannel, falling back to signaling relay.
    * `forceRelay` skips the DataChannel (used to resend state to a peer whose old channel may be stale).
+   * Resolves true when handed to the DataChannel, false when sent over relay or dropped.
    */
   async sendTo(peerId, data, { forceRelay = false } = {}) {
     if (!peerId || peerId === this.peerId) return false;
-    if (!this.forceRelay) {
+    if (!this.forceRelay && !forceRelay) {
       const link = this.links.get(peerId);
-      if (!forceRelay && link && link.dc && link.dc.readyState === 'open') {
+      if (link && link.dc && link.dc.readyState === 'open') {
         try {
           link.dc.send(JSON.stringify(data));
           return true;
         } catch { /* fall through to relay */ }
       }
     }
-    try {
-      await this.api.signal({ type: 'relay', to: peerId, data });
-      this.relayTx += 1;
-      return false;
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 409 || err.status === 404)) this._dropLink(peerId);
-      return false;
-    }
+    await this._relaySend({ type: 'relay', to: peerId, data });
+    return false;
   }
 
   /** Lightweight diagnostics used by the browser E2E tests. */
@@ -281,13 +320,30 @@ export class PartyMesh {
     return { forceRelay: this.forceRelay, links: this.links.size, open, relayTx: this.relayTx, relayRx: this.relayRx };
   }
 
-  /** Sends to every other peer (host fans out per peer; guest goes to host). */
+  /**
+   * Sends to every other peer. Host fans out over open DataChannels and collapses the
+   * relay fallback into ONE broadcast `/api/signal` message; guests just talk to the host.
+   */
   sendBroadcast(data) {
     const targets = this.peers.map((p) => p.peerId).filter((id) => id !== this.peerId);
     if (this.hostPeerId && this.peerId !== this.hostPeerId) {
       if (targets.includes(this.hostPeerId)) this.sendTo(this.hostPeerId, data);
       return;
     }
-    for (const id of targets) this.sendTo(id, data);
+    if (!targets.length) return;
+    const plan = planBroadcast(targets, (id) => this.isOpen(id), { forceRelay: this.forceRelay });
+    for (const id of plan.dcTargets) {
+      const link = this.links.get(id);
+      try {
+        link.dc.send(JSON.stringify(data));
+      } catch {
+        this._relaySend({ type: 'relay', to: id, data });
+      }
+    }
+    if (plan.relayBroadcast) {
+      this._relaySend({ type: 'relay', data });
+      return;
+    }
+    for (const id of plan.relayTargets) this._relaySend({ type: 'relay', to: id, data });
   }
 }

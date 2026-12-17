@@ -1,37 +1,16 @@
 import { GameCore } from '/shared/game-core.js';
 import { createMinigame, MINIGAMES } from '/shared/minigames/index.js';
 import { ITEMS } from '/shared/items.js';
+import { isValidRestoreState } from '/shared/restore.js';
+import { appendReplayFrame, REPLAY_MAX_FRAMES } from '/shared/replay.js';
+import { shouldSendMgInput } from '/shared/mg-input.js';
 import { formatEvent } from './events-text.js';
 
 const BLANK = { left: false, right: false, up: false, down: false, action: false };
-const REPLAY_MAX = 600;
+/** Snapshot broadcast cadence while a minigame runs. 10 Hz stays inside the poll/signal rate budget on the relay path. */
+export const MG_SYNC_INTERVAL_MS = 100;
 
-/** Structural validation for a host snapshot handed back by a guest after a host reload. */
-export function isValidRestoreState(st, hostId = null) {
-  if (!st || typeof st !== 'object') return false;
-  if (st.phase !== 'playing' && st.phase !== 'finished') return false;
-  if (!Array.isArray(st.players) || st.players.length < 2 || st.players.length > 8) return false;
-  if (!st.settings || typeof st.settings !== 'object') return false;
-  if (!st.turn || typeof st.turn !== 'object' || typeof st.turn.phase !== 'string') return false;
-  if (!st.board || !Array.isArray(st.board.tiles) || st.board.tiles.length < 8) return false;
-  if (!Number.isInteger(st.currentSeat) || st.currentSeat < 0 || st.currentSeat >= st.players.length) return false;
-  if (!Number.isFinite(st.round) || st.round < 1) return false;
-  const ids = new Set();
-  for (const p of st.players) {
-    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !p.id || typeof p.name !== 'string') return false;
-    if (ids.has(p.id)) return false;
-    ids.add(p.id);
-    if (!Array.isArray(p.items)) return false;
-    if (!Number.isFinite(p.coins) || !Number.isFinite(p.pos) || !Number.isFinite(p.trophies)) return false;
-  }
-  if (hostId && !ids.has(hostId)) return false;
-  if (st.minigame) {
-    if (typeof st.minigame.id !== 'string' || !MINIGAMES[st.minigame.id]) return false;
-    if (!Number.isInteger(st.minigame.index)) return false;
-  }
-  if (st.turn.phase === 'minigame' && !st.minigame) return false;
-  return true;
-}
+export { isValidRestoreState };
 
 function fire(list, ...args) {
   for (const fn of list) {
@@ -45,7 +24,7 @@ function fire(list, ...args) {
  * `mgsync` snapshots over the PartyMesh (DataChannel when open, relay otherwise).
  */
 export class OnlineHostSession {
-  constructor({ mesh, myPeerId, peers = [], botCount = 0, settings = {}, getInput, restoreState = null } = {}) {
+  constructor({ mesh = null, myPeerId = null, peers = [], botCount = 0, settings = {}, getInput = undefined, restoreState = null } = {}) {
     this.mode = 'host';
     this.mesh = mesh;
     this.myPeerId = myPeerId;
@@ -69,6 +48,7 @@ export class OnlineHostSession {
     this._raf = 0;
     this._last = 0;
     this._mgBroadcastAt = 0;
+    this._mgSyncIntervalMs = MG_SYNC_INTERVAL_MS;
     this._botTimer = null;
     this._destroyed = false;
     this._hasBotControl = false;
@@ -174,14 +154,7 @@ export class OnlineHostSession {
   }
 
   _recordReplay(label = '') {
-    const st = this.core.state;
-    const last = this.replay[this.replay.length - 1];
-    if (last && last.state.lastEventId === st.lastEventId && last.state.phase === st.phase) {
-      if (label && !last.label) last.label = String(label).slice(0, 90);
-      return;
-    }
-    this.replay.push({ state: JSON.parse(JSON.stringify(st)), label: String(label || '').slice(0, 90) });
-    while (this.replay.length > REPLAY_MAX) this.replay.shift();
+    appendReplayFrame(this.replay, this.core.state, label, REPLAY_MAX_FRAMES);
   }
 
   _afterMutation() {
@@ -239,7 +212,7 @@ export class OnlineHostSession {
       this._finishMinigame();
       return;
     }
-    if (now - this._mgBroadcastAt > 50 && this.sim) {
+    if (now - this._mgBroadcastAt > this._mgSyncIntervalMs && this.sim) {
       this._mgBroadcastAt = now;
       this.mesh.sendBroadcast({ k: 'mgsync', mg: { id: this.mgId, index: this.mgIndex, snapshot: this.sim.snapshot() } });
     }
@@ -333,7 +306,7 @@ export class OnlineHostSession {
  * Online guest session: renders host snapshots, sends intents + minigame input.
  */
 export class OnlineGuestSession {
-  constructor({ mesh, myPeerId } = {}) {
+  constructor({ mesh = null, myPeerId = null } = {}) {
     this.mode = 'guest';
     this.mesh = mesh;
     this.myPeerId = myPeerId;
@@ -349,13 +322,7 @@ export class OnlineGuestSession {
   _recordReplay(label = '') {
     const st = this.state;
     if (!st) return;
-    const last = this.replay[this.replay.length - 1];
-    if (last && last.state.lastEventId === st.lastEventId && last.state.phase === st.phase) {
-      if (label && !last.label) last.label = String(label).slice(0, 90);
-      return;
-    }
-    this.replay.push({ state: JSON.parse(JSON.stringify(st)), label: String(label || '').slice(0, 90) });
-    while (this.replay.length > REPLAY_MAX) this.replay.shift();
+    appendReplayFrame(this.replay, st, label, REPLAY_MAX_FRAMES);
   }
 
   on(event, fn) {
@@ -391,7 +358,7 @@ export class OnlineGuestSession {
    */
   sendMgInput(input, now = 0, force = false) {
     if (!this.mg || !this.mesh.hostPeerId) return false;
-    if (!force && now && now - this._lastInputSent < 45) return false;
+    if (!shouldSendMgInput(this._lastInputSent, now, force)) return false;
     this._lastInputSent = now;
     this.mesh.sendTo(this.mesh.hostPeerId, { k: 'mgInput', mgIndex: this.mg.index, input: input || BLANK });
     return true;

@@ -4,7 +4,7 @@
 
 ## 1. 认证
 
-- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join` 外，其余接口（含 `GET /api/session`、`GET /api/ice`、`GET /api/poll`、`POST /api/signal`、`PATCH /api/rooms/:id`、`POST /api/rooms/:id/kick`、`POST /api/leave`）需要 `Authorization: Bearer <token>`。
+- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join` 外，其余接口（含 `GET /api/session`、`GET /api/ice`、`GET /api/poll`、`POST /api/signal`、`PATCH /api/rooms/:id`、`POST /api/rooms/:id/kick`、`POST /api/leave`、`GET/PUT /api/rooms/:id/checkpoint`）需要 `Authorization: Bearer <token>`。
 - `POST /api/leave` 额外接受 `Content-Type: text/plain` 的 JSON 体并把 `token` 放在 body 中（便于 `navigator.sendBeacon`）。
 - 令牌格式：`v1.<base64url(payload)>.<base64url(hmacSha256(secret, "v1." + payloadB64))>`。
   - payload：`{sub: peerId, room: roomId, playerId, name, iat, exp}`（秒）。
@@ -15,32 +15,39 @@
 
 | 方法与路径 | 限流桶 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
-| `GET /api/health` | ip | — | `200 {ok, app:"pummel-p2p", version, uptimeSec, rooms}` |
-| `GET /api/config` | ip | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes}` |
-| `GET /api/rooms` | ip | — | `200 {ok, rooms: RoomSummary[], maxPeers}`（仅公开房间，按 `updatedAt` 降序，最多 `maxRoomsListed`） |
-| `POST /api/rooms` | roomCreate | `{name, playerId, roomName?, password?, public?, maxPeers?}` | `201 {ok, room, peerId, token, peers, hostPeerId, seq, expiresIn}` |
-| `POST /api/rooms/:id/join` | join | `{name, playerId, password?}` | `200 {ok, room, peerId, token, peers, hostPeerId, seq, expiresIn}` |
-| `GET /api/rooms/:id` | ip | — | `200 {ok, room, peers, hostPeerId}` |
-| `PATCH /api/rooms/:id` | ip | Bearer + `{name?, isPublic?, phase?}` | `200 {ok, room}`（仅房主，`403 NOT_HOST`） |
-| `POST /api/rooms/:id/kick` | ip | Bearer + `{peerId}` | `200 {ok}`（仅房主；目标封禁 `limits.banMs`） |
-| `GET /api/poll?since=&wait=` | poll | Bearer | `200 {ok, messages, peers, hostPeerId, seq, truncated}` |
-| `POST /api/signal` | signal | Bearer + `{type, to?, data?}` | `200 {ok, seq, broadcast}` |
-| `POST /api/leave` | ip | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
-| `GET /api/ice` | ice | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
-| `GET /api/session` | ip | Bearer | `200 {ok, room, peerId, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
+| `GET /api/health` | ip（按 IP） | — | `200 {ok, app:"pummel-p2p", version, uptimeSec, rooms, peers, players, spectators, activePolls, historyMessages, historyBytes, checkpoints, rateLimited}`（聚合计数，无身份信息；`activePolls` 为挂起中的长轮询数，`checkpoints` 为已保存检查点的房间数，`rateLimited` 为启动以来 429 次数） |
+| `GET /api/config` | ip（按 IP） | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes}` |
+| `GET /api/rooms` | ip（按 IP） | — | `200 {ok, rooms: RoomSummary[], maxPeers}`（仅公开房间，按 `updatedAt` 降序，最多 `maxRoomsListed`） |
+| `POST /api/rooms` | ip + roomCreate（按 IP） | `{name, playerId, roomName?, password?, public?, maxPeers?}` | `201 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；响应同时 `Set-Cookie: p2p_cid=<签名身份>; HttpOnly; SameSite=Lax`（跨域白名单来源的请求为 `SameSite=None; Secure`）`; Path=/; Max-Age=30天`（HTTPS 时加 `Secure`） |
+| `POST /api/rooms/:id/join` | ip + join（按 IP） | `{name, playerId, password?, spectator?}` | `200 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；`spectator:true` 以观战身份加入（不占玩家座位，上限 `limits.maxSpectatorsPerRoom`） |
+| `GET /api/rooms/:id` | ip（按 IP） | — | `200 {ok, room, peers, hostPeerId}` |
+| `PATCH /api/rooms/:id` | ip（按 peer） | Bearer + `{name?, isPublic?, phase?}` | `200 {ok, room}`（仅房主，`403 NOT_HOST`） |
+| `POST /api/rooms/:id/kick` | ip（按 peer） | Bearer + `{peerId}` | `200 {ok}`（仅房主；按目标成员加入时记录的 `playerId` + 签名身份 cookie `cid` 封禁 `limits.banMs`，并按 `limits.banByIp` 决定是否叠加目标 IP：`auto`（默认）＝目标 IP 未被其他当前在房成员共享时叠加，`true` 始终叠加，`false` 不叠加；绝不使用踢人者自己的 IP） |
+| `GET /api/rooms/:id/checkpoint` | ip（按 peer） | Bearer | `200 {ok, checkpoint:{state, savedAt, lastEventId}}`；仅房主，无检查点 `404 NO_CHECKPOINT`，非房主 `403 NOT_HOST`（房主刷新恢复用） |
+| `PUT /api/rooms/:id/checkpoint` | ip + checkpoint（按 peer） | Bearer + `{state}` | `200 {ok, bytes, savedAt, lastEventId}`；仅房主；`state` JSON 超过 `limits.maxCheckpointBytes`（默认 49152）→ `413 CHECKPOINT_TOO_LARGE`；非对象 `400 BAD_STATE`；房主离开/超时后检查点自动清除 |
+| `GET /api/poll?since=&wait=` | ip + poll（按 peer） | Bearer | `200 {ok, messages, peers, hostPeerId, seq, truncated}` |
+| `POST /api/signal` | ip + signal（按 peer） | Bearer + `{type, to?, data?}` | `200 {ok, seq, broadcast}` |
+| `POST /api/leave` | ip（按 peer） | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
+| `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
+| `GET /api/session` | ip（按 peer） | Bearer | `200 {ok, room, peerId, role, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
 
 **校验规则**
 
 - `playerId`：`/^[A-Za-z0-9_-]{6,48}$/`，非法 `400 INVALID_PLAYER_ID`。
 - `roomId`：服务端规范化为大写，`/^[A-Z0-9_-]{4,32}$/`；不存在 `404 ROOM_NOT_FOUND`。
-- 房间密码：错误 `403 BAD_PASSWORD`；被封禁 `403 BANNED`；满员 `409 ROOM_FULL`。
+- 房间密码：每房随机 16 字节盐做 SHA-256，常量时间比较；错误 `403 BAD_PASSWORD`；被封禁 `403 BANNED`；玩家座位满 `409 ROOM_FULL`；观战位满 `409 SPECTATORS_FULL`。
 - `name` 清洗控制字符与 `<>`，按 `limits.nameMaxLen` 截断。
 - 请求体超过 `limits.maxBodyBytes` → `413 BODY_TOO_LARGE`；`Content-Type` 非 `application/json` → `415 UNSUPPORTED_MEDIA_TYPE`；非 JSON 对象 → `400 BAD_REQUEST`。
-- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。
+- `POST /api/signal` 的 `data` 按 **UTF-8 字节**检查类型上限：`relay` 为 `limits.maxRelayBytes`（默认 32768），其余类型为 `limits.maxSignalBytes`（默认 16384）；超限 `413 DATA_TOO_LARGE`。
+- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房）与非法/缺失令牌的请求按**客户端 IP** 计桶；通过鉴权的 poll/signal/ice/checkpoint/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。
 
-**RoomSummary**：`{id, name, phase, peers, maxPeers, full, hasPassword, createdAt, updatedAt}`（不含令牌、密码哈希、封禁表）。
+**RoomSummary**：`{id, name, phase, peers, spectators, totalPeers, maxPeers, maxSpectators, full, spectatorFull, hasPassword, createdAt, updatedAt}`（`peers` 为已占玩家座位数，`spectators` 为观战人数，均不含令牌、密码/盐/哈希、封禁表、peer IP、检查点）。
 
-**Peer（公开视图）**：`{peerId, name, playerId, isHost, joinedAt}`。
+**Peer（公开视图）**：`{peerId, name, playerId, role, isHost, joinedAt}`（`role: "player" | "spectator"`；`cid` 与 `ip` 仅服务端内部保存，不对外返回）。
+
+**身份 cookie（p2p_cid）**：首次建/加房时服务端生成 16 位 hex 随机 id 并用令牌密钥签名（`<id>.<hmac>`），以 `HttpOnly; Path=/` 下发，30 天有效；同源请求为 `SameSite=Lax`（HTTPS 时加 `Secure`），请求带 `Origin` 且与 API 不同源（跨域部署）时为 `SameSite=None; Secure`（需 HTTPS 与 CORS 白名单来源，响应带 `Access-Control-Allow-Origin: <origin>` + `Access-Control-Allow-Credentials: true`，客户端 `fetch` 使用 `credentials:'include'`）。后续请求若携带且签名有效则复用，否则重新签发。它是踢人封禁的附加键（提高“清 localStorage 换 playerId”的骚扰成本），不参与鉴权。若浏览器第三方 cookie 策略拦截跨站 cookie，则该场景退化为仅按 `playerId`（及 `banByIp` 的 IP 键）封禁。
+
+**房主检查点（/api/rooms/:id/checkpoint）**：房主客户端在每次权威状态变化后（客户端 800ms 节流，`pagehide` 时以 `keepalive` 立即冲刷）上传最新 `state`；仅当前房主可 `PUT`/`GET`，内容保存在房间内存（不落盘），房主离开/超时触发 `host-changed` 时清空。用途：房主刷新恢复时作为权威锚点（`chooseRestoreState` 默认采用检查点，只有 ≥2 名不同访客提交相同快照且 `lastEventId` 严格更大时才用访客共识覆盖），也允许零访客（仅房主 + 机器人）时恢复。`PUT` 只校验对象与字节上限，不校验游戏语义——完整性由房主令牌保证，客户端恢复前仍会经 `isValidRestoreState` 再校验一次。
 
 **会话恢复端点（GET /api/session）**
 
@@ -62,7 +69,7 @@
 
 ### 信令类型（/api/signal 的 type）
 
-`offer` / `answer` / `candidate` / `reset` / `relay` / `bye`。`to` 为空表示广播；`to === from` → `400 INVALID_TARGET`；目标不在房间 → `409 PEER_NOT_FOUND`。`data` 序列化后不得超过 `maxBodyBytes`（`413 DATA_TOO_LARGE`）。
+`offer` / `answer` / `candidate` / `reset` / `relay` / `bye`。`to` 为空表示广播；`to === from` → `400 INVALID_TARGET`；目标不在房间 → `409 PEER_NOT_FOUND`。`data` 按 UTF-8 字节检查类型上限：`relay` ≤ `limits.maxRelayBytes`（默认 32768），其余 ≤ `limits.maxSignalBytes`（默认 16384），超限 `413 DATA_TOO_LARGE`。广播 `relay` 由服务端一次扇出给房间内除发送者外的所有成员（含观战者），`PartyMesh.sendBroadcast` 在全员需中继时只发一条无 `to` 的广播 relay。
 
 > `reset` 在房主标签页刷新/重启 mesh 时以广播发送（`{reason:'host-restarted'}`）。访客收到后丢弃旧 RTCPeerConnection 并立即向房主重新发起 offer，避免旧连接半开导致 `sync`/`mgsync` 停滞。`bye` 仍仅表示离开，不触发重连。
 
@@ -72,9 +79,9 @@
 
 | type | data | 说明 |
 | --- | --- | --- |
-| `peer-joined` | `{peerId, name, playerId, isHost}` | 新成员加入 |
+| `peer-joined` | `{peerId, name, playerId, role, isHost}` | 新成员加入（`role: player \| spectator`） |
 | `peer-left` | `{peerId, name, playerId, reason}` | `reason`: `left` / `kicked` / `timeout` |
-| `host-changed` | `{hostPeerId, oldHostPeerId}` | 房主离开后的继任选举结果（最早加入者优先，`joinedAt` 相同按 `peerId` 字典序） |
+| `host-changed` | `{hostPeerId, oldHostPeerId}` | 房主离开/超时后的继任选举结果：优先有座位的玩家，其次观战者；同级按 `joinedAt` 最早、再按 `peerId` 字典序。客户端收到后由新房主用最新快照迁移权威状态（见 §协议/架构），其余访客等待新 `sync`，3 秒无接管才回大厅 |
 | `kicked` | `{peerId}` | 定向给被踢者；被踢者应退出 |
 
 ## 4. 应用层（PartyMesh 传输的业务消息）
@@ -84,12 +91,12 @@
 | k | 方向 | 字段 | 说明 |
 | --- | --- | --- | --- |
 | `sync` | 房主→全员 | `{state, events[], mg}` | 完整权威状态快照 + 本批次事件（`eid` 递增）+ 当前小游戏 `{id, index, snapshot}` 或 `null` |
-| `mgsync` | 房主→全员 | `{mg: {id, index, snapshot}}` | 小游戏期间的 20Hz 轻量快照 |
+| `mgsync` | 房主→全员 | `{mg: {id, index, snapshot}}` | 小游戏期间的 10Hz 轻量快照（`MG_SYNC_INTERVAL_MS = 100`；纯中继时合并为单条广播 relay） |
 | `intent` | 访客→房主 | `{op: 'roll'\|'useItem'\|'shopBuy', itemId?, targetId?}` | 操作请求；房主按 `GameCore` 规则校验 |
-| `mgInput` | 访客→房主 | `{mgIndex, input: {left, right, up, down, action}}` | 小游戏输入（按住时约 20Hz 节流；按下/松开等边沿变化立即发送且不受节流限制；索引不匹配则丢弃） |
+| `mgInput` | 访客→房主 | `{mgIndex, input: {left, right, up, down, action}}` | 小游戏输入（按住时由 `shouldSendMgInput` 按 45ms 节流；按下/松开等边沿变化立即发送且不受节流限制；索引不匹配则丢弃） |
 | `hello` | 访客→房主 | `{}` | 访客刷新/重连后请求补发权威快照（`{k:'hello'}`）；房主收到后以 `relay` 强制定向回发当前 `sync` |
 | `hostResume` | 房主→全员 | `{nonce}` | 房主刷新恢复后广播，向访客索取各自持有的最新权威状态快照；`nonce` 用于匹配本轮请求 |
-| `resumeState` | 访客→房主 | `{nonce, state}` | 访客对 `hostResume` 的应答：回传当前 `OnlineGuestSession.state`（强制走 `relay` 防旧 DataChannel 吞噬）；房主按 `lastEventId`（次级 `minigameIndex`）选取最靠前的一份做结构校验后恢复 |
+| `resumeState` | 访客→房主 | `{nonce, state}` | 访客对 `hostResume` 的应答：回传当前 `OnlineGuestSession.state`（强制走 `relay` 防旧 DataChannel 吞噬）；房主去重（每个 `from` 仅保留最新一条，最多 16 条）后交 `pickRestoreSnapshot`：`isValidRestoreState` 结构+语义过滤 → 同一规范化 JSON 快照被最多不同访客提交者胜出 → 平票取 `lastEventId` 最大；最终由 `chooseRestoreState` 与服务器检查点比较（检查点优先，≥2 访客共识且 `lastEventId` 严格更大才覆盖） |
 | `chat` | 访客→房主 | `{text}` | 访客提交聊天；房主补全 `from/name` 后广播 |
 | `chat` | 房主→全员 | `{from, name, text}` | 聊天广播（同时回显给发送者的本地列表） |
 | `error` | 房主→访客 | `{message}` | 操作被拒绝（非法回合、金币不足等） |
@@ -98,9 +105,11 @@
 
 协议本身没有为回放新增消息：回放帧完全由各客户端在本地 `sync` / 状态变化时记录，回放控制条只在本地渲染，不产生任何网络流量。
 
-强制中继调试开关：客户端 URL 带 `?relay=1`（或 `window.__P2P_FORCE_RELAY__ = true`）时，`PartyMesh` 不创建、不发起 WebRTC 连接，所有 `sendTo` 一律调用 `POST /api/signal {type:'relay', to, data}`；业务消息格式与 DataChannel 路径完全一致，`mesh.stats()` 返回 `{forceRelay, links, open, relayTx, relayRx}` 供 E2E 断言。
+强制中继调试开关：客户端 URL 带 `?relay=1`（或 `window.__P2P_FORCE_RELAY__ = true`）时，`PartyMesh` 不创建、不发起 WebRTC 连接，所有 `sendTo` 一律调用 `POST /api/signal {type:'relay', to, data}`；广播（全员需中继）为无 `to` 的单条广播 relay，部分成员需中继时仅向缺失者定向发送；业务消息格式与 DataChannel 路径完全一致，`mesh.stats()` 返回 `{forceRelay, links, open, relayTx, relayRx}` 供 E2E 断言。
 
-房主刷新恢复流程：房主同样用原令牌调用 `GET /api/session`（返回的 `hostPeerId === peerId`，服务端在 `peerStaleMs` 内保留其 host 身份）→ mesh 启动并广播 `reset` 让访客重建连接 → 广播 `hostResume{nonce}` → 在线访客各自以 `resumeState{nonce, state}` 应答 → 房主在 900ms 收集窗口内选 `lastEventId` 最大且通过 `isValidRestoreState` 校验的快照，重建 `OnlineHostSession`（`restoreState`）并广播新 `sync`。若快照中 `turn.phase === 'minigame'`，同一 `minigame.id/index` 的小游戏模拟器以新种子从 `t=0` 重新开始（棋盘、金币、道具、奖杯、回合归属均保留）。
+房主刷新恢复流程：房主同样用原令牌调用 `GET /api/session`（返回的 `hostPeerId === peerId`，服务端在 `peerStaleMs` 内保留其 host 身份）→ mesh 启动并广播 `reset` 让访客重建连接，同时 `GET /api/rooms/:id/checkpoint` 取回上一段房主会话上传的权威检查点（若存在）→ 广播 `hostResume{nonce}` → 在线访客各自以 `resumeState{nonce, state}` 应答 → 900ms 后 `pickRestoreSnapshot` 得出共识候选，`chooseRestoreState({checkpoint, consensus})` 决断：检查点有效则默认采用，仅当 `consensus.count >= 2` 且 `lastEventId` 严格更大时用共识覆盖；无有效检查点时回退到共识。随后重建 `OnlineHostSession`（`restoreState`）、广播新 `sync` 并把恢复后的状态重新写入检查点。若快照中 `turn.phase === 'minigame'`，同一 `minigame.id/index` 的小游戏模拟器以新种子从 `t=0` 重新开始（棋盘、金币、道具、奖杯、回合归属均保留）。零访客（仅房主 + 机器人）时只要有检查点即可恢复，不再必然回大厅。
+
+房主离开迁移流程（无需新增协议消息）：服务端广播 `peer-left` + `host-changed` → 新 `hostPeerId` 对应的客户端用自己 `OnlineGuestSession.state` 调 `buildHostMigrationState(state, {departedHostId})`（`isValidRestoreState` 语义校验 + 旧房主座位 `isBot=true` / 名字加 `(托管)`）→ 以 `restoreState` 新建 `OnlineHostSession` 并立即广播 `sync` → 其余访客收到 `sync` 即继续对局（提示「新房主已接管」），3 秒内未收到则回大厅。新 `sync` 的 `state.players` 中旧房主的 `peerId` 保留为托管座位，重新加入的旧房主使用新 `peerId`，因此自然成为观战者。
 
 `state` 即 `GameCore.state` 的 JSON 深拷贝，包含：`phase`、`settings`、`board`、`players[]`、`currentSeat`、`round`、`turn{phase, itemUsed, extraRoll, extraRollUsed}`、`traps`、`pendingMinigame`、`minigame`、`minigameIndex`、`winnerId`、`lastEventId`。
 

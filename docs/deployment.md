@@ -35,6 +35,7 @@
 | `P2P_SECRET` | 空（生成临时密钥并告警） | 令牌签名密钥，≥ 8 字符；生产必填 |
 | `P2P_TOKEN_TTL_SEC` | `43200` | 令牌有效期（60–31536000） |
 | `P2P_TRUST_PROXY` | `false` | 在反向代理后设为 `1`/`true` |
+| `P2P_TRUST_PROXY_HOPS` | `1` | 信任 `X-Forwarded-For` 从右数第 N 项（1–10）为真实客户端 IP；对应实际代理层数，需与代理“追加写 XFF”的配置匹配 |
 | `P2P_CORS_ORIGINS` | 空 | 跨域前端来源，逗号分隔 |
 | `P2P_CSP_CONNECT_SRC` | 空 | 追加 CSP connect-src，逗号分隔 |
 | `P2P_STUN_URLS` | 内置 3 个公共 STUN | 逗号分隔 |
@@ -46,6 +47,12 @@
 | `P2P_MAX_PEERS` | `8` | 房间人数上限（2–8） |
 | `P2P_MAX_ROOMS` | `500` | 房间总数上限 |
 | `P2P_MAX_BODY_BYTES` | `65536` | 请求体上限（256–1048576） |
+| `P2P_MAX_SIGNAL_BYTES` | `16384` | 非 `relay` 信令 `data` 的 UTF-8 字节上限（512–1048576） |
+| `P2P_MAX_RELAY_BYTES` | `32768` | `relay` 信令 `data` 的 UTF-8 字节上限（512–1048576） |
+| `P2P_MAX_HISTORY_BYTES` | `2097152` | 单房间消息历史总字节预算（4096–67108864），与 `maxHistory` 条数上限同时生效 |
+| `P2P_MAX_CHECKPOINT_BYTES` | `49152` | 房主检查点 `state` JSON 字节上限（1024–262144，且不得大于 `P2P_MAX_BODY_BYTES`）；超限上传返回 `413 CHECKPOINT_TOO_LARGE` |
+| `P2P_MAX_SPECTATORS` | `4` | 单房间观战位上限（0–32），不占玩家座位 |
+| `P2P_BAN_BY_IP` | `auto` | 踢人封禁叠加目标 IP 的策略：`auto` 仅当目标 IP 未被其他当前在房成员共享时记录（同 NAT 不误伤、独立 IP 难受骚扰者换号绕过）；`1`/`true` 始终叠加（同 NAT 必误伤）；`0`/`false` 关闭（仅 `playerId` + 签名 cookie） |
 | `P2P_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error`/`silent` |
 | `P2P_LOG_JSON` | `false` | `1` 输出 JSON 行日志 |
 | `P2P_STUN_HOST` / `P2P_STUN_PORT` / `P2P_STUN_FAMILY` / `P2P_STUN_RATE` | `0.0.0.0` / `3478` / `4` / `50` | 独立 STUN 服务参数（family 4 或 6） |
@@ -68,7 +75,7 @@ curl -s http://127.0.0.1:8000/api/health
 
 - `proxy_read_timeout 60s;`（大于 `limits.maxWaitMs`，默认 8s 即可）
 - `proxy_buffering off;`（长轮询响应立即透传）
-- `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 并设置 `P2P_TRUST_PROXY=1`
+- `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 并设置 `P2P_TRUST_PROXY=1`（服务端取 XFF 从右数第 `P2P_TRUST_PROXY_HOPS=1` 项；前面还有 CDN/负载均衡时把 `P2P_TRUST_PROXY_HOPS` 调为实际代理层数，避免取到客户端可伪造的最左项）
 - 若信令与前端不同源，给信令域名配好 CORS 白名单并让前端 `config.js` 的 `apiBase` 指向信令域名。
 
 ## 4. coturn（TURN 中继）
@@ -89,7 +96,7 @@ node scripts/build-site.mjs --api https://api.example.com
 # 将 deploy-site/ 上传到任意静态托管（对象存储/CDN/Pages）
 ```
 
-信令服务器侧设置 `P2P_CORS_ORIGINS=https://game.example.com`（可多个逗号分隔）。`config.js` 也可以不重新打包而直接在静态站覆盖（它只是赋 `window.__P2P_CONFIG__`）。
+信令服务器侧设置 `P2P_CORS_ORIGINS=https://game.example.com`（可多个逗号分隔）。`config.js` 也可以不重新打包而直接在静态站覆盖（它只是赋 `window.__P2P_CONFIG__`）。跨域部署必须使用 HTTPS：命中白名单的响应带 `Access-Control-Allow-Origin: <origin>` + `Access-Control-Allow-Credentials: true`，`p2p_cid` 以 `SameSite=None; Secure` 下发并由前端 `fetch` 以 `credentials:'include'` 携带；若浏览器禁用第三方 cookie，`p2p_cid` 会被丢弃，封禁退化为 `playerId`（及 `banByIp` 的 IP 键）。
 
 ## 6. Docker / docker-compose
 
@@ -119,9 +126,11 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 | --- | --- |
 | 启动报 `EACCES` 绑定端口失败 | Windows 保留端口段或 1024 以下端口无权限，换高端口（如 `P2P_PORT=18765`）或授权 |
 | 客户端 401 `UNAUTHORIZED` | 服务端 `P2P_SECRET` 是否改变；令牌 TTL 是否过期；时钟是否偏差 |
-| 客户端 429 | 同一出口 IP 人数多/刷新频繁；调大 `rateLimit.poll/signal/ip` |
-| 客户端 `PEER_GONE` | 45s 无轮询/无 `/api/session` 被清理（休眠/断网/直接关闭标签）或房间被踢；对局中访客/房主刷新页面会自动恢复，崩溃/断网超时则重新加入 |
-| 房主刷新后回到大厅并提示“未找到可恢复的对局快照” | 刷新期间没有在线访客（例如仅房主 + 机器人，或访客已全部离开/断开），无处获取权威快照；属于预期降级 |
+| 客户端 429 | 已鉴权路由（poll/signal/ice/checkpoint 等）按每个 `peer:<peerId>` 独立计桶，同 NAT 多成员不再共享配额；未鉴权路由（health/rooms 列表/建加房）与非法令牌仍按出口 IP 限流。客户端会按 `Retry-After` 自动退避重试；`GET /api/health` 看 `rateLimited` 是否持续增长；按需调大 `rateLimit.*`（默认 `poll` 600/16 每秒、`signal` 900/20 每秒、`checkpoint` 240/4 每秒为纯中继 10Hz `mgsync` 与检查点节流留的余量） |
+| 客户端 `PEER_GONE` | 45s 无轮询/无 `/api/session` 被清理（休眠/断网/直接关闭标签）或房间被踢；对局中访客/房主刷新页面会自动恢复；房主离开/超时后由新房主（优先有座位玩家，其次观战者）用最新快照接管对局，旧房主座位转成 `(托管)` 机器人，其余访客 3 秒内收到新 `sync` 即继续；只有无人可接管时才回大厅 |
+| 房主离开后其他访客停在“等待新房主接管” | 新房主客户端没有有效快照（例如其页面后台休眠）或网络中断；3 秒超时后会回大厅提示，重新加入并重开一局即可 |
+| 房主刷新后回到大厅并提示“未找到可恢复的对局快照” | 服务器没有该房间检查点（例如房主会话尚未完成任何一次上传，或房间已触发过 `host-changed` 被清空）且当前无有效访客应答；仅房主 + 机器人时正常情况下应凭检查点恢复，若仍失败请检查 `/api/health` 的 `checkpoints` 与 `PUT /api/rooms/:id/checkpoint` 是否返回 403/413 |
+| 房主刷新后进度比刷新前略旧 | 检查点为 800ms 节流上传（`pagehide` 时用 `keepalive` 冲刷）；若 <2 名访客提交更新快照则采用检查点，最多回退约一个节流窗口，属预期取舍 |
 | 无法建立直连但能玩 | 检查 `GET /api/ice` 的 `hasTurn`；配置 coturn 并核对共享密钥与防火墙端口 |
 | 静态资源 404 | 仅 `public/` 下 `/js/*`、`/styles.css`、`/config.js`、`/shared/*` 可访问，其它路径需放到 `public/js/` 或调整 `server.publicDir` 结构 |
 | 反向代理后所有人共享一个限流桶 | 设置 `P2P_TRUST_PROXY=1` 且确认代理写入 `X-Forwarded-For` |
@@ -130,15 +139,18 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 ## 9. 发布前验证清单
 
 ```bash
-npm test                      # 66 项自动化测试
+npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
+npm test                      # 96 项自动化测试（含房主检查点、banByIp auto、跨域 cookie、按 peer 限流、回放导入）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
-npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge）
+npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；含房主离开→访客接管对局、房主刷新恢复、回放导入查看与非法回放拒绝）
 npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
-curl -s $BASE/api/health
+curl -s $BASE/api/health      # 观察 rooms/peers/players/spectators/activePolls/historyMessages/historyBytes/checkpoints/rateLimited
 ```
 
-以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`（使用 runner 自带 Chrome 的无头 CDP）。
+可选类型检查（需本机有 `tsc`，如 `npm i -g typescript`）：`npm run typecheck`（`tsc -p jsconfig.json`，`checkJs` 严格度设为 `false`，用于 IDE 提示与接口契约校验，不阻塞 CI）。
+
+以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、`npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`（使用 runner 自带 Chrome 的无头 CDP）。
 
 排障提示：若怀疑是网络/中继路径问题，可在客户端 URL 后加 `?relay=1` 强制该端跳过 DataChannel 全程走信令 relay，对比是否恢复即可区分 NAT/ICE 问题与业务逻辑问题；`window.__p2pApp.mesh.stats()` 可查看 `links/open/relayTx/relayRx`。

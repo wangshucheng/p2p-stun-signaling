@@ -17,7 +17,28 @@ export function normalizeRoomId(v) {
 }
 
 function hashPassword(password, salt) {
-  return crypto.createHash('sha256').update('p2p-room:' + salt + ':' + password).digest('hex');
+  return crypto.createHash('sha256').update('p2p-room:' + salt + ':' + password).digest();
+}
+
+/** Constant-time comparison for two hex digests / buffers of equal length. */
+function digestEquals(a, b) {
+  const ba = Buffer.isBuffer(a) ? a : Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.isBuffer(b) ? b : Buffer.from(String(b || ''), 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+/**
+ * Ban keys are namespaced so a room can ban a playerId, an identity cookie and (optionally) an IP.
+ * `banByIp` accepts true/false or 'auto'; callers resolve 'auto' to a boolean before storing keys,
+ * and pass the config object at join time so any stored `ip:` key is always enforced.
+ */
+export function banKeysFor({ playerId, cid, ip }, { banByIp = false } = {}) {
+  const keys = [];
+  if (playerId) keys.push('pid:' + playerId);
+  if (cid) keys.push('cid:' + cid);
+  if (banByIp && ip) keys.push('ip:' + ip);
+  return keys;
 }
 
 /**
@@ -53,19 +74,35 @@ export class RoomManager {
       peerId: p.peerId,
       name: p.name,
       playerId: p.playerId,
+      role: p.role || 'player',
       isHost: room.hostPeerId === p.peerId,
       joinedAt: p.joinedAt,
     }));
   }
 
+  _roleCounts(room) {
+    let players = 0;
+    let spectators = 0;
+    for (const p of room.peers.values()) {
+      if (p.role === 'spectator') spectators += 1; else players += 1;
+    }
+    return { players, spectators };
+  }
+
   roomSummary(room) {
+    const counts = this._roleCounts(room);
+    const maxSpectators = this.config.limits.maxSpectatorsPerRoom ?? 4;
     return {
       id: room.id,
       name: room.name,
       phase: room.phase,
-      peers: room.peers.size,
+      peers: counts.players,
+      spectators: counts.spectators,
+      totalPeers: room.peers.size,
       maxPeers: room.maxPeers,
-      full: room.peers.size >= room.maxPeers,
+      maxSpectators,
+      full: counts.players >= room.maxPeers,
+      spectatorFull: counts.spectators >= maxSpectators,
       hasPassword: Boolean(room.passwordHash),
       createdAt: room.createdAt,
       updatedAt: room.updatedAt,
@@ -94,7 +131,7 @@ export class RoomManager {
     for (const [playerId, until] of room.banned) if (until <= now) room.banned.delete(playerId);
   }
 
-  createRoom({ name, roomName, hostName, playerId, isPublic = true, password = '', maxPeers }) {
+  createRoom({ name, roomName, hostName, playerId, isPublic = true, password = '', maxPeers, cid = null, ip = null }) {
     if (this.rooms.size >= this.config.limits.maxRooms) {
       throw new RoomError(503, 'ROOM_LIMIT', 'server room capacity reached, try again later');
     }
@@ -103,33 +140,42 @@ export class RoomManager {
       throw new RoomError(400, 'INVALID_MAX_PEERS', `maxPeers must be 2-${this.config.limits.maxPeersPerRoom}`);
     }
     const now = this.now();
+    const passwordSalt = crypto.randomBytes(16).toString('hex');
     const room = {
       id: this._newRoomId(),
       name: String(roomName || `${hostName}的房间`).slice(0, this.config.limits.roomNameMaxLen),
       isPublic: Boolean(isPublic),
-      passwordHash: password ? hashPassword(password, 'salt') : null,
+      passwordSalt,
+      passwordHash: password ? hashPassword(password, passwordSalt) : null,
       maxPeers: maxP,
       createdAt: now,
       updatedAt: now,
       seq: 0,
       history: [],
+      historyBytes: 0,
       peers: new Map(),
       hostPeerId: null,
       phase: 'lobby',
       banned: new Map(),
+      // Last authoritative snapshot uploaded by the current host (memory only, cleared when
+      // the host leaves/times out). Lets a reloading host recover without trusting a single guest.
+      checkpoint: null,
     };
     this.rooms.set(room.id, room);
-    const peer = this._addPeer(room, { name: hostName, playerId });
+    const peer = this._addPeer(room, { name: hostName, playerId, cid, ip });
     room.hostPeerId = peer.peerId;
     return { room, peer };
   }
 
-  _addPeer(room, { name, playerId }) {
+  _addPeer(room, { name, playerId, role = 'player', cid = null, ip = null }) {
     const now = this.now();
     const peer = {
       peerId: this._newPeerId(room),
       name: String(name).slice(0, this.config.limits.nameMaxLen),
       playerId: String(playerId).slice(0, 64),
+      role: role === 'spectator' ? 'spectator' : 'player',
+      cid: cid || null,
+      ip: ip || null,
       joinedAt: now,
       lastSeen: now,
       waiter: null,
@@ -139,20 +185,30 @@ export class RoomManager {
     return peer;
   }
 
-  joinRoom(roomId, { name, playerId, password = '' }) {
+  joinRoom(roomId, { name, playerId, password = '', spectator = false, ip = null, cid = null }) {
     const room = this.getRoom(roomId);
     if (!room) throw new RoomError(404, 'ROOM_NOT_FOUND', 'room not found');
     this._purgeBans(room);
-    if (room.banned.has(playerId)) throw new RoomError(403, 'BANNED', 'you were kicked from this room');
-    if (room.peers.size >= room.maxPeers) {
+    for (const key of banKeysFor({ playerId, cid, ip }, this.config.limits)) {
+      if (room.banned.has(key)) throw new RoomError(403, 'BANNED', 'you were kicked from this room');
+    }
+    const counts = this._roleCounts(room);
+    let role = 'player';
+    if (spectator) {
+      const maxSpec = this.config.limits.maxSpectatorsPerRoom ?? 4;
+      if (counts.spectators >= maxSpec) {
+        throw new RoomError(409, 'SPECTATORS_FULL', `spectator slots are full (${maxSpec})`);
+      }
+      role = 'spectator';
+    } else if (counts.players >= room.maxPeers) {
       throw new RoomError(409, 'ROOM_FULL', `room is full (${room.maxPeers}); a closed tab is cleaned up within ${Math.round(this.config.limits.peerStaleMs / 1000)}s`);
     }
-    if (room.passwordHash && hashPassword(password || '', 'salt') !== room.passwordHash) {
+    if (room.passwordHash && !digestEquals(hashPassword(password || '', room.passwordSalt), room.passwordHash)) {
       throw new RoomError(403, 'BAD_PASSWORD', 'wrong room password');
     }
-    const peer = this._addPeer(room, { name, playerId });
+    const peer = this._addPeer(room, { name, playerId, role, cid, ip });
     this.addMessage(room, peer.peerId, null, 'peer-joined', {
-      peerId: peer.peerId, name: peer.name, playerId: peer.playerId, isHost: room.hostPeerId === peer.peerId,
+      peerId: peer.peerId, name: peer.name, playerId: peer.playerId, role: peer.role, isHost: room.hostPeerId === peer.peerId,
     });
     return { room, peer };
   }
@@ -160,8 +216,15 @@ export class RoomManager {
   addMessage(room, from, to, type, data) {
     room.seq += 1;
     const message = { seq: room.seq, from: from || null, to: to || null, type, data: data === undefined ? null : data, ts: this.now() };
+    const bytes = Buffer.byteLength(JSON.stringify(message), 'utf8');
     room.history.push(message);
-    if (room.history.length > this.config.limits.maxHistory) room.history.shift();
+    room.historyBytes = (room.historyBytes || 0) + bytes;
+    const maxBytes = this.config.limits.maxHistoryBytes ?? 2 * 1024 * 1024;
+    while (room.history.length > 1 && (room.history.length > this.config.limits.maxHistory || room.historyBytes > maxBytes)) {
+      const removed = room.history.shift();
+      room.historyBytes -= Buffer.byteLength(JSON.stringify(removed), 'utf8');
+    }
+    if (room.historyBytes < 0) room.historyBytes = 0;
     room.updatedAt = this.now();
     for (const peer of room.peers.values()) this._wake(peer);
     return message;
@@ -200,17 +263,53 @@ export class RoomManager {
 
   _electHost(room) {
     let candidate = null;
+    let spectatorCandidate = null;
     for (const p of room.peers.values()) {
+      if (p.role === 'spectator') {
+        if (!spectatorCandidate || p.joinedAt < spectatorCandidate.joinedAt || (p.joinedAt === spectatorCandidate.joinedAt && p.peerId < spectatorCandidate.peerId)) spectatorCandidate = p;
+        continue;
+      }
       if (!candidate || p.joinedAt < candidate.joinedAt || (p.joinedAt === candidate.joinedAt && p.peerId < candidate.peerId)) candidate = p;
     }
-    room.hostPeerId = candidate ? candidate.peerId : null;
+    const winner = candidate || spectatorCandidate;
+    room.hostPeerId = winner ? winner.peerId : null;
     return room.hostPeerId;
   }
 
   _afterHostGone(room, oldHostId) {
     if (room.hostPeerId && room.peers.has(room.hostPeerId)) return;
+    // A checkpoint belongs to the departed host session; the new host uploads its own.
+    room.checkpoint = null;
     const newHost = this._electHost(room);
     if (newHost) this.addMessage(room, null, null, 'host-changed', { hostPeerId: newHost, oldHostPeerId: oldHostId });
+  }
+
+  /** Store the host's latest authoritative state (host-only; bounded by limits.maxCheckpointBytes). */
+  saveCheckpoint(roomId, hostPeerId, state) {
+    const room = this.getRoom(roomId);
+    if (!room) throw new RoomError(404, 'ROOM_NOT_FOUND', 'room not found');
+    if (room.hostPeerId !== hostPeerId) throw new RoomError(403, 'NOT_HOST', 'only the host can save a checkpoint');
+    if (!state || typeof state !== 'object' || Array.isArray(state)) throw new RoomError(400, 'BAD_STATE', 'checkpoint state must be an object');
+    const bytes = Buffer.byteLength(JSON.stringify(state), 'utf8');
+    const limit = this.config.limits.maxCheckpointBytes ?? 49152;
+    if (bytes > limit) throw new RoomError(413, 'CHECKPOINT_TOO_LARGE', `checkpoint too large (${bytes} > ${limit} bytes)`);
+    const now = this.now();
+    room.checkpoint = {
+      state,
+      savedAt: now,
+      hostPeerId,
+      lastEventId: Number.isInteger(state.lastEventId) ? state.lastEventId : 0,
+    };
+    room.updatedAt = now;
+    return { bytes, savedAt: now, lastEventId: room.checkpoint.lastEventId };
+  }
+
+  /** Host-only read of the latest checkpoint (null when none was saved for this host session). */
+  getCheckpoint(roomId, hostPeerId) {
+    const room = this.getRoom(roomId);
+    if (!room) throw new RoomError(404, 'ROOM_NOT_FOUND', 'room not found');
+    if (room.hostPeerId !== hostPeerId) throw new RoomError(403, 'NOT_HOST', 'only the host can read the checkpoint');
+    return room.checkpoint || null;
   }
 
   leave(roomId, peerId, reason = 'left') {
@@ -233,7 +332,17 @@ export class RoomManager {
     if (targetPeerId === hostPeerId) throw new RoomError(400, 'INVALID_TARGET', 'host cannot kick self');
     const target = room.peers.get(targetPeerId);
     if (!target) throw new RoomError(404, 'PEER_NOT_FOUND', 'target peer not found');
-    room.banned.set(target.playerId, this.now() + this.config.limits.banMs);
+    const until = this.now() + this.config.limits.banMs;
+    // Ban by the TARGET's identifiers captured at join time (never the kicker's IP).
+    // banByIp: true = always add the target IP; 'auto' = add it only when no other current
+    // room member shares that IP (so a shared NAT is never caught in a single player's kick);
+    // false = playerId + signed cookie only.
+    const mode = this.config.limits.banByIp;
+    let banIp = mode === true;
+    if (mode === 'auto') {
+      banIp = Boolean(target.ip) && ![...room.peers.values()].some((p) => p.peerId !== targetPeerId && p.ip && p.ip === target.ip);
+    }
+    for (const key of banKeysFor({ playerId: target.playerId, cid: target.cid, ip: target.ip }, { banByIp: banIp })) room.banned.set(key, until);
     this.addMessage(room, hostPeerId, targetPeerId, 'kicked', { peerId: targetPeerId });
     this._dropPeer(room, targetPeerId);
     this.addMessage(room, null, null, 'peer-left', { peerId: targetPeerId, name: target.name, playerId: target.playerId, reason: 'kicked' });
@@ -310,6 +419,28 @@ export class RoomManager {
     }
     items.sort((a, b) => b.updatedAt - a.updatedAt);
     return items.slice(0, this.config.limits.maxRoomsListed);
+  }
+
+  /** Aggregate, non-identifying counters for /api/health. */
+  stats() {
+    let peers = 0;
+    let players = 0;
+    let spectators = 0;
+    let waiters = 0;
+    let historyMessages = 0;
+    let historyBytes = 0;
+    let checkpoints = 0;
+    for (const room of this.rooms.values()) {
+      if (room.checkpoint) checkpoints += 1;
+      for (const p of room.peers.values()) {
+        peers += 1;
+        if (p.role === 'spectator') spectators += 1; else players += 1;
+        if (p.waiter) waiters += 1;
+      }
+      historyMessages += room.history.length;
+      historyBytes += room.historyBytes || 0;
+    }
+    return { rooms: this.rooms.size, peers, players, spectators, waiters, historyMessages, historyBytes, checkpoints };
   }
 
   sweep() {

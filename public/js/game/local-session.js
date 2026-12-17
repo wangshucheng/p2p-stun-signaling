@@ -1,10 +1,10 @@
 import { GameCore } from '/shared/game-core.js';
 import { createMinigame, MINIGAMES } from '/shared/minigames/index.js';
 import { ITEMS } from '/shared/items.js';
+import { appendReplayFrame, REPLAY_MAX_FRAMES } from '/shared/replay.js';
 import { formatEvent } from './events-text.js';
 
 const BLANK = { left: false, right: false, up: false, down: false, action: false };
-const REPLAY_MAX = 600;
 
 function makeListeners() {
   return { update: [], toast: [], sfx: [] };
@@ -21,7 +21,7 @@ function fire(list, ...args) {
  * Owns the GameCore, runs minigame sims on requestAnimationFrame and drives bot turns.
  */
 export class LocalSession {
-  constructor({ humans = ['玩家1'], bots = 0, settings = {}, seed, getInput } = {}) {
+  constructor({ humans = ['玩家1'], bots = 0, settings = {}, seed = undefined, getInput = undefined } = {}) {
     this.mode = 'local';
     this.core = new GameCore({ settings, seed });
     this.humanIds = [];
@@ -89,14 +89,7 @@ export class LocalSession {
   }
 
   _recordReplay(label = '') {
-    const st = this.core.state;
-    const last = this.replay[this.replay.length - 1];
-    if (last && last.state.lastEventId === st.lastEventId && last.state.phase === st.phase) {
-      if (label && !last.label) last.label = String(label).slice(0, 90);
-      return;
-    }
-    this.replay.push({ state: JSON.parse(JSON.stringify(st)), label: String(label || '').slice(0, 90) });
-    while (this.replay.length > REPLAY_MAX) this.replay.shift();
+    appendReplayFrame(this.replay, this.core.state, label, REPLAY_MAX_FRAMES);
   }
 
   _afterMutation() {
