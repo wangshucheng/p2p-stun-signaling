@@ -17,6 +17,7 @@
     "typecheck": "tsc -p jsconfig.json",
     "signaling:test": "node scripts/signal-test.mjs",
     "e2e:browser": "node scripts/e2e-browser.mjs",
+    "e2e:chain": "node scripts/e2e-chain-duel.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",
     "test:chain": "node --test \"tests/chain-*.test.mjs\"",
     "chain:demo": "node scripts/chain-demo.mjs",

@@ -1,0 +1,515 @@
+// Headless-browser E2E for the page-driven on-chain auto duel (optional, zero npm deps).
+//
+// Spawns the real server.js and four independent headless Chrome/Edge instances
+// (one host + three guests), opens the real app with `?chain=1&duel=1`, joins
+// them into one room, and waits for the first two miner peers to auto-play the
+// deterministic duel all the way to EndBlock while the other two miners follow
+// consensus + finality. It then:
+//   - asserts all four browser pages reached Done with identical chain tip and
+//     no faults/violations/divergences/invalid drops;
+//   - checks player transaction envelopes were broadcast and injected on chain;
+//   - extracts the settlement payloads from both player pages, verifies their
+//     EndBlocks with the descriptor miner keys, and compares their semantics
+//     (signature subsets may differ);
+//   - activates a fresh Node-only LedgerService for the same room descriptor,
+//     settles the browser payload, and replays the second player payload
+//     idempotently to confirm the UI -> Node ledger loop end to end.
+//
+// Usage:
+//   npm run e2e:chain
+//   CHROME_PATH="/path/to/chrome" npm run e2e:chain
+//
+// Requires Node >= 22 (global WebSocket/fetch) and a local Chrome/Edge/Chromium.
+
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { LedgerService } from '../src/chain/ledger.js';
+import { ROOM_DUEL_PARAMS, buildRoomChainSession } from '../src/chain/room-chain.js';
+import { activateRoomLedgerSession, settleRoomLedgerSession } from '../src/chain/room-ledger.js';
+import { decodeEndBlock, verifyEndBlock } from '../src/chain/protocol.js';
+import { bytesToHex, hexToBytes } from '../src/chain/bytes.js';
+import { verifyBytes as pureVerifyBytes } from '../src/chain/keys-pure.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, { timeout = 12000, interval = 150, label = 'condition' } = {}) {
+  const t0 = Date.now();
+  let lastErr;
+  while (Date.now() - t0 < timeout) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(interval);
+  }
+  throw new Error(`timeout waiting for ${label}` + (lastErr ? ` :: ${lastErr.message}` : ''));
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error('ASSERT FAILED: ' + msg);
+  console.log('  ok - ' + msg);
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function findBrowser() {
+  const env = process.env.CHROME_PATH || process.env.BROWSER_PATH;
+  if (env && fs.existsSync(env)) return env;
+  const candidates = process.platform === 'win32' ? [
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  ] : process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ] : [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/microsoft-edge',
+  ];
+  for (const c of candidates) if (c && fs.existsSync(c)) return c;
+  return null;
+}
+
+class Page {
+  constructor(name, ws) {
+    this.name = name;
+    this.ws = ws;
+    this.id = 0;
+    this.pending = new Map();
+    this.errors = [];
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id && this.pending.has(m.id)) {
+        const { resolve, reject } = this.pending.get(m.id);
+        this.pending.delete(m.id);
+        if (m.error) reject(new Error(m.error.message)); else resolve(m.result);
+      } else if (m.method === 'Runtime.exceptionThrown') {
+        this.errors.push(m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || 'exception');
+      } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error') {
+        this.errors.push('console.error: ' + (m.params.args || []).map((a) => a.value || a.description || '').join(' '));
+      }
+    };
+  }
+  send(method, params = {}) {
+    const id = ++this.id;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async init() {
+    await this.send('Runtime.enable');
+    await this.send('Page.enable');
+    await this.send('Page.bringToFront');
+  }
+  goto(url) { return this.send('Page.navigate', { url }); }
+  async eval(expr) {
+    const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error('eval error: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    return r.result.value;
+  }
+  waitFor(expr, label, timeout = 12000) {
+    return waitFor(() => this.eval(expr), { timeout, label: `${this.name}: ${label}` });
+  }
+}
+
+function startChrome(binary, cdpPort, profileDir) {
+  return spawn(binary, [
+    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--mute-audio', '--window-size=1280,900',
+    '--autoplay-policy=no-user-gesture-required',
+    '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+    `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*', `--user-data-dir=${profileDir}`,
+    'about:blank',
+  ], { stdio: 'ignore' });
+}
+
+async function connectFirstPage(cdpPort, name) {
+  await waitFor(async () => {
+    try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`); return r.ok; } catch { return false; }
+  }, { label: `${name} chrome cdp`, timeout: 15000 });
+  let target;
+  await waitFor(async () => {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+      target = list.find((t) => t.type === 'page');
+      return !!target;
+    } catch { return false; }
+  }, { label: `${name} page target`, timeout: 10000 });
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('ws open failed')); });
+  const page = new Page(name, ws);
+  await page.init();
+  return page;
+}
+
+/** Read the live RoomChainSession summary from one browser page (null-safe before load). */
+async function readChain(pg) {
+  return pg.eval(`(() => {
+    const app = window.__p2pApp;
+    const chain = app && app.chain;
+    if (!chain) {
+      return {
+        hasChain: false,
+        screen: app ? app.screen : null,
+        loadError: app ? app.chainLoadError : 'no app',
+        lobbyPeerId: app && app.lobby ? app.lobby.peerId : null,
+        lobbyPeers: app && app.lobby ? app.lobby.peers.length : 0,
+      };
+    }
+    const st = chain.stats();
+    const node = st.runtime && st.runtime.node ? st.runtime.node : null;
+    const el = document.getElementById('chain-status');
+    const m = st.match;
+    return {
+      hasChain: true,
+      screen: app.screen,
+      loadError: app.chainLoadError,
+      lobbyPeerId: app.lobby ? app.lobby.peerId : null,
+      lobbyPeers: app.lobby ? app.lobby.peers.length : 0,
+      state: st.state,
+      roomId: st.roomId,
+      peerCount: st.peerCount,
+      peerIds: st.peerIds,
+      localPeerId: st.localPeerId,
+      localMinerId: st.localMinerId,
+      localPlayerId: st.localPlayerId,
+      playerPeers: st.playerPeers,
+      sessionIdHex: st.sessionIdHex,
+      genesisHashHex: st.genesisHashHex,
+      autoMatch: st.autoMatch,
+      errors: st.errors,
+      callbackErrors: st.callbackErrors,
+      lastError: st.lastError,
+      playerTx: st.playerTx,
+      match: m ? {
+        playerId: m.playerId,
+        epoch: m.epoch,
+        chainLen: m.chainLen,
+        blocksApplied: m.blocksApplied,
+        mismatches: m.mismatches,
+        errors: m.errors,
+        lastError: m.lastError,
+        commitEpochs: m.commitEpochs,
+        revealEpochs: m.revealEpochs,
+        commitTxSends: m.commitTxSends,
+        revealTxSends: m.revealTxSends,
+        txRetries: m.txRetries,
+        revealsSkipped: m.revealsSkipped,
+        finished: m.finished,
+        settlementReady: m.settlementReady,
+        winner: m.winner,
+        resultCode: m.resultCode,
+        result: m.result,
+        lastEpoch: m.lastEpoch,
+        rewardTotal: m.rewardTotal,
+        player: m.player ? {
+          confirmedEpoch: m.player.confirmedEpoch,
+          blocksApplied: m.player.blocksApplied,
+          mismatches: m.player.mismatches,
+          endBlockReady: m.player.endBlockReady,
+          endBlockValidSigs: m.player.endBlockValidSigs,
+          errors: m.player.errors,
+        } : null,
+      } : null,
+      node: node ? {
+        started: !!node.started,
+        finished: !!node.finished,
+        phaseName: node.phaseName,
+        epoch: node.epoch,
+        chainLen: node.chainLen,
+        stateRoot: node.stateRoot,
+        faults: node.faults,
+        violations: node.violations,
+        divergences: node.divergences,
+        dropped: node.dropped,
+        finalityDelivered: node.finalityDelivered,
+        finalityPending: node.finalityPending,
+        syncActive: node.syncActive,
+        endBlock: node.endBlock,
+      } : null,
+      uiText: el ? el.textContent : '',
+      uiVisible: !!el && !el.classList.contains('hidden'),
+      uiClass: el ? el.className : '',
+    };
+  })()`);
+}
+
+function progressLine(snaps) {
+  return snaps.map((s, i) => {
+    if (!s.hasChain) return `p${i}:loading`;
+    const m = s.match ? ` m:ep${s.match.epoch}/blk${s.match.blocksApplied}/${s.match.finished ? 'fin' : 'run'}` : '';
+    const n = s.node ? ` n:${s.node.phaseName}#${s.node.chainLen}/${s.node.finished ? 'Done' : '...'}` : '';
+    return `p${i}:${s.state}/m${s.localMinerId}${m}${n}`;
+  }).join(' | ');
+}
+
+async function main() {
+  const browser = findBrowser();
+  if (!browser) {
+    console.log('[e2e-chain] SKIP: no Chrome/Edge/Chromium found. Set CHROME_PATH to run this E2E.');
+    return 'SKIP';
+  }
+  if (typeof WebSocket !== 'function') {
+    console.log('[e2e-chain] SKIP: Node >= 22 (global WebSocket) is required.');
+    return 'SKIP';
+  }
+
+  const port = await freePort();
+  const BASE = `http://127.0.0.1:${port}`;
+  const SECRET = crypto.randomBytes(24).toString('hex');
+  const names = ['host', 'g1', 'g2', 'g3'];
+
+  const serverLog = [];
+  const server = spawn(process.execPath, ['server.js'], {
+    cwd: ROOT,
+    env: { ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  server.stdout.on('data', (d) => serverLog.push(String(d)));
+  server.stderr.on('data', (d) => serverLog.push(String(d)));
+
+  const profiles = [];
+  const chromes = [];
+  const pages = [];
+  let ledgerDir = null;
+  const cleanup = async () => {
+    for (const p of pages) { try { p.ws.close(); } catch { /* ignore */ } }
+    for (const c of chromes) { try { c.kill(); } catch { /* ignore */ } }
+    try { server.kill(); } catch { /* ignore */ }
+    await sleep(600);
+    for (const dir of profiles) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
+    if (ledgerDir) { try { fs.rmSync(ledgerDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ } }
+  };
+
+  try {
+    await waitFor(async () => { try { const r = await fetch(BASE + '/api/health'); return r.ok; } catch { return false; } }, { label: 'server health', timeout: 10000 });
+    console.log(`[e2e-chain] server up on ${BASE} (browser: ${path.basename(browser)})`);
+
+    const cdpPorts = [];
+    for (let i = 0; i < 4; i += 1) cdpPorts.push(await freePort());
+    for (let i = 0; i < 4; i += 1) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `p2p-chain-e2e-${names[i]}-`));
+      profiles.push(dir);
+      chromes.push(startChrome(browser, cdpPorts[i], dir));
+    }
+    pages.push(...await Promise.all(cdpPorts.map((p, i) => connectFirstPage(p, names[i]))));
+
+    // 1. Host creates a room from the `?chain=1&duel=1` page.
+    const host = pages[0];
+    await host.goto(BASE + '/?chain=1&duel=1');
+    await host.waitFor(`!!document.getElementById('btn-create')`, 'home loaded');
+    await host.eval(`(() => {
+      document.getElementById('nick').value = 'ChainHost';
+      document.getElementById('room-name').value = 'BrowserDuelE2E';
+      document.getElementById('btn-create').click();
+      return true;
+    })()`);
+    await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'host lobby');
+    const code = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
+    assert(/^[A-Z0-9_-]{4,32}$/.test(code), `host created room ${code} on ?chain=1&duel=1`);
+
+    // 2. Three guests join through invite links preserving ?chain=1&duel=1.
+    for (let i = 1; i < 4; i += 1) {
+      const pg = pages[i];
+      await pg.goto(`${BASE}/?chain=1&duel=1#room=${code}`);
+      await pg.waitFor(`!!document.getElementById('join-code')`, 'home loaded');
+      await pg.waitFor(`document.getElementById('join-code').value === ${JSON.stringify(code)}`, 'invite code prefilled', 5000);
+      await pg.eval(`(() => {
+        document.getElementById('nick').value = ${JSON.stringify('DuelGuest' + i)};
+        document.getElementById('btn-join').click();
+        return true;
+      })()`);
+      await pg.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'guest lobby');
+      await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === ${i + 1}`, `host sees ${i + 1} peers`);
+    }
+    await Promise.all(pages.map((pg) => pg.waitFor(`window.__p2pApp.lobby?.peers?.length === 4`, 'lobby has 4 peers')));
+
+    // 3. All four peers become active room miners (the first two sorted peerIds own player 0/1).
+    const active = await waitFor(async () => {
+      const snaps = await Promise.all(pages.map(readChain));
+      if (snaps.some((s) => s.hasChain && s.state === 'error')) {
+        throw new Error('chain session error: ' + snaps.map((s) => s.lastError || s.loadError || '').join(' | '));
+      }
+      return snaps.every((s) => s.hasChain && s.state === 'active' && s.peerCount === 4) ? snaps : null;
+    }, { timeout: 30000, interval: 250, label: 'four active browser chain sessions' });
+    assert(active.every((s) => s.autoMatch === true), 'all pages autoMatch enabled via ?chain=1&duel=1');
+    assert(new Set(active.map((s) => s.localMinerId)).size === 4, `four peers hold unique miner seats (${active.map((s) => s.localMinerId).join(',')})`);
+    const sessionIdHex = active[0].sessionIdHex;
+    assert(active.every((s) => s.sessionIdHex === sessionIdHex && s.genesisHashHex === active[0].genesisHashHex), 'all pages derive the same session id and genesis hash');
+    const playerSeats = active.filter((s) => s.localPlayerId !== null && s.localPlayerId !== undefined);
+    assert(playerSeats.length === 2 && playerSeats.some((s) => s.localPlayerId === 0) && playerSeats.some((s) => s.localPlayerId === 1), 'two player seats active (player 0/1 on first two miner peers)');
+    console.log('  info - miner map: ' + active.map((s) => `${s.localPeerId.slice(0, 8)}#m${s.localMinerId}${s.localPlayerId === null ? '' : '/p' + s.localPlayerId}`).join(' '));
+
+    // 4. Wait for the deterministic auto duel to reach EndBlock on all four pages.
+    const duelT0 = Date.now();
+    const duelTimeout = Number(process.env.E2E_CHAIN_TIMEOUT_MS || 180000);
+    let lastLog = 0;
+    let lastSnaps = active;
+    const finished = await waitFor(async () => {
+      const snaps = await Promise.all(pages.map(readChain));
+      lastSnaps = snaps;
+      if (Date.now() - lastLog >= 5000) {
+        lastLog = Date.now();
+        console.log(`  info - duel ${((Date.now() - duelT0) / 1000).toFixed(1)}s: ${progressLine(snaps)}`);
+      }
+      if (snaps.some((s) => s.hasChain && s.state === 'error')) {
+        throw new Error('chain session fell into error: ' + snaps.map((s) => s.lastError || s.loadError || '').join(' | '));
+      }
+      return snaps.every((s) => s.hasChain && s.node && s.node.finished && (!s.match || s.match.finished)) ? snaps : null;
+    }, { timeout: duelTimeout, interval: 300, label: 'full browser auto duel to EndBlock' });
+    console.log(`  ok - full auto duel finished on all pages in ${((Date.now() - duelT0) / 1000).toFixed(1)}s: ${progressLine(finished)}`);
+    await sleep(400); // allow the final onUpdate render of the badge
+    const finalSnaps = await Promise.all(pages.map(readChain));
+
+    // 5. Per-page invariants + settlement payload extraction.
+    const payloads = await Promise.all(pages.map((pg) => pg.eval(`(() => {
+      const chain = window.__p2pApp.chain;
+      return chain && typeof chain.settlementPayload === 'function' ? chain.settlementPayload() : null;
+    })()`)));
+
+    const chainLen = finalSnaps[0].node.chainLen;
+    const stateRoot = finalSnaps[0].node.stateRoot;
+    assert(Number.isInteger(chainLen) && chainLen > 0 && chainLen < 80, `duel produced a finished chain of ${chainLen} blocks`);
+    for (let i = 0; i < 4; i += 1) {
+      const s = finalSnaps[i];
+      assert(s.state === 'active' && s.errors === 0 && s.callbackErrors === 0 && !s.lastError,
+        `${names[i]} chain session clean (state=${s.state}, errors=${s.errors}, callbacks=${s.callbackErrors})`);
+      assert(s.node.finished === true && s.node.phaseName === 'Done' && s.node.chainLen === chainLen && s.node.stateRoot === stateRoot,
+        `${names[i]} reached Done at chainLen=${s.node.chainLen} with shared stateRoot`);
+      assert(s.node.faults === 0 && s.node.violations === 0 && s.node.divergences === 0 && s.node.dropped.invalid === 0,
+        `${names[i]} has zero faults/violations/divergences/invalid drops`);
+      assert(s.playerTx.received > 0 && s.playerTx.injected > 0 && s.playerTx.invalid === 0,
+        `${names[i]} received/injected player TX envelopes without invalid ones (received=${s.playerTx.received}, injected=${s.playerTx.injected})`);
+      const terminalBadge = s.localPlayerId === null ? s.uiText.includes('Done') : s.uiText.includes('对局结束');
+      assert(s.uiVisible && s.uiText.includes('链演示') && terminalBadge && s.uiText.includes(`链高 ${chainLen}`),
+        `${names[i]} chain status badge reflects the finished chain height ${chainLen} (${s.uiText.slice(0, 64)})`);
+      if (s.localPlayerId === 0 || s.localPlayerId === 1) {
+        const m = s.match;
+        assert(m && m.playerId === s.localPlayerId, `${names[i]} has player bridge stats for its own seat`);
+        assert(m.finished && m.settlementReady && m.mismatches === 0 && m.errors === 0 && m.revealsSkipped === 0,
+          `${names[i]} player #${m.playerId} bridge finished cleanly (epochs=${m.commitEpochs}/${m.revealEpochs}, mismatch=${m.mismatches})`);
+        assert(m.blocksApplied === chainLen && m.commitEpochs === chainLen && m.revealEpochs === chainLen,
+          `${names[i]} player verified every block and committed/revealed every epoch`);
+        assert(m.commitTxSends >= chainLen && m.revealTxSends >= chainLen && s.playerTx.broadcasts > 0 && s.playerTx.networkSends > 0,
+          `${names[i]} player broadcast signed commit/reveal envelopes over the floor (sends=${s.playerTx.networkSends}, retries=${m.txRetries})`);
+        assert(m.player && m.player.endBlockReady && m.player.endBlockValidSigs >= 3,
+          `${names[i]} player verified EndBlock quorum signatures (${m.player ? m.player.endBlockValidSigs : 0} valid)`);
+        assert(s.uiText.includes('对局结束'), `${names[i]} UI reports duel finished (${s.uiText.slice(0, 64)})`);
+      } else {
+        assert(s.match === null, `${names[i]} miner #${s.localMinerId} runs no player bridge`);
+      }
+    }
+    assert(finalSnaps.every((s) => s.genesisHashHex === finalSnaps[0].genesisHashHex && s.roomId === finalSnaps[0].roomId), 'all four pages stayed on the same room/session');
+
+    // 6. Verify browser payloads against the deterministic descriptor + Node ledger.
+    const descriptor = buildRoomChainSession({
+      roomId: finalSnaps[0].roomId,
+      peerIds: finalSnaps[0].peerIds,
+      params: ROOM_DUEL_PARAMS,
+    });
+    assert(descriptor.ready && descriptor.sessionIdHex === sessionIdHex && descriptor.genesisHashHex === finalSnaps[0].genesisHashHex,
+      'Node rebuilds the exact browser room descriptor (session id + genesis hash)');
+    const p0 = finalSnaps.find((s) => s.localPlayerId === 0);
+    const p1 = finalSnaps.find((s) => s.localPlayerId === 1);
+    const sp0 = payloads[finalSnaps.indexOf(p0)];
+    const sp1 = payloads[finalSnaps.indexOf(p1)];
+    assert(!!sp0 && !!sp1, 'both player pages expose settlement payloads');
+    assert(sp0.sessionIdHex === descriptor.sessionIdHex && sp1.sessionIdHex === descriptor.sessionIdHex, 'settlement payloads bind the room session id');
+    assert(sp0.lastEpoch === chainLen - 1 && sp1.lastEpoch === chainLen - 1 && sp0.headersHex.length === chainLen && sp1.headersHex.length === chainLen,
+      `settlement payloads carry all ${chainLen} block headers and final epoch`);
+    assert(sp0.result === sp1.result && sp0.winner === sp1.winner && sp0.resultCode === sp1.resultCode
+      && JSON.stringify(sp0.rewards) === JSON.stringify(sp1.rewards) && JSON.stringify(sp0.headersHex) === JSON.stringify(sp1.headersHex),
+      'player settlement payloads agree on result, winner, rewards and headers');
+    const rewardSum = sp0.rewards.reduce((sum, r) => sum + BigInt(r.amount), 0n);
+    assert(sp0.rewards.reduce((sum, r) => sum + r.epochs, 0) === chainLen && rewardSum === BigInt(chainLen) * BigInt(descriptor.params.rewardPerEpoch),
+      `Rewards cover every epoch (${rewardSum.toString()} total)`);
+    const pubById = Object.fromEntries(descriptor.miners.map((m) => [m.id, hexToBytes(m.publicKeyHex)]));
+    const dec0 = decodeEndBlock(hexToBytes(sp0.endBlockHex));
+    const dec1 = decodeEndBlock(hexToBytes(sp1.endBlockHex));
+    for (const [label, decoded, payload] of [['player0', dec0, sp0], ['player1', dec1, sp1]]) {
+      const check = verifyEndBlock(decoded, pubById, pureVerifyBytes, 3);
+      assert(check.ok && check.valid >= 3, `${label} EndBlock verifies with >=3 miner signatures (${check.valid})`);
+      assert(decoded.lastEpoch === chainLen - 1, `${label} EndBlock binds the final epoch`);
+    }
+    assert(bytesToHex(dec0.preimage) === bytesToHex(dec1.preimage),
+      `both EndBlock variants share the same 95B signed preimage${sp0.endBlockHex === sp1.endBlockHex ? ' (identical bytes)' : ' (different signature subsets)'}`);
+    assert(p0.match && sp0.winner === p0.match.winner, `payload winner matches player bridge settlement (${sp0.winner === null ? 'draw/none' : sp0.winner})`);
+
+    ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-chain-e2e-ledger-'));
+    const ledger = new LedgerService({ walPath: path.join(ledgerDir, 'ledger.wal.jsonl') });
+    const activated = activateRoomLedgerSession(ledger, descriptor);
+    assert(activated && activated.ok, 'Node ledger activated the browser room session');
+    const settled = settleRoomLedgerSession(ledger, descriptor, sp0);
+    assert(settled.ok && settled.duplicate === false, 'Node ledger settled the browser payload');
+    assert(settled.settlement.totalReward === rewardSum.toString() && settled.settlement.totalReward === (BigInt(chainLen) * BigInt(descriptor.params.rewardPerEpoch)).toString(),
+      `ledger credited totalReward=${settled.settlement.totalReward}`);
+    const settledAgain = settleRoomLedgerSession(ledger, descriptor, sp1);
+    assert(settledAgain.ok && settledAgain.duplicate === true && settledAgain.settlement.endBlockHash === settled.settlement.endBlockHash,
+      'second player payload replays idempotently against the same ledger settlement');
+    const budget = BigInt(descriptor.params.rewardPerEpoch) * 120n;
+    const view = ledger.getSession(descriptor.sessionIdHex);
+    assert(view.escrowRemaining === (budget - rewardSum).toString(), `escrow remaining ${view.escrowRemaining} matches budget ${budget} - rewards ${rewardSum}`);
+
+    // 7. No uncaught JS errors on any page.
+    for (let i = 0; i < 4; i += 1) {
+      assert(pages[i].errors.length === 0, `${names[i]} page had no JS errors${pages[i].errors.length ? ': ' + pages[i].errors.slice(0, 2).join(' | ') : ''}`);
+    }
+
+    console.log(`[e2e-chain] PASS (chainLen=${chainLen}, stateRoot=${stateRoot.slice(0, 12)}…, totalReward=${settled.settlement.totalReward}, endBlock=${sp0.endBlockHex === sp1.endBlockHex ? 'identical' : 'variant'})`);
+    return 'PASS';
+  } catch (err) {
+    console.error('[e2e-chain] FAILED:', err && err.stack ? err.stack : err);
+    for (const p of pages) {
+      if (p.errors.length) console.error(`--- page ${p.name} errors ---\n` + p.errors.slice(0, 10).join('\n'));
+      try { console.error(`--- chain ${p.name} --- ` + JSON.stringify(await readChain(p))); } catch { /* ignore */ }
+      try {
+        const debug = await p.eval(`(() => {
+          const app = window.__p2pApp;
+          const n = app && app.chain && app.chain.runtime && app.chain.runtime.node;
+          if (!n) return null;
+          const rt = app.chain.runtime.stats ? app.chain.runtime.stats() : null;
+          return {
+            phase: n.phase, epoch: n.epoch, view: n.view, now: n.now, phaseDeadline: n.phaseDeadline,
+            faults: n.faults.slice(-6), divergences: n.divergences.slice(-6),
+            lastSeen: [...n.lastSeen.entries()].map(([id, t]) => [id, t]),
+            mesh: app.mesh && app.mesh.stats ? app.mesh.stats() : null,
+            transport: rt ? rt.transport : null,
+          };
+        })()`);
+        console.error(`--- node debug ${p.name} --- ` + JSON.stringify(debug));
+      } catch { /* ignore */ }
+    }
+    try { console.error('--- health --- ' + await (await fetch(BASE + '/api/health')).text()); } catch { /* ignore */ }
+    console.error('--- server log tail ---\n' + serverLog.join('').split('\n').slice(-20).join('\n'));
+    return 'FAIL';
+  } finally {
+    await cleanup();
+  }
+}
+
+const outcome = await main().catch((err) => { console.error(err); return 'FAIL'; });
+process.exit(outcome === 'FAIL' ? 1 : 0);

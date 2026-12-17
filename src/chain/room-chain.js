@@ -284,6 +284,7 @@ export class RoomChainSession {
     this.runtime = null;
     this._matchBridge = null;
     this._matchFinishedNotified = false;
+    this._lastTickUiKey = null;
     this._meshUnsubscribe = null;
     this.peerIds = [];
     this._rosterKey = null;
@@ -372,6 +373,7 @@ export class RoomChainSession {
     if (this._userOnTick) {
       try { this._userOnTick(t); } catch { this.callbackErrors += 1; }
     }
+    let mustNotify = false;
     if (this._matchBridge) {
       try {
         this._matchBridge.tick(t);
@@ -381,9 +383,22 @@ export class RoomChainSession {
       }
       if (this._matchBridge.finished && !this._matchFinishedNotified) {
         this._matchFinishedNotified = true;
-        this._notify();
+        mustNotify = true;
       }
     }
+    // Keep the lobby/party badge in sync with consensus progress (phase,
+    // epoch, chain height, Done) without reacting to every unchanged 100ms tick.
+    if (this.runtime && this.runtime.node) {
+      const n = this.runtime.node;
+      const m = this._matchBridge ? this._matchBridge.stats() : null;
+      const uiKey = `${n.epoch}:${n.phase}:${n.chain.length}:${n.finished ? 1 : 0}`
+        + `:${m ? `${m.finished ? 1 : 0}:${m.errors}:${m.lastError || ''}` : ''}`;
+      if (uiKey !== this._lastTickUiKey) {
+        this._lastTickUiKey = uiKey;
+        mustNotify = true;
+      }
+    }
+    if (mustNotify) this._notify();
   }
 
   settlementPayload() {
@@ -402,6 +417,7 @@ export class RoomChainSession {
   _teardownRuntime() {
     this._matchBridge = null;
     this._matchFinishedNotified = false;
+    this._lastTickUiKey = null;
     if (!this.runtime) return;
     const runtime = this.runtime;
     this.runtime = null;
@@ -481,7 +497,7 @@ export class RoomChainSession {
           reliable: this.reliable,
           ...(this.runtimeOptions.transportOptions || {}),
         },
-        nodeOptions: { ...(this.runtimeOptions.nodeOptions || {}) },
+        nodeOptions: { startBarrier: true, ...(this.runtimeOptions.nodeOptions || {}) },
         onEvent: (type, payload) => this._handleRuntimeEvent(type, payload),
         onTick: (t) => this._handleRuntimeTick(t),
       });

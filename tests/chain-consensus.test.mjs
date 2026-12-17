@@ -713,3 +713,155 @@ test('offline miner catches up blocks and finality from a Done miner SYNC respon
   assert.equal(lag.endBlockFinalDecoded.totalFee, online[0].endBlockFinalDecoded.totalFee);
   assert.equal(sim.net.queueSize(), 0);
 });
+
+test('genesis start barrier holds four miners until all peer heartbeats and releases together', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 20, wrMs: 20, proposeTimeoutMs: 80, voteTimeoutMs: 80 },
+    startBarrier: true, barrierSettleMs: 120, barrierHeartbeatMs: 50, barrierTimeoutMs: 1000,
+  });
+  sim.start(0);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.Genesis);
+    assert.equal(n.started, true);
+    assert.equal(n.epoch, 0);
+    assert.equal(n.genesisSeen.size, 4, 'all four Genesis heartbeats delivered at t=0');
+    assert.equal(n.genesisReleaseAt, null);
+    assert.equal(n.genesisDeadline, 1000);
+  }
+  sim.advanceTo(100);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.Genesis, 'first tick schedules release instead of opening CommitWindow');
+    assert.equal(n.genesisReleaseAt, 220, 'releaseAt = tick time + barrierSettleMs');
+  }
+  sim.advanceTo(219);
+  assert.equal(sim.nodes.some((n) => n.phase !== PHASE.Genesis), false);
+  sim.advanceTo(220);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.equal(n.epoch, 0);
+    assert.equal(n.phaseDeadline, 240);
+    assert.equal(n.chain.length, 0);
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.divergences.length, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+
+  // A complete first epoch works on top of the barrier release.
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  submitEpochZeroLatency(sim, plan.payloads);
+  for (const n of sim.nodes) {
+    assert.equal(n.epoch, 1);
+    assert.equal(n.chain.length, 1);
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.violations.length, 0);
+  }
+});
+
+test('genesis start barrier falls back to a quorum release after timeout when one miner is offline', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 20, wrMs: 20, proposeTimeoutMs: 80, voteTimeoutMs: 80 },
+    startBarrier: true, barrierSettleMs: 50, barrierHeartbeatMs: 50, barrierTimeoutMs: 300,
+    partitionFn: (from, to) => from === 3 || to === 3,
+  });
+  sim.start(0);
+  for (const n of sim.nodes.slice(0, 3)) assert.equal(n.genesisSeen.size, 3);
+  sim.advanceTo(299);
+  for (const n of sim.nodes.slice(0, 3)) {
+    assert.equal(n.phase, PHASE.Genesis);
+    assert.equal(n.genesisReleaseAt, null);
+  }
+  sim.advanceTo(300);
+  for (const n of sim.nodes.slice(0, 3)) {
+    assert.equal(n.phase, PHASE.Genesis);
+    assert.equal(n.genesisReleaseAt, 350);
+  }
+  sim.advanceTo(350);
+  for (const n of sim.nodes.slice(0, 3)) {
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.equal(n.epoch, 0);
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.divergences.length, 0);
+  }
+  assert.ok([PHASE.CommitWindow, PHASE.RevealWindow].includes(sim.nodes[3].phase), 'isolated miner releases immediately on timeout without quorum');
+  assert.equal(sim.nodes[3].genesisSeen.size, 1);
+  assert.equal(sim.nodes[3].epoch, 0);
+});
+
+test('early player commit and reveal received before their windows are buffered and replayed', () => {
+  const params = baseParams({ k: 2, wcMs: 20, wrMs: 20, proposeTimeoutMs: 100, voteTimeoutMs: 100 });
+  const sim = makeSim({ params });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'early-reveal'), nonceFor(0, 1, 'early-reveal')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonces[pid]);
+  // Fast players reveal while every miner is still in CommitWindow.
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonces[pid]);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.equal(n.revealProcessed[0], false);
+    assert.equal(n.revealProcessed[1], false);
+    assert.ok(n.earlyReveals[0] && n.earlyReveals[1], 'both early reveals buffered');
+    assert.equal(n.dropped.stale, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+  sim.advanceTo(21);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.RevealWindow);
+    assert.deepEqual(n.revealProcessed, [true, true]);
+    assert.deepEqual(n.reveals.map((r) => [...r.payload]), plan.payloads.map((p) => [...p]));
+    assert.equal(n.earlyReveals[0], null);
+    assert.equal(n.earlyReveals[1], null);
+    assert.equal(n.violations.length, 0);
+  }
+  sim.advanceTo(42);
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 1, 'epoch confirmed using replayed early reveals');
+    assert.equal(n.epoch, 1);
+    assert.deepEqual(n.chain[0].payloads.map((p) => [...p]), plan.payloads.map((p) => [...p]));
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.violations.length, 0);
+    assert.equal(n.divergences.length, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+});
+
+test('early header and votes received during RevealWindow are buffered and replayed without divergence', () => {
+  const params = baseParams({ k: 2, wcMs: 10, wrMs: 40, proposeTimeoutMs: 100, voteTimeoutMs: 100 });
+  const sim = makeSim({ params });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'early-header'), nonceFor(0, 1, 'early-header')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonces[pid]);
+  sim.advanceTo(11);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonces[pid]);
+  assert.equal(sim.nodes.every((n) => n.phase === PHASE.RevealWindow), true);
+  assert.equal(sim.nodes.every((n) => n.revealProcessed[0] && n.revealProcessed[1]), true);
+
+  // Only the proposer ticks at t=51 first: it closes RevealWindow and broadcasts
+  // BlockHeader + its APPROVE vote while the other three are still in RevealWindow.
+  sim.net.now = 51;
+  sim.nodes[0].tick(51);
+  sim.net.deliverDue(51);
+  for (const n of sim.nodes.slice(1)) {
+    assert.equal(n.phase, PHASE.RevealWindow);
+    assert.ok(n.earlyHeaderBytes, 'header buffered while RevealWindow is still open');
+    assert.equal(n.earlyVotes.has(0), true, 'proposer vote buffered too');
+    assert.equal(n.dropped.stale, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+
+  sim.advanceTo(51);
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 1, 'all miners confirmed epoch 0 after replaying early header/votes');
+    assert.equal(n.epoch, 1);
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.deepEqual(n.chain[0].payloads.map((p) => [...p]), plan.payloads.map((p) => [...p]));
+    assert.equal(n.earlyHeaderBytes, null);
+    assert.equal(n.earlyVotes.size, 0);
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.violations.length, 0);
+    assert.equal(n.divergences.length, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+});

@@ -353,12 +353,15 @@ test('RoomChainSession autoMatch isolates planner errors and bad match options',
   assert.equal(badPlanner.stats().autoMatch, true);
   assert.equal(badPlanner.stats().localPlayerId, 0);
   badPlanner.start(0);
+  // With the room-session genesis barrier, no planner runs until the node
+  // leaves Genesis and opens its first CommitWindow (timeout without peers).
+  badPlanner.tick(2000);
   const st = badPlanner.stats();
   assert.equal(st.state, 'active');
   assert.equal(st.match.errors >= 1, true);
   assert.match(st.match.lastError, /planner boom/);
   assert.match(badPlanner.summary(), /对局异常.*planner boom/);
-  badPlanner.tick(100);
+  badPlanner.tick(2100);
   assert.equal(badPlanner.state, 'active');
   badPlanner.close();
 

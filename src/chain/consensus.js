@@ -110,6 +110,8 @@ export class MinerNode {
     finalityPush = true, finalityRetryMs = DEFAULT_FINALITY_RETRY_MS,
     finalityMaxAttempts = DEFAULT_FINALITY_MAX_ATTEMPTS,
     finalityStorage = null, finalityStorageKey = null,
+    startBarrier = false, barrierSettleMs = 120,
+    barrierHeartbeatMs = 50, barrierTimeoutMs = 1500,
   }) {
     if (!genesis) throw new Error('genesis required');
     if (!Number.isInteger(syncPageSize) || syncPageSize < 1 || syncPageSize > MAX_SYNC_PAGE_BLOCKS) {
@@ -128,6 +130,10 @@ export class MinerNode {
     if (finalityStorageKey !== null && (typeof finalityStorageKey !== 'string' || !finalityStorageKey.length)) {
       throw new TypeError('finalityStorageKey must be a non-empty string or null');
     }
+    if (typeof startBarrier !== 'boolean') throw new TypeError('startBarrier must be a boolean');
+    if (!Number.isInteger(barrierSettleMs) || barrierSettleMs < 0) throw new RangeError('barrierSettleMs must be a non-negative integer');
+    if (!Number.isInteger(barrierHeartbeatMs) || barrierHeartbeatMs < 1) throw new RangeError('barrierHeartbeatMs must be a positive integer');
+    if (!Number.isInteger(barrierTimeoutMs) || barrierTimeoutMs < 1) throw new RangeError('barrierTimeoutMs must be a positive integer');
     this.id = id;
     this.sign = sign;
     this.verify = verify;
@@ -154,6 +160,14 @@ export class MinerNode {
     this.finalityPushes = 0;
     this.finalityAcksSent = 0;
     this.finalityAcksReceived = 0;
+    this.startBarrier = startBarrier;
+    this.barrierSettleMs = barrierSettleMs;
+    this.barrierHeartbeatMs = barrierHeartbeatMs;
+    this.barrierTimeoutMs = barrierTimeoutMs;
+    this.genesisSeen = new Set();
+    this.genesisReleaseAt = null;
+    this.genesisDeadline = 0;
+    this.genesisLastHeartbeatAt = -Infinity;
 
     this.sessionId = fixed16(genesis.sessionId, 'sessionId');
     this.params = { ...genesis.params };
@@ -256,6 +270,13 @@ export class MinerNode {
     this.votes = new Map();
     this.observedHeader = null;
     this.gossipPending = new Map();
+    // Phase-skew buffers: real timers/clocks let a peer enter the next phase (or
+    // Genesis release) a few milliseconds before us. Keep bounded pre-phase inputs
+    // instead of dropping them as stale, then replay them when the phase opens.
+    this.earlyCommits = [null, null];
+    this.earlyReveals = [null, null];
+    this.earlyHeaderBytes = null;
+    this.earlyVotes = new Map();
   }
 
   _resetEndBlockState() {
@@ -269,9 +290,21 @@ export class MinerNode {
     if (this.started) return;
     this.now = now;
     this.started = true;
-    this.phase = PHASE.Genesis;
     this.lastHeartbeatAt = now;
     for (const mid of this.minerIds) if (mid !== this.id) this.lastSeen.set(mid, now);
+    if (this.startBarrier) {
+      // Genesis quorum barrier: exchange short-interval heartbeats with peers and
+      // release the first CommitWindow together, so timers started on different
+      // browser pages do not drift by a whole Wc/Wr window before epoch 0.
+      this.phase = PHASE.Genesis;
+      this.genesisSeen = new Set([this.id]);
+      this.genesisReleaseAt = null;
+      this.genesisDeadline = now + this.barrierTimeoutMs;
+      this.genesisLastHeartbeatAt = now;
+      this._sendHeartbeat();
+      return;
+    }
+    this.phase = PHASE.Genesis;
     this._beginEpoch();
   }
 
@@ -376,15 +409,43 @@ export class MinerNode {
   // -------------------------------------------------------------------------
 
   _beginEpoch() {
+    const earlyCommits = this.phase === PHASE.Genesis ? this.earlyCommits : null;
     this._resetEpochState();
     this.view = 0;
     this.phase = PHASE.CommitWindow;
     this.phaseDeadline = this.now + this.wcMs;
+    if (earlyCommits) {
+      for (const bytes of earlyCommits) if (bytes) this._onCommit(bytes);
+    }
+  }
+
+  _tickGenesis() {
+    if (this.phase !== PHASE.Genesis) return;
+    if (this.now - this.genesisLastHeartbeatAt >= this.barrierHeartbeatMs) {
+      this.genesisLastHeartbeatAt = this.now;
+      this._sendHeartbeat();
+    }
+    if (this.genesisReleaseAt === null) {
+      const allSeen = this.genesisSeen.size >= this.minerIds.length;
+      const quorumSeen = this.genesisSeen.size >= QUORUM;
+      const timedOut = this.now >= this.genesisDeadline;
+      if (allSeen || timedOut) {
+        const settle = (allSeen || quorumSeen) ? this.barrierSettleMs : 0;
+        this.genesisReleaseAt = this.now + settle;
+      }
+    }
+    if (this.genesisReleaseAt !== null && this.now >= this.genesisReleaseAt) {
+      this._beginEpoch();
+    }
   }
 
   tick(now) {
     this.now = Math.max(this.now, now);
     if (!this.started) return;
+    if (this.phase === PHASE.Genesis) {
+      this._tickGenesis();
+      return;
+    }
     if (this.finished) {
       if (this.finalityOutbox) this.finalityOutbox.tick(this.now);
       return;
@@ -421,6 +482,9 @@ export class MinerNode {
       this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits);
       this.phase = PHASE.RevealWindow;
       this.phaseDeadline = this.now + this.wrMs;
+      const earlyReveals = this.earlyReveals;
+      this.earlyReveals = [null, null];
+      for (const bytes of earlyReveals) if (bytes) this._onReveal(bytes);
       return;
     }
     // Turn-based direct mode: TX_REVEAL payloads collected in the single window.
@@ -454,12 +518,15 @@ export class MinerNode {
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
     this.pendingExecution = null;
+    const earlyHeader = this.earlyHeaderBytes;
+    this.earlyHeaderBytes = null;
     if (this.isProposer()) {
       this.phase = PHASE.Propose;
       this._propose();
     } else {
       this.phase = PHASE.AwaitHeader;
       this.phaseDeadline = this.now + this.params.proposeTimeoutMs;
+      if (earlyHeader) this._onHeader(earlyHeader);
     }
   }
 
@@ -507,6 +574,8 @@ export class MinerNode {
     }
     this.view = oldView + 1;
     this.votes = new Map();
+    this.earlyVotes = new Map();
+    this.earlyHeaderBytes = null;
     this.pendingHeader = null;
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
@@ -532,6 +601,10 @@ export class MinerNode {
   // -------------------------------------------------------------------------
 
   _onCommit(bytes) {
+    if (this.phase === PHASE.Genesis && this.params.commitReveal) {
+      this._bufferEarlyCommit(bytes);
+      return;
+    }
     if (this.phase !== PHASE.CommitWindow || !this.params.commitReveal) {
       this.dropped.stale += 1;
       return;
@@ -548,6 +621,20 @@ export class MinerNode {
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     this.commits[tx.playerId] = { commit: tx.commit, raw: bytes.slice() };
     this._relayPlayerTx(bytes, tx.playerId);
+  }
+
+  _bufferEarlyCommit(bytes) {
+    let tx;
+    try { tx = decodeTxCommit(bytes); } catch { this.dropped.invalid += 1; return; }
+    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId) || tx.epoch !== this.epoch) {
+      this.dropped.stale += 1;
+      return;
+    }
+    if (tx.playerId > 1) { this.dropped.invalid += 1; return; }
+    if (this.earlyCommits[tx.playerId]) { this.dropped.duplicates += 1; return; }
+    const pub = this.playerPubKeys[tx.playerId];
+    if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
+    this.earlyCommits[tx.playerId] = bytes.slice();
   }
 
   /**
@@ -613,6 +700,11 @@ export class MinerNode {
       return;
     }
 
+    if (this.phase === PHASE.Genesis || this.phase === PHASE.CommitWindow) {
+      if (this.earlyReveals[tx.playerId]) { this.dropped.duplicates += 1; return; }
+      this.earlyReveals[tx.playerId] = bytes.slice();
+      return;
+    }
     if (this.phase !== PHASE.RevealWindow) { this.dropped.stale += 1; return; }
     if (this.revealProcessed[tx.playerId]) { this.dropped.duplicates += 1; return; }
     this.revealProcessed[tx.playerId] = true;
@@ -633,8 +725,37 @@ export class MinerNode {
 
   _onHeader(bytes) {
     if (this.phase !== PHASE.AwaitHeader) {
-      if (this.pendingHeaderBytes && bytesEqual(this.pendingHeaderBytes, bytes)) this.dropped.duplicates += 1;
-      else this.dropped.stale += 1;
+      if (this.pendingHeaderBytes && bytesEqual(this.pendingHeaderBytes, bytes)) {
+        this.dropped.duplicates += 1;
+        return;
+      }
+      if (this.phase === PHASE.RevealWindow) {
+        // A faster proposer may finish its (equal-length) reveal window and send
+        // the header while our own reveal window deadline is still a tick away.
+        let early;
+        try { early = decodeBlockHeader(bytes); } catch { this.dropped.invalid += 1; return; }
+        if (early.version !== PROTOCOL_VERSION || !bytesEqual(early.sessionId, this.sessionId) || early.epoch !== this.epoch) {
+          this.dropped.stale += 1;
+          return;
+        }
+        if (early.proposerId !== this.expectedProposerId()) {
+          this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'wrong_proposer' });
+          this.dropped.invalid += 1;
+          return;
+        }
+        if (!this.verify(this.minerPubKeys[early.proposerId], headerPreimageFromBytes(bytes), early.sig)) {
+          this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'bad_proposer_sig', proposerId: early.proposerId });
+          this.dropped.invalid += 1;
+          return;
+        }
+        if (this.earlyHeaderBytes && bytesEqual(this.earlyHeaderBytes, bytes)) {
+          this.dropped.duplicates += 1;
+          return;
+        }
+        this.earlyHeaderBytes = bytes.slice();
+        return;
+      }
+      this.dropped.stale += 1;
       return;
     }
     let header;
@@ -688,6 +809,18 @@ export class MinerNode {
     this.phase = PHASE.VoteCollect;
     this.phaseDeadline = this.now + this.params.voteTimeoutMs;
     if (!this.observeOnly) this._castVote(localOk ? VOTE.APPROVE : VOTE.REJECT);
+    this._drainEarlyVotes();
+  }
+
+  _drainEarlyVotes() {
+    if (!this.earlyVotes || this.earlyVotes.size === 0) return;
+    const buffered = [...this.earlyVotes.values()];
+    this.earlyVotes = new Map();
+    const epoch = this.epoch;
+    for (const bytes of buffered) {
+      if (this.phase !== PHASE.VoteCollect || this.epoch !== epoch) break;
+      this._onVote(bytes, true);
+    }
   }
 
   _castVote(voteType) {
@@ -709,16 +842,36 @@ export class MinerNode {
     this._checkVoteOutcome(false);
   }
 
-  _onVote(bytes) {
-    if (this.phase !== PHASE.VoteCollect || !this.pendingHeaderBytes) { this.dropped.stale += 1; return; }
+  _onVote(bytes, early = false) {
+    if (this.phase !== PHASE.VoteCollect || !this.pendingHeaderBytes) {
+      if (!early && (this.phase === PHASE.RevealWindow || this.phase === PHASE.AwaitHeader)) {
+        let earlyVote;
+        try { earlyVote = decodeVote(bytes); } catch { this.dropped.invalid += 1; return; }
+        if (earlyVote.version !== PROTOCOL_VERSION || !bytesEqual(earlyVote.sessionId, this.sessionId) || earlyVote.epoch !== this.epoch) {
+          this.dropped.stale += 1;
+          return;
+        }
+        if (!this.minerIds.includes(earlyVote.voterId)) { this.dropped.invalid += 1; return; }
+        if (this.earlyVotes.has(earlyVote.voterId)) { this.dropped.duplicates += 1; return; }
+        this.earlyVotes.set(earlyVote.voterId, bytes.slice());
+        return;
+      }
+      this.dropped.stale += 1;
+      return;
+    }
     let vote;
     try { vote = decodeVote(bytes); } catch { this.dropped.invalid += 1; return; }
     if (vote.version !== PROTOCOL_VERSION || !bytesEqual(vote.sessionId, this.sessionId) || vote.epoch !== this.epoch) {
       this.dropped.stale += 1;
       return;
     }
-    if (!this.minerIds.includes(vote.voterId) || !bytesEqual(vote.headerHash, this.pendingHeaderHash)) {
+    if (!this.minerIds.includes(vote.voterId)) {
       this.dropped.invalid += 1;
+      return;
+    }
+    if (!bytesEqual(vote.headerHash, this.pendingHeaderHash)) {
+      if (early) this.dropped.stale += 1;
+      else this.dropped.invalid += 1;
       return;
     }
     if (this.votes.has(vote.voterId)) { this.dropped.duplicates += 1; return; }
@@ -1050,6 +1203,10 @@ export class MinerNode {
     const pk = this.minerPubKeys[hb.minerId];
     if (!pk || !this.verify(pk, hb.preimage, hb.sig)) { this.dropped.invalid += 1; return; }
     this.lastSeen.set(hb.minerId, this.now);
+    if (this.phase === PHASE.Genesis && hb.minerId !== this.id) {
+      this.genesisSeen.add(hb.minerId);
+      return;
+    }
     if (this.finished && this.finalityOutbox && hb.phase === PHASE.Done
       && bytesEqual(hb.tipHash, this.tipHash)) {
       if (this.finalityOutbox.ack(hb.minerId, this.now)) this.finalityAcksReceived += 1;

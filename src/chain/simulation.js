@@ -121,6 +121,7 @@ export function createSimulation({
   syncPageSize = undefined, syncMaxRetries = undefined, syncRetryMs = undefined, syncMaxPages = undefined,
   finalityPush = undefined, finalityRetryMs = undefined, finalityMaxAttempts = undefined,
   finalityStorage = null, finalityStorageKey = null,
+  startBarrier = false, barrierSettleMs = undefined, barrierHeartbeatMs = undefined, barrierTimeoutMs = undefined,
 } = {}) {
   const pErrs = validateChainParams(params);
   if (pErrs.length) throw new Error(`invalid params: ${pErrs.join('; ')}`);
@@ -206,6 +207,10 @@ export function createSimulation({
       // miner-scoped key unless the caller explicitly supplies finalityStorageKey.
       finalityStorage,
       finalityStorageKey,
+      startBarrier,
+      ...(barrierSettleMs === undefined ? {} : { barrierSettleMs }),
+      ...(barrierHeartbeatMs === undefined ? {} : { barrierHeartbeatMs }),
+      ...(barrierTimeoutMs === undefined ? {} : { barrierTimeoutMs }),
     });
     net.add(node);
     return node;
