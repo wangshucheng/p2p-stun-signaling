@@ -6,7 +6,8 @@
 - 零运行时依赖：Node.js ≥ 20 原生 ESM，无 npm 依赖（`npm install` 都不需要）。
 - 线上为 **星型 WebRTC P2P 拓扑**（房主为权威节点），信令走 HTTP 长轮询；当 DataChannel 未建立或直连失败时自动降级为信令中继。
 - 后端达到线上项目水平：**HMAC 鉴权令牌、每路由令牌桶限流、coturn 临时 TURN 凭证、外置配置、安全响应头、CORS 白名单、请求体/路径防护、优雅退出**。
-- 完整自动化测试：`node:test` 96 项单测/集成测 + 信令端到端冒烟脚本 + 双浏览器真实联机 E2E（`scripts/e2e-browser.mjs`，覆盖刷新重连、房主离开接管、移动端触控、音效与本地回放/导出/导入）+ 3 浏览器多人/观战/纯中继 E2E（`scripts/e2e-multi.mjs`，可选，均需本机 Chrome/Edge）；`npm run lint` 零依赖语法/导入/危险 DOM sink 检查，`npm run typecheck` 用 JSDoc + `jsconfig.json` 做 checkJs 类型检查（需本机有 `tsc`）。
+- 完整自动化测试：`node:test` 156 项单测/集成测（原有 96 项 + 锁步对战链 60 项）+ 信令端到端冒烟脚本 + 双浏览器真实联机 E2E（`scripts/e2e-browser.mjs`，覆盖刷新重连、房主离开接管、移动端触控、音效与本地回放/导出/导入）+ 3 浏览器多人/观战/纯中继 E2E（`scripts/e2e-multi.mjs`，可选，均需本机 Chrome/Edge）；`npm run lint` 零依赖语法/导入/危险 DOM sink 检查，`npm run typecheck` 用 JSDoc + `jsconfig.json` 做 checkJs 类型检查（需本机有 `tsc`）。
+- 锁步对战链参考实现（v2.0）：`src/chain/` 提供 2 玩家 + 4 裁判矿工的许可式无中心锁步对战链——Blake3/Ed25519/定长协议、确定性 Q32.32 决斗内核与分片状态根、手牌哈希承诺、commit-reveal、矿工 PoA+BFT FSM、创世/EndBlock、单实例事件溯源账本（JSONL WAL + HTTP 托管结算）、混合提名矿工选择与质押罚没、客户端同步/回滚/预测、回放/分叉 CLI 与跨平台 1000 局确定性门禁（详见 [docs/lockstep-chain.md](docs/lockstep-chain.md)）。
 - 对局体验：12 种道具、9 个小游戏、5 张棋盘；对局中访客/房主刷新自动恢复身份与对局（房主优先用服务器锚定的权威检查点，≥2 访客共识且更新时才覆盖，并做语义校验）；房主离开/超时后权威状态迁移到新房主（旧房主座位转机器人托管，对局不中断）；中途加入观战且观战位不占玩家名额（满员也可观战）；回放（播放/单步/退出/导出 JSON/首页导入 JSON 离线查看）；`?relay=1` 强制纯中继调试（广播合并为单条 relay）；移动端虚拟方向键 + 响应式布局；WebAudio 实时合成音效（静音开关持久化，零音频资源）；GitHub Actions CI（含 lint 与全部 E2E）。
 
 ---
@@ -23,7 +24,12 @@ P2P_SECRET=please-change-me-to-a-long-random-string npm start
 ```
 
 ```bash
-npm test                 # 96 个自动化测试（node --test "tests/*.test.mjs"）
+npm test                 # 156 个自动化测试（node --test "tests/*.test.mjs"，含 60 项锁步链测试）
+npm run test:chain       # 仅锁步链测试（node --test "tests/chain-*.test.mjs"）
+npm run chain:demo       # 锁步链端到端演示（会话→选矿工→创世→BFT→EndBlock→账本→回放）
+npm run chain:determinism  # 1000 局确定性门禁（跨平台同一 state_root digest）
+npm run chain:replay -- verify examples/chain-demo-replay.json  # 离线回放验证 / fork 分叉复现
+npm run chain:ledger     # 启动单实例账本 HTTP 服务（JSONL WAL + 托管结算）
 npm run lint             # 零依赖 lint：语法检查 + 相对/共享导入解析 + 禁止 innerHTML/eval 等 sink
 npm run typecheck        # 可选：tsc -p jsconfig.json（JSDoc + checkJs，需全局或 npx typescript）
 npm run signaling:test   # 信令端到端冒烟（默认在进程内起临时服务器，15 项检查）
@@ -57,6 +63,7 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 | 安全 | Bearer 令牌（HMAC-SHA256，`timingSafeEqual` 校验）、令牌桶限流（429 + `Retry-After`；已鉴权的 poll/signal/ice/checkpoint 等按 `peerId` 独立计桶，同 NAT 多成员互不拖累，非法令牌与未鉴权路由按 IP 计桶）、`signal` 与 `relay` 分类型字节上限（`maxSignalBytes` 16KB / `maxRelayBytes` 32KB）、房间历史总字节预算（`maxHistoryBytes` 2MB，超出淘汰最旧）、检查点字节上限（`maxCheckpointBytes` 48KB，仅房主可读写）、房间密码每房随机盐 + 常量时间比较、`X-Forwarded-For` 取可信跳（`trustedProxyHops`，默认从右数第 1 个，忽略客户端伪造前缀）、签名 HttpOnly 身份 cookie（`p2p_cid`，同源 `SameSite=Lax`，跨域白名单来源下自动 `SameSite=None; Secure` 且 CORS 允许 credentials）、请求体上限 413、Content-Type 校验 415、CORS 白名单、CSP 等安全头、静态目录穿越防护 |
 | ICE / TURN | `/api/ice` 需鉴权；支持 STUN 列表 + coturn `use-auth-secret` 临时凭证（HMAC-SHA1，按用户与 TTL 签发）或静态凭证 |
 | 独立 STUN | UDP RFC 5389 Binding 服务，IPv4/IPv6 双栈可配置（修复了 IPv6 绑定 `0.0.0.0` 的问题），带 per-IP 令牌桶与统计 |
+| 锁步对战链（v2.0 参考实现） | `src/chain/`：纯 JS Blake3/ChaCha20、Node Ed25519、定长协议（BlockHeader 214B / Vote 120B / TX_COMMIT 119B / TX_REVEAL 105+N / EndBlock 96+n×65）；Q32.32 确定性内核与 6 分片状态根；初始手牌仅哈希槽位 + Merkle proof 开牌；4 矿工 PoA+BFT FSM（3-of-4 法定数、view 轮换、FrozenAudit、SYNC、心跳、observeOnly 存证模式、回合制快速路径）；账本 `LedgerService` 事件溯源 WAL（托管/扣费/奖励/幂等/审计冻结/玩家违规标记/质押罚没）+ 零依赖 HTTP；混合提名矿工选择（质押门槛、一实体一席、冲突回避、加权抽样、双签证据）；`ChainClient` 逐块校验/回滚/预测/连续 5 次异常审计；便携回放 JSON 验证与分叉分片定位；`chain-demo`/`chain-determinism`/`chain-replay`/`chain-ledger-server` 脚本 |
 | 交付物 | `/shared/*.js` 同构共享内核（浏览器与 Node 共用）、`config/default.json` 外置配置、`scripts/build-site.mjs` 静态化打包、docs/ 与 deploy/ 示例 |
 
 ---
@@ -79,6 +86,11 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 │   │   └── logger.js          # 结构化日志（text/json、级别）
 │   ├── stun/
 │   │   └── stun-server.js     # 独立 STUN 服务（CLI + 可编程 API，自测）
+│   ├── chain/                 # 锁步对战链 v2.0 参考实现（Node ESM，零依赖）
+│   │   ├── bytes.js / blake3.js / keys.js / fixed.js / rng.js / state.js  # canonical 编解码/BLAKE3/Ed25519/Q32.32/ChaCha20/Merkle 与分片根
+│   │   ├── protocol.js / params.js / core.js / consensus.js / simulation.js  # 定长协议、参数公式、确定性内核、矿工 FSM、模拟网络
+│   │   ├── miner-select.js / ledger.js / ledger-http.js   # 混合提名矿工选择/质押罚没、事件溯源账本、零依赖 HTTP
+│   │   ├── client.js / replay.js                          # 玩家端同步回滚预测、回放与分叉定位
 │   └── shared/                # 浏览器与 Node 共用游戏内核（经 /shared/ 静态暴露）
 │       ├── constants.js       # 常量、格子/事件元数据
 │       ├── rng.js             # 可复现随机数（mulberry32）
@@ -112,20 +124,26 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 │           ├── sfx.js             # WebAudio 合成音效（无资源文件，静音持久化）
 │           └── events-text.js     # 事件 → 提示文案
 ├── jsconfig.json              # 可选 `npm run typecheck`（JSDoc + checkJs，零运行时依赖）
-├── .github/workflows/ci.yml   # CI：npm test + lint + signaling:test + stun:self-test + build:site + e2e:browser + e2e:multi
+├── .github/workflows/ci.yml   # CI：npm test + lint + signaling:test + stun:self-test + build:site + e2e + 跨 OS 链确定性矩阵
 ├── scripts/
 │   ├── build-site.mjs         # 打包静态站点到 deploy-site/（注入 apiBase）
 │   ├── lint.mjs               # 零依赖 lint：语法 + 导入解析 + 禁止 innerHTML/eval 等
 │   ├── signal-test.mjs        # 信令端到端冒烟 CLI
 │   ├── e2e-browser.mjs        # 双浏览器无头联机 E2E（CDP 驱动，可选）
-│   └── e2e-multi.mjs          # 3 浏览器多人同房 + 观战 + 纯中继路径 E2E（CDP 驱动，可选）
-├── tests/                     # node:test 测试套件（13 个文件，96 项）
+│   ├── e2e-multi.mjs          # 3 浏览器多人同房 + 观战 + 纯中继路径 E2E（CDP 驱动，可选）
+│   ├── chain-demo.mjs         # 锁步链端到端演示（写便携回放）
+│   ├── chain-determinism.mjs  # 1000 局确定性门禁（--expect 校验 core/consensus digest）
+│   ├── chain-replay.mjs       # 回放 verify / fork 分叉对比 CLI
+│   └── chain-ledger-server.mjs # 账本 HTTP 服务入口
+├── examples/chain-demo-replay.json  # chain-demo 生成的回放样例（verify 通过）
+├── tests/                     # node:test 测试套件（21 个测试文件 + 辅助模块，156 项，其中链测试 60 项）
 ├── docs/
 │   ├── architecture.md        # 架构说明
 │   ├── protocol.md            # HTTP API + 信令 + P2P 协议
 │   ├── security.md            # 安全设计与部署检查清单
 │   ├── deployment.md          # 部署（systemd / nginx / Docker / coturn / 静态托管）
-│   └── game-design.md         # 玩法规则、棋盘、道具、小游戏、键位
+│   ├── game-design.md         # 玩法规则、棋盘、道具、小游戏、键位
+│   └── lockstep-chain.md      # 锁步对战链 v2.0 实现映射、命令、HTTP 接口与能力边界
 ├── deploy/
 │   ├── coturn/turnserver.conf.example
 │   ├── nginx.conf.example
@@ -172,10 +190,12 @@ npm test
 
 覆盖：配置合并与环境变量（config）、令牌签发/篡改/过期（auth）、令牌桶（rate-limit）、STUN 编解码与 IPv4/IPv6 绑定及限流（stun）、棋盘确定性（board）、信令全生命周期与安全（signaling：8 人上限、游标重放、`/api/session` 会话恢复与令牌校验、踢人封禁、房主迁移、密码房、临时 TURN、CORS、413/415、路径穿越、429）、规则引擎（game-core：移动/金币/事件/12 种道具含急冻怀表与磁力手套的护盾交互/小游戏结算/胜负）、9 个小游戏模拟器（minigames，含打地鼠与拔河交替点击优势的专项断言）、**恢复快照校验与共识选取**（restore：真实状态通过 / 28 类语义篡改拒绝 / 2 诚实 vs 1 伪造大 `lastEventId` 取共识 / 迁移转托管 / 8 人 sync 体积 < 32KB）、**回放与输入策略**（session-utils）、**广播计划**（mesh：全 DC / 全 relay 合并单条广播 / 混合定向）、**加固回归**（hardening：8 人纯中继 10Hz 广播 60 虚拟秒零 429 且每条广播送达 7 人、`Retry-After`、`signal`/`relay` 分类型字节上限与 UTF-8 计量、历史字节预算淘汰、身份 cookie 封禁、每房随机盐、`trustedProxyHops` 防伪造、观战位不占座与房主选举、`banByIp` 作用域）、**恢复/回放/限流闭环**（recovery：检查点仅房主可读写 + 超限 413 + 房主离开即清除、`chooseRestoreState` 检查点压过单访客伪造且仅 ≥2 访客共识且更新时才覆盖、回放导入格式/版本/帧数/逐帧语义校验与大小上限、`banByIp=auto` 唯一 IP 被禁而同 NAT 共享 IP 不误伤、跨域 CORS credentials + `SameSite=None; Secure` cookie、同 NAT 多成员纯中继 10Hz 流量零 429）。
 
+锁步对战链专项（`npm run test:chain`，60 项，8 个测试文件）：BLAKE3/Ed25519/ChaCha20 官方向量、Q32.32 定点/三角与分片状态根/手牌 Merkle 承诺（crypto）、初始哈希手牌与出牌证明/畸形输入降级/完整决斗确定性（core）、4 矿工 FSM 确认与轮换/2:2 僵局/恶意 proposer 伪造根与坏签名/1 矿工离线后 SYNC 补齐/observeOnly/未揭示与伪造 proof 违规连续 5 次审计/投票黑洞 FrozenAudit 保奖励/回合制快速路径/心跳与自适应窗口 K 固定/SYNC 篡改拒绝（consensus）、账本原子扣费托管结算/幂等/错根错费坏签断链拒绝/冻结审计/托管上限/账户质押罚没/WAL 重载/HTTP 路由与鉴权/玩家违规标记（ledger）、混合提名与全部约束/冲突回避/加权抽样频率/攻击概率表/双签证据+罚没（selection）、客户端逐块跳块回滚预测连续 5 次异常/离线 view1 proposer 校验（client）、回放构建验证/全字段篡改拒绝/fork 分片定位/CLI 退出码（replay）、`runChainDemo` 端到端/demo 产物/确定性 CLI 重复同 digest/账本 HTTP CLI（integration）。
+
 零依赖静态检查与可选类型检查：
 
 ```bash
-npm run lint       # 62 个 JS/MJS 文件语法检查 + 194 条导入解析 + 浏览器代码禁用 innerHTML/eval 等
+npm run lint       # 91 个 JS/MJS 文件语法检查 + 368 条导入解析 + 浏览器代码禁用 innerHTML/eval 等
 npm run typecheck  # tsc -p jsconfig.json（JSDoc + checkJs；本机需已有 tsc 或以 npx 运行 typescript）
 ```
 
@@ -199,6 +219,7 @@ npm run e2e:multi              # 3 浏览器：观战中途加入 + 三人同房
 - [安全设计与检查清单](docs/security.md)
 - [部署指南（Node / nginx / Docker / coturn / 静态托管）](docs/deployment.md)
 - [游戏设计（规则 / 棋盘 / 道具 / 小游戏 / 键位）](docs/game-design.md)
+- [锁步对战链 v2.0（确定性内核 / BFT 矿工 / 账本托管 / 回放分叉 / 实现映射与边界）](docs/lockstep-chain.md)
 
 ## 已知边界
 
@@ -210,3 +231,4 @@ npm run e2e:multi              # 3 浏览器：观战中途加入 + 三人同房
 - 观战位上限 `limits.maxSpectatorsPerRoom`（默认 4）与玩家座位分离；房间满员时普通加入返回 `ROOM_FULL`，以 `spectator:true` 加入则占观战位并返回 `role: "spectator"`。观战身份玩家不参与房主选举（有座位玩家优先），但在只剩观战者时也可被选为新房主。
 - 回放保存在各客户端会话内存中（最多 600 帧，随离开/新开局清空），可在回放条「⬇ 导出」下载为 `pummel-p2p.replay` JSON 文件（含全部帧与房间/模式元信息，不含小游戏过程画面）；首页「📂 导入回放」可在本地回放查看器打开导出的 JSON（≤2MB、≤600 帧，逐帧必须通过与房主恢复相同的 `isValidRestoreState` 语义校验，不支持其它格式/版本，也不解析任意自定义回放）；导入/查看完全在本机进行，无云端分享或上传。
 - 线上聊天与对局消息在直连时端到端经 DataChannel，不落盘；中继回退时会经过信令服务器的房间历史（内存，条数上限 `limits.maxHistory` 且总字节受 `limits.maxHistoryBytes` 约束，超出淘汰最旧消息）。
+- 锁步对战链（`src/chain/`）是 v2.0 文档的零依赖参考实现，不是生产级完整栈：传输使用进程内 `SimNetwork`，**未把链消息绑定到真实 QUIC/ICE/STUN/TURN**（与现有 WebRTC 信令并行独立，阶段 1 真实网络指标待联调）；账本为单实例 JSONL WAL，未实现 3 副本 Raft + Postgres；1000 局确定性门禁已在 CI 覆盖 Windows/macOS/Linux 桌面 Node，**未接 Android/Web 运行时**；v1 手牌隐私采用哈希承诺 + Merkle 开牌，不含 ZK，“查看对手手牌”类玩法不支持；矿工间缺失 commit/reveal 的 gossip 补齐未单独实现（可靠模拟网络下按窗口超时空输入处理）；实名/KYC、保证金托管、session 过期退款与 FrozenAudit 后人工仲裁流程未实现。旧派对游戏的房主恢复 `1 名访客应答` 边界仍仅存在于原 WebRTC 星型模式；锁步链模式没有房主权威，2 玩家输入经 3-of-4 矿工确认与 EndBlock 账本结算。详见 [docs/lockstep-chain.md](docs/lockstep-chain.md)。

@@ -22,6 +22,8 @@ jobs:
         run: npm run lint
       - name: Unit & integration tests (node:test)
         run: npm test
+      - name: Chain determinism gate (1000 games, core + consensus sample)
+        run: node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
       - name: Signaling end-to-end smoke
         run: npm run signaling:test
       - name: Standalone STUN self-test
@@ -32,3 +34,19 @@ jobs:
         run: npm run e2e:browser
       - name: 3-browser E2E (spectator + relay-only path over CDP)
         run: npm run e2e:multi
+
+  lockstep-chain-determinism:
+    name: Lockstep chain determinism (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 1000-game state_root determinism gate (cross-OS identical digest)
+        run: node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33

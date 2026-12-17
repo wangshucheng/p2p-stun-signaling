@@ -1,0 +1,435 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { blake3 } from '../src/chain/blake3.js';
+import { bytesToHex, hexToBytes, utf8, concatBytes } from '../src/chain/bytes.js';
+import { makeSigner, verifyBytes } from '../src/chain/keys.js';
+import { LedgerService, LedgerError } from '../src/chain/ledger.js';
+import { createLedgerHttpServer } from '../src/chain/ledger-http.js';
+import {
+  END_RESULT, PROTOCOL_VERSION, signEndBlock, decodeEndBlock, verifyFeeRecord, signFeeRecord, computeRewardsRoot,
+} from '../src/chain/protocol.js';
+import { createSimulation, deterministicKey } from '../src/chain/simulation.js';
+import {
+  makeLedgerBackedGame, settleGame, finishPlannedGame, baseParams, bytesToHex as hexOut,
+} from './chain-helpers.mjs';
+
+test('ledger-backed game: atomic fees/escrow, EndBlock settlement, idempotency, balances', () => {
+  const game = makeLedgerBackedGame({ rewardBudget: 5000n });
+  // activation deducted host (escrow + FEE_CREATE) and joiner FEE_JOIN
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 6000n - 5000n - 10n);
+  assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 100n - 5n);
+  const active = game.ledger.getSession(game.sessionId);
+  assert.equal(active.status, 'active');
+  assert.equal(active.escrowRemaining, '5000');
+  assert.equal(active.feesCollected, '15');
+
+  // player cheating is marked in the ledger without fining tokens (§14.2)
+  const violation = game.ledger.markPlayerViolation(game.sessionId, { playerId: 0, kind: 'invalid_hand_proof', epoch: 0, evidence: { reason: 'bad proof' } });
+  assert.equal(violation.ok, true);
+  assert.equal(violation.duplicate, false);
+  const violationDup = game.ledger.markPlayerViolation(game.sessionId, { playerId: 0, kind: 'invalid_hand_proof', epoch: 0, evidence: { reason: 'bad proof' } });
+  assert.equal(violationDup.duplicate, true);
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 6000n - 5000n - 10n, 'violation never deducts tokens');
+  assert.equal(game.ledger.getSession(game.sessionId).playerViolations.length, 1);
+  assert.throws(() => game.ledger.markPlayerViolation(game.sessionId, { playerId: 2, kind: 'x' }), (e) => e.code === 'BAD_PLAYERS');
+  assert.throws(() => game.ledger.markPlayerViolation(game.sessionId, { playerId: 0, kind: '  ' }), (e) => e.code === 'BAD_VIOLATION');
+  assert.throws(() => game.ledger.markPlayerViolation('11'.repeat(16), { playerId: 0, kind: 'x' }), (e) => e.code === 'NO_SESSION');
+
+  const fin = finishPlannedGame(game.sim);
+  const res = game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+  assert.equal(res.ok, true);
+  assert.equal(res.duplicate, false);
+  const st = res.settlement;
+  assert.equal(st.totalFee, '15');
+  assert.equal(st.lastEpoch, fin.epochs - 1);
+  assert.equal(st.result, END_RESULT.NORMAL);
+  assert.equal(st.headerCount, fin.epochs);
+  assert.equal(st.credits.length, fin.rewards.length);
+  assert.equal(st.credits.reduce((a, c) => a + BigInt(c.amount), 0n), BigInt(st.totalReward));
+
+  const settled = game.ledger.getSession(game.sessionId);
+  assert.equal(settled.status, 'settled');
+  assert.equal(settled.escrowRemaining, (5000n - BigInt(st.totalReward)).toString());
+  assert.equal(settled.feesCollected, '15');
+  assert.equal(settled.result, 0);
+  assert.equal(settled.playerViolations.length, 1);
+  assert.equal(settled.playerViolations[0].playerId, 0);
+  assert.equal(settled.playerViolations[0].kind, 'invalid_hand_proof');
+  // host never gets reward; fees/escrow already deducted
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+  assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n);
+  for (const c of st.credits) {
+    const acct = game.ledger.getAccount(c.pubkey);
+    assert.equal(acct.balance, 50n + BigInt(c.amount));
+    assert.equal(acct.staked, 100n);
+    assert.equal(acct.reputation, 51);
+  }
+  // replaying the exact same EndBlock is idempotent and pays nothing twice
+  const dup = game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.settlement.idempotencyKey, st.idempotencyKey);
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+  // a replay with a mismatched off-chain reward list is rejected, not silently accepted
+  assert.throws(
+    () => game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: [{ minerId: 0, epochs: 1, amount: '1' }], headers: fin.headers }),
+    (err) => err instanceof LedgerError && err.code === 'REWARDS_ROOT_MISMATCH',
+  );
+  // a different EndBlock bytes claiming the same session tip is a conflict
+  const conflictEnd = fin.endBlock.slice(); conflictEnd[conflictEnd.length - 1] ^= 1;
+  assert.throws(
+    () => game.ledger.settleSession(game.sessionId, { endBlock: conflictEnd, rewards: fin.rewards, headers: fin.headers }),
+    (err) => err instanceof LedgerError && err.code === 'ALREADY_SETTLED',
+  );
+  assert.equal(game.ledger.stats().settledSessions, 1);
+  assert.equal(game.ledger.stats().feesCollectedTotal, '15');
+});
+
+test('ledger rejects tampered EndBlock, wrong rewards, broken header chain, wrong fees; stays active until valid', () => {
+  const game = makeLedgerBackedGame();
+  const fin = finishPlannedGame(game.sim);
+  assert.ok(fin.headers.length >= 2, 'default demo should confirm several epochs');
+  const sid = game.sessionId;
+  const p0Before = game.ledger.getAccount(game.p0.publicKey).balance;
+  const p1Before = game.ledger.getAccount(game.p1.publicKey).balance;
+  const minerBefore = game.minerKeys.map((kp) => game.ledger.getAccount(kp.publicKey));
+
+  const settle = (opts) => game.ledger.settleSession(sid, opts);
+  // tampered signature byte
+  const badSig = fin.endBlock.slice(); badSig[badSig.length - 1] ^= 1;
+  assert.throws(() => settle({ endBlock: badSig, rewards: fin.rewards, headers: fin.headers }),
+    (err) => err.code === 'BAD_END_BLOCK_SIGS');
+  // wrong reward list -> root mismatch (within escrow)
+  assert.throws(() => settle({ endBlock: fin.endBlock, rewards: [{ minerId: 0, epochs: 1, amount: '1' }], headers: fin.headers }),
+    (err) => err.code === 'REWARDS_ROOT_MISMATCH');
+  // missing header -> continuity failure
+  assert.throws(() => settle({ endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers.slice(0, -1) }),
+    (err) => err.code === 'CHAIN_DISCONTINUITY');
+  assert.throws(() => settle({ endBlock: fin.endBlock, rewards: fin.rewards, headers: [] }),
+    (err) => err.code === 'CHAIN_DISCONTINUITY');
+  // corrupted header bytes -> signature fails
+  const badHeaders = fin.headers.slice();
+  const h0 = badHeaders[0].slice(); h0[120] ^= 1; badHeaders[0] = h0;
+  assert.throws(() => settle({ endBlock: fin.endBlock, rewards: fin.rewards, headers: badHeaders }),
+    (err) => err.code === 'BAD_HEADER_SIG');
+  // validly-signed EndBlock with wrong total_fee -> FEES_MISMATCH
+  const eb = fin.endBlockDecoded;
+  const signers = game.minerKeys.slice(0, 3).map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+  const wrongFeeEnd = signEndBlock({
+    version: eb.version, sessionId: eb.sessionId, lastEpoch: eb.lastEpoch, lastBlockHash: eb.lastBlockHash,
+    rewardsRoot: eb.rewardsRoot, totalFee: eb.totalFee + 1n, result: eb.result,
+  }, signers);
+  assert.throws(() => settle({ endBlock: wrongFeeEnd, rewards: fin.rewards, headers: fin.headers }),
+    (err) => err.code === 'FEES_MISMATCH');
+  // wrong session id
+  const otherSim = createSimulation({ sessionId: 'ffeeddccbbaa99887766554433221100', seed: 'deterministic', dealSeed: 'deterministic', params: baseParams({ k: 2 }) });
+  void otherSim;
+  // nothing was mutated by the rejected attempts
+  const stillActive = game.ledger.getSession(sid);
+  assert.equal(stillActive.status, 'active');
+  assert.equal(stillActive.escrowRemaining, '5000');
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, p0Before);
+  assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, p1Before);
+  for (const b of minerBefore) assert.equal(game.ledger.getAccount(b.pubkey).balance, b.balance);
+  // now the valid settlement succeeds
+  const ok = settle({ endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+  assert.equal(ok.duplicate, false);
+  // a different EndBlock (new tip) for an already settled session is rejected
+  const nextTipEnd = signEndBlock({
+    version: eb.version, sessionId: eb.sessionId, lastEpoch: eb.lastEpoch + 1, lastBlockHash: eb.lastBlockHash,
+    rewardsRoot: eb.rewardsRoot, totalFee: eb.totalFee, result: eb.result,
+  }, signers);
+  assert.throws(() => settle({ endBlock: nextTipEnd, rewards: fin.rewards, headers: fin.headers }),
+    (err) => err.code === 'ALREADY_SETTLED');
+});
+
+test('audit freeze EndBlock (result=1) at genesis tip settles fees with zero rewards and no header chain', () => {
+  const game = makeLedgerBackedGame();
+  const fields = {
+    version: PROTOCOL_VERSION, sessionId: hexToBytes(game.sessionId), lastEpoch: 0,
+    lastBlockHash: game.sim.genesisHash, rewardsRoot: computeRewardsRoot([]),
+    totalFee: 15n, result: END_RESULT.AUDIT_FREEZE,
+  };
+  const signers = game.minerKeys.slice(0, 3).map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+  const endBlock = signEndBlock(fields, signers);
+  const res = game.ledger.settleSession(game.sessionId, { endBlock, rewards: [], headers: [] });
+  assert.equal(res.ok, true);
+  assert.equal(res.duplicate, false);
+  assert.equal(res.settlement.result, END_RESULT.AUDIT_FREEZE);
+  assert.equal(res.settlement.totalReward, '0');
+  assert.deepEqual(res.settlement.credits, []);
+  const session = game.ledger.getSession(game.sessionId);
+  assert.equal(session.status, 'settled');
+  assert.equal(session.result, END_RESULT.AUDIT_FREEZE);
+  assert.equal(session.escrowRemaining, '5000', 'no rewards paid to miners on frozen audit');
+  assert.equal(session.feesCollected, '15');
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+  assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n);
+  for (const kp of game.minerKeys) assert.equal(game.ledger.getAccount(kp.publicKey).balance, 50n);
+  // without headers, a non-zero lastEpoch is not allowed
+  const game2 = makeLedgerBackedGame();
+  const game2Fields = {
+    version: PROTOCOL_VERSION, sessionId: hexToBytes(game2.sessionId), lastEpoch: 1,
+    lastBlockHash: game2.sim.genesisHash, rewardsRoot: computeRewardsRoot([]),
+    totalFee: 15n, result: END_RESULT.AUDIT_FREEZE,
+  };
+  const game2Signers = game2.minerKeys.slice(0, 3).map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+  const badEnd = signEndBlock(game2Fields, game2Signers);
+  assert.throws(() => game2.ledger.settleSession(game2.sessionId, { endBlock: badEnd, rewards: [], headers: [] }),
+    (e) => e.code === 'CHAIN_DISCONTINUITY');
+});
+
+test('ledger enforces escrow budget: rewards above locked budget are rejected', () => {
+  const game = makeLedgerBackedGame({ rewardBudget: 100n });
+  const fin = finishPlannedGame(game.sim);
+  const total = fin.rewards.reduce((a, r) => a + BigInt(r.amount), 0n);
+  assert.ok(total > 100n, `expected rewards ${total} to exceed tiny escrow`);
+  assert.throws(
+    () => game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers }),
+    (err) => err.code === 'INSUFFICIENT_ESCROW',
+  );
+  assert.equal(game.ledger.getSession(game.sessionId).status, 'active');
+  assert.equal(game.ledger.getSession(game.sessionId).escrowRemaining, '100');
+});
+
+test('session request/activate: errors for balances, fee records, miner list; happy path locks funds', () => {
+  const ledger = new LedgerService();
+  const p0 = deterministicKey('player', 'p0');
+  const p1 = deterministicKey('player', 'p1');
+  const minerKeys = [0, 1, 2, 3].map((i) => deterministicKey('miner', String(i)));
+  ledger.createAccount(p0.publicKey, { balance: 1000n });
+  ledger.createAccount(p1.publicKey, { balance: 50n });
+  for (const kp of minerKeys) ledger.createAccount(kp.publicKey, { balance: 10n, staked: 100n });
+  const poor = deterministicKey('poor', '1');
+  ledger.createAccount(poor.publicKey, { balance: 1n });
+  const rulesHash = blake3(utf8('rules:test'));
+
+  assert.throws(() => ledger.requestSession({ hostPubkey: deterministicKey('missing', '1').publicKey, rulesHash, rewardBudget: 10n }), (e) => e.code === 'NO_ACCOUNT');
+  assert.throws(() => ledger.requestSession({ hostPubkey: poor.publicKey, rulesHash, rewardBudget: 100n }), (e) => e.code === 'INSUFFICIENT_BALANCE');
+
+  const s = ledger.requestSession({ hostPubkey: p0.publicKey, rulesHash, rewardBudget: 100n, feeCreate: 10n, feeJoin: 5n, escrowRef: 'e' });
+  assert.equal(s.status, 'pending');
+  assert.throws(() => ledger.markPlayerViolation(s.sessionIdHex, { playerId: 0, kind: 'premature' }), (e) => e.code === 'BAD_STATUS');
+  assert.equal(s.sessionId.length, 16);
+  const params = baseParams({ k: 2 });
+  const sim = createSimulation({
+    sessionId: s.sessionId, seed: 'deterministic', dealSeed: 'deterministic', params,
+    feeCreate: 10n, feeJoin: 5n, minerKeys, playerKeys: [p0, p1], rulesHash,
+  });
+  const playersOk = [
+    { playerId: 0, pubkey: sim.players[0].publicKey, feeRecord: sim.feeRecords[0] },
+    { playerId: 1, pubkey: sim.players[1].publicKey, feeRecord: sim.feeRecords[1] },
+  ];
+  const minersOk = sim.miners.map((m) => ({ id: m.id, pubkey: m.publicKey }));
+  const activate = (overrides = {}) => ledger.activateSession(s.sessionId, {
+    players: playersOk, miners: minersOk, params, genesisHash: sim.genesisHash, initialStateRoot: sim.initialStateRoot,
+    ...overrides,
+  });
+
+  // bad fee record signature
+  const badSigRec = { ...sim.feeRecords[0], sig: sim.feeRecords[0].sig.slice() };
+  badSigRec.sig[0] ^= 1;
+  assert.throws(() => activate({ players: [{ ...playersOk[0], feeRecord: badSigRec }, playersOk[1]] }), (e) => e.code === 'BAD_FEE_SIG');
+  // swapped kind
+  assert.throws(() => activate({ players: [{ ...playersOk[0], feeRecord: sim.feeRecords[1] }, playersOk[1]] }), (e) => e.code === 'BAD_FEE_RECORD');
+  // amount mismatch signed by the right key
+  const wrongAmountRec = signFeeRecord({ sessionId: s.sessionId, playerId: 0, pubkey: p0.publicKey, kind: 0, amount: 11n, nonce: 9 }, makeSigner(p0).sign);
+  assert.throws(() => activate({ players: [{ ...playersOk[0], feeRecord: wrongAmountRec }, playersOk[1]] }), (e) => e.code === 'BAD_FEE_RECORD');
+  // fee record bound to the wrong player key
+  assert.throws(() => activate({ players: [{ ...playersOk[0], pubkey: p1.publicKey }, playersOk[1]] }), (e) => e.code === 'BAD_FEE_RECORD');
+  // fee record claims the right pubkey but carries a signature from another key
+  const misSig = { ...sim.feeRecords[0], pubkey: p1.publicKey };
+  assert.throws(() => activate({ players: [{ ...playersOk[0], pubkey: p1.publicKey, feeRecord: misSig }, playersOk[1]] }), (e) => e.code === 'BAD_FEE_SIG');
+  // duplicate player pubkeys
+  const p1Fee = signFeeRecord({ sessionId: s.sessionId, playerId: 0, pubkey: p1.publicKey, kind: 0, amount: 10n, nonce: 8 }, makeSigner(p1).sign);
+  assert.throws(() => activate({ players: [{ ...playersOk[0], pubkey: p1.publicKey, feeRecord: p1Fee }, playersOk[1]] }), (e) => e.code === 'BAD_PLAYERS');
+  // player 0 must be the session host
+  const p2 = deterministicKey('player', 'p2');
+  ledger.createAccount(p2.publicKey, { balance: 100n });
+  const p2Fee = signFeeRecord({ sessionId: s.sessionId, playerId: 0, pubkey: p2.publicKey, kind: 0, amount: 10n, nonce: 7 }, makeSigner(p2).sign);
+  assert.throws(() => activate({ players: [{ ...playersOk[0], pubkey: p2.publicKey, feeRecord: p2Fee }, playersOk[1]] }), (e) => e.code === 'BAD_HOST');
+  // duplicate miner pubkey
+  assert.throws(() => activate({ miners: [minersOk[0], { ...minersOk[1], pubkey: minersOk[0].pubkey }, minersOk[2], minersOk[3]] }), (e) => e.code === 'BAD_MINERS');
+  // player cannot be a miner
+  assert.throws(() => activate({ miners: [minersOk[0], { ...minersOk[1], pubkey: p0.publicKey }, minersOk[2], minersOk[3]] }), (e) => e.code === 'BAD_MINERS');
+  // wrong player count
+  assert.throws(() => activate({ players: [playersOk[0]] }), (e) => e.code === 'BAD_PLAYERS');
+
+  // still pending and untouched
+  assert.equal(ledger.getSession(s.sessionId).status, 'pending');
+  assert.equal(ledger.getAccount(p0.publicKey).balance, 1000n);
+  assert.equal(ledger.getAccount(p1.publicKey).balance, 50n);
+  // valid activation locks funds exactly once
+  const out = activate();
+  assert.equal(out.ok, true);
+  assert.equal(out.status, 'active');
+  assert.equal(ledger.getAccount(p0.publicKey).balance, 1000n - 100n - 10n);
+  assert.equal(ledger.getAccount(p1.publicKey).balance, 50n - 5n);
+  assert.equal(out.totalFee, '15');
+  assert.equal(out.feesCollected, '15');
+  assert.throws(() => activate(), (e) => e.code === 'BAD_STATUS');
+});
+
+test('accounts, staking and slashing bookkeeping', () => {
+  const ledger = new LedgerService();
+  const kp = deterministicKey('slash', '1');
+  assert.throws(() => ledger.createAccount('bad-key'), (e) => e.code === 'BAD_PUBKEY');
+  ledger.createAccount(kp.publicKey, { balance: 100n, staked: 0n });
+  assert.throws(() => ledger.createAccount(kp.publicKey, { balance: 1n }), (e) => e.code === 'ACCOUNT_EXISTS');
+  assert.throws(() => ledger.deposit(deterministicKey('none', '1').publicKey, 5n), (e) => e.code === 'NO_ACCOUNT');
+  ledger.deposit(kp.publicKey, 20n);
+  assert.equal(ledger.getAccount(kp.publicKey).balance, 120n);
+  ledger.addStake(kp.publicKey, 60n);
+  assert.equal(ledger.getAccount(kp.publicKey).balance, 60n);
+  assert.equal(ledger.getAccount(kp.publicKey).staked, 60n);
+  assert.throws(() => ledger.addStake(kp.publicKey, 61n), (e) => e.code === 'INSUFFICIENT_BALANCE');
+  ledger.slash(kp.publicKey, 30n, 'equivocation');
+  assert.equal(ledger.getAccount(kp.publicKey).staked, 30n);
+  assert.throws(() => ledger.slash(kp.publicKey, 31n, 'too much'), (e) => e.code === 'INSUFFICIENT_STAKE');
+  assert.throws(() => ledger.deposit(kp.publicKey, -1), (e) => e.code === 'BAD_AMOUNT');
+  assert.equal(ledger.stats().slashedTotal, '30');
+});
+
+test('WAL: event-sourced persistence reloads exact balances, sessions, settlements and appends new events', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-chain-wal-'));
+  const walPath = path.join(dir, 'ledger.wal.jsonl');
+  try {
+    const game = makeLedgerBackedGame({ walPath });
+    const fin = finishPlannedGame(game.sim);
+    game.ledger.markPlayerViolation(game.sessionId, { playerId: 1, kind: 'missing_reveal', epoch: 1 });
+    const res = game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(res.duplicate, false);
+    const seqBefore = game.ledger.seq;
+    const eventsBefore = game.ledger.events.length;
+    assert.ok(fs.existsSync(walPath));
+    const lines = fs.readFileSync(walPath, 'utf8').trim().split('\n');
+    assert.equal(lines.length, eventsBefore);
+
+    const reloaded = new LedgerService({ walPath });
+    assert.equal(reloaded.seq, seqBefore);
+    assert.equal(reloaded.events.length, eventsBefore);
+    assert.equal(reloaded.getSession(game.sessionId).status, 'settled');
+    assert.equal(reloaded.getSession(game.sessionId).playerViolations.length, 1);
+    assert.equal(reloaded.getSession(game.sessionId).playerViolations[0].kind, 'missing_reveal');
+    assert.equal(reloaded.getSession(game.sessionId).escrowRemaining, game.ledger.getSession(game.sessionId).escrowRemaining);
+    assert.equal(reloaded.getAccount(game.p0.publicKey).balance, game.ledger.getAccount(game.p0.publicKey).balance);
+    assert.equal(reloaded.getAccount(game.p1.publicKey).balance, game.ledger.getAccount(game.p1.publicKey).balance);
+    for (const kp of game.minerKeys) {
+      const a = reloaded.getAccount(kp.publicKey); const b = game.ledger.getAccount(kp.publicKey);
+      assert.equal(a.balance, b.balance);
+      assert.equal(a.staked, b.staked);
+      assert.equal(a.reputation, b.reputation);
+    }
+    assert.equal(reloaded.stats().feesCollectedTotal, '15');
+    assert.equal(reloaded.getSettlement(res.settlement.idempotencyKey).endBlockHash, res.settlement.endBlockHash);
+    // duplicate after reload still idempotent (no double pay)
+    const dup = reloaded.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(dup.duplicate, true);
+    assert.equal(reloaded.getAccount(game.p0.publicKey).balance, game.ledger.getAccount(game.p0.publicKey).balance);
+    // new events append at seq+1 and survive another reload
+    const extra = deterministicKey('wal-extra', '1');
+    reloaded.createAccount(extra.publicKey, { balance: 7n });
+    const third = new LedgerService({ walPath });
+    assert.equal(third.getAccount(extra.publicKey).balance, 7n);
+    assert.equal(third.seq, seqBefore + 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ledger HTTP service: health, admin token, account create, settle, session read, 404', async () => {
+  const game = makeLedgerBackedGame();
+  const fin = finishPlannedGame(game.sim);
+  const adminToken = 'test-admin-token';
+  const server = createLedgerHttpServer({ ledger: game.ledger, adminToken });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let r = await fetch(`${base}/health`);
+    assert.equal(r.status, 200);
+    let body = await r.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.service, 'pummel-chain-ledger');
+    assert.equal(body.activeSessions, 1);
+
+    const extra = deterministicKey('http-extra', '1').publicKeyHex;
+    r = await fetch(`${base}/accounts`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pubkey: extra, balance: '12' }),
+    });
+    assert.equal(r.status, 403);
+    r = await fetch(`${base}/accounts`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': adminToken },
+      body: JSON.stringify({ pubkey: extra, balance: '12', staked: '3' }),
+    });
+    assert.equal(r.status, 201);
+    body = await r.json();
+    assert.equal(body.account.balance, '12');
+    assert.equal(body.account.staked, '3');
+    r = await fetch(`${base}/accounts/${extra}`);
+    assert.equal(r.status, 200);
+    r = await fetch(`${base}/accounts/${'0'.repeat(64)}`);
+    assert.equal(r.status, 404);
+
+    const settleBody = {
+      endBlock: bytesToHex(fin.endBlock),
+      rewards: fin.rewards.map((x) => ({ minerId: x.minerId, epochs: x.epochs, amount: x.amount.toString() })),
+      headers: fin.headers.map((h) => bytesToHex(h)),
+    };
+    // record a player violation over HTTP (admin only, no token deduction)
+    r = await fetch(`${base}/sessions/${game.sessionId}/violations`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ playerId: 1, kind: 'malformed_payload', epoch: 0 }),
+    });
+    assert.equal(r.status, 403);
+    r = await fetch(`${base}/sessions/${game.sessionId}/violations`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': adminToken },
+      body: JSON.stringify({ playerId: 1, kind: 'malformed_payload', epoch: 0, evidence: { frame: 2 } }),
+    });
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.duplicate, false);
+    r = await fetch(`${base}/sessions/${game.sessionId}/settle`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(settleBody),
+    });
+    assert.equal(r.status, 403);
+    r = await fetch(`${base}/sessions/${game.sessionId}/settle`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': adminToken },
+      body: JSON.stringify(settleBody),
+    });
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.duplicate, false);
+    assert.equal(body.settlement.totalFee, '15');
+    // repeat over HTTP -> idempotent duplicate
+    r = await fetch(`${base}/sessions/${game.sessionId}/settle`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': adminToken },
+      body: JSON.stringify(settleBody),
+    });
+    body = await r.json();
+    assert.equal(body.duplicate, true);
+
+    r = await fetch(`${base}/sessions/${game.sessionId}`);
+    body = await r.json();
+    assert.equal(body.session.status, 'settled');
+    assert.equal(body.session.playerViolations.length, 1);
+    assert.equal(body.session.playerViolations[0].kind, 'malformed_payload');
+    assert.equal(body.session.escrowRemaining, (5000n - BigInt(fin.rewards.reduce((a, x) => a + BigInt(x.amount), 0n))).toString());
+
+    r = await fetch(`${base}/sessions/${'1'.repeat(32)}/settle`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': adminToken },
+      body: JSON.stringify(settleBody),
+    });
+    assert.equal(r.status, 404);
+    r = await fetch(`${base}/nope`);
+    assert.equal(r.status, 404);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

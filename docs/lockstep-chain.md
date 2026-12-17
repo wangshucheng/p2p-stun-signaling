@@ -1,0 +1,404 @@
+# P2P 锁步对战链 · 技术说明 v2.0 实现文档
+
+本文档描述《P2P 锁步对战链 · 技术说明 v2.0（完整版）》在本仓库中的**可运行参考实现**：2 玩家 + 4 裁判矿工的许可式无中心锁步对战链。实现为零运行时依赖的纯 ESM（Node ≥ 20），不修改既有派对游戏的浏览器运行路径；链模块位于 `src/chain/`，工具脚本位于 `scripts/chain-*`，测试位于 `tests/chain-*`。
+
+> 与 v2.0 文档目标栈的边界：文档把 Rust cdylib、QUIC(quinn)/KCP、Pion/coturn、3 副本 Raft + Postgres、ZK 作为生产选型；本仓库保持零 npm 依赖，因此以纯 JS 确定性内核、Node 原生 Ed25519、纯 JS Blake3/ChaCha20、进程内网络模拟器（`SimNetwork`）、单实例事件溯源账本（JSONL WAL + 可选零依赖 HTTP 服务）作为参考实现。所有状态机、字节布局、签名域与账本规则按文档落地，替换生产传输/存储/ZK 时不需要改变核心协议与账本语义。差异与替换路径见各节及文末“能力边界”。
+
+---
+
+## 1. 设计目标与不变量
+
+| # | 不变量 | 落地点 |
+| --- | --- | --- |
+| I1 | 输入唯一权威：玩家只发送签名输入，状态由输入推导 | `core.js` 仅消费 `playerPayloads[2]`；`simulation.js` 构造并签名 `TX_COMMIT/TX_REVEAL`；`consensus.js` 不信任玩家给出的状态 |
+| I2 | 字节级确定性：同一输入集合在任意平台产出同一 `state_root` | 纯 BigInt Q32.32 定点、ChaCha20、canonical JSON、稳定排序；`scripts/chain-determinism.mjs` 1000 局门禁 |
+| I3 | 单向感知：看到对方本帧输入前必须已承诺 | `CommitWindow` → `RevealWindow` 两阶段；`MinerNode` 仅在揭示窗口接受 `TX_REVEAL` 并校验 `Blake3` 承诺；回合制可配置省略 |
+| I4 | 单高度单区块：每个 epoch 仅确认一个区块 | `MinerNode` 每 epoch 仅在 `approve >= QUORUM` 时 `_confirmPendingBlock()` 一次；失败只 `view+1` 重试，不产生分叉链 |
+| I5 | 先确认后入账：无合法 EndBlock 奖励不生效 | 奖励仅存在矿工内存 `rewards[]`；`LedgerService.settleSession` 校验 EndBlock 签名、fee、escrow、奖励根、区块头链连续性后才入账 |
+| I6 | 矿工不可见未公开手牌 | 初始状态只保存 `hands[pid]` 哈希槽位与 `deckLeaves` 哈希；`DRAW/PLAY` 必须提交 `(card_id, nonce, Merkle proof)` 由矿工校验，公开前不知道牌面 |
+
+## 2. 术语
+
+`frame`（逻辑帧，`DuelCore` 状态推进最小单位）、`epoch`（共识高度，打包 K 个连续 frame，`epoch == chain 高度`）、`view`（同 epoch 提案重试序号 0..`maxView`）、`commit`（`TX_COMMIT` 中的 32B 输入承诺）、`reveal`（`TX_REVEAL` 揭示输入与 nonce）、`EndBlock`（对局结算元区块，不执行游戏逻辑，仅触发账本结算）。
+
+## 3. 系统架构
+
+### 3.1 角色与权力切分
+
+| 角色 | 权限 | 实现 |
+| --- | --- | --- |
+| 玩家 P0/P1 | 只有签名输入权，无出块/投票权；校验主链 | `simulation.js` 的 `players`（`makeCommit/makeReveal`）、`client.js` 的 `ChainClient` |
+| 矿工 R0–R3（N=4, f=1, QUORUM=3） | 轮流出块 + 全员验证投票；每 epoch 一个 proposer | `consensus.js` 的 `MinerNode`（FSM）、`simulation.js` 的 `miners` |
+| 信令/STUN/TURN | 只做端点交换与打洞兜底，不存状态、不参与裁决 | 既有 `src/server/` / `src/stun/` / 浏览器 WebRTC 通路；链侧参考实现使用 `SimNetwork`（见 §12） |
+| 账本服务（银行） | 唯一记账写者；签发 16B `session_id`、托管押金/奖励池、验 EndBlock ≥3 签名后入账；不跑游戏逻辑、不参与出块/裁决 | `ledger.js`（`LedgerService`，事件溯源 WAL）+ `ledger-http.js`（零依赖 HTTP 前端） |
+
+权力切分性质：账本没有矿工签名造不出有效 EndBlock，无法伪造奖励；矿工没有账本签发的 session/托管预算无法凭空造币。可接受失败模式：账本可拒付/审查，但无法篡改数额。
+
+### 3.2 模块映射
+
+| v2.0 分层 | 本仓库文件 | 说明 |
+| --- | --- | --- |
+| `core-deterministic/` | `src/chain/{fixed,rng,state,core}.js` | 决斗内核：定点、ChaCha20、手牌哈希承诺/分片状态根、K 帧执行 |
+| `consensus/` | `src/chain/consensus.js`、`src/chain/simulation.js` | 矿工 FSM、投票/轮换/冻结审计、EndBlock、心跳/SYNC、创世组装、玩家 tx 构造、模拟网络 |
+| `net/` | `src/chain/{bytes,blake3,keys,protocol}.js` + `simulation.js` 的 `SimNetwork` | canonical 编解码、哈希、Ed25519、定长消息、进程内可靠性模拟网络 |
+| `ledger/` | `src/chain/ledger.js`、`src/chain/ledger-http.js`、`src/chain/miner-select.js` | 账户/质押/罚没/托管/结算/WAL/HTTP、混合提名矿工选择 |
+| `client/` | `src/chain/client.js` | 玩家端主链校验、重放、回滚、预测渲染、连续 5 次不一致审计 |
+| `tools/replay/` | `src/chain/replay.js`、`scripts/chain-replay.mjs` | 便携回放 JSON、离线验证、分叉复现与分片定位 |
+| 辅助脚本 | `scripts/chain-{demo,determinism,ledger-server}.mjs` | 端到端演示、确定性门禁、账本 HTTP 服务 |
+
+## 4. 密码学与编码规范
+
+| 项 | 规范 | 实现 |
+| --- | --- | --- |
+| 签名 | Ed25519，64 B | Node `node:crypto`（`keys.js`，RFC 8032 向量测试通过） |
+| 哈希 | Blake3，32 B | 纯 JS 多 chunk 树 BLAKE3（`blake3.js`，官方向量通过） |
+| `session_id` | 16 B，由账本签发 | `LedgerService.requestSession` 用 `crypto.randomBytes(16)` |
+| 字节序 | 小端 | `ByteWriter/ByteReader`（`bytes.js`） |
+| 变长字段 | 前置 u16/u32 长度 | `w.str`（u16 长度）、payload（u16/bincode 规则见消息布局） |
+| 编码 | canonical，禁止依赖 map/set 迭代顺序 | 手写定长编码；`canonicalJson` 对键排序；多实体按 `entity_id/playerId/minerId` 排序 |
+| 签名覆盖 | 消息类型 + `session_id` + `epoch` + 全部载荷，不含签名字段 | 每种消息的 preimage 长度固定并单测锁定（BlockHeader 前 150 B、Vote 前 56 B、TX_COMMIT 前 55 B、TX_REVEAL 前 41+N B、Heartbeat 前 57 B、EndBlock 前 95 B） |
+
+所有 hex 参数接受 `Uint8Array` 或小写/大写 hex 字符串；协议比较一律 `bytesEqual`（常量时间无关，但避免引用相等陷阱）。
+
+## 5. 协议消息与字节布局
+
+消息类型码（`protocol.js` `MSG`）：`0x01 GENESIS`（含矿工签名 `SIG`）、`0x02 TX_COMMIT`、`0x03 TX_REVEAL`、`0x04 BLOCK_HEADER`、`0x05 VOTE`、`0x06 SYNC_REQ/SYNC_RESP`、`0x07 END_BLOCK`、`0x08 HEARTBEAT`。
+
+| 消息 | 长度 | 布局要点 | 签名 preimage |
+| --- | --- | --- | --- |
+| `BlockHeader` | 214 B | `version(1)=1 + session_id(16) + epoch(4) + prev_state_root(32) + commit_root(32) + reveal_root(32) + new_state_root(32) + proposer_id(1) + sig(64)`；**无 type 字节** | `bytes[0..150)`；`header_hash = Blake3(214B)` |
+| `Vote` | 120 B | `version1 + type1(0x05) + session16 + epoch4 + header_hash32 + voter_id1 + vote_type1 + sig64` | `bytes[0..56)` |
+| `TX_COMMIT` | 119 B | `version1 + type1(0x02) + session16 + epoch4 + player_id1 + commit32 + sig64`；`commit = Blake3(session‖epoch‖player‖payload‖nonce)` | `bytes[0..55)` |
+| `TX_REVEAL` | 105+N B | `version1 + type1(0x03) + session16 + epoch4 + player_id1 + payload_len2 + payload N + nonce16 + sig64` | `bytes[0..41+N)` |
+| `EndBlock` | 96+n×65 B | `version1 + type1(0x07) + session16 + last_epoch4 + last_block_hash32 + rewards_root32 + total_fee8 + result1 + miner_sig_count1 + n×(miner_id1 + sig64)` | 前 95 B（不含 sig_count 与签名字段，支持部分签名合并） |
+| `Heartbeat` | 121 B | `version1 + type1(0x08) + session16 + epoch4 + view1 + phase1 + minerId1 + tipHash32 + sig64` | 前 57 B（`version..tipHash`） |
+| `SYNC_REQ/RESP` | 变长 | `version1 + type1(0x06) + subtype1(REQ=0/RESP=1) + session16 + epoch4 + payload_len u32 + payload`；payload 为 UTF-8 JSON：REQ `{fromEpoch}`、RESP canonicalJson `{blocks:[{epoch,view,header(hex),payloads(hex[]),commits(hex[])}]}` | 无独立签名；每个块在接收方逐块验签/验根/重放（header、payload、commits 与原块校验一致） |
+
+`vote_type`: 0=`APPROVE`，1=`REJECT`。`EndBlock.result`: 0=正常，1=审计冻结，2=平局。`FeeRecord` 未单列为消息类型，但作为创世块内嵌 109 B 结构：`pubkey32 + kind1(0=CREATE,1=JOIN) + amount u64 + nonce u32 + sig64`，签名域为 `"pummel-chain.session-fee.v1" ‖ session16 ‖ player_id1 ‖ kind1 ‖ amount u64 ‖ nonce u32`。
+
+`sniffMessage(bytes)` 按长度/版本/type 识别；`BlockHeader` 通过“长度 214 且首字节 version=1”识别，避免用 `buf[1]` 误判（`session_id` 首字节可为任意值，包括 `0x04`）。
+
+## 6. 创世块与开局
+
+创世块字段（`protocol.js` `encodeGenesis/decodeGenesis`）：`version`、`session_id`（账本签发）、`rules_hash`、`players[2]`（公钥 + 各自 109 B `SessionFeeRecord` 及签名）、`miners[4]`（id + 公钥 + 出块顺序由 id 0..3 固定）、`initial_state_root`、`seed`（ChaCha20 密钥种子）、`params`（K、Wc、Wr、MAX_VIEW、rewardPerEpoch、propose/vote/heartbeat 超时、commitReveal/turnBased 等）、`escrow_ref`、`initial_state`（canonical JSON 字节，仅含哈希槽位与公开状态）、`miner_sigs`（≥3 矿工对创世 preimage 的 Ed25519 签名）。
+
+开局流程：
+1. 房主（P0）在账本 `requestSession({hostPubkey, rulesHash, rewardBudget, feeCreate, feeJoin, escrowRef})` 申请 `session_id`；账本只生成 pending 记录并校验 host 余额 ≥ `rewardBudget + feeCreate`，**不扣款**。
+2. 双方基于 `session_id` 构造并签名 `SessionFeeRecord`（`createSimulation` 自动生成），P0 kind=0/amount=`feeCreate`，P1 kind=1/amount=`feeJoin`。
+3. 账本 `activateSession(sessionId, {players, miners, params, genesisHash, initialStateRoot})` 验签、kind/amount/余额，原子扣 host `rewardBudget+feeCreate`、扣 P1 `feeJoin`，锁定 escrow（`escrowRemaining=rewardBudget`）、记 `feesCollected=feeCreate+feeJoin`，session → active。
+4. 矿工（≥3）验签创世并签名 → 创世生效（epoch=0, view=0）。`K`、`Wc/Wr` 初始值、`MAX_VIEW`、奖励额在创世固定，局中不可更改（仅运行时窗口可按 EWMA 自适应，见 §17）。
+5. 对局期间 4 个 `MinerNode` 由 `simulation.createSimulation` 组装；`genesisHash = Blake3(genesis.preimage)` 作为链的创世 tip 哈希，供账本空头链审计结算与 EndBlock 连续性校验使用。
+
+## 7. 对局时序
+
+每个 epoch E 的循环：
+
+```
+A 承诺窗口 Wc：P0/P1 广播 TX_COMMIT(E) 给全部矿工 + 对手
+   commit = Blake3(session ‖ E ‖ player ‖ payloads[K] ‖ nonce)
+   窗口关闭，矿工互相补齐缺失 commit（模拟网络零丢包；生产可 gossip）
+B 揭示窗口 Wr：P0/P1 广播 TX_REVEAL(E)，矿工校验承诺一致
+   超时未揭示 → 空输入入块并记违规一次（每玩家每 epoch 只记一次）
+C 出块：proposer = (E + view) mod 4
+   执行 K 帧（DuelCore）→ new_state_root；构造 commit_root/reveal_root 并签名 BlockHeader 广播
+D 验证投票：其余 3 矿工独立执行同一批 Tx，比对 new_state_root
+   一致 APPROVE，不一致 REJECT
+E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view=0
+   APPROVE < 3 或 2:2 僵局/超时 → view+=1，回 C（E 不变）；view > MAX_VIEW(2) → FrozenAudit
+触发胜负 → 矿工生成并合并 EndBlock 签名，≥3 签名 → 账本入账 → 归档
+```
+
+延迟与 K 公式：\(T_{epoch} = W_c + W_r + 2 \cdot RTT_{P95} + T_{exec} + M\)，\(K = \lceil f_{logic} \cdot T_{epoch} \rceil\)；窗口 \(W = \mathrm{clamp}(1.5 \times \mathrm{EWMA}(\max\ one\_way), 20, 150)\ \mathrm{ms}\)。`params.js` 提供 `adaptiveWindowMs`、`estimateEpochMs`、`computeK`、四场景 `SCENARIO_PRESETS`、`recommendParams`、`validateChainParams` 与 `EpochTuner`。
+
+| 场景 | RTT P95 | Wc/Wr | T_epoch | 目标帧率 | K | 实际帧率 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 全直连近距 | 60ms | 40 | ≈230ms | 20Hz | 5 | 21.7Hz |
+| 跨城直连 | 90ms | 55 | ≈320ms | 15Hz | 5 | 15.6Hz |
+| 含 TURN | 200ms | 110 | ≈655ms | 10Hz | 7 | 10.7Hz |
+| 跨洲 | 150ms | 85 | ≈500ms | 15Hz | 8 | 16.0Hz |
+
+硬规则：① 局中 `K` 不可改，RTT 恶化只能降级（暂停重协商或降低逻辑帧率）；② 不做承诺流水线预取（E+1 承诺若在 E 投票阶段发出会破坏回合制 I3）。回合制特例：`turnBased=true` 且 `commitReveal=false` 时省略 commit-reveal（`MinerNode` 在 CommitWindow 直接接收 `TX_REVEAL` 并忽略/丢弃 `TX_COMMIT`，省去约 `Wc+Wr+RTT`），`recommendParams` 给出对应更短 `epochMs` 与更小 K；`validateChainParams` 强制 turnBased 必须 `commitReveal=false`。
+
+## 8. 共识状态机（矿工视角）
+
+`consensus.js` 的 `PHASE` 枚举与文档一致：`Init, Genesis, CommitWindow, RevealWindow, Propose, AwaitHeader, VoteCollect, FrozenAudit, EndSettlement, Done`（内部带数值编号）。`MinerNode` 状态含 `phase, epoch, view, commits[2], reveals[2], pendingHeader, votes[4], chain`，另有 `rewards`（内存 RewardRecord）、`violations[]`、`playerStreaks/lastViolationEpoch`、`divergences[]`、`dropped` 统计、`coreState`、`tipStateRoot`、`lastSeen`。
+
+| 事件 | 动作 |
+| --- | --- |
+| `start(now)` | 初始化 `commitReveal` / `view=0`，直接进入 `CommitWindow(epoch=0)` |
+| CommitWindow 超时 | 缺失方补空承诺（`EMPTY_NONCE` + 空 payload 承诺），进入 `RevealWindow`；turn-based 模式直接由直收 reveal 计算 `commitRoot/revealRoot` 进提案 |
+| RevealWindow 超时 | 缺失揭示补空输入，校验已揭示承诺；不一致记违规并丢弃为无效输入；得到有效 Tx 集合进入 `Propose/AwaitHeader` |
+| 到 Propose 且本机为 proposer | 用 `defaultEngine.execute`（即 `executeDuelEpoch`）执行 K 帧，构造并签名 BlockHeader，广播，自投 APPROVE，进入 `VoteCollect` |
+| 到 AwaitHeader（非 proposer） | 等待头部；超时 `view+1` |
+| 收到 Header 且非 proposer | 校验 version/session/epoch/proposer/签名/prev_root/commit_root/reveal_root，独立执行同一批 Tx 比对 `new_state_root`：一致 APPROVE，不一致 REJECT 并写 `divergences`（签名/根/prev 问题归类 `cheat`，执行/状态根差异归类 `determinism_bug` 或 `network`，由 `classifyDivergence` 区分） |
+| VoteCollect 内 APPROVE ≥ 3 | `_confirmPendingBlock()`：入链、更新 `tipStateRoot/coreState`、记录 proposer 的 `RewardRecord`、`epoch+1, view=0`；若执行 `finished` 则进入 `EndSettlement` 并启动 EndBlock 签名收集 |
+| VoteCollect 出现 2:2（4 票且 approve<3）或超时 | 立即/超时 `_rotateView(reason)`：`view+1` 重试同 epoch；`view > maxView` → `FrozenAudit`，构造 `EndBlock(result=1)` 并使用本机签名广播，合并 ≥3 签名后 `Done` |
+| `_onEndBlock` | 结算阶段合并部分签名；非结算阶段只接受已有 ≥3 签名的 EndBlock；≥3 后 `Done`，写入 `endBlockFinal/endBlockFinalDecoded` |
+| `_onSyncReq/_onSyncResp` | 从 `fromEpoch` 起返回区块；接收方逐块验签/验根/执行补齐并 `_beginEpoch`，篡改块被拒绝不污染状态 |
+| 心跳 `0x08` | 周期性广播（间隔 `max(20, heartbeatTimeoutMs / 3)`）；`isPeerOffline(minerId, now)` 基于 `lastSeen` 与 `heartbeatTimeoutMs` 判定 |
+| `observeOnly` | 阶段 2 只存证模式：节点照常参与窗口/接收块并本地执行，但不投票、不确认 |
+
+违规计量：每玩家每 epoch 每类只记一次；`invalid_input` / `malformed_payload` / `missing_reveal` / `invalid_reveal` 进入 `violations` 和 `playerStreaks`；同一玩家连续 5 个 epoch 违规触发 `faults` 的 `player_audit_triggered`（对应账本侧 `markPlayerViolation` 可由调用方记录）。
+
+## 9. 区块与状态根
+
+分片 Merkle：`state_root = Blake3(0x01 ‖ r_units ‖ r_entities ‖ r_hand ‖ r_map ‖ r_turn ‖ r_rng)`（`state.js` / `core.js` `duelShardRoots`）。六个分片覆盖：`units`（hp/shield/power 定点字符串）、`entities`（手牌数/deckRemaining）、`hand`（手牌哈希槽位 3×2）、`map`（deckRoot/drawCursor/deckLeaves）、`turn`（turn/finished/winner/resultCode）、`rng`（seedHash/rngCounter/frameCount）。`diffShards` / `compareStateShards` 可在分叉时定位具体子系统，用于区分确定性 bug 与作弊/不同输入。
+
+手牌哈希承诺（v1，按 §9.2）：
+- 开局：16 张牌叶哈希 `cardLeafHash(card_id, nonce)` 构成 Merkle 树，`deck_root` 与 `deckLeaves` 写入初始状态；双方初始手牌以 3 个哈希槽位保存，不存明文牌面（I6）。
+- 状态根 `hand` 分片只包含 `hands[pid][0..2]` 的哈希槽位；`entities` 分片包含手牌数与牌堆剩余。
+- 抽牌/打牌：输入 payload 携带 `(slot/index, card_id, nonce, merkle_path)`；`applyDuelFrame` 校验该牌存在于 `deckLeaves`、Merkle 路径正确、未重复使用、顺序/手牌上限合法；矿工可完整执行状态机并复算 `state_root`，但牌公开前不知道牌面。
+- 方案取舍（文档 §9 表）：全量 ZK（0.3–3s/证明，与 200ms epoch 冲突）不采用；全量加密承诺（矿工无法执行）不采用；v1 采用手牌哈希承诺 + commit-reveal 隐藏对手输入。残余风险：需要“查看对手手牌”机制的玩法需真 ZK，v1 不设计此类机制。
+
+## 10. 确定性执行规范
+
+| 约束 | 实现 |
+| --- | --- |
+| 数值 | `fixed.js`：Q32.32，`Q_BITS=32n`、i64 范围断言、溢出显式抛 `RangeError`；`mulQ/divQ` 截断向零；sin 用范围归约 + 10 阶 Taylor 整数系数，`cosQ` 由 `sinQ` 推导并特判 `cos(0)=Q_ONE`（误差 <500/2^32） |
+| 浮点 | 逻辑内核 `core.js/fixed.js/rng.js/state.js/protocol.js/consensus.js` 禁用 `f32/f64`；`params.js` 的毫秒/带宽估算属于配置/统计层，不进入状态 |
+| 随机 | `rng.js`：ChaCha20（RFC 8439 向量验证）+ `ChaChaRng`；`chainNonce(epoch, frame, actor_id)` 提供 `(epoch, frame, actor_id)` 绑定；牌堆发牌与手牌 nonce 由创世 `seed/dealSeed` 派生 |
+| 时间 | `DuelCore` 只认 `frameCount/turn.frame`，不读系统时钟；矿工超时由 `now` 参数注入（可模拟、确定） |
+| 容器 | 只用数组/固定槽位；`canonicalJson` 对象键排序；奖励按 `minerId` 排序聚合 |
+| 并发 | 逻辑单线程；矿工节点轮流在单线程事件循环中执行 |
+| IO | `core.js` 不访问外部世界；输入全部来自 `playerPayloads` |
+| 编译 | JS 无 libm 差异；CI 跨 OS 同 digest 门禁（见 §18） |
+
+`encodePlayerPayload(frames, k)` 把 K 个 frame 的玩家动作帧编为 canonical 字节；`executeDuelEpoch(baseState, {k, playerPayloads, epoch})` 克隆状态并逐帧执行，返回 `state/stateRoot/finished/resultCode/winner/results/inputErrors`；畸形 payload 不抛异常，按空输入处理并记录 `inputErrors[pid]`（矿工转为 `malformed_payload` 违规），保证恶意输入不会卡死共识。
+
+## 11. 玩家侧同步与回滚
+
+`ChainClient({genesis, verify, minerPubKeys?, engine, mismatchThreshold=5, onAnomaly})`：
+
+- `applyConfirmedBlock({epoch, view?, headerBytes|headerHex, payloads, commits?})`：校验 version/session/epoch 顺序；`proposer == minerIds[(epoch+view)%4]` 且 Ed25519 签名有效；`prev_state_root` 等于本地已确认根；若带 `commits` 则校验 `commit_root`；校验 `reveal_root`；用与矿工相同的 `defaultEngine.execute` 从 `confirmedState` 重放 K 帧并比对 `new_state_root`。
+- 一致 → 更新 `confirmedState/confirmedEpoch/confirmedTipHash/confirmedStateRoot`，清零连续不一致，丢弃本地预测并重定基；返回 `{ok:true, block, finished, winner, resultCode}`。
+- 不一致 → 保持已确认状态不动，回滚/丢弃预测，`consecutiveMismatches++`，记录 `divergences`；连续 5 次一致阈值达到时置 `anomaly=true, auditTriggered=true` 并回调 `onAnomaly(rec)`（之后即使再收到好块，`anomaly/auditTriggered` 仍保留供审计）。
+- 旧 epoch 重复投递返回 `{ok:true, duplicate:true}`；`epoch > confirmedEpoch+1` 置 `needsSync=true` 并返回 `{ok:false, gap:true}`。
+- `syncFromBlocks(records)`：按序应用，遇 gap/不一致立即停止并保留已验证前缀（返回 `{ok:false, applied, error, mismatch, gap, anomaly}`）。
+- `predict(frameInputs, {epoch, frame})` 仅修改本地预测状态（`predictedDirty=true`），不改变已确认根；`getRenderState()` 返回 `{state, isPredicted, confirmedRoot, predictedRoot}`；`rollbackToLastConfirmed()` 清除预测恢复已确认状态。
+- `exportCheckpoint()` 导出 `{sessionId, epoch, tipHash, stateRoot, consecutiveMismatches, anomaly}`。
+
+## 12. 网络层
+
+文档目标为 QUIC 双向流 + ICE/STUN/TURN + tracker/DHT。本仓库零依赖的参考实现：
+
+| 项 | 实现 / 边界 |
+| --- | --- |
+| 传输 | `SimNetwork`（`simulation.js`）：支持 `latencyMs/latencyFn/dropFn/partitionFn/offline`、广播/定向投递、`deliverDue(now)`、按虚拟时钟推进；网络模拟下消息可靠有序（可注入丢包/分区/离线用于容错测试） |
+| 打洞/STUN/TURN | 既有派对游戏的 `src/server/` 信令 + coturn 临时凭证 + `src/stun/` STUN 服务已实现浏览器 WebRTC 直连/中继；**尚未把锁步链的 `BlockHeader/Vote/...` 绑定到真实 WebRTC DataChannel/QUIC**，两者协议层目前解耦（生产接入点：用现有 `PartyMesh`/DataChannel 或替换 QUIC 实现实现 `send/onMessage` 注入 `MinerNode`） |
+| 重探测 | 文档建议每 30s 重探回切直连；当前由既有 WebRTC 层负责（链参考实现不含 ICE 重探测调度） |
+| 信令 | 现有轻量 HTTP 信令（长轮询游标）只交换端点，不存链状态，掉线不影响链裁决逻辑 |
+| 时钟 | 链不依赖 NTP；窗口由 RTT/EWMA 估计（生产可用消息往返时间喂给 `EpochTuner/adaptWindow`） |
+| 完整性 | 所有消息验签（Ed25519）；session/epoch 不匹配、重复票、非矿工投票、过期票直接丢弃并计数 `dropped`；`SYNC_RESP` 逐块验签/验根/执行 |
+
+## 13. 矿工选择与质押
+
+`miner-select.js` 实现混合提名制：P0、P1 各提名 1 名，系统从剩余合格池随机抽 2 名；`seed = Blake3(P0_nonce ‖ P1_nonce ‖ system_entropy)`，任一方单独无法控制结果；4 席位顺序再用同一 `ChaChaRng` 洗牌定 `id 0..3`。
+
+| 机制 | 被攻破概率（文档 §13） | 实现 |
+| --- | --- | --- |
+| 纯随机（有放回） | ≈4r³（r=5%→0.05%，10%→0.4%，20%→3.2%） | `attackProbability('pure_random', r)` |
+| 混合制（本实现） | r²（5%→0.25%，10%→1%，20%→4%） | `attackProbability('hybrid', r)` |
+| 纯玩家提名 | 最高 100% | `attackProbability('player_nominated', r)` |
+
+必配约束全部在 `eligiblePool` / `selectMiners` 强制：`stake >= minStake`（Sybil 防线）；一实体一席（同 pubkey、非空 paymentAccount、非空 ASN 任一重复即 `duplicate_entity` 剔除）；玩家本人公钥与其支付账户不得为矿工（`player_is_miner` / `player_account_is_miner`）；同一矿工对同一玩家连续被提名 ≥ `maxConsecutive`（默认 3）局则冲突剔除（`consecutiveNominations/recordHistory` 维护历史）；双方不得提名同一实体/矿工；候选不足 4 或抽签候选不足 2 返回 `{ok:false,error}`。系统随机抽取按信誉/质押加权：`weight = max(1, stake × (100 + clamp(reputation,0,100)))`，用 128-bit ChaCha20 随机数无放回抽 2 名。
+
+质押与罚没：`LedgerService.addStake/slash` 记录质押与罚没；`verifyEquivocationEvidence(headerA, headerB, verifyFn, pubkey)` 校验同一 `(session, epoch, proposer)` 下两份不同 preimage、不同签名的有效 BlockHeader，作为双签/分叉作恶证据，可据此调用 `ledger.slash(pubkey, amount, 'equivocation')`。
+
+## 14. 经济系统与账本
+
+### 14.1 资金流
+
+```
+玩家账户 --手续费(FEE_CREATE/FEE_JOIN)--> 托管奖励池（并锁定 rewardBudget）
+每确认 epoch：proposer 的 RewardRecord 仅记在矿工内存（{minerId, epoch, amount}）
+触发结束：EndBlock(≥3 矿工签名, rewards_root, total_fee, result)
+  -> LedgerService.settleSession 校验后入账 -> 矿工账户余额增加、信誉+1、托管扣减
+```
+
+### 14.2 规则落实
+
+| 规则 | 实现 |
+| --- | --- |
+| 开局托管 | `requestSession` 验 host 余额（`rewardBudget+feeCreate`）生成 pending session；`activateSession` 校验两位玩家 FeeRecord 与矿工列表后原子扣款并锁 escrow |
+| 奖励 | 每确认 epoch 给 proposer 记一笔内存 `RewardRecord`；`aggregateRewards` 按 minerId 聚合 `{minerId, epochs, amount:BigInt}` 生成 `rewards_root` |
+| 提案失败 | 该 epoch 不确认、不记奖励；view 轮换重试 |
+| EndBlock | 汇总全部 RewardRecord + 手续费，≥3 矿工签名才生效；`LedgerService.settleSession` 检查：session 状态、session_id、EndBlock 验签（≥3 个不同会话矿工）、result∈{0,1,2}、`totalFee == session.totalFee`、每项奖励矿工属于会话且不重复、奖励总额 ≤ `escrowRemaining`、`computeRewardsRoot(rewards) == rewardsRoot`、区块头链连续性（长度/逐块验签/prev_state_root 衔接/last header hash == last_block_hash） |
+| 幂等 | 幂等键 `${sessionId}:${lastEpoch}:${lastBlockHash}`；重复提交返回 `{duplicate:true, settlement}` 不重复入账；同一 key 不同 EndBlock 字节或已结算后不同 tip → `ALREADY_SETTLED`；重复请求带不同奖励列表 → `REWARDS_ROOT_MISMATCH` |
+| 审计冻结 | `result=1`（FrozenAudit）的 EndBlock 仍结算：已确认 epoch 的奖励照发；若尚无确认块则允许空 headers 且 `lastEpoch==0 && lastBlockHash==genesisHash`（零奖励）；账本只收手续费/释放托管，不没收矿工已得奖励 |
+| 玩家作弊 | `markPlayerViolation(sessionId, {playerId, kind, epoch, evidence})` 在账本标记违规（WAL 持久化、幂等、不扣代币）；本局判负由调用方/结算元数据 `result` 体现；`markPlayerViolation` 禁止 pending 状态且校验 playerId∈{0,1} |
+| 手续费 | 手续费记账为 `feesCollected/totalFee`，不发放给矿工（奖励只来自 escrow 预算） |
+
+### 14.3 账本服务接口
+
+`LedgerService({walPath, ledgerSeed})` 事件溯源：WAL 事件 `account_create / deposit / stake_add / slash / session_request / session_activate / session_bind_genesis / player_violation / settle`，启动时逐行回放重建状态；WAL 文件为 JSONL。
+
+主要方法：`createAccount(pubkey,{balance,staked,reputation})`、`getAccount`、`deposit`、`addStake`、`slash(pubkey,amount,reason)`、`requestSession`、`activateSession`、`bindGenesis`、`markPlayerViolation`、`settleSession(sessionId,{endBlock,rewards,headers})`（`rewards` 为 `aggregateRewards` 聚合后的数组）、`getSession`、`getSettlement(idempotencyKey)`、`stats`。`LedgerError.code` 含 `NO_ACCOUNT / ACCOUNT_EXISTS / INSUFFICIENT_BALANCE / INSUFFICIENT_STAKE / NO_SESSION / BAD_STATUS / BAD_PLAYERS / BAD_FEE_RECORD / BAD_FEE_SIG / BAD_HOST / BAD_MINERS / BAD_END_BLOCK_SIGS / BAD_RESULT / FEES_MISMATCH / BAD_REWARDS / INSUFFICIENT_ESCROW / REWARDS_ROOT_MISMATCH / CHAIN_DISCONTINUITY / BAD_HEADER / BAD_HEADER_SIG / GENESIS_NOT_BOUND / SESSION_MISMATCH / ALREADY_SETTLED / BAD_VIOLATION`。
+
+HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health`；`POST /accounts`（admin）；`GET /accounts/:64hex`；`POST /sessions`（admin）；`GET /sessions/:32hex`；`POST /sessions/:id/activate|bind-genesis|violations|settle`（admin，请求头 `x-ledger-admin-token` 非空时必须匹配）；错误映射 400/402/403/404/409。入口 `scripts/chain-ledger-server.mjs` 环境变量：`P2P_LEDGER_PORT`（默认 8790）、`P2P_LEDGER_HOST`、`P2P_LEDGER_WAL`（默认 `data/ledger.wal.jsonl`）、`P2P_LEDGER_ADMIN_TOKEN`、`P2P_LEDGER_SEED`。
+
+部署边界：文档 §14.3 生产为 3 副本 Raft + Postgres；参考实现为单实例 + JSONL WAL（重启回放、幂等结算），其确定性事件状态机可作为 Raft 状态机复制到 Postgres 而不改记账规则。`cancelSession`/过期退款未实现（不在 v2.0 必选范围，作为后续运营接口可加）。
+
+## 15. 异常与容错矩阵
+
+| 故障 | 检测 | 处置（实现/测试） |
+| --- | --- | --- |
+| 1 矿工掉线 | 心跳超时 / 投票缺席 | 剩余 3 人继续（f=0）；离线者为 proposer 时 view 轮换；离线者恢复后 `SYNC_REQ/RESP` 逐块补齐（测试覆盖） |
+| 2 矿工掉线 | 票数不足 3 | view 轮换超 `maxView` → `FrozenAudit`，生成 `result=1` 的 EndBlock，已确认 epoch 奖励保留（测试覆盖） |
+| proposer 掉线/作恶 | 提案超时 / 其余矿工 REJECT | `view+1` 换 proposer；坏签名/错根/伪造状态根投 REJECT 并写 `divergences`（`cheat`/`determinism_bug`）与 `faults`（测试覆盖） |
+| 2:2 僵局 | 票数统计 4 票且 approve<3 | 立即 `view+1` 重试，禁止强行多数确认（测试覆盖） |
+| 玩家未揭示 | RevealWindow 超时 | 按空输入入块，记违规；不阻塞确认（测试覆盖） |
+| 玩家承诺不一致/伪造手牌 proof | reveal 校验 / core `invalid` | 丢弃该输入为空，记 `invalid_reveal`/`invalid_input`，不确认非法状态（测试覆盖） |
+| 玩家连续作恶 | `playerStreaks >= 5` | 写 `faults: player_audit_triggered`；账本可用 `markPlayerViolation` 标记（测试覆盖矿工侧 5 次审计 + 账本侧标记） |
+| 矿工间 Tx 不一致 | `reveal_root` 不符 / 缺少揭示 | 窗口内以可靠模拟网络补齐；真实部署可由矿工互相 gossip commit/reveal 补齐；缺失按空输入 |
+| 网络分区 | 心跳失效 / 消息丢失 | 链停滞不确认；恢复后 SYNC 补齐；`SimNetwork` 支持 `partitionFn/offline/dropFn`（测试覆盖丢票/离线/SYNC 篡改） |
+| 账本不可用/拒付 | HTTP 错误/超时 | 可审查但无法篡改数额；矿工内存奖励保留直到合法 EndBlock 提交；客户端可离线上报证据 |
+
+## 16. 攻击面与防护
+
+| 攻击 | 防护（文档 §16） | 实现情况 |
+| --- | --- | --- |
+| 后手偷看输入 | commit-reveal（I3） | `TX_COMMIT` 先于 `TX_REVEAL` 窗口；`MinerNode` 揭示窗口校验承诺 |
+| 重放旧输入 | session_id + epoch + nonce 绑定签名 | 签名 preimage 全绑定；矿工每玩家每 epoch 仅接受一条 commit/reveal，重复/过期丢弃计数 |
+| 伪造玩家输入 | Ed25519 验签 | 协议全消息验签；`TX_REVEAL` 校验承诺一致性 |
+| 矿工伪造 state_root | 其余 3 票否决，提案失败并轮换 | 非 proposer 独立重放执行，REJECT；`view` 轮换；测试覆盖伪造状态根与坏签名 |
+| 3 矿工串谋 | 混合提名 + 质押 + 一实体一席，压 r<5% | `miner-select.js` 强制约束 + 加权抽签 + 攻击概率模型；实际池规模与保证金由运营配置 |
+| 矿工窥牌 | 手牌哈希承诺（I6） | 初始状态仅哈希槽位；Merkle proof 开牌；测试覆盖初始状态无明文与伪造 proof 拒绝 |
+| 女巫攻击 | 实名 + 保证金 + 实体去重 | `minStake`、pubkey/account/ASN 去重、玩家排除；实名/KYC 属运营/账本接入层（未在本仓库做真实身份核验） |
+| 垃圾消息 DoS | 每玩家每 epoch 仅一条；消息大小上限 | 矿工去重计数；`ledger-http` 请求体上限 1MB；真实网络 QUIC/限流待接入 |
+| 作弊误判 | 滑动窗口：单次告警、连续 5 次审计 | `playerStreaks` 连续 5 epoch 触发 `player_audit_triggered`；客户端连续 5 次不一致触发 `anomaly/auditTriggered` |
+| 重复结算/双花奖励 | 账本幂等键 + 状态机 | WAL 持久化 + 同 key 不同 EndBlock 拒绝；测试覆盖 |
+
+残余信任假设：4 矿工中 2 恶意可致僵局（liveness 损失），3 恶意可伪造状态根（因 QUORUM=3）；混合制 + 质押 + 实体去重把 3 恶意概率压到 r² 量级，但不为 0。回合制依赖输入时序，v1 无 ZK 隐藏手牌查看类机制。
+
+## 17. 性能预算与参数调优
+
+| 指标 | 数值 |
+| --- | --- |
+| BlockHeader / Vote / TX_COMMIT / TX_REVEAL（空 payload）/ EndBlock（3 签） | 214 B / 120 B / 119 B / 105 B / 291 B |
+| 单节点每 epoch 上行估算（`estimateEpochBandwidth({k:5,payloadBytes:8})`） | 1318 B（含 commit+reveal×2、header、4 votes、均摊 heartbeat、10% 帧开销） |
+| 5 epochs/s 带宽估算 | ≈52.72 kbps（落在文档 50–60 kbps 预算内） |
+| 瓶颈 | RTT 次数，非带宽 |
+| TURN 占比阈值 | `EpochTuner.stats().turnShare > 0.3` → `shouldDegrade=true` |
+
+调优流程（`EpochTuner`）：每 epoch 埋点 `wcActualMs / wrActualMs / tVoteQuorumMs / tEpochMs / oneWayMs / transport`；统计 `ewmaOneWayMs / p99OneWayMs / turnShare / recommendedWindowMs`；`recommendNext()` 按 `W=clamp(1.5×EWMA,20,150)` 与公式反算下一局创世参数；局中只调用 `adaptWindow` 调窗口不调 K。`chain-determinism.mjs` 实测 1000 局（k=4，salt=ci）耗时约 5s（本机 Windows），产生 8202 epochs / 32808 frames，digest 见 §18。
+
+## 18. 测试与验收
+
+自动化测试（`tests/chain-*.test.mjs`，`npm test`/`npm run test:chain` 均会执行）：
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `chain-crypto.test.mjs` | Blake3/Ed25519/ChaCha20 官方向量；canonical bytes；Q32.32 定点与三角；Merkle/卡片承诺/分片根；定长消息布局与签名域；EndBlock 部分签名合并；FeeRecord+genesis 往返；sync/heartbeat；params 场景公式/窗口 clamp/回合制/调优器 |
+| `chain-core.test.mjs` | 初始状态仅哈希且确定（I6）；分片根定位；出牌/抽牌/过牌/伪装 proof 拒绝/非当前玩家输入忽略；K 帧脚本；畸形 payload 转空输入与违规；完整确定性决斗与重复根一致；卡牌效果定点确定性 |
+| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；占位测试名按实际断言执行 |
+| `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等 |
+| `chain-selection.test.mjs` | 混合提名 2+2、seed 公式确定性、单方改 nonce 改 seed、按公钥 hex 提名；质押门槛、一实体一席（公钥/支付账户/ASN）、玩家与其账户排除、重复提名拒绝、候选不足；连续提名冲突边界（≤3 允许，第 4 次拒绝/剔除，自定义 maxConsecutive）；信誉+质押加权抽样频率；攻击概率表；双签证据校验与账本罚没联动 |
+| `chain-client.test.mjs` | 顺序逐块校验与节点 tip 一致、重复跳块、gap 触发 needsSync 后 syncFromBlocks 补齐；payload/commit/签名篡改拒绝并停止同步保留前缀；proposer/prev_root/state_root 错误处理；预测本地渲染/回滚/确认时丢弃预测；连续 5 次不一致触发 anomaly/onAnomaly 且之后好块仍可应用；1 矿工离线 view=1 `(epoch+view)%4` 校验 |
+| `chain-replay.test.mjs` | replay 构建/JSON 往返/verify 全链路；创世、块 payload/签名/伪造重签 state_root、EndBlock 签名/rewards_root/total_fee 篡改拒绝；fork 定位首分叉 epoch 并给出差异分片（非占位）；同链/长度分叉/创世分叉/无效链；parse 各种非法/超大/超多块；CLI verify/fork 退出码 0/1/2 与 JSON |
+| `chain-integration.test.mjs` | `runChainDemo` 端到端全断言（8 席位池混合选 4、创世、6+ epoch 决斗、EndBlock 签名数、账本结算/托余额/手续费/幂等、客户端零差异、replayCheck、托管不足拒绝）；demo CLI 与 `examples/chain-demo-replay.json` 校验；determinism CLI 重复运行同 digest（core+consensus）且换 salt 不同；`chain-ledger-server` CLI 启动/health/鉴权/账户 WAL 落盘/优雅停止 |
+
+验收阶段对照：
+
+| 阶段 | 文档内容 | 当前状态 |
+| --- | --- | --- |
+| 0 | 确定性回放：三端 1000 局 `state_root` 零差异 | CI 新增 `lockstep-chain-determinism` 矩阵（ubuntu/windows/macos）跑 `--games=1000 --k=4 --salt=ci --consensus-games=1 --expect=<core> --expect-consensus=<cons>`；本机已得到 core digest `06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d`、consensus digest `5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33`。Android/Web 运行时尚未接入该脚本（JS 内核同构，但需要在对应宿主跑 1000 局并由 CI 汇总）|
+| 1 | 双人直连：打洞成功率 >85%，RTT P95 <80ms | 既有派对游戏有浏览器 WebRTC/E2E 与信令/STUN；**锁步链消息接入真实 WebRTC/QUIC 尚未完成**，当前用 `SimNetwork` 验证协议与容错；阶段 1 真实网络指标待联调 |
+| 2 | 4 矿工只存证不投票两周，分歧日志可分三类 | `observeOnly` 模式与 `classifyDivergence`（network/determinism_bug/cheat）已实现并模拟测试；两周线上观察需真实部署 |
+| 3 | 开启实时 BFT：2:2 僵局率 <5%，轮换稳定打破 | FSM + 投票 + view 轮换 + FrozenAudit 已实现并测试（2:2/黑屏/离线/恶意 proposer）；真实网络僵局率需阶段 1 部署后实测 |
+| 4 | EndBlock 结算：账本路径可用，奖励与手续费可复算 | 已实现并用 `chain-ledger.test.mjs`、`chain-integration.test.mjs`、HTTP 测试验证 |
+
+## 19. 适配边界
+
+| 类型 | 结论（文档 §19） | 说明 |
+| --- | --- | --- |
+| 卡牌、战棋、象棋、桌游、慢格斗 | ✅ 适合 | 本仓库 `DuelCore` 为回合制卡牌决斗参考实现；回合制可用 `turnBased=true` 省略 commit-reveal |
+| 10–20Hz RTS | ⚠️ 需 K≥4 批量出块 | `core.js` 的 K 帧批量执行与 `computeK` 支持；输入预测按客户端回滚处理 |
+| MOBA、FPS、赛车、60Hz 动作 | ❌ 架构层面不可行 | 200ms 级 epoch 与 commit-reveal 延迟无法满足 60Hz 精确反馈 |
+
+## 20. 合规与风险
+
+- 本方案采用**纯积分制**：账本内积分不可提现、不可双向兑换法币、不可交易；不发行链上代币。若需链上资产需海外主体与不同法域架构。
+- 生产运营需接入实名认证与防沉迷（当前仓库不含 KYC/实名接口）。
+- 矿工保证金/罚没涉及资金托管与处置，需法务评估；当前 `LedgerService` 的 stake/slash 是记账模型参考实现，不构成合规意见。
+- 文档与代码中“手续费/奖励”均为演示用整数积分参数（默认 rewardBudget=5000、feeCreate=10、feeJoin=5、rewardPerEpoch=100、minStake 默认 0 而 demo 池取 50），不代表真实货币定价。
+
+## 21. 里程碑对照
+
+| 里程碑 | 内容 | 产出 / 状态 |
+| --- | --- | --- |
+| M0 | 确定性内核 + 回放工具 | `core/fixed/rng/state/protocol/core.js`、`replay.js`、`chain-replay.mjs`、`chain-determinism.mjs`；单机测试与 1000 局 digest 门禁完成；三端 CI 矩阵已配置（Android/Web 运行时待接） |
+| M1 | QUIC + ICE 双人直连 | 协议与模拟网络、既有 P2P WebRTC/STUN/TURN 基础设施已具备；**链消息真实 QUIC/ICE 绑定未实现**（能力边界） |
+| M2 | 矿工 FSM + 只存证模式 | `consensus.js` `observeOnly`、`classifyDivergence`、分歧日志；模拟测试完成；两周观察待真实部署 |
+| M3 | 开启 BFT 投票 + 矿工选择 | `consensus.js` 完整 FSM、`miner-select.js` 混合提名/质押/罚没证据；测试完成 |
+| M4 | 账本服务 + EndBlock 结算 | `ledger.js` + WAL + `ledger-http.js` + `chain-ledger-server.mjs` + 全量账本测试；单实例可运行，Raft/Postgres 为部署替换项 |
+
+## 22. 未决项决策与能力边界
+
+| 文档 §22 未决项 | 本实现决策 |
+| --- | --- |
+| 手牌哈希承诺与状态根具体改动 | 已实现：初始状态存 `deckLeaves` Merkle 叶哈希与 `hands[2][3]` 哈希槽位；`hand` 分片取前 3 槽位，抽/打/弃通过 `(card_id, nonce, merkle_path)` 开牌验证；`entities` 分片携带 `handSize/deckRemaining`；详见 §9 与 `core.js/state.js` |
+| 质押金额与罚没规则数值 | 未硬编码经济参数：`selectMiners` 接受 `minStake`（demo 池使用 50 积分、质押 100 积分）；`maxConsecutive=3`；`LedgerService.slash(pubkey, amount, reason)` 支持任意金额（测试示例双签罚没 50）；生产数值需运营/法务设定后以创世参数与账本策略注入 |
+| 矿工池规模与信誉加权抽样算法 | `selectMiners` 从合格池（demo 8 实体）混合提名 2 + 系统无放回加权抽 2，权重 `max(1, stake × (100 + clamp(reputation,0,100)))`，同一池按 `pubkey/paymentAccount/asn` 去重；池规模上限未硬限制（由候选数组大小决定） |
+| 高奖金赛事 ZK proof-of-validity | v1 不实现（文档 §9 已判定全量 ZK 与 200ms epoch 冲突）；作为 v2 研究项保留；v1 不设计“查看对手手牌”机制 |
+
+能力边界（明确未实现，不是隐藏缺陷）：
+
+1. **真实网络层**：`SimNetwork` 是进程内模拟器；未实现 QUIC(quinn)/KCP、Pion/webrtc-rs、coturn 集成到链消息、ICE 30s 重探测调度。生产接入方式：实现与 `SimNetwork` 相同的 `send(bytes, opts)` / 消息回调接口，把 `MinerNode.send` 与 `handleMessage` 接到现有 `PartyMesh` WebRTC DataChannel 或 QUIC 流；信令层只交换端点不影响状态机。
+2. **账本高可用**：单实例 + JSONL WAL；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。未实现 session 过期/取消退款运营接口。
+3. **阶段 0 三端运行时**：CI 已配置 Windows/macOS/Linux 桌面 Node 同 digest 断言；Android/Web 运行时（Rust cdylib/WASM 或浏览器端纯 JS）未接入 1000 局脚本与跨端汇总。
+4. **真实矿工池/实名/保证金**：`miner-select.js` 提供算法约束与证据校验，但未接入真实身份 KYC、支付账户冻结或链上托管；保证金为账本积分记录。
+5. **矿工间 Tx 补齐 gossip**：参考实现假定可靠网络（`SimNetwork` 可靠有序），未单独实现矿工在窗口内互相转发缺失 commit/reveal 的 gossip 协议；真实丢包网络下应补一个窗口内重传/转发层，缺失仍按空输入与违规处理。
+6. **状态机边界**：`FrozenAudit/Done` 后的迟到消息、账本拒绝后的重试/人工仲裁流程未做完整运营状态机；`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。
+
+---
+
+## 运行命令
+
+```bash
+# 全量测试（包含原 96 项 + 链测试）
+npm test
+npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"
+
+# 端到端演示（写入 examples/chain-demo-replay.json）
+npm run chain:demo
+node scripts/chain-demo.mjs --out /tmp/replay.json --quiet
+
+# 确定性门禁（默认 1000 局；--consensus-games=1 附带共识小样本；--expect 失败非 0）
+npm run chain:determinism
+node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 \
+  --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d \
+  --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
+
+# 离线回放验证 / 分叉复现（fork 发现分叉以退出码 2 表示）
+npm run chain:replay -- verify examples/chain-demo-replay.json
+node scripts/chain-replay.mjs fork a.json b.json
+
+# 启动单实例账本 HTTP 服务（单实例 + JSONL WAL）
+P2P_LEDGER_PORT=8790 P2P_LEDGER_WAL=data/ledger.wal.jsonl P2P_LEDGER_ADMIN_TOKEN=change-me \
+  npm run chain:ledger
+```
+
+## 账本 HTTP 速查
+
+| 方法与路径 | 权限 | 作用 |
+| --- | --- | --- |
+| `GET /health` | 公开 | 服务与账本统计（accounts/sessions/settlements/events/fees） |
+| `POST /accounts` | admin | 创建账户 `{pubkey, balance?, staked?, reputation?}` |
+| `GET /accounts/:pubkey64hex` | 公开 | 查询余额/质押/信誉 |
+| `POST /sessions` | admin | 申请会话 `{hostPubkey, rulesHash, rewardBudget, feeCreate?, feeJoin?, escrowRef?}` |
+| `GET /sessions/:session32hex` | 公开 | 会话视图（状态/托管/玩家/矿工/违规列表/结算信息） |
+| `POST /sessions/:id/activate` | admin | 绑定 2 位玩家 FeeRecord 与 4 矿工，扣费并锁定 escrow |
+| `POST /sessions/:id/bind-genesis` | admin | 绑定创世哈希与初始状态根（activate 时也可直接传） |
+| `POST /sessions/:id/violations` | admin | 记录玩家违规（不扣币、幂等）`{playerId, kind, epoch?, evidence?}` |
+| `POST /sessions/:id/settle` | admin | 提交 `{endBlock(hex), rewards, headers(hex[])}` 结算；重复提交幂等 |
+
+## 关键文件索引
+
+- `src/chain/bytes.js`、`blake3.js`、`keys.js`、`fixed.js`、`rng.js`、`state.js`
+- `src/chain/protocol.js`、`params.js`、`core.js`、`consensus.js`、`simulation.js`
+- `src/chain/miner-select.js`、`ledger.js`、`ledger-http.js`
+- `src/chain/client.js`、`replay.js`
+- `scripts/chain-demo.mjs`、`chain-determinism.mjs`、`chain-replay.mjs`、`chain-ledger-server.mjs`
+- `examples/chain-demo-replay.json`
+- `tests/chain-crypto.test.mjs`、`chain-core.test.mjs`、`chain-consensus.test.mjs`、`chain-ledger.test.mjs`、`chain-selection.test.mjs`、`chain-client.test.mjs`、`chain-replay.test.mjs`、`chain-integration.test.mjs`、`chain-helpers.mjs`（辅助模块，非测试文件）
+- CI：`.github/workflows/ci.yml`（单元/集成测试 + `lockstep-chain-determinism` 跨 OS 矩阵）

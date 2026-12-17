@@ -18,6 +18,11 @@
     "signaling:test": "node scripts/signal-test.mjs",
     "e2e:browser": "node scripts/e2e-browser.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",
+    "test:chain": "node --test \"tests/chain-*.test.mjs\"",
+    "chain:demo": "node scripts/chain-demo.mjs",
+    "chain:determinism": "node scripts/chain-determinism.mjs",
+    "chain:replay": "node scripts/chain-replay.mjs",
+    "chain:ledger": "node scripts/chain-ledger-server.mjs",
     "test": "node --test \"tests/*.test.mjs\""
   }
 }
