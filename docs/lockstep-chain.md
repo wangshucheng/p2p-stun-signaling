@@ -2,7 +2,7 @@
 
 本文档描述《P2P 锁步对战链 · 技术说明 v2.0（完整版）》在本仓库中的**可运行参考实现**：2 玩家 + 4 裁判矿工的许可式无中心锁步对战链。实现为零运行时依赖的纯 ESM（Node ≥ 20），不修改既有派对游戏的浏览器运行路径；链模块位于 `src/chain/`，工具脚本位于 `scripts/chain-*`，测试位于 `tests/chain-*`。
 
-> 与 v2.0 文档目标栈的边界：文档把 Rust cdylib、QUIC(quinn)/KCP、Pion/coturn、3 副本 Raft + Postgres、ZK 作为生产选型；本仓库保持零 npm 依赖，因此以纯 JS 确定性内核、Node 原生 Ed25519、纯 JS Blake3/ChaCha20、进程内网络模拟器（`SimNetwork`）、单实例事件溯源账本（JSONL WAL + 零依赖 HTTP 服务 + 自包含 WAL 备份/校验/恢复 CLI）作为参考实现，并额外提供矿工环 commit/reveal gossip 补齐、跨矿工违规聚合审计上报与无头 Chrome Web 运行时 1000 局确定性门禁。
+> 与 v2.0 文档目标栈的边界：文档把 Rust cdylib、QUIC(quinn)/KCP、Pion/coturn、3 副本 Raft + Postgres、ZK 作为生产选型；本仓库保持零 npm 依赖，因此以纯 JS 确定性内核、Node 原生 Ed25519、纯 JS Blake3/ChaCha20、进程内网络模拟器（`SimNetwork`）、单实例事件溯源账本（JSONL WAL + 零依赖 HTTP 服务 + 自包含 WAL 备份/校验/恢复 CLI）作为参考实现，并额外提供矿工环 commit/reveal gossip 补齐、跨矿工违规聚合审计上报、FrozenAudit 后账本人工仲裁状态机与无头 Chrome Web 运行时 1000 局确定性门禁。
 
 ---
 
@@ -232,17 +232,18 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | 审计冻结 | `result=1`（FrozenAudit）的 EndBlock 仍结算：已确认 epoch 的奖励照发；若尚无确认块则允许空 headers 且 `lastEpoch==0 && lastBlockHash==genesisHash`（零奖励）；账本只收手续费/释放托管，不没收矿工已得奖励 |
 | 玩家作弊 | `markPlayerViolation(sessionId, {playerId, kind, epoch, evidence})` 在账本标记违规（WAL 持久化、幂等、不扣代币）；`audit.js` 自动聚合 4 矿工违规观测并上报，连续 5 个 epoch 追加 `audit_required` 标记；本局判负由调用方/结算元数据 `result` 体现；`markPlayerViolation` 禁止 pending/cancelled 状态且校验 playerId∈{0,1} |
 | 取消/过期退款 | `cancelSession(sessionId,{reason,nowMs})`：pending 取消只改状态（无资金移动）；active 取消原子退还 host `escrowRemaining+feeCreate` 与 player1 `feeJoin`，置 `escrowRemaining=0`、`feesCollected=0`，记录 `refundedTotal/refunds/cancelReason/cancelledAtMs`；已取消重复调用幂等返回 `duplicate:true`，已结算拒绝 `ALREADY_SETTLED`。`expireSessions({nowMs,pendingTtlMs,activeTtlMs})` 按 WAL 持久化的 `createdAtMs/activatedAtMs` 批量取消超时 pending（`expired_pending`）与 active（`expired_active`）会话；默认 pending TTL 10 分钟、active TTL 2 小时；旧 WAL 无时间戳的会话跳过 |
+| FrozenAudit 人工仲裁 | 仅 `status=settled && result=1` 的会话可开案（`openArbitration`）；状态机 `open → proposed → finalized`，`open/proposed` 可 `cancelArbitration` 后重新 `open`（attempt+1）。提案必须把 `escrowRemaining` 精确分配给会话参与者（host/player1/4 矿工，每人最多一笔、金额>0、最多 16 项，按 pubkey 排序规范化），并写明 `resolution`；提案进入 timelock（默认 1 小时，`nowMs - proposedAtMs >= timelockMs` 才能 finalize），timelock 内可撤销。finalize 原子入账并把 `escrowRemaining` 归零，不改已入账手续费 `feesCollected`、已发矿工奖励或 `result`；重复 open/propose（同内容）/finalize/cancel 幂等，finalize 后终态拒绝重开/取消。仲裁视图写入 `session.arbitration` 并持久化 WAL |
 | 手续费 | 手续费记账为 `feesCollected/totalFee`，不发放给矿工（奖励只来自 escrow 预算）；会话取消时 `feesCollected` 清零且不计入全局 `feesCollectedTotal` |
 
 ### 14.3 账本服务接口
 
-`LedgerService({walPath, ledgerSeed})` 事件溯源：WAL 事件 `account_create / deposit / stake_add / slash / session_request / session_activate / session_bind_genesis / player_violation / session_cancel / settle`，启动时逐行回放重建状态；WAL 文件为 JSONL。`session_request`/`session_activate` 事件记录 `createdAtMs`/`activatedAtMs` 供过期扫描使用（由调用方传入 `nowMs`，默认 `Date.now()`，回放时沿用 WAL 中的值）。
+`LedgerService({walPath, ledgerSeed})` 事件溯源：WAL 事件 `account_create / deposit / stake_add / slash / session_request / session_activate / session_bind_genesis / player_violation / session_cancel / arbitration_open / arbitration_propose / arbitration_finalize / arbitration_cancel / settle`，启动时逐行回放重建状态；WAL 文件为 JSONL。`session_request`/`session_activate` 事件记录 `createdAtMs`/`activatedAtMs` 供过期扫描使用（由调用方传入 `nowMs`，默认 `Date.now()`，回放时沿用 WAL 中的值）；仲裁事件记录提案分配、timelock、finalize 入账明细与时间戳，回放与备份重放不重算时间。
 
-主要方法：`createAccount(pubkey,{balance,staked,reputation})`、`getAccount`、`deposit`、`addStake`、`slash(pubkey,amount,reason)`、`requestSession`、`activateSession`、`bindGenesis`、`markPlayerViolation`、`cancelSession(sessionId,{reason?,nowMs?})`、`expireSessions({nowMs?,pendingTtlMs?,activeTtlMs?})`、`settleSession(sessionId,{endBlock,rewards,headers})`（`rewards` 为 `aggregateRewards` 聚合后的数组）、`getSession`、`getSettlement(idempotencyKey)`、`stats`（含 `cancelledSessions`）。`LedgerError.code` 含 `NO_ACCOUNT / ACCOUNT_EXISTS / INSUFFICIENT_BALANCE / INSUFFICIENT_STAKE / NO_SESSION / BAD_STATUS / BAD_FIELD / BAD_PLAYERS / BAD_FEE_RECORD / BAD_FEE_SIG / BAD_HOST / BAD_MINERS / BAD_END_BLOCK_SIGS / BAD_RESULT / FEES_MISMATCH / BAD_REWARDS / INSUFFICIENT_ESCROW / REWARDS_ROOT_MISMATCH / CHAIN_DISCONTINUITY / BAD_HEADER / BAD_HEADER_SIG / GENESIS_NOT_BOUND / SESSION_MISMATCH / ALREADY_SETTLED / BAD_VIOLATION`。
+主要方法：`createAccount(pubkey,{balance,staked,reputation})`、`getAccount`、`deposit`、`addStake`、`slash(pubkey,amount,reason)`、`requestSession`、`activateSession`、`bindGenesis`、`markPlayerViolation`、`cancelSession(sessionId,{reason?,nowMs?})`、`expireSessions({nowMs?,pendingTtlMs?,activeTtlMs?})`、`openArbitration(sessionId,{reason?,nowMs?})`、`proposeArbitration(sessionId,{allocations,resolution,timelockMs?,nowMs?})`、`finalizeArbitration(sessionId,{nowMs?})`、`cancelArbitration(sessionId,{reason?,nowMs?})`、`getArbitration(sessionId)`、`settleSession(sessionId,{endBlock,rewards,headers})`（`rewards` 为 `aggregateRewards` 聚合后的数组）、`getSession`、`getSettlement(idempotencyKey)`、`stats`（含 `cancelledSessions`、`arbitrationCases`、`arbitrationFinalized`）。`sessionView` 含 `arbitration`（无案为 `null`）。`LedgerError.code` 含 `NO_ACCOUNT / ACCOUNT_EXISTS / INSUFFICIENT_BALANCE / INSUFFICIENT_STAKE / NO_SESSION / BAD_STATUS / BAD_FIELD / BAD_PLAYERS / BAD_FEE_RECORD / BAD_FEE_SIG / BAD_HOST / BAD_MINERS / BAD_END_BLOCK_SIGS / BAD_RESULT / FEES_MISMATCH / BAD_REWARDS / INSUFFICIENT_ESCROW / REWARDS_ROOT_MISMATCH / CHAIN_DISCONTINUITY / BAD_HEADER / BAD_HEADER_SIG / GENESIS_NOT_BOUND / SESSION_MISMATCH / ALREADY_SETTLED / BAD_VIOLATION / NO_ARBITRATION / NOT_AUDIT_FROZEN / BAD_ALLOCATION / ARBITRATION_PROPOSED / TIMELOCK_ACTIVE / ALREADY_FINALIZED`。
 
-HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health`；`POST /accounts`（admin）；`GET /accounts/:64hex`；`POST /sessions`（admin）；`GET /sessions/:32hex`；`POST /sessions/:id/activate|bind-genesis|violations|cancel|settle`（admin，请求头 `x-ledger-admin-token` 非空时必须匹配）；`POST /maintenance/expire-sessions`（admin，触发过期扫描）；错误映射 400/402/403/404/409。入口 `scripts/chain-ledger-server.mjs` 环境变量：`P2P_LEDGER_PORT`（默认 8790）、`P2P_LEDGER_HOST`、`P2P_LEDGER_WAL`（默认 `data/ledger.wal.jsonl`）、`P2P_LEDGER_ADMIN_TOKEN`、`P2P_LEDGER_SEED`。
+HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health`；`POST /accounts`（admin）；`GET /accounts/:64hex`；`POST /sessions`（admin）；`GET /sessions/:32hex`；`GET /sessions/:32hex/arbitration`；`POST /sessions/:id/activate|bind-genesis|violations|cancel|settle`（admin，请求头 `x-ledger-admin-token` 非空时必须匹配）；`POST /sessions/:id/arbitration/open|propose|finalize|cancel`（admin）；`POST /maintenance/expire-sessions`（admin，触发过期扫描）；错误映射 400/402/403/404/409（`BAD_ALLOCATION`→400，`NO_ARBITRATION`→404，`NOT_AUDIT_FROZEN/ARBITRATION_PROPOSED/TIMELOCK_ACTIVE/ALREADY_FINALIZED`→409）。入口 `scripts/chain-ledger-server.mjs` 环境变量：`P2P_LEDGER_PORT`（默认 8790）、`P2P_LEDGER_HOST`、`P2P_LEDGER_WAL`（默认 `data/ledger.wal.jsonl`）、`P2P_LEDGER_ADMIN_TOKEN`、`P2P_LEDGER_SEED`。
 
-部署与备份：文档 §14.3 生产为 3 副本 Raft + Postgres，最小可行方案为单机 + WAL + 日备份；本实现采用单实例 + JSONL WAL（重启回放、幂等结算）+ `src/chain/ledger-backup.js` 与 `scripts/chain-ledger-backup.mjs` 备份工具。`backup <wal> <out.json>` 生成自包含清单 `{format:"pummel-chain.ledger-backup", version:1, createdAt, digestAlgo:"blake3", walDigest, walBytes, eventCount, seq, stats, walText}`；`verify <backup.json>` 重新计算 BLAKE3、校验 JSONL seq 连续，并通过临时 `LedgerService` 完整重放验证 eventCount/seq/walBytes 与 stats（账户/会话/结算/手续费总额/罚没总额/账本公钥）全部一致；`restore <backup.json> <wal> [--force]` 拒绝覆盖已有 WAL（除非 `--force`）。可用 cron/计划任务每日执行备份。其确定性事件状态机可作为 Raft 状态机复制到 Postgres 而不改记账规则；`cancelSession`/`expireSessions` 已提供退款运营接口，但过期扫描本身需由外部 cron/定时任务调用（进程内无自动调度器）。
+部署与备份：文档 §14.3 生产为 3 副本 Raft + Postgres，最小可行方案为单机 + WAL + 日备份；本实现采用单实例 + JSONL WAL（重启回放、幂等结算）+ `src/chain/ledger-backup.js` 与 `scripts/chain-ledger-backup.mjs` 备份工具。`backup <wal> <out.json>` 生成自包含清单 `{format:"pummel-chain.ledger-backup", version:1, createdAt, digestAlgo:"blake3", walDigest, walBytes, eventCount, seq, stats, walText}`；`verify <backup.json>` 重新计算 BLAKE3、校验 JSONL seq 连续，并通过临时 `LedgerService` 完整重放验证 eventCount/seq/walBytes 与 stats（账户/会话/结算/手续费总额/罚没总额/账本公钥）全部一致；`restore <backup.json> <wal> [--force]` 拒绝覆盖已有 WAL（除非 `--force`）。可用 cron/计划任务每日执行备份。其确定性事件状态机可作为 Raft 状态机复制到 Postgres 而不改记账规则；`cancelSession`/`expireSessions` 已提供退款运营接口，但过期扫描本身需由外部 cron/定时任务调用（进程内无自动调度器）；FrozenAudit 仲裁同样由运营通过 API 驱动，timelock 期满后也需显式调用 `finalizeArbitration`（不会自动打款）。
 
 ## 15. 异常与容错矩阵
 
@@ -257,6 +258,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | 玩家连续作恶 | `playerStreaks === 5` | 写一次 `faults: player_audit_triggered` 并触发 `onPlayerAudit`；`audit.js` 聚合后写入账本违规及 `audit_required` 标记（测试覆盖矿工侧 5 次审计 + 账本侧幂等上报且不扣币） |
 | 矿工间 Tx 不一致 | `reveal_root` 不符 / 缺少揭示 / 直接或矿工转发丢包 | 矿工收到有效 `TX_COMMIT`/`TX_REVEAL` 后沿确定性矿工环转发给下一矿工补齐，并在窗口内最多重传 3 次（测试覆盖 3/4 玩家直连丢包与 0→1 矿工链路首次 commit/reveal 双丢）；若所有尝试仍丢失，缺失按空输入与违规处理 |
 | 会话取消/超时未结算 | 管理员调用 cancel / `expireSessions` 扫描 | pending 只改状态；active 原子退还 host 托管余额+创建费与 player1 加入费；WAL `session_cancel` 重放一致；已结算拒绝取消（测试覆盖账本与 HTTP） |
+| FrozenAudit 后剩余托管处置 | 管理员开仲裁案并提交分配提案 | 仅 `result=1` 已结算会话可开案；提案金额总和必须等于剩余 escrow 且收款人限于会话参与者；timelock 内可撤销/重开，期满显式 finalize 原子入账并将 escrow 归零；账本、WAL 重载、备份校验与 HTTP 路由测试覆盖 |
 | 网络分区 | 心跳失效 / 消息丢失 | 链停滞不确认；恢复后 SYNC 补齐；`SimNetwork` 支持 `partitionFn/offline/dropFn`（测试覆盖丢票/离线/SYNC 篡改） |
 | 账本不可用/拒付 | HTTP 错误/超时 | 可审查但无法篡改数额；矿工内存奖励保留直到合法 EndBlock 提交；客户端可离线上报证据 |
 
@@ -299,7 +301,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | `chain-crypto.test.mjs` | Blake3/Ed25519/ChaCha20 官方向量；canonical bytes；Q32.32 定点与三角；Merkle/卡片承诺/分片根；定长消息布局与签名域；EndBlock 部分签名合并；FeeRecord+genesis 往返；sync/heartbeat；params 场景公式/窗口 clamp/回合制/调优器 |
 | `chain-core.test.mjs` | 初始状态仅哈希且确定（I6）；分片根定位；出牌/抽牌/过牌/伪装 proof 拒绝/非当前玩家输入忽略；K 帧脚本；畸形 payload 转空输入与违规；完整确定性决斗与重复根一致；卡牌效果定点确定性 |
 | `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；矿工环 gossip 补齐（P0/P1 各 3/4 玩家直连 commit+reveal 丢包由环内传播补齐并确认原输入）；有界重传补齐矿工间链路首次 commit/reveal 丢包（`gossipRetransmits` 计数） |
-| `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等；取消/过期退款（pending/active 原子退款、幂等、已结算拒绝、WAL 重载、`expireSessions` 双 TTL、HTTP cancel 与 maintenance 路由）；审计聚合/回调/5 连阈值/账本幂等上报；WAL 备份清单/摘要校验/完整重放/恢复/篡改拒绝 |
+| `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等；取消/过期退款（pending/active 原子退款、幂等、已结算拒绝、WAL 重载、`expireSessions` 双 TTL、HTTP cancel 与 maintenance 路由）；FrozenAudit 仲裁（资格校验、open/propose/timelock/cancel/重开 attempt+1/finalize、分配校验与参与者限制、幂等与终态、WAL 重载/备份校验、HTTP admin 路由与错误码）；审计聚合/回调/5 连阈值/账本幂等上报；WAL 备份清单/摘要校验/完整重放/恢复/篡改拒绝 |
 | `chain-selection.test.mjs` | 混合提名 2+2、seed 公式确定性、单方改 nonce 改 seed、按公钥 hex 提名；质押门槛、一实体一席（公钥/支付账户/ASN）、玩家与其账户排除、重复提名拒绝、候选不足；连续提名冲突边界（≤3 允许，第 4 次拒绝/剔除，自定义 maxConsecutive）；信誉+质押加权抽样频率；攻击概率表；双签证据校验与账本罚没联动 |
 | `chain-client.test.mjs` | 顺序逐块校验与节点 tip 一致、重复跳块、gap 触发 needsSync 后 syncFromBlocks 补齐；payload/commit/签名篡改拒绝并停止同步保留前缀；proposer/prev_root/state_root 错误处理；预测本地渲染/回滚/确认时丢弃预测；连续 5 次不一致触发 anomaly/onAnomaly 且之后好块仍可应用；1 矿工离线 view=1 `(epoch+view)%4` 校验 |
 | `chain-replay.test.mjs` | replay 构建/JSON 往返/verify 全链路；创世、块 payload/签名/伪造重签 state_root、EndBlock 签名/rewards_root/total_fee 篡改拒绝；fork 定位首分叉 epoch 并给出差异分片（非占位）；同链/长度分叉/创世分叉/无效链；parse 各种非法/超大/超多块；CLI verify/fork 退出码 0/1/2 与 JSON |
@@ -338,7 +340,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | M1 | QUIC + ICE 双人直连 | 协议与模拟网络、既有 P2P WebRTC/STUN/TURN 基础设施已具备；**链消息真实 QUIC/ICE 绑定未实现**（能力边界） |
 | M2 | 矿工 FSM + 只存证模式 | `consensus.js` `observeOnly`、`classifyDivergence`、分歧日志；模拟测试完成；两周观察待真实部署 |
 | M3 | 开启 BFT 投票 + 矿工选择 | `consensus.js` 完整 FSM、`miner-select.js` 混合提名/质押/罚没证据；测试完成 |
-| M4 | 账本服务 + EndBlock 结算 | `ledger.js` + WAL + `ledger-http.js` + `ledger-backup.js` + `chain-ledger-server.mjs` + `chain-ledger-backup.mjs` + 全量账本/备份测试；单实例可运行，支持自包含备份校验恢复（最小可行方案）与取消/过期退款运营接口（cancel + expire-sessions），Raft/Postgres 为部署替换项 |
+| M4 | 账本服务 + EndBlock 结算 | `ledger.js` + WAL + `ledger-http.js` + `ledger-backup.js` + `chain-ledger-server.mjs` + `chain-ledger-backup.mjs` + 全量账本/备份测试；单实例可运行，支持自包含备份校验恢复（最小可行方案）、取消/过期退款运营接口（cancel + expire-sessions）与 FrozenAudit 后人工仲裁状态机（open/propose/timelock/finalize/cancel + HTTP 路由），Raft/Postgres 为部署替换项 |
 
 ## 22. 未决项决策与能力边界
 
@@ -352,10 +354,10 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 能力边界（明确未实现，不是隐藏缺陷）：
 
 1. **真实网络层**：`SimNetwork` 是进程内模拟器；未实现 QUIC(quinn)/KCP、Pion/webrtc-rs、coturn 集成到链消息、ICE 30s 重探测调度。窗口内 miner-to-miner tx 补齐是应用层矿工环定向转发 + 有界重传（每 tx 初始 1 次 + 窗口内最多 3 次重传，无 ACK；靠接收端 dedupe 去重）。它容忍偶发丢包，但仍不是传输层可靠重传：若连续 4 次全部丢失或窗口过短，缺失仍按空输入与违规处理。生产接入方式：实现与 `SimNetwork` 相同的 `send(bytes, opts)` / 消息回调接口，把 `MinerNode.send` 与 `handleMessage` 接到现有 `PartyMesh` WebRTC DataChannel 或 QUIC 流；信令层只交换端点不影响状态机。
-2. **账本高可用**：单实例 + JSONL WAL + 自包含备份/校验/恢复工具（日备份可配 cron）+ 取消/过期退款运营接口（`cancelSession`/`expireSessions`/HTTP cancel 与 maintenance 路由，过期扫描需外部定时任务调用）；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。
+2. **账本高可用**：单实例 + JSONL WAL + 自包含备份/校验/恢复工具（日备份可配 cron）+ 取消/过期退款运营接口（`cancelSession`/`expireSessions`/HTTP cancel 与 maintenance 路由，过期扫描需外部定时任务调用）+ FrozenAudit 后人工仲裁状态机（`openArbitration`/`proposeArbitration`/`finalizeArbitration`/`cancelArbitration` 与 HTTP 路由，timelock 期满需显式 finalize）；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。
 3. **阶段 0 运行时**：CI 已配置 Windows/macOS/Linux 桌面 Node 同 digest 断言，并在主 job 用无头 Chrome 验证 Web 运行时 1000 局同 digest（`chain-browser-determinism.mjs`）；Android 原生/WebView 宿主与自动化门禁未接入（纯 JS harness 可直接复用）。
 4. **真实矿工池/实名/保证金**：`miner-select.js` 提供算法约束与证据校验，未接入真实身份 KYC、支付账户冻结或链上托管；保证金为账本积分记录。
-5. **状态机边界**：`FrozenAudit/Done` 后的迟到消息、账本拒绝后的重试/人工仲裁流程未做完整运营状态机；`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负及奖金处置仍由结算调用方/运营依据违规与 `audit_required` 记录执行。
+5. **状态机边界**：`FrozenAudit/Done` 后的迟到消息仍被矿工忽略；FrozenAudit 后的剩余托管处置已提供账本人工仲裁运营状态机（`open → proposed → finalized`，`open/proposed → cancelled → 重新 open`；默认 1 小时 timelock；提案须把 `escrowRemaining` 精确分配给 host/player1/4 矿工；仅由 admin HTTP/API 触发），但**未实现**独立仲裁员身份/裁决签名、玩家链上申诉或去中心化争议法庭、自动化裁决策略；仲裁只分配已结算 FrozenAudit 会话的剩余 escrow，不更改 `result`、已入账手续费或已发矿工奖励，timelock 期满也不会自动打款，需运营显式 finalize。账本拒绝后的重试仍需调用方处理。`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负仍由结算调用方/运营依据违规与 `audit_required` 记录在结算时体现。
 
 ---
 
@@ -408,6 +410,11 @@ P2P_LEDGER_PORT=8790 P2P_LEDGER_WAL=data/ledger.wal.jsonl P2P_LEDGER_ADMIN_TOKEN
 | `POST /sessions/:id/bind-genesis` | admin | 绑定创世哈希与初始状态根（activate 时也可直接传） |
 | `POST /sessions/:id/violations` | admin | 记录玩家违规（不扣币、幂等）`{playerId, kind, epoch?, evidence?}` |
 | `POST /sessions/:id/cancel` | admin | 取消 pending/active 会话并原子退款 `{reason?, nowMs?}`；幂等；已结算返回 409 |
+| `GET /sessions/:id/arbitration` | 公开读 | 读取 FrozenAudit 仲裁案；无案返回 404 `NO_ARBITRATION` |
+| `POST /sessions/:id/arbitration/open` | admin | 开案/重开（仅 settled 且 result=1）`{reason?, nowMs?}`；open 幂等，proposed/finalized 分别返回 409 |
+| `POST /sessions/:id/arbitration/propose` | admin | 提交分配提案 `{allocations:[{pubkey,amount}], resolution, timelockMs?, nowMs?}`；总和须等于剩余 escrow |
+| `POST /sessions/:id/arbitration/finalize` | admin | timelock 期满后原子分配剩余 escrow `{nowMs?}`；重复调用幂等 |
+| `POST /sessions/:id/arbitration/cancel` | admin | 取消 open/proposed 仲裁案 `{reason?, nowMs?}`；无资金移动，可重新 open |
 | `POST /maintenance/expire-sessions` | admin | 扫描超时会话并退款 `{nowMs?, pendingTtlMs?, activeTtlMs?}`（默认 10 分钟/2 小时） |
 | `POST /sessions/:id/settle` | admin | 提交 `{endBlock(hex), rewards, headers(hex[])}` 结算；重复提交幂等 |
 

@@ -158,6 +158,50 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
         sendJson(res, 200, out);
         return;
       }
+      const mArb = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/arbitration$/);
+      if (method === 'GET' && mArb) {
+        const session = ledger.getSession(mArb[1]);
+        if (!session) { sendJson(res, 404, { ok: false, error: { code: 'NO_SESSION', message: 'not found' } }); return; }
+        const arbitration = ledger.getArbitration(mArb[1]);
+        if (!arbitration) { sendJson(res, 404, { ok: false, error: { code: 'NO_ARBITRATION', message: 'not found' } }); return; }
+        sendJson(res, 200, { ok: true, arbitration });
+        return;
+      }
+      const mArbOpen = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/arbitration\/open$/);
+      if (method === 'POST' && mArbOpen) {
+        if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
+        const body = await readJson(req);
+        const out = ledger.openArbitration(mArbOpen[1], { reason: body.reason, nowMs: body.nowMs });
+        sendJson(res, 200, out);
+        return;
+      }
+      const mArbPropose = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/arbitration\/propose$/);
+      if (method === 'POST' && mArbPropose) {
+        if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
+        const body = await readJson(req);
+        const out = ledger.proposeArbitration(mArbPropose[1], {
+          allocations: body.allocations, resolution: body.resolution,
+          timelockMs: body.timelockMs, nowMs: body.nowMs,
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+      const mArbFinalize = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/arbitration\/finalize$/);
+      if (method === 'POST' && mArbFinalize) {
+        if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
+        const body = await readJson(req);
+        const out = ledger.finalizeArbitration(mArbFinalize[1], { nowMs: body.nowMs });
+        sendJson(res, 200, out);
+        return;
+      }
+      const mArbCancel = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/arbitration\/cancel$/);
+      if (method === 'POST' && mArbCancel) {
+        if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
+        const body = await readJson(req);
+        const out = ledger.cancelArbitration(mArbCancel[1], { reason: body.reason, nowMs: body.nowMs });
+        sendJson(res, 200, out);
+        return;
+      }
       const mSettle = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/settle$/);
       if (method === 'POST' && mSettle) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
@@ -170,9 +214,11 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       sendJson(res, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'unknown route' } });
     } catch (err) {
       const code = err && err.code ? err.code : 'INTERNAL_ERROR';
-      const status = ['BAD_REQUEST', 'BAD_AMOUNT', 'BAD_FIELD', 'BAD_FEE_RECORD', 'BAD_FEE_SIG', 'BAD_PLAYERS', 'BAD_MINERS', 'BAD_PUBKEY', 'BAD_VIOLATION', 'BAD_END_BLOCK_SIGS', 'BAD_RESULT', 'FEES_MISMATCH', 'REWARDS_ROOT_MISMATCH', 'INSUFFICIENT_ESCROW', 'CHAIN_DISCONTINUITY', 'BAD_HEADER', 'BAD_HEADER_SIG', 'GENESIS_NOT_BOUND', 'BAD_HOST', 'SESSION_MISMATCH'].includes(code) ? 400
-        : (code === 'NO_SESSION' || code === 'NO_ACCOUNT' ? 404
-          : (code === 'ALREADY_SETTLED' || code === 'BAD_STATUS' || code === 'ACCOUNT_EXISTS' ? 409
+      const status = ['BAD_REQUEST', 'BAD_AMOUNT', 'BAD_FIELD', 'BAD_FEE_RECORD', 'BAD_FEE_SIG', 'BAD_PLAYERS', 'BAD_MINERS', 'BAD_PUBKEY', 'BAD_VIOLATION', 'BAD_ALLOCATION', 'BAD_END_BLOCK_SIGS', 'BAD_RESULT', 'FEES_MISMATCH', 'REWARDS_ROOT_MISMATCH', 'INSUFFICIENT_ESCROW', 'CHAIN_DISCONTINUITY', 'BAD_HEADER', 'BAD_HEADER_SIG', 'GENESIS_NOT_BOUND', 'BAD_HOST', 'SESSION_MISMATCH'].includes(code) ? 400
+        : (code === 'NO_SESSION' || code === 'NO_ACCOUNT' || code === 'NO_ARBITRATION' ? 404
+          : (code === 'ALREADY_SETTLED' || code === 'BAD_STATUS' || code === 'ACCOUNT_EXISTS'
+            || code === 'NOT_AUDIT_FROZEN' || code === 'ARBITRATION_PROPOSED'
+            || code === 'TIMELOCK_ACTIVE' || code === 'ALREADY_FINALIZED' ? 409
             : (code === 'INSUFFICIENT_BALANCE' || code === 'INSUFFICIENT_STAKE' ? 402 : 500)));
       if (status === 500 && !err.code) console.error('[ledger-http]', err);
       sendJson(res, status, { ok: false, error: { code, message: String(err && err.message ? err.message : err) } });

@@ -24,6 +24,17 @@ import {
   submitEpochZeroLatency, nonceFor,
 } from './chain-helpers.mjs';
 
+function settleFrozenAudit(ledger, game) {
+  const fields = {
+    version: PROTOCOL_VERSION, sessionId: hexToBytes(game.sessionId), lastEpoch: 0,
+    lastBlockHash: game.sim.genesisHash, rewardsRoot: computeRewardsRoot([]),
+    totalFee: 15n, result: END_RESULT.AUDIT_FREEZE,
+  };
+  const signers = game.minerKeys.slice(0, 3).map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+  const endBlock = signEndBlock(fields, signers);
+  return ledger.settleSession(game.sessionId, { endBlock, rewards: [], headers: [] });
+}
+
 test('ledger-backed game: atomic fees/escrow, EndBlock settlement, idempotency, balances', () => {
   const game = makeLedgerBackedGame({ rewardBudget: 5000n });
   // activation deducted host (escrow + FEE_CREATE) and joiner FEE_JOIN
@@ -445,6 +456,279 @@ test('ledger HTTP cancel and expire-sessions routes: admin-only, atomic refunds,
     r = await fetch(`${base}/health`);
     body = await r.json();
     assert.equal(body.cancelledSessions, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FrozenAudit arbitration: open/propose/timelock/cancel/reopen/finalize, strict allocations, WAL reload', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-arb-'));
+  const walPath = path.join(dir, 'ledger.wal.jsonl');
+  try {
+    // Only settled FrozenAudit sessions are eligible.
+    const activeGame = makeLedgerBackedGame();
+    assert.throws(() => activeGame.ledger.openArbitration(activeGame.sessionId), (e) => e.code === 'BAD_STATUS');
+    assert.equal(activeGame.ledger.getArbitration(activeGame.sessionId), null);
+    assert.throws(() => activeGame.ledger.proposeArbitration(activeGame.sessionId, { allocations: [], resolution: 'x' }), (e) => e.code === 'NO_ARBITRATION');
+    assert.throws(() => activeGame.ledger.finalizeArbitration(activeGame.sessionId), (e) => e.code === 'NO_ARBITRATION');
+    assert.throws(() => activeGame.ledger.cancelArbitration(activeGame.sessionId), (e) => e.code === 'NO_ARBITRATION');
+    assert.throws(() => activeGame.ledger.openArbitration('11'.repeat(16)), (e) => e.code === 'NO_SESSION');
+    const normalGame = makeLedgerBackedGame();
+    const normalFin = finishPlannedGame(normalGame.sim);
+    normalGame.ledger.settleSession(normalGame.sessionId, { endBlock: normalFin.endBlock, rewards: normalFin.rewards, headers: normalFin.headers });
+    assert.throws(() => normalGame.ledger.openArbitration(normalGame.sessionId), (e) => e.code === 'NOT_AUDIT_FROZEN');
+
+    const game = makeLedgerBackedGame({ walPath, rewardBudget: 5000n });
+    const settledFrozen = settleFrozenAudit(game.ledger, game);
+    assert.equal(settledFrozen.settlement.result, END_RESULT.AUDIT_FREEZE);
+    const hostHex = bytesToHex(game.p0.publicKey);
+    const p1Hex = bytesToHex(game.p1.publicKey);
+    const miner0Hex = bytesToHex(game.minerKeys[0].publicKey);
+    const miner1Hex = bytesToHex(game.minerKeys[1].publicKey);
+    const outsider = deterministicKey('arb-outsider', '1');
+    game.ledger.createAccount(outsider.publicKey, { balance: 10n });
+
+    // open is idempotent while open
+    const opened = game.ledger.openArbitration(game.sessionId, { reason: 'vote_blackout', nowMs: 1000 });
+    assert.equal(opened.ok, true);
+    assert.equal(opened.duplicate, false);
+    assert.equal(opened.arbitration.status, 'open');
+    assert.equal(opened.arbitration.attempt, 1);
+    assert.equal(opened.arbitration.reason, 'vote_blackout');
+    assert.equal(opened.arbitration.openedAtMs, 1000);
+    const openedDup = game.ledger.openArbitration(game.sessionId, { reason: 'other', nowMs: 1100 });
+    assert.equal(openedDup.duplicate, true);
+    assert.equal(openedDup.arbitration.reason, 'vote_blackout');
+    assert.equal(game.ledger.events.filter((e) => e.type === 'arbitration_open').length, 1);
+    assert.equal(game.ledger.getSession(game.sessionId).arbitration.status, 'open');
+
+    // strict allocation validation: sum must equal escrow; recipients limited to participants
+    const baseAlloc = [
+      { pubkey: hostHex, amount: '3000' },
+      { pubkey: p1Hex, amount: '500' },
+      { pubkey: miner0Hex, amount: '1000' },
+      { pubkey: miner1Hex, amount: '500' },
+    ];
+    const propose = (overrides = {}) => game.ledger.proposeArbitration(game.sessionId, {
+      allocations: baseAlloc, resolution: 'partial refund + miner compensation', timelockMs: 3600000, nowMs: 10000, ...overrides,
+    });
+    assert.throws(() => propose({ allocations: baseAlloc.slice(0, 3) }), (e) => e.code === 'BAD_ALLOCATION');
+    assert.throws(() => propose({ allocations: [...baseAlloc.slice(0, 3), { pubkey: hostHex, amount: '1000' }] }), (e) => e.code === 'BAD_ALLOCATION');
+    assert.throws(() => propose({ allocations: [...baseAlloc.slice(0, 3), { pubkey: outsider.publicKeyHex, amount: '500' }] }), (e) => e.code === 'BAD_ALLOCATION');
+    assert.throws(() => propose({ allocations: [{ pubkey: hostHex, amount: '0' }] }), (e) => e.code === 'BAD_ALLOCATION');
+    assert.throws(() => propose({ allocations: [{ pubkey: hostHex, amount: '-5' }] }), (e) => e.code === 'BAD_ALLOCATION');
+    assert.throws(() => propose({ resolution: '   ' }), (e) => e.code === 'BAD_FIELD');
+    assert.throws(() => propose({ timelockMs: -1 }), (e) => e.code === 'BAD_FIELD');
+    assert.equal(game.ledger.getArbitration(game.sessionId).status, 'open');
+
+    const proposed = propose();
+    assert.equal(proposed.ok, true);
+    assert.equal(proposed.duplicate, false);
+    assert.equal(proposed.arbitration.status, 'proposed');
+    assert.equal(proposed.arbitration.proposedAtMs, 10000);
+    assert.equal(proposed.arbitration.timelockMs, 3600000);
+    assert.equal(proposed.arbitration.finalizeAfterMs, 3610000);
+    assert.equal(proposed.arbitration.allocations.length, 4);
+    assert.equal(proposed.arbitration.allocations.reduce((a, r) => a + BigInt(r.amount), 0n), 5000n);
+    // sorted canonical allocation order
+    assert.deepEqual(proposed.arbitration.allocations.map((r) => r.pubkey), [
+      [hostHex, p1Hex, miner0Hex, miner1Hex].sort((a, b) => a.localeCompare(b))[0],
+      [hostHex, p1Hex, miner0Hex, miner1Hex].sort((a, b) => a.localeCompare(b))[1],
+      [hostHex, p1Hex, miner0Hex, miner1Hex].sort((a, b) => a.localeCompare(b))[2],
+      [hostHex, p1Hex, miner0Hex, miner1Hex].sort((a, b) => a.localeCompare(b))[3],
+    ]);
+    const proposeDup = propose({ nowMs: 50000 });
+    assert.equal(proposeDup.duplicate, true);
+    assert.equal(proposeDup.arbitration.proposedAtMs, 10000, 'duplicate proposal keeps the original timelock');
+    assert.throws(() => propose({ resolution: 'changed' }), (e) => e.code === 'ARBITRATION_PROPOSED');
+    assert.throws(() => game.ledger.openArbitration(game.sessionId), (e) => e.code === 'ARBITRATION_PROPOSED');
+
+    // timelock blocks early finalization; balances and escrow are unchanged
+    assert.throws(() => game.ledger.finalizeArbitration(game.sessionId, { nowMs: 3609999 }), (e) => e.code === 'TIMELOCK_ACTIVE');
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n);
+    assert.equal(game.ledger.getSession(game.sessionId).escrowRemaining, '5000');
+
+    // cancel before finalization moves no funds; reopen creates attempt 2 with cleared proposal
+    const cancelled = game.ledger.cancelArbitration(game.sessionId, { reason: 'needs_review', nowMs: 3600000 });
+    assert.equal(cancelled.arbitration.status, 'cancelled');
+    assert.equal(cancelled.arbitration.cancelReason, 'needs_review');
+    assert.equal(cancelled.session.escrowRemaining, '5000');
+    const cancelledDup = game.ledger.cancelArbitration(game.sessionId, { nowMs: 3600001 });
+    assert.equal(cancelledDup.duplicate, true);
+    const reopened = game.ledger.openArbitration(game.sessionId, { reason: 'second_review', nowMs: 3700000 });
+    assert.equal(reopened.duplicate, false);
+    assert.equal(reopened.arbitration.attempt, 2);
+    assert.equal(reopened.arbitration.status, 'open');
+    assert.equal(reopened.arbitration.resolution, null);
+    assert.equal(reopened.arbitration.allocations.length, 0);
+
+    const finalAlloc = [
+      { pubkey: hostHex, amount: '4000' },
+      { pubkey: p1Hex, amount: '1000' },
+    ];
+    const proposed2 = game.ledger.proposeArbitration(game.sessionId, {
+      allocations: finalAlloc, resolution: 'host refund + player compensation', timelockMs: 5000, nowMs: 3800000,
+    });
+    assert.equal(proposed2.arbitration.finalizeAfterMs, 3805000);
+    assert.throws(() => game.ledger.finalizeArbitration(game.sessionId, { nowMs: 3804999 }), (e) => e.code === 'TIMELOCK_ACTIVE');
+    const finalized = game.ledger.finalizeArbitration(game.sessionId, { nowMs: 3805000 });
+    assert.equal(finalized.ok, true);
+    assert.equal(finalized.duplicate, false);
+    assert.equal(finalized.distributedTotal, '5000');
+    assert.equal(finalized.arbitration.status, 'finalized');
+    assert.equal(finalized.arbitration.finalizedAtMs, 3805000);
+    assert.equal(finalized.arbitration.distributedTotal, '5000');
+    assert.equal(finalized.session.status, 'settled');
+    assert.equal(finalized.session.result, END_RESULT.AUDIT_FREEZE);
+    assert.equal(finalized.session.escrowRemaining, '0');
+    assert.equal(finalized.session.feesCollected, '15');
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n + 4000n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n + 1000n);
+    for (const kp of game.minerKeys) assert.equal(game.ledger.getAccount(kp.publicKey).balance, 50n);
+
+    // finalize is idempotent and terminal; no double payout, no reopen/cancel
+    const finalDup = game.ledger.finalizeArbitration(game.sessionId, { nowMs: 4000000 });
+    assert.equal(finalDup.duplicate, true);
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 4990n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 1095n);
+    assert.equal(game.ledger.events.filter((e) => e.type === 'arbitration_finalize').length, 1);
+    assert.throws(() => game.ledger.cancelArbitration(game.sessionId), (e) => e.code === 'ALREADY_FINALIZED');
+    assert.throws(() => game.ledger.openArbitration(game.sessionId), (e) => e.code === 'ALREADY_FINALIZED');
+    assert.throws(() => game.ledger.proposeArbitration(game.sessionId, { allocations: finalAlloc, resolution: 'again' }), (e) => e.code === 'ALREADY_FINALIZED');
+    assert.equal(game.ledger.stats().arbitrationCases, 1);
+    assert.equal(game.ledger.stats().arbitrationFinalized, 1);
+
+    // WAL reload, backup verification, and further replay preserve the final arbitration state and balances
+    const reloaded = new LedgerService({ walPath });
+    const rs = reloaded.getSession(game.sessionId);
+    assert.equal(rs.arbitration.status, 'finalized');
+    assert.equal(rs.arbitration.attempt, 2);
+    assert.equal(rs.arbitration.allocations.length, 2);
+    assert.equal(rs.arbitration.distributedTotal, '5000');
+    assert.equal(rs.escrowRemaining, '0');
+    assert.equal(reloaded.getAccount(game.p0.publicKey).balance, 4990n);
+    assert.equal(reloaded.getAccount(game.p1.publicKey).balance, 1095n);
+    assert.equal(reloaded.stats().arbitrationCases, 1);
+    assert.equal(reloaded.stats().arbitrationFinalized, 1);
+    const backupPath = path.join(dir, 'arb.backup.json');
+    createLedgerBackup({ walPath, outPath: backupPath, createdAt: '2026-01-01T00:00:00.000Z' });
+    const verified = verifyLedgerBackup(backupPath);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.eventCount, reloaded.events.length);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ledger HTTP arbitration routes: admin-only transitions, validation errors, timelock and final payout', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-arb-http-'));
+  const adminToken = 'arb-admin-token';
+  const game = makeLedgerBackedGame({ walPath: path.join(dir, 'ledger.wal.jsonl') });
+  settleFrozenAudit(game.ledger, game);
+  const server = createLedgerHttpServer({ ledger: game.ledger, adminToken });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (pathname, body, token = null) => fetch(`${base}${pathname}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { 'x-ledger-admin-token': token } : {}) },
+    body: JSON.stringify(body),
+  });
+  const hostHex = bytesToHex(game.p0.publicKey);
+  const p1Hex = bytesToHex(game.p1.publicKey);
+  try {
+    let r = await fetch(`${base}/sessions/${game.sessionId}/arbitration`);
+    assert.equal(r.status, 404);
+    let body = await r.json();
+    assert.equal(body.error.code, 'NO_ARBITRATION');
+    r = await fetch(`${base}/sessions/${'1'.repeat(32)}/arbitration`);
+    assert.equal(r.status, 404);
+    body = await r.json();
+    assert.equal(body.error.code, 'NO_SESSION');
+
+    r = await post(`/sessions/${game.sessionId}/arbitration/open`, { nowMs: 1000 });
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/arbitration/open`, { nowMs: 1000 }, 'wrong');
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/arbitration/open`, { reason: 'opponent_offline', nowMs: 1000 }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.arbitration.status, 'open');
+    assert.equal(body.arbitration.reason, 'opponent_offline');
+
+    r = await fetch(`${base}/sessions/${game.sessionId}/arbitration`);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.arbitration.status, 'open');
+
+    const allocations = [
+      { pubkey: hostHex, amount: '4500' },
+      { pubkey: p1Hex, amount: '500' },
+    ];
+    r = await post(`/sessions/${game.sessionId}/arbitration/propose`, { allocations, resolution: 'split', timelockMs: 1000, nowMs: 2000 });
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/arbitration/propose`, {
+      allocations: [{ pubkey: hostHex, amount: '4500' }], resolution: 'short', timelockMs: 1000, nowMs: 2000,
+    }, adminToken);
+    assert.equal(r.status, 400);
+    body = await r.json();
+    assert.equal(body.error.code, 'BAD_ALLOCATION');
+    r = await post(`/sessions/${game.sessionId}/arbitration/propose`, {
+      allocations, resolution: 'split', timelockMs: 1000, nowMs: 2000,
+    }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.arbitration.status, 'proposed');
+    assert.equal(body.arbitration.finalizeAfterMs, 3000);
+
+    r = await post(`/sessions/${game.sessionId}/arbitration/finalize`, { nowMs: 2999 });
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/arbitration/finalize`, { nowMs: 2999 }, adminToken);
+    assert.equal(r.status, 409);
+    body = await r.json();
+    assert.equal(body.error.code, 'TIMELOCK_ACTIVE');
+
+    r = await post(`/sessions/${game.sessionId}/arbitration/cancel`, { reason: 'revise', nowMs: 3000 });
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/arbitration/cancel`, { reason: 'revise', nowMs: 3000 }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.arbitration.status, 'cancelled');
+    assert.equal(body.session.escrowRemaining, '5000');
+
+    r = await post(`/sessions/${game.sessionId}/arbitration/open`, { reason: 'reopened', nowMs: 3100 }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.arbitration.attempt, 2);
+    r = await post(`/sessions/${game.sessionId}/arbitration/propose`, {
+      allocations, resolution: 'final split', timelockMs: 0, nowMs: 3200,
+    }, adminToken);
+    assert.equal(r.status, 200);
+    r = await post(`/sessions/${game.sessionId}/arbitration/finalize`, { nowMs: 3200 }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.duplicate, false);
+    assert.equal(body.distributedTotal, '5000');
+    assert.equal(body.arbitration.status, 'finalized');
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n + 4500n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n + 500n);
+    assert.equal(game.ledger.getSession(game.sessionId).escrowRemaining, '0');
+
+    // idempotent finalize over HTTP, session view carries arbitration, health exposes stats
+    r = await post(`/sessions/${game.sessionId}/arbitration/finalize`, { nowMs: 4000 }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.duplicate, true);
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 5490n);
+    r = await fetch(`${base}/sessions/${game.sessionId}`);
+    body = await r.json();
+    assert.equal(body.session.arbitration.status, 'finalized');
+    assert.equal(body.session.arbitration.allocations.length, 2);
+    r = await fetch(`${base}/health`);
+    body = await r.json();
+    assert.equal(body.arbitrationCases, 1);
+    assert.equal(body.arbitrationFinalized, 1);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
