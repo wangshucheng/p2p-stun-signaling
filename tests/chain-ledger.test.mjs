@@ -96,14 +96,114 @@ test('ledger-backed game: atomic fees/escrow, EndBlock settlement, idempotency, 
     () => game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: [{ minerId: 0, epochs: 1, amount: '1' }], headers: fin.headers }),
     (err) => err instanceof LedgerError && err.code === 'REWARDS_ROOT_MISMATCH',
   );
-  // a different EndBlock bytes claiming the same session tip is a conflict
-  const conflictEnd = fin.endBlock.slice(); conflictEnd[conflictEnd.length - 1] ^= 1;
+  // a corrupted signature byte in a replayed EndBlock variant is rejected
+  const badVariant = fin.endBlock.slice();
+  badVariant[badVariant.length - 1] ^= 1;
+  assert.throws(
+    () => game.ledger.settleSession(game.sessionId, { endBlock: badVariant, rewards: fin.rewards, headers: fin.headers }),
+    (err) => err instanceof LedgerError && err.code === 'BAD_END_BLOCK_SIGS',
+  );
+  // a validly signed EndBlock for the same tip but a different result is a conflict
+  const eb = fin.endBlockDecoded;
+  const conflictSigners = game.minerKeys.map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+  const conflictEnd = signEndBlock({
+    version: eb.version, sessionId: eb.sessionId, lastEpoch: eb.lastEpoch, lastBlockHash: eb.lastBlockHash,
+    rewardsRoot: eb.rewardsRoot, totalFee: eb.totalFee,
+    result: eb.result === END_RESULT.NORMAL ? END_RESULT.DRAW : END_RESULT.NORMAL,
+  }, conflictSigners.slice(0, 3));
   assert.throws(
     () => game.ledger.settleSession(game.sessionId, { endBlock: conflictEnd, rewards: fin.rewards, headers: fin.headers }),
     (err) => err instanceof LedgerError && err.code === 'ALREADY_SETTLED',
   );
   assert.equal(game.ledger.stats().settledSessions, 1);
   assert.equal(game.ledger.stats().feesCollectedTotal, '15');
+});
+
+test('equivalent EndBlock signature variants settle idempotently and survive WAL replay', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pummel-ledger-variants-'));
+  try {
+    const walPath = path.join(dir, 'ledger.wal.jsonl');
+    const game = makeLedgerBackedGame({ walPath });
+    const fin = finishPlannedGame(game.sim);
+    const eb = fin.endBlockDecoded;
+    const fields = {
+      version: eb.version, sessionId: eb.sessionId, lastEpoch: eb.lastEpoch, lastBlockHash: eb.lastBlockHash,
+      rewardsRoot: eb.rewardsRoot, totalFee: eb.totalFee, result: eb.result,
+    };
+    const signers = game.minerKeys.map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+    const three = signEndBlock(fields, signers.slice(0, 3));
+    const four = signEndBlock(fields, signers);
+    const altThree = signEndBlock(fields, signers.slice(1));
+    const preimageHex = bytesToHex(decodeEndBlock(three).preimage);
+    assert.notDeepEqual(three, four);
+    assert.equal(preimageHex, bytesToHex(decodeEndBlock(four).preimage));
+    assert.equal(preimageHex, bytesToHex(decodeEndBlock(altThree).preimage));
+
+    const first = game.ledger.settleSession(game.sessionId, { endBlock: three, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(first.duplicate, false);
+    assert.equal(first.settlement.endBlockPreimage, preimageHex);
+    assert.equal(first.settlement.endBlockHash, bytesToHex(blake3(three)));
+    const minerBalances = game.minerKeys.map((kp) => game.ledger.getAccount(kp.publicKey).balance);
+    const escrowAfter = game.ledger.getSession(game.sessionId).escrowRemaining;
+
+    const variant4 = game.ledger.settleSession(game.sessionId, { endBlock: four, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(variant4.duplicate, true);
+    assert.equal(variant4.settlement.idempotencyKey, first.settlement.idempotencyKey);
+    assert.equal(variant4.settlement.endBlockHash, first.settlement.endBlockHash);
+    const variantAlt = game.ledger.settleSession(game.sessionId, { endBlock: altThree, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(variantAlt.duplicate, true);
+    assert.equal(variantAlt.settlement.endBlockHash, first.settlement.endBlockHash);
+    assert.equal(game.ledger.getSession(game.sessionId).escrowRemaining, escrowAfter);
+    game.minerKeys.forEach((kp, i) => assert.equal(game.ledger.getAccount(kp.publicKey).balance, minerBalances[i]));
+
+    // Variants still need quorum signatures, matching rewards_root and the same signed preimage.
+    const two = signEndBlock(fields, signers.slice(0, 2));
+    assert.throws(
+      () => game.ledger.settleSession(game.sessionId, { endBlock: two, rewards: fin.rewards, headers: fin.headers }),
+      (err) => err.code === 'BAD_END_BLOCK_SIGS',
+    );
+    const conflict = signEndBlock({
+      ...fields, result: eb.result === END_RESULT.NORMAL ? END_RESULT.DRAW : END_RESULT.NORMAL,
+    }, signers);
+    assert.throws(
+      () => game.ledger.settleSession(game.sessionId, { endBlock: conflict, rewards: fin.rewards, headers: fin.headers }),
+      (err) => err.code === 'ALREADY_SETTLED',
+    );
+    assert.throws(
+      () => game.ledger.settleSession(game.sessionId, {
+        endBlock: four, rewards: [{ minerId: 0, epochs: 1, amount: '1' }], headers: fin.headers,
+      }),
+      (err) => err.code === 'REWARDS_ROOT_MISMATCH',
+    );
+
+    // WAL reload restores the stored preimage and keeps variant replay idempotent.
+    const reloaded = new LedgerService({ walPath });
+    const reloadDup = reloaded.settleSession(game.sessionId, { endBlock: four, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(reloadDup.duplicate, true);
+    assert.equal(reloadDup.settlement.endBlockHash, first.settlement.endBlockHash);
+    assert.equal(reloadDup.settlement.endBlockPreimage, preimageHex);
+
+    // Legacy WAL settle events without endBlockPreimage still accept variants via field comparison.
+    const legacyPath = path.join(dir, 'legacy.wal.jsonl');
+    const lines = fs.readFileSync(walPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    let stripped = 0;
+    for (const ev of lines) {
+      if (ev.type === 'settle' && 'endBlockPreimage' in ev) { delete ev.endBlockPreimage; stripped += 1; }
+    }
+    assert.equal(stripped, 1);
+    fs.writeFileSync(legacyPath, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+    const legacy = new LedgerService({ walPath: legacyPath });
+    assert.equal(legacy.getSettlement(first.settlement.idempotencyKey).endBlockPreimage, null);
+    const legacyDup = legacy.settleSession(game.sessionId, { endBlock: four, rewards: fin.rewards, headers: fin.headers });
+    assert.equal(legacyDup.duplicate, true);
+    assert.equal(legacyDup.settlement.endBlockHash, first.settlement.endBlockHash);
+    assert.throws(
+      () => legacy.settleSession(game.sessionId, { endBlock: conflict, rewards: fin.rewards, headers: fin.headers }),
+      (err) => err.code === 'ALREADY_SETTLED',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('ledger rejects tampered EndBlock, wrong rewards, broken header chain, wrong fees; stays active until valid', () => {

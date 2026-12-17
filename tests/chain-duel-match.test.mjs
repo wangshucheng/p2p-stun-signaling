@@ -559,6 +559,15 @@ test('four RoomChainSession peers auto-play a full duel to EndBlock and settle t
     assert.equal(again.duplicate, true);
     assert.equal(again.settlement.idempotencyKey, settled.settlement.idempotencyKey);
 
+    // Both player-owner nodes produce valid settlement payloads; their EndBlock signature
+    // subsets may differ (3-of-4 vs 4-of-4) while sharing the same signed preimage.
+    const variant = settleRoomLedgerSession(ledger, descriptor, sp1);
+    assert.equal(variant.ok, true);
+    assert.equal(variant.duplicate, true);
+    assert.equal(variant.settlement.idempotencyKey, settled.settlement.idempotencyKey);
+    assert.equal(variant.settlement.endBlockHash, settled.settlement.endBlockHash);
+    assert.equal(variant.settlement.totalReward, settled.settlement.totalReward);
+
     assert.throws(
       () => settleRoomLedgerSession(ledger, descriptor, { ...sp0, sessionIdHex: '00'.repeat(16) }),
       /another room session/,

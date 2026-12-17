@@ -103,6 +103,22 @@ function cleanText(v, fallback, maxLen) {
   return String(v ?? fallback).trim().slice(0, maxLen) || fallback;
 }
 
+/**
+ * True when an EndBlock's signed 95-byte preimage matches an already settled EndBlock.
+ * Different valid signature subsets (e.g. 3-of-4 vs 4-of-4 after finality gossip) decode
+ * to the same preimage and must be treated as the same settlement, not a conflict.
+ * Legacy WAL settle events predating endBlockPreimage fall back to field comparison.
+ */
+function sameSettlementPreimage(decoded, existing) {
+  if (existing.endBlockPreimage) return bytesEqual(decoded.preimage, hexToBytes(existing.endBlockPreimage));
+  return decoded.version === PROTOCOL_VERSION
+    && decoded.lastEpoch === existing.lastEpoch
+    && bytesEqual(decoded.lastBlockHash, hexToBytes(existing.lastBlockHash))
+    && bytesEqual(decoded.rewardsRoot, hexToBytes(existing.rewardsRoot))
+    && amountStr(decoded.totalFee) === existing.totalFee
+    && decoded.result === existing.result;
+}
+
 function sessionView(s) {
   return {
     sessionId: s.sessionId,
@@ -398,6 +414,7 @@ export class LedgerService {
           totalReward: ev.totalReward,
           credits: ev.credits,
           endBlockHash: ev.endBlockHash,
+          endBlockPreimage: ev.endBlockPreimage || null,
           headerCount: ev.headerCount,
           settledAtSeq: ev.seq,
         });
@@ -863,7 +880,15 @@ export class LedgerService {
     if (this.settlements.has(idemKey)) {
       const existing = this.settlements.get(idemKey);
       if (existing.endBlockHash !== incomingHash) {
-        throw new LedgerError('ALREADY_SETTLED', 'conflicting EndBlock for the same session tip');
+        // Same tip but different EndBlock bytes: accept only a valid quorum-signed variant
+        // whose signed preimage is identical (e.g. 3-of-4 vs 4-of-4 signature subsets).
+        const pubById = {};
+        for (const m of s.miners) pubById[m.id] = hexToBytes(m.pubkey);
+        const check = verifyEndBlock(decoded, pubById, verifyBytes, 3);
+        if (!check.ok) throw new LedgerError('BAD_END_BLOCK_SIGS', check.error || 'invalid EndBlock signatures');
+        if (!sameSettlementPreimage(decoded, existing)) {
+          throw new LedgerError('ALREADY_SETTLED', 'conflicting EndBlock for the same session tip');
+        }
       }
       if (Array.isArray(rewards) && rewards.length > 0) {
         const replayRoot = computeRewardsRoot(rewards.map((r) => ({
@@ -941,7 +966,8 @@ export class LedgerService {
       type: 'settle', sessionIdHex: sid, idempotencyKey: idemKey, result: decoded.result,
       lastEpoch: decoded.lastEpoch, lastBlockHash: lastBlockHashHex, rewardsRoot: bytesToHex(decoded.rewardsRoot),
       totalFee: amountStr(totalFee), totalReward: amountStr(totalReward), credits,
-      endBlockHash: incomingHash, headerCount: headerList.length,
+      endBlockHash: incomingHash, endBlockPreimage: bytesToHex(decoded.preimage),
+      headerCount: headerList.length,
     });
     return { ok: true, duplicate: false, settlement: this.settlements.get(idemKey) };
   }
