@@ -10,6 +10,8 @@ import {
   RaftLedgerReplica, encodeValue, decodeValue, prepareWriteArgs, RaftError as LedgerRaftError,
 } from '../src/chain/raft-ledger.js';
 import { PostgresRaftStorage } from '../src/chain/raft-postgres.js';
+import { createLedgerHttpServer } from '../src/chain/ledger-http.js';
+import { bytesToHex } from '../src/chain/bytes.js';
 import {
   PostgresClient, PostgresError, sqlQuote, sqlIdent, frame as pgFrame, buildStartupMessage,
 } from '../src/chain/postgres.js';
@@ -368,12 +370,14 @@ test('codec and prepareWriteArgs make ledger commands JSON/Raft safe and time de
   assert.throws(() => prepareWriteArgs('nope', [], 1234), /unknown ledger method/);
 });
 
-function createLedgerCluster({ storageFactory = null, ledgerSeed = new Uint8Array(32).fill(7) } = {}) {
-  const cluster = createCluster({
+function createLedgerCluster({ storageFactory = null, ledgerSeed = new Uint8Array(32).fill(7), forwardToLeader = null } = {}) {
+  let cluster;
+  cluster = createCluster({
     createNode: (opts) => new RaftLedgerReplica({
       ...opts,
       storage: storageFactory ? storageFactory(opts.id, opts.storage) : opts.storage,
       ledgerSeed,
+      forwardToLeader: forwardToLeader ? (req) => forwardToLeader(opts.id, req, cluster) : null,
     }),
   });
   return cluster;
@@ -1213,4 +1217,228 @@ test('RaftLedgerReplica over PostgresRaftStorage: 3 replicas commit ledger ops t
     assert.equal(node.seq, leader.seq);
     assert.deepEqual(node.getAccount(alice), leader.getAccount(alice));
   }
+});
+
+async function listenServer(server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function closeServer(server) {
+  await new Promise((resolve) => server.close(resolve));
+  if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+}
+
+test('Raft read-index requires a fresh quorum round, expires without quorum, and waits for apply', async () => {
+  const cluster = createLedgerCluster();
+  await cluster.initAll(0);
+  await cluster.tickAll(160);
+  const leader = cluster.nodes.get('raft-0');
+  assert.equal(leader.isLeader, true);
+  const alice = new Uint8Array(32).fill(5);
+  await cluster.run(() => leader.createAccount(alice, { balance: 100n }), 160);
+
+  // Linearizable read performs a fresh heartbeat round and sees the committed account.
+  const acct = await cluster.run(() => leader.linearizableGetAccount(alice), 170);
+  assert.equal(acct.balance, 100n);
+  assert.equal(leader.stats().linearizableReads, 1);
+  const readStats = leader.stats().raft;
+  assert.equal(readStats.pendingReads, 0);
+
+  // Followers reject linearizable reads locally with the current leader id.
+  const follower = cluster.nodes.get('raft-1');
+  await assert.rejects(() => follower.linearizableGetAccount(alice),
+    (e) => e instanceof RaftError && e.code === 'NOT_LEADER' && e.leaderId === 'raft-0');
+  await assert.rejects(() => leader.linearizableRead('createAccount', [alice]), /unsupported linearizable read/);
+  await assert.rejects(() => leader.linearizableRead('getAccount', 'not-array'), /args must be an array/);
+
+  // With the leader partitioned from both followers, read-index cannot confirm quorum.
+  cluster.setDrop((from, to) => from === 'raft-0' || to === 'raft-0');
+  const t0 = cluster.time + 5;
+  let readErr = null;
+  const pendingRead = leader.linearizableGetAccount(alice, t0).catch((e) => { readErr = e; return null; });
+  for (let i = 0; i < 4; i += 1) { await immediate(); await cluster.deliverAll(t0); }
+  assert.equal(readErr, null, 'read is pending while quorum is unreachable');
+  const expiry = t0 + leader.raft.readTimeoutMs + 1;
+  await cluster.tickOne('raft-0', expiry);
+  for (let i = 0; i < 4 && !readErr; i += 1) await immediate();
+  await pendingRead;
+  assert.ok(readErr && readErr.code === 'READ_TIMEOUT');
+  assert.equal(leader.stats().raft.pendingReads, 0);
+
+  // After healing, writes and linearizable reads recover on the same leader.
+  cluster.setDrop(null);
+  const deposited = await cluster.run(() => leader.deposit(alice, 25n), expiry + 1);
+  assert.equal(deposited.balance, 125n);
+  const reread = await cluster.run(() => leader.linearizableGetAccount(alice), expiry + 2);
+  assert.equal(reread.balance, 125n);
+
+  // Closing a leader rejects an outstanding read round.
+  cluster.setDrop((from, to) => from === 'raft-0' || to === 'raft-0');
+  let closeErr = null;
+  const p = leader.readIndex(expiry + 3).catch((e) => { closeErr = e; return null; });
+  for (let i = 0; i < 4; i += 1) { await immediate(); await cluster.deliverAll(expiry + 3); }
+  await leader.close();
+  await p;
+  assert.ok(closeErr && closeErr.code === 'CLOSED');
+});
+
+test('single-node read-index is immediate and waitApplied rejects unsupported indexes/closed nodes', async () => {
+  let now = 0;
+  const node = new RaftNode({ id: 'solo', peers: ['solo'], clock: () => now, random: () => 0.1 });
+  assert.throws(() => new RaftNode({ id: 'x', peers: ['x'], readTimeoutMs: 0 }), /readTimeoutMs/);
+  await node.init(0);
+  await node.tick(200);
+  assert.equal(node.isLeader, true);
+  assert.equal(await node.readIndex(200), 1, 'leader noop is committed');
+  const committed = await node.propose({ set: 1 }, 200);
+  assert.equal(committed, null, 'no apply callback returns null result');
+  assert.equal(await node.readIndex(201), 2);
+  assert.equal(await node.waitApplied(2), 2);
+  await assert.rejects(() => node.waitApplied(-1), /integer >= 0/);
+  let applyErr = null;
+  const pendingApply = node.waitApplied(3).catch((e) => { applyErr = e; return null; });
+  await immediate();
+  await node.close();
+  await pendingApply;
+  assert.ok(applyErr && applyErr.code === 'CLOSED');
+});
+
+test('follower writes forward to the current leader and forwarding failures surface', async () => {
+  let failNext = false;
+  const forwarded = [];
+  const cluster = createLedgerCluster({
+    forwardToLeader: async (fromId, req, c) => {
+      forwarded.push({ fromId, leaderId: req.leaderId, method: req.method });
+      if (failNext) throw new Error('forward link down');
+      const target = c.nodes.get(req.leaderId);
+      if (!target) throw new RaftError('NOT_LEADER', 'unknown leader', { leaderId: req.leaderId });
+      return target[req.method](...req.args);
+    },
+  });
+  await cluster.initAll(0);
+  const follower = cluster.nodes.get('raft-1');
+  const alice = new Uint8Array(32).fill(6);
+  // Before any leader exists, followers cannot forward and do not touch the Raft log.
+  await assert.rejects(() => follower.createAccount(alice, { balance: 10n }),
+    (e) => e.code === 'NOT_LEADER' && e.leaderId === null);
+  assert.equal(forwarded.length, 0);
+
+  await cluster.tickAll(160);
+  const leader = cluster.nodes.get('raft-0');
+  assert.equal(leader.isLeader, true);
+  const created = await cluster.run(() => follower.createAccount(alice, { balance: 300n }), 160);
+  assert.equal(created.balance, 300n);
+  assert.equal(forwarded.length, 1);
+  assert.deepEqual(forwarded[0], { fromId: 'raft-1', leaderId: 'raft-0', method: 'createAccount' });
+  assert.equal(follower.stats().forwardedWrites, 1);
+  assert.deepEqual(follower.getAccount(alice), { pubkey: bytesToHex(alice), balance: 300n, staked: 0n, reputation: 0 });
+  assert.deepEqual(cluster.nodes.get('raft-2').getAccount(alice), leader.getAccount(alice));
+
+  // Forwarding errors propagate and increment forwardFailures without committing locally.
+  failNext = true;
+  const logBefore = leader.raft.lastLogIndex;
+  await assert.rejects(() => follower.deposit(alice, 5n), /forward link down/);
+  assert.equal(leader.raft.lastLogIndex, logBefore);
+  assert.equal(follower.stats().forwardFailures, 1);
+  failNext = false;
+
+  // After failover the same follower forwards to the new leader.
+  cluster.setDrop((from, to) => (from === 'raft-0' || to === 'raft-0') && from !== to);
+  await cluster.tickAll(400, ['raft-1', 'raft-2']);
+  assert.equal(cluster.nodes.get('raft-1').isLeader, true);
+  assert.equal(follower.leaderId, 'raft-1');
+  const dep = await cluster.run(() => cluster.nodes.get('raft-2').deposit(alice, 50n), 401);
+  assert.equal(dep.balance, 350n);
+  const lastForward = forwarded[forwarded.length - 1];
+  assert.deepEqual(lastForward, { fromId: 'raft-2', leaderId: 'raft-1', method: 'deposit' });
+});
+
+test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, linearizable GET and health', async (t) => {
+  const forwarded = [];
+  let allowForward = true;
+  const cluster = createLedgerCluster({
+    forwardToLeader: async (fromId, req, c) => {
+      if (!allowForward) throw new RaftError('NOT_LEADER', 'forwarding disabled', { leaderId: req.leaderId });
+      forwarded.push({ fromId, leaderId: req.leaderId, method: req.method });
+      const target = c.nodes.get(req.leaderId);
+      return target[req.method](...req.args);
+    },
+  });
+  await cluster.initAll(0);
+  await cluster.tickAll(160);
+  const leader = cluster.nodes.get('raft-0');
+  const follower = cluster.nodes.get('raft-1');
+  const alice = bytesToHex(new Uint8Array(32).fill(8));
+
+  const leaderSrv = createLedgerHttpServer({ ledger: leader, adminToken: 'secret', linearizableReads: true });
+  const followerSrv = createLedgerHttpServer({ ledger: follower, adminToken: 'secret' });
+  const followerReadSrv = createLedgerHttpServer({ ledger: follower, adminToken: 'secret', linearizableReads: true });
+  t.after(async () => {
+    await closeServer(leaderSrv);
+    await closeServer(followerSrv);
+    await closeServer(followerReadSrv);
+  });
+  const leaderUrl = await listenServer(leaderSrv);
+  const followerUrl = await listenServer(followerSrv);
+  const followerReadUrl = await listenServer(followerReadSrv);
+  assert.throws(() => createLedgerHttpServer({ ledger: leader, linearizableReads: 'yes' }), /linearizableReads/);
+
+  const createResp = await cluster.run(() => fetch(`${followerUrl}/accounts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'secret' },
+    body: JSON.stringify({ pubkey: alice, balance: '1000', staked: '0', reputation: 0 }),
+  }), 160);
+  assert.equal(createResp.status, 201);
+  const createBody = await createResp.json();
+  assert.equal(createBody.ok, true);
+  assert.equal(createBody.account.balance, '1000');
+  assert.deepEqual(forwarded[0], { fromId: 'raft-1', leaderId: 'raft-0', method: 'createAccount' });
+
+  const badAuth = await cluster.run(() => fetch(`${leaderUrl}/accounts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'wrong' },
+    body: JSON.stringify({ pubkey: alice, balance: '1' }),
+  }), 161);
+  assert.equal(badAuth.status, 403);
+
+  // GET on leader with linearizableReads=true performs a read-index round.
+  const beforeLinear = leader.stats().linearizableReads;
+  const getLeader = await cluster.run(() => fetch(`${leaderUrl}/accounts/${alice}`), 162);
+  assert.equal(getLeader.status, 200);
+  const getLeaderBody = await getLeader.json();
+  assert.equal(getLeaderBody.account.balance, '1000');
+  assert.equal(leader.stats().linearizableReads, beforeLinear + 1);
+
+  // Follower with forwarding disabled returns 421 + leader hint for writes and linearizable GET.
+  allowForward = false;
+  const deniedWrite = await cluster.run(() => fetch(`${followerUrl}/maintenance/expire-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'secret' },
+    body: '{}',
+  }).then(async (r) => ({ status: r.status, header: r.headers.get('x-raft-leader'), body: await r.json() })), 163);
+  assert.equal(deniedWrite.status, 421);
+  assert.equal(deniedWrite.header, 'raft-0');
+  assert.equal(deniedWrite.body.error.code, 'NOT_LEADER');
+  assert.equal(deniedWrite.body.error.leaderId, 'raft-0');
+
+  const deniedRead = await cluster.run(() => fetch(`${followerReadUrl}/accounts/${alice}`).then(async (r) => ({ status: r.status, body: await r.json() })), 164);
+  assert.equal(deniedRead.status, 421);
+  assert.equal(deniedRead.body.error.code, 'NOT_LEADER');
+
+  // Local GET on a follower (linearizableReads=false) succeeds from local state.
+  const localGet = await cluster.run(() => fetch(`${followerUrl}/accounts/${alice}`), 165);
+  assert.equal(localGet.status, 200);
+  assert.equal((await localGet.json()).account.balance, '1000');
+
+  const health = await cluster.run(() => fetch(`${leaderUrl}/health`), 166);
+  assert.equal(health.status, 200);
+  const healthBody = await health.json();
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.role, 'leader');
+  assert.equal(healthBody.leaderId, 'raft-0');
+  assert.ok(healthBody.raft && healthBody.raft.pendingReads === 0);
 });

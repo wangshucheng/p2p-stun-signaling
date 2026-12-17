@@ -3,9 +3,9 @@
  *
  * Scope: static membership (3 replicas), leader election with randomized timeouts,
  * log replication with conflict truncation, majority commit, durable term/vote/log
- * via an injected storage interface, and deterministic state-machine apply. It is
- * deliberately small and aims for clarity + testability rather than production
- * features: no snapshots/log compaction, no pre-vote/leadership transfer/read-index,
+ * via an injected storage interface, deterministic state-machine apply, and
+ * read-index linearizable read barriers (quorum heartbeat confirmation + apply wait).
+ * Deliberately small: no snapshots/log compaction, no pre-vote/leadership transfer,
  * no dynamic membership, and outbound transport is caller-supplied (send()).
  *
  * All mutating entry points are async and serialized by an internal lock; storage
@@ -115,6 +115,7 @@ export class RaftNode {
     electionJitterMs = null,
     heartbeatIntervalMs = 50,
     maxAppendEntries = 128,
+    readTimeoutMs = 1000,
   } = {}) {
     if (typeof id !== 'string' || !id) throw new TypeError('id must be a non-empty string');
     if (!Array.isArray(peers) || peers.length === 0 || peers.some((p) => typeof p !== 'string' || !p)) {
@@ -137,6 +138,7 @@ export class RaftNode {
     if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) throw new RangeError('heartbeatIntervalMs must be > 0');
     if (heartbeatIntervalMs >= electionTimeoutMs) throw new RangeError('heartbeatIntervalMs must be < electionTimeoutMs');
     if (!Number.isInteger(maxAppendEntries) || maxAppendEntries < 1) throw new RangeError('maxAppendEntries must be >= 1');
+    if (!Number.isFinite(readTimeoutMs) || readTimeoutMs <= 0) throw new RangeError('readTimeoutMs must be > 0');
 
     this.id = id;
     this.peers = uniquePeers;
@@ -151,6 +153,7 @@ export class RaftNode {
     this.electionJitterMs = jitterMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.maxAppendEntries = maxAppendEntries;
+    this.readTimeoutMs = readTimeoutMs;
 
     this.role = RAFT_ROLES.FOLLOWER;
     this.currentTerm = 0;
@@ -167,6 +170,9 @@ export class RaftNode {
     this._initialized = false;
     this._closed = false;
     this._pending = new Map();
+    this._readRounds = new Map();
+    this._readSeq = 0;
+    this._appliedWaiters = [];
     this._applyError = null;
     this._lock = Promise.resolve();
     this.sendFailures = 0;
@@ -233,6 +239,32 @@ export class RaftNode {
     this.nextIndex = {};
     this.matchIndex = {};
     if (wasLeader || reason) this._rejectPendingFrom(this.commitIndex + 1, reason || new RaftError('LEADER_CHANGED', 'stepped down'));
+    if (wasLeader) {
+      const err = reason || new RaftError('LEADER_CHANGED', 'stepped down');
+      this._rejectReadRounds(err);
+      this._rejectAppliedWaiters(err);
+    }
+  }
+
+  _rejectReadRounds(err) {
+    for (const round of this._readRounds.values()) round.reject(err);
+    this._readRounds.clear();
+  }
+
+  _rejectAppliedWaiters(err) {
+    if (!this._appliedWaiters.length) return;
+    const waiters = this._appliedWaiters.splice(0);
+    for (const waiter of waiters) waiter.reject(err);
+  }
+
+  _resolveAppliedWaiters() {
+    if (!this._appliedWaiters.length) return;
+    const remaining = [];
+    for (const waiter of this._appliedWaiters) {
+      if (waiter.index <= this.lastApplied) waiter.resolve(this.lastApplied);
+      else remaining.push(waiter);
+    }
+    this._appliedWaiters = remaining;
   }
 
   _rejectPendingFrom(index, err) {
@@ -289,6 +321,7 @@ export class RaftNode {
       if (this._closed) throw new RaftError('CLOSED', 'node is closed');
       if (!this._initialized) return this.stats();
       if (this.role === RAFT_ROLES.LEADER) {
+        this._expireReadRounds(now);
         if (now >= this._heartbeatDue) {
           this._heartbeatDue = now + this.heartbeatIntervalMs;
           await this._sendHeartbeats(now);
@@ -346,10 +379,11 @@ export class RaftNode {
 
   async _sendHeartbeats() {
     if (this.role !== RAFT_ROLES.LEADER) return;
-    for (const peer of this.others) this._sendAppend(peer);
+    const readIds = [...this._readRounds.keys()];
+    for (const peer of this.others) this._sendAppend(peer, readIds.length ? readIds : null);
   }
 
-  _sendAppend(peer) {
+  _sendAppend(peer, readIds = null) {
     if (this.role !== RAFT_ROLES.LEADER || !this.others.includes(peer)) return;
     let next = this.nextIndex[peer];
     if (!Number.isInteger(next) || next < 1) next = 1;
@@ -358,7 +392,7 @@ export class RaftNode {
     const prevIndex = next - 1;
     const prevEntry = prevIndex > 0 ? this.log[prevIndex - 1] : null;
     const entries = this.log.slice(next - 1, next - 1 + this.maxAppendEntries).map(cloneEntry);
-    this._sendRpc(peer, {
+    const message = {
       type: 'append_entries',
       term: this.currentTerm,
       leaderId: this.id,
@@ -366,7 +400,32 @@ export class RaftNode {
       prevLogTerm: prevEntry ? prevEntry.term : 0,
       entries,
       leaderCommit: this.commitIndex,
-    });
+    };
+    if (Array.isArray(readIds) && readIds.length) message.readIds = readIds.slice(0, 64);
+    this._sendRpc(peer, message);
+  }
+
+  _expireReadRounds(now) {
+    if (!this._readRounds.size) return;
+    for (const [id, round] of [...this._readRounds.entries()]) {
+      if (now < round.deadline) continue;
+      this._readRounds.delete(id);
+      round.reject(new RaftError('READ_TIMEOUT', `read-index quorum not confirmed within ${this.readTimeoutMs}ms`));
+    }
+  }
+
+  _ackReadRounds(readIds, from) {
+    if (this.role !== RAFT_ROLES.LEADER || !Array.isArray(readIds)) return;
+    for (const id of readIds) {
+      if (!Number.isInteger(id)) continue;
+      const round = this._readRounds.get(id);
+      if (!round || round.term !== this.currentTerm) continue;
+      round.acks.add(from);
+      if (round.acks.size >= this.quorum) {
+        this._readRounds.delete(id);
+        round.resolve(round.index);
+      }
+    }
   }
 
   async _advanceCommit() {
@@ -417,6 +476,56 @@ export class RaftNode {
         if (!replay) { /* deterministic state-machine rejection: command stays in log, caller saw error */ }
       }
     }
+    this._resolveAppliedWaiters();
+  }
+
+  /**
+   * Read-index barrier: confirm leadership with a fresh quorum heartbeat round in the
+   * current term and return the commit index observed when the round started. Callers
+   * must still wait until `waitApplied(index)` before reading local state.
+   */
+  async readIndex(now = this.clock()) {
+    let resolveOuter;
+    let rejectOuter;
+    const resultPromise = new Promise((resolve, reject) => { resolveOuter = resolve; rejectOuter = reject; });
+    const startPromise = this._serialize(async () => {
+      if (this._closed) throw new RaftError('CLOSED', 'node is closed');
+      if (!this._initialized) throw new RaftError('NOT_READY', 'call init()/start() before readIndex()');
+      if (this.role !== RAFT_ROLES.LEADER) {
+        throw new RaftError('NOT_LEADER', `not leader (leaderId=${this.leaderId})`, { leaderId: this.leaderId });
+      }
+      const index = this.commitIndex;
+      if (this.others.length === 0) { resolveOuter(index); return; }
+      this._readSeq += 1;
+      const id = this._readSeq;
+      this._readRounds.set(id, {
+        id, term: this.currentTerm, index, acks: new Set([this.id]), deadline: now + this.readTimeoutMs, resolve: resolveOuter, reject: rejectOuter,
+      });
+      for (const peer of this.others) this._sendAppend(peer, [id]);
+    });
+    return new Promise((resolve, reject) => {
+      startPromise.then(() => resultPromise.then(resolve, reject), reject);
+    });
+  }
+
+  /** Wait until the local state machine has applied at least `index` (leader only). */
+  async waitApplied(index) {
+    if (!Number.isInteger(index) || index < 0) throw new RangeError('index must be an integer >= 0');
+    let resolveOuter;
+    let rejectOuter;
+    const resultPromise = new Promise((resolve, reject) => { resolveOuter = resolve; rejectOuter = reject; });
+    const startPromise = this._serialize(async () => {
+      if (this._closed) throw new RaftError('CLOSED', 'node is closed');
+      if (!this._initialized) throw new RaftError('NOT_READY', 'call init()/start() before waitApplied()');
+      if (this.role !== RAFT_ROLES.LEADER) {
+        throw new RaftError('NOT_LEADER', `not leader (leaderId=${this.leaderId})`, { leaderId: this.leaderId });
+      }
+      if (this.lastApplied >= index) { resolveOuter(this.lastApplied); return; }
+      this._appliedWaiters.push({ index, resolve: resolveOuter, reject: rejectOuter });
+    });
+    return new Promise((resolve, reject) => {
+      startPromise.then(() => resultPromise.then(resolve, reject), reject);
+    });
   }
 
   async propose(command, now = this.clock()) {
@@ -497,8 +606,15 @@ export class RaftNode {
     if (msg.leaderId !== undefined && msg.leaderId !== from) return;
     const term = Number(msg.term);
     if (!Number.isInteger(term) || term < 0) return;
+    const readIds = Array.isArray(msg.readIds)
+      ? msg.readIds.filter((id) => Number.isInteger(id) && id >= 1 && id <= 0x7fffffff).slice(0, 64)
+      : [];
+    const reply = (resp) => {
+      if (readIds.length) resp.readIds = readIds;
+      this._sendRpc(from, resp);
+    };
     if (term < this.currentTerm) {
-      this._sendRpc(from, { type: 'append_entries_resp', term: this.currentTerm, success: false, conflictIndex: 0 });
+      reply({ type: 'append_entries_resp', term: this.currentTerm, success: false, conflictIndex: 0 });
       return;
     }
     if (term > this.currentTerm) await this._adoptHigherTerm(term);
@@ -519,7 +635,7 @@ export class RaftNode {
         while (i > 1 && this.log[i - 2] && this.log[i - 2].term === prevEntry.term) i -= 1;
         conflictIndex = i;
       }
-      this._sendRpc(from, {
+      reply({
         type: 'append_entries_resp', term: this.currentTerm, success: false, conflictIndex,
       });
       return;
@@ -564,7 +680,7 @@ export class RaftNode {
       this.commitIndex = newCommit;
       await this._applyCommitted(false);
     }
-    this._sendRpc(from, {
+    reply({
       type: 'append_entries_resp', term: this.currentTerm, success: true, matchIndex: lastNewIndex,
     });
   }
@@ -574,6 +690,7 @@ export class RaftNode {
     if (!Number.isInteger(term) || term < 0) return;
     if (term > this.currentTerm) { await this._adoptHigherTerm(term); return; }
     if (this.role !== RAFT_ROLES.LEADER || term !== this.currentTerm) return;
+    this._ackReadRounds(msg.readIds, from);
     if (normalizeBool(msg.success)) {
       const match = Math.min(this.lastLogIndex, Math.max(0, Number(msg.matchIndex) || 0));
       if (match > (this.matchIndex[from] || 0)) this.matchIndex[from] = match;
@@ -596,7 +713,10 @@ export class RaftNode {
     return this._serialize(async () => {
       if (this._closed) return;
       this._closed = true;
-      this._rejectPendingFrom(0, new RaftError('CLOSED', 'node closed'));
+      const err = new RaftError('CLOSED', 'node closed');
+      this._rejectPendingFrom(0, err);
+      this._rejectReadRounds(err);
+      this._rejectAppliedWaiters(err);
     });
   }
 
@@ -615,6 +735,8 @@ export class RaftNode {
       quorum: this.quorum,
       peers: this.peers.slice(),
       pendingProposals: this._pending.size,
+      pendingReads: this._readRounds.size,
+      appliedWaiters: this._appliedWaiters.length,
       initialized: this._initialized,
       closed: this._closed,
       messagesSent: this.messagesSent,

@@ -6,16 +6,15 @@
  * deterministic command, replicated through Raft, and applied in log order on every
  * replica by invoking the same LedgerService method with identical arguments. All
  * time-bearing ledger methods get a leader-assigned nowMs injected into the command
- * so replicas never call Date.now() independently. Read methods run locally.
+ * so replicas never call Date.now() independently.
  *
- * All replicas must use the same ledgerSeed (or all omit it for the fixed default seed)
- * and start from the same empty ledger state; failed ledger validations happen after
- * commit and throw identically on every replica (the command occupies a log index but
- * leaves application state unchanged, matching LedgerService's validate-before-commit).
+ * State-machine reads run locally by default; `linearizableRead()` performs a Raft
+ * read-index quorum barrier and waits for local apply before reading. Followers can
+ * optionally forward writes to the current leader via a caller-supplied
+ * `forwardToLeader({leaderId, method, args})` hook; without it writes throw NOT_LEADER.
  *
- * This is a reference for a 3-replica deployment; it is not wired into ledger-http.js
- * and has no client forwarding/read-index/linearizable reads: reads are local, writes
- * must be sent to the current leader.
+ * This is a reference replica; HTTP wiring is available through createLedgerHttpServer
+ * (async-aware) but deployment remains opt-in.
  */
 import { LedgerService, LedgerError } from './ledger.js';
 import { bytesToHex, hexToBytes } from './bytes.js';
@@ -23,6 +22,7 @@ import { blake3 } from './blake3.js';
 import { RaftNode, RaftError } from './raft.js';
 
 const CODEC = '__pummel_codec';
+export const LINEARIZABLE_READ_METHODS = Object.freeze(['getAccount', 'getSession', 'getSettlement', 'getArbitration']);
 
 function encodeValue(value, seen = new Set()) {
   if (value === undefined) return { [CODEC]: 'undefined' };
@@ -119,6 +119,7 @@ export class RaftLedgerReplica {
     peers,
     storage,
     send = null,
+    forwardToLeader = null,
     ledgerSeed = null,
     clock = () => Date.now(),
     random = Math.random,
@@ -126,10 +127,18 @@ export class RaftLedgerReplica {
     electionJitterMs = null,
     heartbeatIntervalMs = 50,
     maxAppendEntries = 128,
+    readTimeoutMs = 1000,
   } = {}) {
     if (ledgerSeed !== null && ledgerSeed !== undefined && (!(ledgerSeed instanceof Uint8Array) || ledgerSeed.length !== 32)) {
       throw new TypeError('ledgerSeed must be 32 bytes or null');
     }
+    if (forwardToLeader !== null && typeof forwardToLeader !== 'function') {
+      throw new TypeError('forwardToLeader must be a function or null');
+    }
+    this.forwardToLeader = forwardToLeader;
+    this._forwardedWrites = 0;
+    this._forwardFailures = 0;
+    this._linearizableReads = 0;
     this.id = id;
     this.ledger = new LedgerService({ walPath: null, ledgerSeed: ledgerSeed || null });
     this._sessionCounter = 0;
@@ -144,6 +153,7 @@ export class RaftLedgerReplica {
       electionJitterMs,
       heartbeatIntervalMs,
       maxAppendEntries,
+      readTimeoutMs,
       apply: (entry) => this._applyEntry(entry),
     });
   }
@@ -165,7 +175,19 @@ export class RaftLedgerReplica {
 
   async _write(method, args) {
     if (!this.raft.isLeader) {
-      throw new RaftError('NOT_LEADER', `not leader (leaderId=${this.raft.leaderId})`, { leaderId: this.raft.leaderId });
+      const leaderId = this.raft.leaderId;
+      if (this.forwardToLeader && leaderId && leaderId !== this.id) {
+        // Clone via the Raft codec so forwarded and local calls see identical JSON-safe values.
+        const forwardedArgs = args.map((value) => decodeValue(encodeValue(value)));
+        this._forwardedWrites += 1;
+        try {
+          return await this.forwardToLeader({ leaderId, method, args: forwardedArgs });
+        } catch (err) {
+          this._forwardFailures += 1;
+          throw err;
+        }
+      }
+      throw new RaftError('NOT_LEADER', `not leader (leaderId=${leaderId})`, { leaderId });
     }
     const now = this.raft.clock();
     const prepared = prepareWriteArgs(method, args, now);
@@ -214,10 +236,29 @@ export class RaftLedgerReplica {
   async settleSession(...args) { return this._write('settleSession', args); }
 
   // ---- local deterministic reads ----
+  readIndex(now = this.raft.clock()) { return this.raft.readIndex(now); }
+  waitApplied(index) { return this.raft.waitApplied(index); }
   getAccount(pubkey) { return this.ledger.getAccount(pubkey); }
   getSession(sessionId) { return this.ledger.getSession(sessionId); }
   getSettlement(idempotencyKey) { return this.ledger.getSettlement(idempotencyKey); }
   getArbitration(sessionId) { return this.ledger.getArbitration(sessionId); }
+
+  // ---- linearizable reads (leader only: read-index quorum barrier + wait local apply) ----
+  async linearizableRead(method, args = [], now = this.raft.clock()) {
+    if (!LINEARIZABLE_READ_METHODS.includes(method)) {
+      throw new RangeError(`unsupported linearizable read method: ${method}`);
+    }
+    if (!Array.isArray(args)) throw new TypeError('args must be an array');
+    this._linearizableReads += 1;
+    const index = await this.raft.readIndex(now);
+    await this.raft.waitApplied(index);
+    return this.ledger[method](...args);
+  }
+
+  linearizableGetAccount(pubkey, now) { return this.linearizableRead('getAccount', [pubkey], now); }
+  linearizableGetSession(sessionId, now) { return this.linearizableRead('getSession', [sessionId], now); }
+  linearizableGetSettlement(idempotencyKey, now) { return this.linearizableRead('getSettlement', [idempotencyKey], now); }
+  linearizableGetArbitration(sessionId, now) { return this.linearizableRead('getArbitration', [sessionId], now); }
 
   stats() {
     const base = this.ledger.stats();
@@ -231,6 +272,9 @@ export class RaftLedgerReplica {
       logLength: raft.lastLogIndex,
       commitIndex: raft.commitIndex,
       lastApplied: raft.lastApplied,
+      forwardedWrites: this._forwardedWrites,
+      forwardFailures: this._forwardFailures,
+      linearizableReads: this._linearizableReads,
       raft,
     };
   }

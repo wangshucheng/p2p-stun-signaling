@@ -58,8 +58,14 @@ function feeRecordFromBody(body) {
   };
 }
 
-export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
+export function createLedgerHttpServer({ ledger, adminToken = '', linearizableReads = false } = {}) {
   if (!ledger) throw new Error('ledger required');
+  if (typeof linearizableReads !== 'boolean') throw new TypeError('linearizableReads must be boolean');
+  const useLinearizableReads = linearizableReads && typeof ledger.linearizableRead === 'function';
+  const readLedger = (method, args) => {
+    if (useLinearizableReads) return ledger.linearizableRead(method, args);
+    return ledger[method](...args);
+  };
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -76,7 +82,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && path === '/accounts') {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const account = ledger.createAccount(body.pubkey, {
+        const account = await ledger.createAccount(body.pubkey, {
           balance: body.balance || 0,
           staked: body.staked || 0,
           reputation: body.reputation || 0,
@@ -86,7 +92,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       }
       const mAccount = path.match(/^\/accounts\/([0-9a-fA-F]{64})$/);
       if (method === 'GET' && mAccount) {
-        const account = ledger.getAccount(mAccount[1]);
+        const account = await readLedger('getAccount', [mAccount[1]]);
         if (!account) { sendJson(res, 404, { ok: false, error: { code: 'NO_ACCOUNT', message: 'not found' } }); return; }
         sendJson(res, 200, { ok: true, account: { ...account, balance: account.balance.toString(), staked: account.staked.toString() } });
         return;
@@ -94,7 +100,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && path === '/sessions') {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.requestSession({
+        const out = await ledger.requestSession({
           hostPubkey: body.hostPubkey, rulesHash: body.rulesHash,
           rewardBudget: body.rewardBudget || 0, feeCreate: body.feeCreate ?? 10, feeJoin: body.feeJoin ?? 5,
           escrowRef: body.escrowRef || '',
@@ -104,7 +110,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       }
       const mSession = path.match(/^\/sessions\/([0-9a-fA-F]{32})$/);
       if (method === 'GET' && mSession) {
-        const s = ledger.getSession(mSession[1]);
+        const s = await readLedger('getSession', [mSession[1]]);
         if (!s) { sendJson(res, 404, { ok: false, error: { code: 'NO_SESSION', message: 'not found' } }); return; }
         sendJson(res, 200, { ok: true, session: s });
         return;
@@ -116,7 +122,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
         const players = (body.players || []).map((p) => ({
           playerId: Number(p.playerId), pubkey: p.pubkey, feeRecord: feeRecordFromBody(p),
         }));
-        const out = ledger.activateSession(mActivate[1], {
+        const out = await ledger.activateSession(mActivate[1], {
           players, miners: body.miners, params: body.params || null,
           genesisHash: body.genesisHash || null, initialStateRoot: body.initialStateRoot || null,
         });
@@ -127,7 +133,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mViolation) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.markPlayerViolation(mViolation[1], {
+        const out = await ledger.markPlayerViolation(mViolation[1], {
           playerId: body.playerId, kind: body.kind, epoch: body.epoch ?? null, evidence: body.evidence ?? null,
         });
         sendJson(res, 200, out);
@@ -137,7 +143,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mBind) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.bindGenesis(mBind[1], { genesisHash: body.genesisHash, initialStateRoot: body.initialStateRoot });
+        const out = await ledger.bindGenesis(mBind[1], { genesisHash: body.genesisHash, initialStateRoot: body.initialStateRoot });
         sendJson(res, 200, out);
         return;
       }
@@ -145,14 +151,14 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mCancel) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.cancelSession(mCancel[1], { reason: body.reason, nowMs: body.nowMs });
+        const out = await ledger.cancelSession(mCancel[1], { reason: body.reason, nowMs: body.nowMs });
         sendJson(res, 200, out);
         return;
       }
       if (method === 'POST' && path === '/maintenance/expire-sessions') {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.expireSessions({
+        const out = await ledger.expireSessions({
           nowMs: body.nowMs, pendingTtlMs: body.pendingTtlMs, activeTtlMs: body.activeTtlMs,
         });
         sendJson(res, 200, out);
@@ -160,9 +166,9 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       }
       const mArb = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/arbitration$/);
       if (method === 'GET' && mArb) {
-        const session = ledger.getSession(mArb[1]);
+        const session = await readLedger('getSession', [mArb[1]]);
         if (!session) { sendJson(res, 404, { ok: false, error: { code: 'NO_SESSION', message: 'not found' } }); return; }
-        const arbitration = ledger.getArbitration(mArb[1]);
+        const arbitration = await readLedger('getArbitration', [mArb[1]]);
         if (!arbitration) { sendJson(res, 404, { ok: false, error: { code: 'NO_ARBITRATION', message: 'not found' } }); return; }
         sendJson(res, 200, { ok: true, arbitration });
         return;
@@ -171,7 +177,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mArbOpen) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.openArbitration(mArbOpen[1], { reason: body.reason, nowMs: body.nowMs });
+        const out = await ledger.openArbitration(mArbOpen[1], { reason: body.reason, nowMs: body.nowMs });
         sendJson(res, 200, out);
         return;
       }
@@ -179,7 +185,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mArbPropose) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.proposeArbitration(mArbPropose[1], {
+        const out = await ledger.proposeArbitration(mArbPropose[1], {
           allocations: body.allocations, resolution: body.resolution,
           timelockMs: body.timelockMs, nowMs: body.nowMs,
         });
@@ -190,7 +196,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mArbFinalize) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.finalizeArbitration(mArbFinalize[1], { nowMs: body.nowMs });
+        const out = await ledger.finalizeArbitration(mArbFinalize[1], { nowMs: body.nowMs });
         sendJson(res, 200, out);
         return;
       }
@@ -198,7 +204,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
       if (method === 'POST' && mArbCancel) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
-        const out = ledger.cancelArbitration(mArbCancel[1], { reason: body.reason, nowMs: body.nowMs });
+        const out = await ledger.cancelArbitration(mArbCancel[1], { reason: body.reason, nowMs: body.nowMs });
         sendJson(res, 200, out);
         return;
       }
@@ -207,7 +213,7 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
         const body = await readJson(req);
         const endBlock = typeof body.endBlock === 'string' ? hexToBytes(body.endBlock) : body.endBlock;
-        const out = ledger.settleSession(mSettle[1], { endBlock, rewards: body.rewards || [], headers: body.headers || [] });
+        const out = await ledger.settleSession(mSettle[1], { endBlock, rewards: body.rewards || [], headers: body.headers || [] });
         sendJson(res, 200, out);
         return;
       }
@@ -219,9 +225,15 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
           : (code === 'ALREADY_SETTLED' || code === 'BAD_STATUS' || code === 'ACCOUNT_EXISTS'
             || code === 'NOT_AUDIT_FROZEN' || code === 'ARBITRATION_PROPOSED'
             || code === 'TIMELOCK_ACTIVE' || code === 'ALREADY_FINALIZED' ? 409
-            : (code === 'INSUFFICIENT_BALANCE' || code === 'INSUFFICIENT_STAKE' ? 402 : 500)));
+            : (code === 'INSUFFICIENT_BALANCE' || code === 'INSUFFICIENT_STAKE' ? 402
+              : (code === 'NOT_LEADER' ? 421
+                : (code === 'NOT_READY' || code === 'CLOSED' ? 503
+                  : (code === 'READ_TIMEOUT' ? 504 : 500))))));
       if (status === 500 && !err.code) console.error('[ledger-http]', err);
-      sendJson(res, status, { ok: false, error: { code, message: String(err && err.message ? err.message : err) } });
+      if (err && code === 'NOT_LEADER' && err.leaderId) res.setHeader('X-Raft-Leader', String(err.leaderId));
+      const errorBody = { code, message: String(err && err.message ? err.message : err) };
+      if (err && code === 'NOT_LEADER' && err.leaderId) errorBody.leaderId = err.leaderId;
+      sendJson(res, status, { ok: false, error: errorBody });
     }
   });
 }
