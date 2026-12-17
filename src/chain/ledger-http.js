@@ -141,6 +141,23 @@ export function createLedgerHttpServer({ ledger, adminToken = '' } = {}) {
         sendJson(res, 200, out);
         return;
       }
+      const mCancel = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/cancel$/);
+      if (method === 'POST' && mCancel) {
+        if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
+        const body = await readJson(req);
+        const out = ledger.cancelSession(mCancel[1], { reason: body.reason, nowMs: body.nowMs });
+        sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'POST' && path === '/maintenance/expire-sessions') {
+        if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
+        const body = await readJson(req);
+        const out = ledger.expireSessions({
+          nowMs: body.nowMs, pendingTtlMs: body.pendingTtlMs, activeTtlMs: body.activeTtlMs,
+        });
+        sendJson(res, 200, out);
+        return;
+      }
       const mSettle = path.match(/^\/sessions\/([0-9a-fA-F]{32})\/settle$/);
       if (method === 'POST' && mSettle) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }

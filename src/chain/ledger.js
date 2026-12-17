@@ -17,11 +17,27 @@ import {
   PROTOCOL_VERSION, END_RESULT,
 } from './protocol.js';
 
+export const DEFAULT_PENDING_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_ACTIVE_TTL_MS = 2 * 60 * 60 * 1000;
+
 export class LedgerError extends Error {
   constructor(code, message) {
     super(message || code);
     this.code = code;
   }
+}
+
+function normalizeNowMs(v) {
+  if (v === undefined || v === null) return Date.now();
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new LedgerError('BAD_FIELD', 'nowMs must be a non-negative finite number');
+  return Math.floor(n);
+}
+
+function normalizeTtlMs(v, name) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new LedgerError('BAD_FIELD', `${name} must be a non-negative finite number`);
+  return Math.floor(n);
 }
 
 function normPubkey(pubkey) {
@@ -84,6 +100,13 @@ function sessionView(s) {
     playerViolations: (s.playerViolations || []).slice(),
     createdAtSeq: s.createdAtSeq,
     activatedAtSeq: s.activatedAtSeq,
+    createdAtMs: s.createdAtMs ?? null,
+    activatedAtMs: s.activatedAtMs ?? null,
+    cancelledAtSeq: s.cancelledAtSeq ?? null,
+    cancelledAtMs: s.cancelledAtMs ?? null,
+    cancelReason: s.cancelReason ?? null,
+    refunds: (s.refunds || []).map((r) => ({ pubkey: r.pubkey, amount: String(r.amount) })),
+    refundedTotal: (s.refundedTotal || 0n).toString(),
   };
 }
 
@@ -183,6 +206,13 @@ export class LedgerService {
           playerViolations: [],
           createdAtSeq: ev.seq,
           activatedAtSeq: null,
+          createdAtMs: ev.createdAtMs ?? null,
+          activatedAtMs: null,
+          cancelledAtSeq: null,
+          cancelledAtMs: null,
+          cancelReason: null,
+          refunds: [],
+          refundedTotal: 0n,
         });
         break;
       case 'player_violation': {
@@ -215,6 +245,26 @@ export class LedgerService {
         s.genesisHash = ev.genesisHash ? hexToBytes(ev.genesisHash) : null;
         s.initialStateRoot = ev.initialStateRoot ? hexToBytes(ev.initialStateRoot) : null;
         s.activatedAtSeq = ev.seq;
+        s.activatedAtMs = ev.activatedAtMs ?? null;
+        break;
+      }
+      case 'session_cancel': {
+        const s = this.sessions.get(ev.sessionIdHex);
+        if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
+        const refundList = Array.isArray(ev.refunds) ? ev.refunds : [];
+        for (const r of refundList) {
+          const a = this.accounts.get(r.pubkey);
+          if (!a) throw new LedgerError('NO_ACCOUNT', `refund account ${r.pubkey} missing in WAL`);
+          a.balance += BigInt(r.amount);
+        }
+        s.status = 'cancelled';
+        s.escrowRemaining = 0n;
+        s.feesCollected = 0n;
+        s.refunds = refundList.map((r) => ({ pubkey: r.pubkey, amount: String(r.amount) }));
+        s.refundedTotal = (s.refundedTotal || 0n) + BigInt(ev.refundedTotal || 0);
+        s.cancelledAtSeq = ev.seq;
+        s.cancelledAtMs = ev.cancelledAtMs ?? null;
+        s.cancelReason = ev.reason || 'cancelled';
         break;
       }
       case 'session_bind_genesis': {
@@ -313,7 +363,7 @@ export class LedgerService {
 
   /** Step 1: host requests a ledger-issued 16-byte session_id (pending, no funds moved yet). */
   requestSession({
-    hostPubkey, rulesHash, rewardBudget = 0n, feeCreate = 10n, feeJoin = 5n, escrowRef = '',
+    hostPubkey, rulesHash, rewardBudget = 0n, feeCreate = 10n, feeJoin = 5n, escrowRef = '', nowMs = null,
   }) {
     const host = normPubkey(hostPubkey);
     if (!this.accounts.has(host)) throw new LedgerError('NO_ACCOUNT', 'host account does not exist');
@@ -325,9 +375,11 @@ export class LedgerService {
     if (h.balance < budget + fc) throw new LedgerError('INSUFFICIENT_BALANCE', 'host cannot cover reward budget + create fee');
     const sessionId = new Uint8Array(crypto.randomBytes(16));
     const sessionIdHex = bytesToHex(sessionId);
+    const createdMs = normalizeNowMs(nowMs);
     this._commit({
       type: 'session_request', sessionIdHex, hostPubkey: host, rulesHash: bytesToHex(rules),
       escrowRef: String(escrowRef || ''), rewardBudget: amountStr(budget), feeCreate: amountStr(fc), feeJoin: amountStr(fj),
+      createdAtMs: createdMs,
     });
     return { ok: true, ...sessionView(this.sessions.get(sessionIdHex)) };
   }
@@ -337,7 +389,7 @@ export class LedgerService {
    * the host's reward budget into escrow, and records the 4 miners (id + pubkey).
    */
   activateSession(sessionId, {
-    players, miners, params, genesisHash = null, initialStateRoot = null,
+    players, miners, params, genesisHash = null, initialStateRoot = null, nowMs = null,
   }) {
     const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
     const s = this.sessions.get(sid);
@@ -390,11 +442,13 @@ export class LedgerService {
     if (p1.balance < s.feeJoin) throw new LedgerError('INSUFFICIENT_BALANCE', 'player1 cannot pay join fee');
     const gh = genesisHash ? toBytes32(genesisHash, 'genesisHash') : null;
     const isr = initialStateRoot ? toBytes32(initialStateRoot, 'initialStateRoot') : null;
+    const activatedMs = normalizeNowMs(nowMs);
     this._commit({
       type: 'session_activate', sessionIdHex: sid, players: normalizedPlayers, miners: normMiners,
       params: params || null,
       genesisHash: gh ? bytesToHex(gh) : null,
       initialStateRoot: isr ? bytesToHex(isr) : null,
+      activatedAtMs: activatedMs,
     });
     return { ok: true, ...sessionView(this.sessions.get(sid)) };
   }
@@ -409,6 +463,7 @@ export class LedgerService {
     const s = this.sessions.get(sid);
     if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
     if (s.status === 'pending') throw new LedgerError('BAD_STATUS', 'session not active');
+    if (s.status === 'cancelled') throw new LedgerError('BAD_STATUS', 'session is cancelled');
     const pid = Number(playerId);
     if (pid !== 0 && pid !== 1) throw new LedgerError('BAD_PLAYERS', 'playerId must be 0 or 1');
     if (s.players.length && !s.players.some((p) => p.playerId === pid)) {
@@ -438,6 +493,82 @@ export class LedgerService {
     const isr = toBytes32(initialStateRoot, 'initialStateRoot');
     this._commit({ type: 'session_bind_genesis', sessionIdHex: sid, genesisHash: bytesToHex(gh), initialStateRoot: bytesToHex(isr) });
     return { ok: true, ...sessionView(this.sessions.get(sid)) };
+  }
+
+  /**
+   * Cancel a pending or active session and atomically refund every locked amount:
+   * - pending: no funds were moved, so only the status changes (escrow/fees view reset to 0).
+   * - active: host gets back remaining escrow + create fee; player 1 gets back join fee.
+   * Cancellation is idempotent for an already-cancelled session and impossible after settlement.
+   */
+  cancelSession(sessionId, { reason = 'cancelled', nowMs = null } = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
+    const s = this.sessions.get(sid);
+    if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
+    if (s.status === 'cancelled') {
+      return {
+        ok: true, duplicate: true, session: sessionView(s),
+        refunds: (s.refunds || []).map((r) => ({ ...r })), refundedTotal: (s.refundedTotal || 0n).toString(),
+      };
+    }
+    if (s.status === 'settled') throw new LedgerError('ALREADY_SETTLED', 'session already settled');
+    if (s.status !== 'pending' && s.status !== 'active') throw new LedgerError('BAD_STATUS', `session is ${s.status}`);
+    const ts = normalizeNowMs(nowMs);
+    const refunds = [];
+    if (s.status === 'active') {
+      const hostPk = s.hostPubkey;
+      const p1Pk = s.players[1] && s.players[1].pubkey;
+      const host = this.accounts.get(hostPk);
+      const p1 = p1Pk ? this.accounts.get(p1Pk) : null;
+      if (!host) throw new LedgerError('NO_ACCOUNT', 'host account missing for refund');
+      if (!p1) throw new LedgerError('NO_ACCOUNT', 'player1 account missing for refund');
+      const hostRefund = s.escrowRemaining + s.feeCreate;
+      if (hostRefund > 0n) refunds.push({ pubkey: hostPk, amount: hostRefund.toString() });
+      if (s.feeJoin > 0n) refunds.push({ pubkey: p1Pk, amount: s.feeJoin.toString() });
+    }
+    const refundedTotal = refunds.reduce((acc, r) => acc + BigInt(r.amount), 0n);
+    const cleanReason = String(reason ?? 'cancelled').trim().slice(0, 200) || 'cancelled';
+    const ev = this._commit({
+      type: 'session_cancel', sessionIdHex: sid, reason: cleanReason, cancelledAtMs: ts,
+      refunds, refundedTotal: refundedTotal.toString(),
+    });
+    return {
+      ok: true, duplicate: false, seq: ev.seq, session: sessionView(s),
+      refunds: (s.refunds || []).map((r) => ({ ...r })), refundedTotal: (s.refundedTotal || 0n).toString(),
+    };
+  }
+
+  /**
+   * Operational expiry sweep: cancel sessions whose stored request/activation timestamps exceed
+   * the configured TTLs. Sessions from legacy WAL entries without timestamps are skipped.
+   */
+  expireSessions({
+    nowMs = null, pendingTtlMs = DEFAULT_PENDING_TTL_MS, activeTtlMs = DEFAULT_ACTIVE_TTL_MS,
+  } = {}) {
+    const now = normalizeNowMs(nowMs);
+    const pendingTtl = normalizeTtlMs(pendingTtlMs, 'pendingTtlMs');
+    const activeTtl = normalizeTtlMs(activeTtlMs, 'activeTtlMs');
+    const expired = [];
+    const scanned = this.sessions.size;
+    for (const s of this.sessions.values()) {
+      let reason = null;
+      if (s.status === 'pending' && s.createdAtMs !== null && s.createdAtMs !== undefined && now - s.createdAtMs >= pendingTtl) {
+        reason = 'expired_pending';
+      } else if (s.status === 'active' && s.activatedAtMs !== null && s.activatedAtMs !== undefined && now - s.activatedAtMs >= activeTtl) {
+        reason = 'expired_active';
+      }
+      if (!reason) continue;
+      const previousStatus = s.status;
+      const res = this.cancelSession(s.sessionIdHex, { reason, nowMs: now });
+      expired.push({
+        sessionIdHex: s.sessionIdHex, previousStatus, reason,
+        refunds: res.refunds, refundedTotal: res.refundedTotal, seq: res.seq,
+      });
+    }
+    return {
+      ok: true, nowMs: now, pendingTtlMs: pendingTtl, activeTtlMs: activeTtl,
+      scanned, count: expired.length, expired,
+    };
   }
 
   /**
@@ -562,9 +693,11 @@ export class LedgerService {
     let active = 0;
     let settled = 0;
     let pending = 0;
+    let cancelled = 0;
     for (const s of this.sessions.values()) {
       if (s.status === 'active') active += 1;
       else if (s.status === 'settled') settled += 1;
+      else if (s.status === 'cancelled') cancelled += 1;
       else pending += 1;
     }
     return {
@@ -573,6 +706,7 @@ export class LedgerService {
       activeSessions: active,
       settledSessions: settled,
       pendingSessions: pending,
+      cancelledSessions: cancelled,
       settlements: this.settlements.size,
       events: this.events.length,
       seq: this.seq,

@@ -462,6 +462,52 @@ test('gossip: ring relay heals dropped player commit/reveal deliveries within th
   }
 });
 
+test('gossip: bounded retransmits heal lossy miner-to-miner ring links inside the window', () => {
+  // Players broadcast directly to every miner, but player0→miner1 and the first relayed commit
+  // / reveal on the 0→1 miner link are dropped. Miner 0 must re-send the exact tx to its ring
+  // successor on the bounded retry schedule; receivers dedupe duplicates.
+  const dropped = {
+    direct: { [MSG.TX_COMMIT]: 0, [MSG.TX_REVEAL]: 0 },
+    relay: { [MSG.TX_COMMIT]: 0, [MSG.TX_REVEAL]: 0 },
+  };
+  const dropFn = (from, to, buf) => {
+    if (to !== 1) return false;
+    const type = buf[1];
+    if (type !== MSG.TX_COMMIT && type !== MSG.TX_REVEAL) return false;
+    if (from === 'player0' && dropped.direct[type] < 1) { dropped.direct[type] += 1; return true; }
+    if (from === 0 && dropped.relay[type] < 1) { dropped.relay[type] += 1; return true; }
+    return false;
+  };
+  const sim = makeSim({ params: { k: 2, wcMs: 100, wrMs: 100 }, dropFn });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'gossip-lossy'), nonceFor(0, 1, 'gossip-lossy')];
+  sim.submitCommit(0, 0, plan.payloads[0], nonces[0]);
+  sim.submitCommit(0, 1, plan.payloads[1], nonces[1]);
+  assert.ok(sim.nodes[0].commits[0]);
+  assert.equal(sim.nodes[1].commits[0], null, 'first relayed commit on 0→1 was dropped');
+  assert.ok(sim.nodes[1].commits[1], 'only the first dropped link message is lost');
+  sim.advanceTo(20);
+  for (const n of sim.nodes) assert.ok(n.commits[0], `miner ${n.id} missing P0 commit after retry`);
+  sim.advanceTo(120);
+  sim.submitReveal(0, 0, plan.payloads[0], nonces[0]);
+  sim.submitReveal(0, 1, plan.payloads[1], nonces[1]);
+  assert.ok(sim.nodes[0].reveals[0]);
+  assert.equal(sim.nodes[1].reveals[0], null, 'first relayed reveal on 0→1 was dropped');
+  sim.advanceTo(140);
+  for (const n of sim.nodes) assert.ok(n.reveals[0], `miner ${n.id} missing P0 reveal after retry`);
+  assert.ok(sim.nodes[0].gossipRetransmits >= 2);
+  assert.ok(sim.nodes[0].stats().gossipRetransmits >= 2);
+  sim.advanceTo(220);
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 1);
+    assert.equal(n.epoch, 1);
+    assert.deepEqual(n.chain[0].payloads.map((p) => bytesToHex(p)), plan.payloads.map((p) => bytesToHex(p)));
+    assert.equal(bytesToHex(n.tipStateRoot), bytesToHex(duelStateRoot(plan.nextState)));
+    assert.equal(n.violations.length, 0);
+  }
+});
+
 test('heartbeats update liveness, offline peer detection after timeout, adaptive window keeps K fixed', () => {
   const sim = makeSim({ params: { k: 3, wcMs: 5000, wrMs: 5000, heartbeatTimeoutMs: 100 } });
   sim.start(0);

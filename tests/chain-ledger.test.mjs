@@ -280,6 +280,177 @@ test('session request/activate: errors for balances, fee records, miner list; ha
   assert.throws(() => activate(), (e) => e.code === 'BAD_STATUS');
 });
 
+test('session cancel/expiry refunds locked funds atomically and survives WAL reload', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-cancel-'));
+  try {
+    // 1) pending cancellation moves no funds, is idempotent and rejects later settlement marks
+    const pendingLedger = new LedgerService({ walPath: path.join(dir, 'pending.wal.jsonl') });
+    const host = deterministicKey('cancel-host', 'p');
+    pendingLedger.createAccount(host.publicKey, { balance: 1000n });
+    const rulesHash = blake3(utf8('pummel-chain.rules.duel.v1'));
+    const req = pendingLedger.requestSession({
+      hostPubkey: host.publicKey, rulesHash, rewardBudget: 500n, feeCreate: 10n, feeJoin: 5n, nowMs: 1000,
+    });
+    assert.equal(req.status, 'pending');
+    assert.equal(req.createdAtMs, 1000);
+    const hostBefore = pendingLedger.getAccount(host.publicKey).balance;
+    const c1 = pendingLedger.cancelSession(req.sessionIdHex, { reason: 'host_abort', nowMs: 1100 });
+    assert.equal(c1.ok, true);
+    assert.equal(c1.duplicate, false);
+    assert.equal(c1.session.status, 'cancelled');
+    assert.equal(c1.session.cancelReason, 'host_abort');
+    assert.equal(c1.session.escrowRemaining, '0');
+    assert.equal(c1.session.refundedTotal, '0');
+    assert.deepEqual(c1.refunds, []);
+    assert.equal(pendingLedger.getAccount(host.publicKey).balance, hostBefore);
+    const c1dup = pendingLedger.cancelSession(req.sessionIdHex, { reason: 'again', nowMs: 1200 });
+    assert.equal(c1dup.duplicate, true);
+    assert.equal(c1dup.session.cancelReason, 'host_abort');
+    assert.equal(pendingLedger.events.filter((e) => e.type === 'session_cancel').length, 1);
+    assert.equal(pendingLedger.stats().cancelledSessions, 1);
+    assert.throws(() => pendingLedger.markPlayerViolation(req.sessionIdHex, { playerId: 0, kind: 'late' }), (e) => e.code === 'BAD_STATUS');
+    assert.throws(() => pendingLedger.cancelSession('11'.repeat(16)), (e) => e.code === 'NO_SESSION');
+    const pendingReload = new LedgerService({ walPath: pendingLedger.walPath });
+    assert.equal(pendingReload.getSession(req.sessionIdHex).status, 'cancelled');
+    assert.equal(pendingReload.getSession(req.sessionIdHex).cancelReason, 'host_abort');
+
+    // 2) active cancellation refunds host escrow+create fee and player1 join fee; reload is identical
+    const activeWal = path.join(dir, 'active.wal.jsonl');
+    const game = makeLedgerBackedGame({ walPath: activeWal, createdAtMs: 2000, activatedAtMs: 2100 });
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n);
+    const activeCancel = game.ledger.cancelSession(game.sessionId, { reason: 'operator_cancel', nowMs: 3000 });
+    assert.equal(activeCancel.duplicate, false);
+    assert.equal(activeCancel.refundedTotal, '5015');
+    assert.equal(activeCancel.session.status, 'cancelled');
+    assert.equal(activeCancel.session.escrowRemaining, '0');
+    assert.equal(activeCancel.session.feesCollected, '0');
+    assert.equal(activeCancel.session.totalFee, '15');
+    assert.equal(activeCancel.session.cancelReason, 'operator_cancel');
+    assert.deepEqual(activeCancel.refunds, [
+      { pubkey: bytesToHex(game.p0.publicKey), amount: '5010' },
+      { pubkey: bytesToHex(game.p1.publicKey), amount: '5' },
+    ]);
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 6000n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 100n);
+    assert.equal(game.ledger.stats().cancelledSessions, 1);
+    assert.equal(game.ledger.stats().feesCollectedTotal, '0');
+    const c2 = game.ledger.cancelSession(game.sessionId, { nowMs: 3100 });
+    assert.equal(c2.duplicate, true);
+    assert.equal(c2.refundedTotal, '5015');
+    assert.equal(game.ledger.events.filter((e) => e.type === 'session_cancel').length, 1);
+    const activeReload = new LedgerService({ walPath: activeWal });
+    const reloadedSession = activeReload.getSession(game.sessionId);
+    assert.equal(reloadedSession.status, 'cancelled');
+    assert.equal(reloadedSession.cancelReason, 'operator_cancel');
+    assert.equal(reloadedSession.refundedTotal, '5015');
+    assert.equal(reloadedSession.refunds.length, 2);
+    assert.equal(activeReload.getAccount(game.p0.publicKey).balance, 6000n);
+    assert.equal(activeReload.getAccount(game.p1.publicKey).balance, 100n);
+
+    // 3) expiry sweep uses stored timestamps: pending TTL then active TTL; too-early sweeps do nothing
+    const expiryWal = path.join(dir, 'expiry.wal.jsonl');
+    const expGame = makeLedgerBackedGame({ walPath: expiryWal, createdAtMs: 1000, activatedAtMs: 2000 });
+    const expPending = expGame.ledger.requestSession({
+      hostPubkey: expGame.p0.publicKey, rulesHash: expGame.rulesHash, rewardBudget: 100n,
+      feeCreate: 10n, feeJoin: 5n, nowMs: 1000,
+    });
+    let sweep = expGame.ledger.expireSessions({ nowMs: 1500, pendingTtlMs: 1000, activeTtlMs: 10000 });
+    assert.equal(sweep.count, 0);
+    sweep = expGame.ledger.expireSessions({ nowMs: 2000, pendingTtlMs: 1000, activeTtlMs: 10000 });
+    assert.equal(sweep.count, 1);
+    assert.equal(sweep.expired[0].sessionIdHex, expPending.sessionIdHex);
+    assert.equal(sweep.expired[0].previousStatus, 'pending');
+    assert.equal(sweep.expired[0].reason, 'expired_pending');
+    assert.equal(expGame.ledger.getSession(expPending.sessionIdHex).status, 'cancelled');
+    assert.equal(expGame.ledger.getAccount(expGame.p0.publicKey).balance, 990n);
+    sweep = expGame.ledger.expireSessions({ nowMs: 7000, pendingTtlMs: 100000, activeTtlMs: 5000 });
+    assert.equal(sweep.count, 1);
+    assert.equal(sweep.expired[0].sessionIdHex, expGame.sessionId);
+    assert.equal(sweep.expired[0].previousStatus, 'active');
+    assert.equal(sweep.expired[0].reason, 'expired_active');
+    assert.equal(sweep.expired[0].refundedTotal, '5015');
+    assert.equal(expGame.ledger.getSession(expGame.sessionId).status, 'cancelled');
+    assert.equal(expGame.ledger.getAccount(expGame.p0.publicKey).balance, 6000n);
+    assert.equal(expGame.ledger.getAccount(expGame.p1.publicKey).balance, 100n);
+    assert.throws(() => expGame.ledger.expireSessions({ pendingTtlMs: -1 }), (e) => e.code === 'BAD_FIELD');
+    const expReload = new LedgerService({ walPath: expiryWal });
+    assert.equal(expReload.getSession(expGame.sessionId).cancelReason, 'expired_active');
+    assert.equal(expReload.getSession(expPending.sessionIdHex).cancelReason, 'expired_pending');
+    assert.equal(expReload.getAccount(expGame.p0.publicKey).balance, 6000n);
+
+    // 4) settled sessions cannot be cancelled; cancelling keeps the settlement record intact
+    const settledLedger = new LedgerService({ walPath: path.join(dir, 'settled.wal.jsonl') });
+    const settledGame = makeLedgerBackedGame({ ledger: settledLedger });
+    const fin = finishPlannedGame(settledGame.sim);
+    settledLedger.settleSession(settledGame.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+    assert.throws(() => settledLedger.cancelSession(settledGame.sessionId), (e) => e.code === 'ALREADY_SETTLED');
+    assert.equal(settledLedger.getSession(settledGame.sessionId).status, 'settled');
+    assert.equal(settledLedger.events.filter((e) => e.type === 'session_cancel').length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ledger HTTP cancel and expire-sessions routes: admin-only, atomic refunds, stats', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-cancel-http-'));
+  const adminToken = 'cancel-admin-token';
+  const game = makeLedgerBackedGame({
+    walPath: path.join(dir, 'ledger.wal.jsonl'), createdAtMs: 1000, activatedAtMs: 2000,
+  });
+  const pending = game.ledger.requestSession({
+    hostPubkey: game.p0.publicKey, rulesHash: game.rulesHash, rewardBudget: 100n,
+    feeCreate: 10n, feeJoin: 5n, nowMs: 2500,
+  });
+  const server = createLedgerHttpServer({ ledger: game.ledger, adminToken });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (pathname, body, token = null) => fetch(`${base}${pathname}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { 'x-ledger-admin-token': token } : {}) },
+    body: JSON.stringify(body),
+  });
+  try {
+    let r = await post(`/sessions/${game.sessionId}/cancel`, { reason: 'http_cancel', nowMs: 3000 });
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/cancel`, { reason: 'http_cancel', nowMs: 3000 }, 'wrong');
+    assert.equal(r.status, 403);
+    r = await post(`/sessions/${game.sessionId}/cancel`, { reason: 'http_cancel', nowMs: 3000 }, adminToken);
+    assert.equal(r.status, 200);
+    let body = await r.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.duplicate, false);
+    assert.equal(body.session.status, 'cancelled');
+    assert.equal(body.session.cancelReason, 'http_cancel');
+    assert.equal(body.refundedTotal, '5015');
+    assert.equal(body.refunds.length, 2);
+    assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 6000n);
+    assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 100n);
+
+    r = await post('/maintenance/expire-sessions', { nowMs: 4000, pendingTtlMs: 1000, activeTtlMs: 10000 });
+    assert.equal(r.status, 403);
+    r = await post('/maintenance/expire-sessions', { nowMs: 4000, pendingTtlMs: 1000, activeTtlMs: 10000 }, adminToken);
+    assert.equal(r.status, 200);
+    body = await r.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.count, 1);
+    assert.equal(body.expired[0].sessionIdHex, pending.sessionIdHex);
+    assert.equal(body.expired[0].reason, 'expired_pending');
+    assert.equal(game.ledger.getSession(pending.sessionIdHex).status, 'cancelled');
+
+    r = await fetch(`${base}/sessions/${game.sessionId}`);
+    body = await r.json();
+    assert.equal(body.session.status, 'cancelled');
+    assert.equal(body.session.refundedTotal, '5015');
+    r = await fetch(`${base}/health`);
+    body = await r.json();
+    assert.equal(body.cancelledSessions, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('accounts, staking and slashing bookkeeping', () => {
   const ledger = new LedgerService();
   const kp = deterministicKey('slash', '1');

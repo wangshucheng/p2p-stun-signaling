@@ -150,6 +150,8 @@ export class MinerNode {
     this.divergences = [];
     this.dropped = { duplicates: 0, invalid: 0, stale: 0 };
     this.gossipRelayed = 0;
+    this.gossipRetransmits = 0;
+    this.gossipPending = new Map();
     this.started = false;
     this.finished = false;
     this.frozenReason = null;
@@ -176,6 +178,7 @@ export class MinerNode {
     this.pendingExecution = null;
     this.votes = new Map();
     this.observedHeader = null;
+    this.gossipPending = new Map();
   }
 
   _resetEndBlockState() {
@@ -268,6 +271,7 @@ export class MinerNode {
       divergences: this.divergences.length,
       dropped: { ...this.dropped },
       gossipRelayed: this.gossipRelayed,
+      gossipRetransmits: this.gossipRetransmits,
       frozenReason: this.frozenReason,
       endBlock: this.endBlockFinal ? bytesToHex(this.endBlockFinal) : null,
     };
@@ -291,6 +295,7 @@ export class MinerNode {
       this.lastHeartbeatAt = this.now;
       this._sendHeartbeat();
     }
+    if (this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow) this._retransmitGossip();
     if (this.phase === PHASE.CommitWindow && this.now >= this.phaseDeadline) {
       this._closeCommitWindow();
     }
@@ -307,6 +312,7 @@ export class MinerNode {
 
   _closeCommitWindow() {
     if (this.phase !== PHASE.CommitWindow) return;
+    this.gossipPending.clear();
     if (this.params.commitReveal) {
       const emptyCommit = (pid) => computeCommitHash(this.sessionId, this.epoch, pid, EMPTY_PAYLOAD, EMPTY_NONCE);
       this.effectiveCommits = [0, 1].map((pid) => (this.commits[pid] ? this.commits[pid].commit : emptyCommit(pid)));
@@ -326,6 +332,7 @@ export class MinerNode {
 
   _closeRevealWindow() {
     if (this.phase !== PHASE.RevealWindow) return;
+    this.gossipPending.clear();
     for (let pid = 0; pid < 2; pid += 1) {
       if (!this.revealProcessed[pid]) {
         this._noteViolation(pid, 'missing_reveal');
@@ -438,7 +445,7 @@ export class MinerNode {
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     this.commits[tx.playerId] = { commit: tx.commit, raw: bytes.slice() };
-    this._relayPlayerTx(bytes);
+    this._relayPlayerTx(bytes, tx.playerId);
   }
 
   /**
@@ -449,14 +456,39 @@ export class MinerNode {
    * healed inside the window while each miner sends only one relayed copy per tx (bounded
    * overhead). Duplicates are rejected before reaching here, so relay loops terminate at the
    * originating miner.
+   *
+   * To survive lossy miner-to-miner links too, each accepted tx is re-sent to the same next
+   * hop on a bounded schedule during the same window (up to 3 retries, spaced from the window
+   * length); receivers dedupe retries, and tick() stops retries as soon as the window closes.
    */
-  _relayPlayerTx(bytes) {
+  _relayPlayerTx(bytes, playerId = null) {
     this.gossipRelayed += 1;
     const idx = this.minerIds.indexOf(this.id);
     if (idx < 0) return;
     const nextId = this.minerIds[(idx + 1) % this.minerIds.length];
     if (nextId === this.id) return;
     this.send(bytes, { to: nextId });
+    const windowMs = this.phase === PHASE.CommitWindow ? this.wcMs : this.wrMs;
+    const retryMs = Math.max(1, Math.min(20, Math.floor(windowMs / 4) || 1));
+    const key = `${this.phase}:${bytes[1]}:${playerId === null ? bytes.length : playerId}`;
+    this.gossipPending.set(key, {
+      bytes: bytes.slice(), to: nextId, phase: this.phase, retriesLeft: 3, retryMs, nextAt: this.now + retryMs,
+    });
+  }
+
+  _retransmitGossip() {
+    if (!this.gossipPending || !this.gossipPending.size) return;
+    if (this.now >= this.phaseDeadline) return;
+    for (const [key, item] of this.gossipPending) {
+      if (item.phase !== this.phase) { this.gossipPending.delete(key); continue; }
+      if (this.now < item.nextAt) continue;
+      if (item.retriesLeft <= 0) { this.gossipPending.delete(key); continue; }
+      item.retriesLeft -= 1;
+      item.nextAt = this.now + item.retryMs;
+      this.gossipRetransmits += 1;
+      this.send(item.bytes, { to: item.to });
+      if (item.retriesLeft <= 0) this.gossipPending.delete(key);
+    }
   }
 
   _onReveal(bytes) {
@@ -475,7 +507,7 @@ export class MinerNode {
       if (this.phase !== PHASE.CommitWindow) { this.dropped.stale += 1; return; }
       if (this.directReveals[tx.playerId]) { this.dropped.duplicates += 1; return; }
       this.directReveals[tx.playerId] = { payload: tx.payload.slice(), nonce: tx.nonce.slice() };
-      this._relayPlayerTx(bytes);
+      this._relayPlayerTx(bytes, tx.playerId);
       return;
     }
 
@@ -490,7 +522,7 @@ export class MinerNode {
       return;
     }
     this.reveals[tx.playerId] = { payload: tx.payload.slice(), nonce: tx.nonce.slice() };
-    this._relayPlayerTx(bytes);
+    this._relayPlayerTx(bytes, tx.playerId);
   }
 
   // -------------------------------------------------------------------------

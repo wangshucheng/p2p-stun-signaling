@@ -95,7 +95,7 @@ export function finishPlannedGame(sim, { startNow = 0, maxEpochs = 80, start = t
 export function makeLedgerBackedGame({
   params = baseParams(), rewardBudget = 5000n, feeCreate = 10n, feeJoin = 5n,
   sessionId = null, seed = 'deterministic', dealSeed = 'deterministic', escrowRef = 'escrow-test',
-  extraSimOptions = {}, walPath = null, ledger = null,
+  extraSimOptions = {}, walPath = null, ledger = null, createdAtMs = null, activatedAtMs = null,
 } = {}) {
   const rulesHash = blake3(utf8('pummel-chain.rules.duel.v1'));
   ledger = ledger || new LedgerService({ walPath });
@@ -106,7 +106,7 @@ export function makeLedgerBackedGame({
   const minerKeys = [0, 1, 2, 3].map((i) => deterministicKey('miner', String(i)));
   for (const kp of minerKeys) ledger.createAccount(kp.publicKey, { balance: 50n, staked: 100n, reputation: 50 });
 
-  const requested = ledger.requestSession({ hostPubkey: p0.publicKey, rulesHash, rewardBudget, feeCreate, feeJoin, escrowRef });
+  const requested = ledger.requestSession({ hostPubkey: p0.publicKey, rulesHash, rewardBudget, feeCreate, feeJoin, escrowRef, nowMs: createdAtMs });
   if (sessionId && sessionId !== requested.sessionId) {
     throw new Error('sessionId is issued by the ledger; custom sessionId cannot be forced in this helper');
   }
@@ -128,6 +128,7 @@ export function makeLedgerBackedGame({
     params: { ...sim.params, rewardPerEpoch: Number(sim.params.rewardPerEpoch) },
     genesisHash: sim.genesisHash,
     initialStateRoot: sim.initialStateRoot,
+    nowMs: activatedAtMs,
   });
   return { ledger, p0, p1, minerKeys, sim, sessionId, rulesHash, feeCreate, feeJoin, rewardBudget, escrowRef };
 }
