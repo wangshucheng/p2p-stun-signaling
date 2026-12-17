@@ -199,6 +199,39 @@ export class LedgerService {
     return event;
   }
 
+  /** Deep-cloned event list suitable as deterministic state-machine snapshot payload. */
+  exportEvents() {
+    return this.events.map((ev) => JSON.parse(JSON.stringify(ev)));
+  }
+
+  /** Rebuild a WAL-less LedgerService by replaying a validated event snapshot. */
+  static fromEvents(events, { ledgerSeed = null } = {}) {
+    if (!Array.isArray(events)) throw new LedgerError('BAD_SNAPSHOT', 'snapshot events must be an array');
+    const ledger = new LedgerService({ walPath: null, ledgerSeed });
+    for (let i = 0; i < events.length; i += 1) {
+      let ev;
+      try {
+        ev = JSON.parse(JSON.stringify(events[i]));
+      } catch (err) {
+        throw new LedgerError('BAD_SNAPSHOT', `snapshot event ${i + 1} is not JSON-serializable: ${err.message}`);
+      }
+      if (!ev || typeof ev !== 'object' || Array.isArray(ev)) {
+        throw new LedgerError('BAD_SNAPSHOT', `snapshot event ${i + 1} must be an object`);
+      }
+      if (ev.seq !== i + 1) {
+        throw new LedgerError('BAD_SNAPSHOT', `snapshot event ${i + 1} has seq ${ev.seq}`);
+      }
+      try {
+        ledger._applyEvent(ev);
+      } catch (err) {
+        throw new LedgerError('BAD_SNAPSHOT', `snapshot event ${i + 1} failed to apply: ${err.message}`);
+      }
+      ledger.events.push(ev);
+      ledger.seq = Math.max(ledger.seq, ev.seq);
+    }
+    return ledger;
+  }
+
   _applyEvent(ev) {
     switch (ev.type) {
       case 'account_create':

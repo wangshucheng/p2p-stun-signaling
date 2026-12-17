@@ -7,8 +7,13 @@
  *   <namespace>_log (replica_id TEXT NOT NULL, log_index BIGINT NOT NULL,
  *                    term BIGINT NOT NULL, command JSONB NOT NULL,
  *                    PRIMARY KEY (replica_id, log_index))
+ *   <namespace>_snapshot (replica_id TEXT PRIMARY KEY, last_included_index BIGINT NOT NULL,
+ *                         last_included_term BIGINT NOT NULL, data JSONB NOT NULL)
  *
- * All mutations are single SQL statements (meta upsert / multi-row log upsert / tail delete).
+ * All mutations are single SQL statements (meta upsert / multi-row log upsert / tail delete /
+ * snapshot upsert followed by prefix delete). Snapshot persistence is crash-safe by ordering:
+ * the snapshot row is written before compacted log rows are deleted, and load() ignores any
+ * stale log rows at or below last_included_index.
  * Values are escaped via sqlQuote after strict validation; identifiers via sqlIdent.
  * The Raft node awaits these methods before acknowledging votes/AppendEntries, preserving
  * Raft's persistence-before-response requirement. No transactions/migrations/pooling are
@@ -62,6 +67,7 @@ export class PostgresRaftStorage {
     this.namespace = namespace;
     this.metaTable = `${namespace}_meta`;
     this.logTable = `${namespace}_log`;
+    this.snapshotTable = `${namespace}_snapshot`;
     this._ownsClient = !client;
     if (client) {
       if (typeof client.query !== 'function') throw new TypeError('client must expose query(sql)');
@@ -91,13 +97,25 @@ export class PostgresRaftStorage {
       log_index BIGINT NOT NULL,
       term BIGINT NOT NULL,
       command JSONB NOT NULL,
-      PRIMARY KEY (replica_id, log_index)
+      primary key (replica_id, log_index)
+    )`);
+    await this.client.query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.snapshotTable)} (
+      replica_id TEXT PRIMARY KEY,
+      last_included_index BIGINT NOT NULL,
+      last_included_term BIGINT NOT NULL,
+      data JSONB NOT NULL
     )`);
   }
 
   async init() {
     await this._ensureReady();
-    return { ok: true, metaTable: this.metaTable, logTable: this.logTable, replicaId: this.replicaId };
+    return {
+      ok: true,
+      metaTable: this.metaTable,
+      logTable: this.logTable,
+      snapshotTable: this.snapshotTable,
+      replicaId: this.replicaId,
+    };
   }
 
   async load() {
@@ -107,10 +125,24 @@ export class PostgresRaftStorage {
       + `WHERE replica_id = ${sqlQuote(this.replicaId)}`,
     );
     const metaRow = metaRes.rows && metaRes.rows[0];
+    const snapshotRes = await this.client.query(
+      `SELECT last_included_index, last_included_term, data FROM ${sqlIdent(this.snapshotTable)} `
+      + `WHERE replica_id = ${sqlQuote(this.replicaId)}`,
+    );
+    const snapshotRow = snapshotRes.rows && snapshotRes.rows[0];
+    let snapshot = null;
+    if (snapshotRow) {
+      const lastIncludedIndex = Number(snapshotRow.last_included_index);
+      const lastIncludedTerm = Number(snapshotRow.last_included_term);
+      if (!Number.isInteger(lastIncludedIndex) || lastIncludedIndex < 1) throw new PostgresError('corrupt raft snapshot index');
+      if (!Number.isInteger(lastIncludedTerm) || lastIncludedTerm < 0) throw new PostgresError('corrupt raft snapshot term');
+      snapshot = { lastIncludedIndex, lastIncludedTerm, data: parseCommandCell(snapshotRow.data) };
+    }
     const logRes = await this.client.query(
       `SELECT log_index, term, command FROM ${sqlIdent(this.logTable)} `
       + `WHERE replica_id = ${sqlQuote(this.replicaId)} ORDER BY log_index ASC`,
     );
+    const base = snapshot ? snapshot.lastIncludedIndex : 0;
     const log = (logRes.rows || []).map((row) => {
       const entry = {
         index: Number(row.log_index),
@@ -120,19 +152,22 @@ export class PostgresRaftStorage {
       if (!Number.isInteger(entry.index) || entry.index < 1) throw new PostgresError('corrupt raft log_index');
       if (!Number.isInteger(entry.term) || entry.term < 0) throw new PostgresError('corrupt raft log term');
       return entry;
-    });
+    }).filter((entry) => entry.index > base);
     for (let i = 0; i < log.length; i += 1) {
-      if (log[i].index !== i + 1) throw new PostgresError('persisted raft log is not contiguous from index 1');
+      if (log[i].index !== base + i + 1) {
+        throw new PostgresError(`persisted raft log is not contiguous from index ${base + 1}`);
+      }
     }
     if (!metaRow) {
-      if (log.length) throw new PostgresError('raft log rows exist without meta row');
-      return { currentTerm: 0, votedFor: null, commitIndex: 0, log: [] };
+      if (log.length || snapshot) throw new PostgresError('raft log/snapshot rows exist without meta row');
+      return { currentTerm: 0, votedFor: null, commitIndex: 0, log: [], snapshot: null };
     }
     return {
       currentTerm: Number(metaRow.current_term) || 0,
       votedFor: metaRow.voted_for === null || metaRow.voted_for === undefined ? null : String(metaRow.voted_for),
       commitIndex: Number(metaRow.commit_index) || 0,
       log,
+      snapshot,
     };
   }
 
@@ -174,6 +209,29 @@ export class PostgresRaftStorage {
     await this.client.query(
       `DELETE FROM ${sqlIdent(this.logTable)} `
       + `WHERE replica_id = ${sqlQuote(this.replicaId)} AND log_index >= ${idx}`,
+    );
+  }
+
+  async saveSnapshot(snapshot) {
+    await this._ensureReady();
+    if (!snapshot || typeof snapshot !== 'object') throw new TypeError('snapshot must be an object');
+    const lastIncludedIndex = requireInt(snapshot.lastIncludedIndex, 'lastIncludedIndex', 1);
+    const lastIncludedTerm = requireInt(snapshot.lastIncludedTerm, 'lastIncludedTerm', 0);
+    if (snapshot.data === undefined) throw new TypeError('snapshot.data is required');
+    let json;
+    try { json = JSON.stringify(snapshot.data); } catch (err) { throw new TypeError(`snapshot.data must be JSON-serializable: ${err.message}`); }
+    if (json === undefined) throw new TypeError('snapshot.data must be JSON-serializable');
+    // Write the snapshot row first; then compact log rows. If the second statement fails,
+    // load() still filters entries at/below lastIncludedIndex, so the state remains consistent.
+    await this.client.query(
+      `INSERT INTO ${sqlIdent(this.snapshotTable)} (replica_id, last_included_index, last_included_term, data) `
+      + `VALUES (${sqlQuote(this.replicaId)}, ${lastIncludedIndex}, ${lastIncludedTerm}, ${sqlQuote(json)}::jsonb) `
+      + 'ON CONFLICT (replica_id) DO UPDATE SET '
+      + 'last_included_index = EXCLUDED.last_included_index, last_included_term = EXCLUDED.last_included_term, data = EXCLUDED.data',
+    );
+    await this.client.query(
+      `DELETE FROM ${sqlIdent(this.logTable)} `
+      + `WHERE replica_id = ${sqlQuote(this.replicaId)} AND log_index <= ${lastIncludedIndex}`,
     );
   }
 

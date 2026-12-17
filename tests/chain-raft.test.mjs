@@ -1030,6 +1030,7 @@ class FakePgClient {
   constructor() {
     this.meta = new Map();
     this.log = new Map();
+    this.snapshots = new Map();
     this.queries = [];
     this.closed = false;
   }
@@ -1050,6 +1051,19 @@ class FakePgClient {
         command: 'SELECT',
       };
     }
+    if (sql.startsWith('SELECT last_included_index, last_included_term, data FROM ')) {
+      const rid = sqlFindReplicaFilter(sql);
+      const row = this.snapshots.get(rid);
+      return {
+        rows: row ? [{
+          last_included_index: String(row.lastIncludedIndex),
+          last_included_term: String(row.lastIncludedTerm),
+          data: JSON.stringify(row.data),
+        }] : [],
+        rowCount: row ? 1 : 0,
+        command: 'SELECT',
+      };
+    }
     if (sql.startsWith('SELECT log_index, term, command FROM ')) {
       const rid = sqlFindReplicaFilter(sql);
       const rows = [...this.log.values()]
@@ -1057,6 +1071,15 @@ class FakePgClient {
         .sort((a, b) => a.index - b.index)
         .map((r) => ({ log_index: String(r.index), term: String(r.term), command: JSON.stringify(r.command) }));
       return { rows, rowCount: rows.length, command: 'SELECT' };
+    }
+    if (sql.startsWith('INSERT INTO ') && sql.includes('_snapshot" (')) {
+      const [[rid, lastIncludedIndex, lastIncludedTerm, data]] = sqlParseInsertRows(sql);
+      this.snapshots.set(rid, {
+        lastIncludedIndex: Number(lastIncludedIndex),
+        lastIncludedTerm: Number(lastIncludedTerm),
+        data: JSON.parse(data),
+      });
+      return { rows: [], rowCount: 1, command: 'INSERT' };
     }
     if (sql.startsWith('INSERT INTO ') && sql.includes('_meta" (')) {
       const [[rid, currentTerm, votedFor, commitIndex]] = sqlParseInsertRows(sql);
@@ -1077,6 +1100,15 @@ class FakePgClient {
     }
     if (sql.startsWith('DELETE FROM ') && sql.includes('_log" WHERE replica_id = ')) {
       const rid = sqlFindReplicaFilter(sql);
+      const lte = /log_index <= (\d+)/.exec(sql);
+      if (lte) {
+        const upto = Number(lte[1]);
+        let count = 0;
+        for (const [key, row] of [...this.log.entries()]) {
+          if (row.replicaId === rid && row.index <= upto) { this.log.delete(key); count += 1; }
+        }
+        return { rows: [], rowCount: count, command: 'DELETE' };
+      }
       const m = /log_index >= (\d+)/.exec(sql);
       if (!m) throw new Error(`missing index in delete: ${sql}`);
       const from = Number(m[1]);
@@ -1100,9 +1132,11 @@ test('PostgresRaftStorage validates inputs and persists meta/log/truncate across
   const initInfo = await storage.init();
   assert.equal(initInfo.metaTable, 'pummel_raft_meta');
   assert.equal(initInfo.logTable, 'pummel_raft_log');
+  assert.equal(initInfo.snapshotTable, 'pummel_raft_snapshot');
   assert.ok(client.queries.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "pummel_raft_meta"')));
   assert.ok(client.queries.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "pummel_raft_log"')));
-  assert.deepEqual(await storage.load(), { currentTerm: 0, votedFor: null, commitIndex: 0, log: [] });
+  assert.ok(client.queries.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "pummel_raft_snapshot"')));
+  assert.deepEqual(await storage.load(), { currentTerm: 0, votedFor: null, commitIndex: 0, log: [], snapshot: null });
 
   await storage.saveMeta({ currentTerm: 3, votedFor: 'raft-1', commitIndex: 0 });
   await storage.appendEntries([
@@ -1138,9 +1172,15 @@ test('PostgresRaftStorage validates inputs and persists meta/log/truncate across
   await storage.truncateFrom(10);
   assert.equal((await storage.load()).log.length, 3);
 
+  // Snapshot persistence compacts log rows <= snapshot index and survives reopen.
+  await storage.saveSnapshot({ lastIncludedIndex: 2, lastIncludedTerm: 4, data: { count: 2, note: "snap's" } });
+  const loadedSnap = await storage.load();
+  assert.deepEqual(loadedSnap.snapshot, { lastIncludedIndex: 2, lastIncludedTerm: 4, data: { count: 2, note: "snap's" } });
+  assert.deepEqual(loadedSnap.log, [{ index: 3, term: 4, command: { op: 'third-v2' } }]);
+
   // Reopen (new storage instance over the same database state).
   const reopened = new PostgresRaftStorage({ replicaId: 'raft-0', client, namespace: 'pummel_raft' });
-  assert.deepEqual(await reopened.load(), loaded2);
+  assert.deepEqual(await reopened.load(), loadedSnap);
 
   // Replica isolation and validation errors.
   await assert.rejects(() => storage.appendEntries([]), /non-empty array/);
@@ -1441,4 +1481,303 @@ test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, l
   assert.equal(healthBody.role, 'leader');
   assert.equal(healthBody.leaderId, 'raft-0');
   assert.ok(healthBody.raft && healthBody.raft.pendingReads === 0);
+});
+
+test('Raft snapshots compact logs, restore state on restart and validate snapshot inputs', async () => {
+  const storage = new MemoryRaftStorage();
+  let state = [];
+  const node = new RaftNode({
+    id: 'solo',
+    peers: ['solo'],
+    storage,
+    apply: async (entry) => { state.push(entry.command.n); return entry.command.n; },
+    applySnapshot: (snap) => { state = snap.data.items.slice(); },
+  });
+  assert.throws(() => new RaftNode({ id: 'x', peers: ['x'], applySnapshot: 'bad' }), /applySnapshot/);
+  await assert.rejects(() => node.takeSnapshot({}), (e) => e.code === 'NOT_READY');
+  await node.init(0);
+  await node.tick(1000);
+  for (const n of [1, 2, 3]) await timeoutPromise(node.propose({ n }, 1000 + n), 500, `propose ${n}`);
+  assert.deepEqual(state, [1, 2, 3]);
+  assert.equal(node.lastLogIndex, 4);
+
+  const factoryCalls = [];
+  const info = await timeoutPromise(node.takeSnapshot(async (meta) => {
+    factoryCalls.push(meta);
+    return { items: [...state] };
+  }), 500, 'takeSnapshot');
+  assert.deepEqual(factoryCalls, [{ index: 4, term: 1, snapshotIndex: 0 }]);
+  assert.equal(info.snapshotCreated, true);
+  assert.equal(info.snapshotIndex, 4);
+  assert.equal(info.logLength, 0);
+  assert.equal(info.lastLogIndex, 4);
+  const stored = await storage.load();
+  assert.deepEqual(stored.snapshot, { lastIncludedIndex: 4, lastIncludedTerm: 1, data: { items: [1, 2, 3] } });
+  assert.deepEqual(stored.log, []);
+
+  const again = await node.takeSnapshot({ items: [9] });
+  assert.equal(again.snapshotCreated, false);
+  assert.deepEqual((await storage.load()).snapshot.data, { items: [1, 2, 3] });
+  await assert.rejects(() => node.takeSnapshot({ bad: 1n }), (e) => e.code === 'BAD_SNAPSHOT');
+  const circular = {};
+  circular.self = circular;
+  await assert.rejects(() => node.takeSnapshot(circular), (e) => e.code === 'BAD_SNAPSHOT');
+  assert.deepEqual((await storage.load()).snapshot.data, { items: [1, 2, 3] });
+
+  await timeoutPromise(node.propose({ n: 4 }, 2000), 500, 'propose 4');
+  assert.equal(node.log.length, 1);
+  assert.equal(node.lastLogIndex, 5);
+  assert.deepEqual(state, [1, 2, 3, 4]);
+  await node.close();
+
+  const replayState = [];
+  const replayed = [];
+  let snapshotRestores = 0;
+  const restarted = new RaftNode({
+    id: 'solo',
+    peers: ['solo'],
+    storage,
+    apply: async (entry) => { replayed.push(entry.index); replayState.push(entry.command.n); return null; },
+    applySnapshot: (snap) => { snapshotRestores += 1; replayState.push(...snap.data.items); },
+  });
+  await restarted.init(0);
+  assert.equal(snapshotRestores, 1);
+  assert.deepEqual(replayed, [5]);
+  assert.deepEqual(replayState, [1, 2, 3, 4]);
+  assert.equal(restarted.snapshotIndex, 4);
+  assert.equal(restarted.log.length, 1);
+  assert.equal(restarted.lastLogIndex, 5);
+  assert.equal(restarted.commitIndex, 5);
+  assert.equal(restarted.lastApplied, 5);
+
+  const corrupt = new MemoryRaftStorage({
+    currentTerm: 1,
+    votedFor: null,
+    commitIndex: 3,
+    log: [{ index: 4, term: 1, command: { x: 1 } }],
+    snapshot: { lastIncludedIndex: 2, lastIncludedTerm: 1, data: { items: [] } },
+  });
+  const badNode = new RaftNode({ id: 'solo', peers: ['solo'], storage: corrupt });
+  await assert.rejects(() => badNode.init(0), (e) => e.code === 'BAD_STORAGE');
+
+  const bare = {
+    load: async () => ({ currentTerm: 0, votedFor: null, commitIndex: 0, log: [] }),
+    saveMeta: async () => {},
+    appendEntries: async () => {},
+    truncateFrom: async () => {},
+  };
+  const bareNode = new RaftNode({ id: 'solo', peers: ['solo'], storage: bare });
+  await bareNode.init(0);
+  await assert.rejects(() => bareNode.takeSnapshot({}), (e) => e.code === 'SNAPSHOT_UNSUPPORTED');
+
+  await assert.rejects(() => storage.appendEntries([{ index: 2, term: 1, command: {} }]), (e) => e.code === 'LOG_COMPACTED');
+  await assert.rejects(() => storage.truncateFrom(2), (e) => e.code === 'LOG_COMPACTED');
+  await assert.rejects(() => new MemoryRaftStorage().saveSnapshot({ lastIncludedIndex: 0, lastIncludedTerm: 1, data: {} }),
+    (e) => e.code === 'BAD_SNAPSHOT');
+  await restarted.close();
+});
+
+test('Raft leader snapshot replicates via InstallSnapshot and read-index on a lagging follower', async () => {
+  const states = new Map();
+  const snapshotsApplied = new Map();
+  const cluster = createCluster({
+    createNode: (opts) => {
+      states.set(opts.id, []);
+      snapshotsApplied.set(opts.id, 0);
+      return new RaftNode({
+        ...opts,
+        apply: async (entry) => {
+          states.get(opts.id).push(entry.command.value);
+          return entry.command.value;
+        },
+        applySnapshot: (snap) => {
+          snapshotsApplied.set(opts.id, snapshotsApplied.get(opts.id) + 1);
+          states.set(opts.id, snap.data.values.slice());
+        },
+      });
+    },
+  });
+  await cluster.initAll(0);
+  await cluster.tickAll(160);
+  const leader = cluster.nodes.get('raft-0');
+  assert.equal(leader.role, RAFT_ROLES.LEADER);
+  for (const [i, value] of ['a', 'b', 'c', 'd'].entries()) {
+    await cluster.propose('raft-0', { value }, 170 + i);
+  }
+  assert.equal(leader.commitIndex, 5);
+  for (const id of cluster.ids) assert.deepEqual(states.get(id), ['a', 'b', 'c', 'd']);
+
+  cluster.setDrop((from, to) => from === 'raft-2' || to === 'raft-2');
+  await cluster.propose('raft-0', { value: 'e' }, 200);
+  await cluster.propose('raft-0', { value: 'f' }, 201);
+  assert.equal(leader.commitIndex, 7);
+  const lagging = cluster.nodes.get('raft-2');
+  assert.equal(lagging.commitIndex, 5);
+  assert.equal(lagging.lastLogIndex, 5);
+
+  const snapInfo = await cluster.run(() => leader.takeSnapshot(() => ({ values: states.get('raft-0').slice() })), 210);
+  assert.equal(snapInfo.snapshotCreated, true);
+  assert.equal(snapInfo.snapshotIndex, 7);
+  assert.equal(snapInfo.logLength, 0);
+  assert.equal(snapInfo.lastLogIndex, 7);
+  assert.deepEqual((await cluster.storages.get('raft-0').load()).snapshot.data.values, ['a', 'b', 'c', 'd', 'e', 'f']);
+  const stalePersisted = await cluster.storages.get('raft-2').load();
+
+  // Block raft-1 replies so the read-index quorum must be satisfied by raft-2,
+  // which can only respond after installing the leader's snapshot (readIds echoed).
+  cluster.setDrop((from, to) => from === 'raft-1' && to === 'raft-0');
+  const readIdx = await cluster.run(() => leader.readIndex(300), 300);
+  assert.equal(readIdx, 7);
+  assert.equal(await cluster.run(() => leader.waitApplied(readIdx), 300), 7);
+  assert.equal(snapshotsApplied.get('raft-2'), 1);
+  assert.deepEqual(states.get('raft-2'), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.equal(lagging.snapshotIndex, 7);
+  assert.equal(lagging.log.length, 0);
+  assert.equal(lagging.commitIndex, 7);
+  assert.equal(lagging.lastApplied, 7);
+  const storedLagging = await cluster.storages.get('raft-2').load();
+  assert.deepEqual(storedLagging.snapshot?.data.values, ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.equal(storedLagging.log.length, 0);
+
+  cluster.setDrop(null);
+  await cluster.propose('raft-0', { value: 'g' }, 400);
+  for (const id of cluster.ids) {
+    assert.deepEqual(states.get(id), ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+    assert.equal(cluster.nodes.get(id).commitIndex, 8);
+    assert.equal(cluster.nodes.get(id).lastLogIndex, 8);
+  }
+  assert.equal(lagging.log.length, 1);
+  assert.equal(leader.log.length, 1);
+  assert.deepEqual((await cluster.storages.get('raft-0').load()).log.map((e) => e.index), [8]);
+
+  const oldLeader = cluster.nodes.get('raft-0');
+  const expectedState = states.get('raft-0').slice();
+  await oldLeader.close();
+  cluster.markDown('raft-0');
+  const replayState = [];
+  let snapshotRestores = 0;
+  const restarted = new RaftNode({
+    id: 'raft-0',
+    peers: cluster.ids,
+    storage: cluster.storages.get('raft-0'),
+    send: cluster.sendFor('raft-0'),
+    apply: async (entry) => { replayState.push(entry.command.value); return null; },
+    applySnapshot: (snap) => { snapshotRestores += 1; replayState.push(...snap.data.values); },
+    clock: () => cluster.time,
+    random: () => 0.1,
+    electionTimeoutMs: 150,
+    electionJitterMs: 100,
+    heartbeatIntervalMs: 50,
+  });
+  await restarted.init(cluster.time);
+  assert.equal(snapshotRestores, 1);
+  assert.deepEqual(replayState, expectedState);
+  assert.equal(restarted.snapshotIndex, 7);
+  assert.equal(restarted.log.length, 1);
+  assert.equal(restarted.lastLogIndex, 8);
+  assert.equal(restarted.commitIndex, 8);
+
+  // The restarted replica still carries snapshot data in memory from storage:
+  // elect it again and confirm it can InstallSnapshot to a stale follower.
+  const staleStorage = new MemoryRaftStorage(stalePersisted);
+  const staleStates = [];
+  let staleSnapshotRestores = 0;
+  const staleFollower = new RaftNode({
+    id: 'raft-2',
+    peers: cluster.ids,
+    storage: staleStorage,
+    send: cluster.sendFor('raft-2'),
+    apply: async (entry) => { staleStates.push(entry.command.value); return null; },
+    applySnapshot: (snap) => { staleSnapshotRestores += 1; staleStates.length = 0; staleStates.push(...snap.data.values); },
+    clock: () => cluster.time,
+    random: () => 0.3,
+    electionTimeoutMs: 150,
+    electionJitterMs: 100,
+    heartbeatIntervalMs: 50,
+  });
+  cluster.replaceNode('raft-0', restarted);
+  cluster.replaceNode('raft-2', staleFollower);
+  await staleFollower.init(cluster.time);
+  await cluster.tickAll(1000, ['raft-0']);
+  assert.equal(restarted.role, RAFT_ROLES.LEADER);
+  assert.equal(restarted.currentTerm, 2);
+  assert.equal(staleSnapshotRestores, 1);
+  assert.equal(staleFollower.snapshotIndex, 7);
+  assert.equal(staleFollower.lastLogIndex, 9);
+  assert.equal(staleFollower.commitIndex, 9);
+  assert.deepEqual(staleStates, expectedState);
+  await restarted.close();
+  await staleFollower.close();
+});
+
+test('RaftLedgerReplica snapshot restores events, catches up a lagging ledger replica and rejects wrong seed', async () => {
+  const cluster = createLedgerCluster();
+  await cluster.initAll(0);
+  await cluster.tickAll(160);
+  const leader = cluster.nodes.get('raft-0');
+  const alice = new Uint8Array(32).fill(1);
+  const bob = new Uint8Array(32).fill(2);
+  await cluster.run(() => leader.createAccount(alice, { balance: 1000n }), 170);
+  await cluster.run(() => leader.createAccount(bob, { balance: 500n }), 171);
+  await cluster.run(() => leader.deposit(alice, 200n), 172);
+  await cluster.run(() => leader.addStake(alice, 100n), 173);
+  const seqBefore = leader.seq;
+
+  cluster.setDrop((from, to) => from === 'raft-2' || to === 'raft-2');
+  await cluster.run(() => leader.deposit(bob, 75n), 200);
+  await cluster.run(() => leader.deposit(alice, 25n), 201);
+  const lagging = cluster.nodes.get('raft-2');
+  assert.equal(lagging.seq, seqBefore);
+  assert.equal(lagging.getAccount(alice).balance, 1100n);
+  assert.equal(lagging.getAccount(alice).staked, 100n);
+
+  const snapshotInfo = await cluster.run(() => leader.snapshot(), 210);
+  assert.equal(snapshotInfo.snapshotCreated, true);
+  assert.equal(snapshotInfo.snapshotIndex, leader.raft.commitIndex);
+  assert.equal(snapshotInfo.logLength, 0);
+  assert.equal(snapshotInfo.lastLogIndex, leader.raft.commitIndex);
+  assert.equal(snapshotInfo.seq, leader.seq);
+  const storedLeader = await cluster.storages.get('raft-0').load();
+  assert.equal(storedLeader.snapshot.data.format, 'pummel-raft-ledger-snapshot');
+  assert.equal(storedLeader.snapshot.data.version, 1);
+  assert.equal(storedLeader.snapshot.data.ledgerPubkey, leader.ledger.stats().ledgerPubkey);
+  assert.deepEqual(storedLeader.snapshot.data.events, leader.events);
+  assert.equal(storedLeader.log.length, 0);
+
+  // Force the read-index quorum to come from raft-2 via InstallSnapshot.
+  cluster.setDrop((from, to) => from === 'raft-1' && to === 'raft-0');
+  const account = await cluster.run(() => leader.linearizableGetAccount(alice, 300), 300);
+  assert.equal(account.balance, 1125n);
+  assert.equal(lagging.raft.snapshotIndex, snapshotInfo.snapshotIndex);
+  assert.equal(lagging.seq, leader.seq);
+  assert.deepEqual(lagging.events, leader.events);
+  assert.deepEqual(lagging.getAccount(alice), leader.getAccount(alice));
+  assert.deepEqual(lagging.getAccount(bob), leader.getAccount(bob));
+  assert.deepEqual((await cluster.storages.get('raft-2').load()).snapshot.data.events, leader.events);
+
+  cluster.setDrop(null);
+  await cluster.run(() => leader.deposit(bob, 5n), 400);
+  assert.equal(leader.raft.log.length, 1);
+  const replayLedger = new RaftLedgerReplica({
+    id: 'raft-0',
+    peers: cluster.ids,
+    storage: cluster.storages.get('raft-0'),
+    ledgerSeed: new Uint8Array(32).fill(7),
+  });
+  await replayLedger.init(0);
+  assert.equal(replayLedger.raft.snapshotIndex, snapshotInfo.snapshotIndex);
+  assert.equal(replayLedger.raft.log.length, 1);
+  assert.equal(replayLedger.seq, leader.seq);
+  assert.deepEqual(replayLedger.events, leader.events);
+  assert.deepEqual(replayLedger.getAccount(bob), leader.getAccount(bob));
+  await replayLedger.close();
+
+  const badSeed = new RaftLedgerReplica({
+    id: 'raft-0',
+    peers: cluster.ids,
+    storage: cluster.storages.get('raft-0'),
+    ledgerSeed: new Uint8Array(32).fill(9),
+  });
+  await assert.rejects(() => badSeed.init(0),
+    (e) => e instanceof LedgerRaftError && e.code === 'BAD_SNAPSHOT' && /identity/.test(e.message));
 });

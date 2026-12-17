@@ -3,10 +3,10 @@
  *
  * Scope: static membership (3 replicas), leader election with randomized timeouts,
  * log replication with conflict truncation, majority commit, durable term/vote/log
- * via an injected storage interface, deterministic state-machine apply, and
- * read-index linearizable read barriers (quorum heartbeat confirmation + apply wait).
- * Deliberately small: no snapshots/log compaction, no pre-vote/leadership transfer,
- * no dynamic membership, and outbound transport is caller-supplied (send()).
+ * via an injected storage interface, deterministic state-machine apply, read-index
+ * linearizable read barriers, and snapshot/log compaction with InstallSnapshot RPC.
+ * Deliberately small: no pre-vote/leadership transfer, no dynamic membership, and
+ * outbound transport is caller-supplied (send()).
  *
  * All mutating entry points are async and serialized by an internal lock; storage
  * methods are awaited before votes/log/commit are acknowledged (the persistence
@@ -40,16 +40,45 @@ function validateEntry(entry) {
   return { index: entry.index, term: entry.term, command: JSON.parse(json) };
 }
 
+function normalizeSnapshotData(data) {
+  let json;
+  try { json = JSON.stringify(data); } catch (err) { throw new RaftError('BAD_SNAPSHOT', `snapshot data must be JSON-serializable: ${err.message}`); }
+  if (json === undefined) throw new RaftError('BAD_SNAPSHOT', 'snapshot data must be JSON-serializable');
+  return JSON.parse(json);
+}
+
+function validateSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') throw new RaftError('BAD_SNAPSHOT', 'snapshot must be an object');
+  if (!Number.isInteger(snapshot.lastIncludedIndex) || snapshot.lastIncludedIndex < 1) {
+    throw new RaftError('BAD_SNAPSHOT', 'lastIncludedIndex must be an integer >= 1');
+  }
+  if (!Number.isInteger(snapshot.lastIncludedTerm) || snapshot.lastIncludedTerm < 0) {
+    throw new RaftError('BAD_SNAPSHOT', 'lastIncludedTerm must be an integer >= 0');
+  }
+  if (snapshot.data === undefined) throw new RaftError('BAD_SNAPSHOT', 'snapshot data is required');
+  return {
+    lastIncludedIndex: snapshot.lastIncludedIndex,
+    lastIncludedTerm: snapshot.lastIncludedTerm,
+    data: normalizeSnapshotData(snapshot.data),
+  };
+}
+
+function cloneSnapshot(snapshot) {
+  return snapshot ? validateSnapshot(snapshot) : null;
+}
+
 /** In-memory storage with the exact async RaftStorage interface (for tests/embedded demos). */
 export class MemoryRaftStorage {
   constructor(initial = null) {
     this.meta = { currentTerm: 0, votedFor: null, commitIndex: 0 };
     this.entries = [];
+    this.snapshot = null;
     if (initial) {
       const loaded = initial.load ? initial.load() : initial;
       if (loaded && loaded.meta) {
         this.meta = { ...loaded.meta };
         this.entries = (loaded.entries || []).map(cloneEntry);
+        if (loaded.snapshot) this.snapshot = validateSnapshot(loaded.snapshot);
       } else if (loaded) {
         this.meta = {
           currentTerm: loaded.currentTerm || 0,
@@ -57,9 +86,12 @@ export class MemoryRaftStorage {
           commitIndex: loaded.commitIndex || 0,
         };
         this.entries = (loaded.log || []).map(cloneEntry);
+        if (loaded.snapshot) this.snapshot = validateSnapshot(loaded.snapshot);
       }
     }
   }
+
+  _baseIndex() { return this.snapshot ? this.snapshot.lastIncludedIndex : 0; }
 
   async load() {
     return {
@@ -67,6 +99,7 @@ export class MemoryRaftStorage {
       votedFor: this.meta.votedFor,
       commitIndex: this.meta.commitIndex,
       log: this.entries.map(cloneEntry),
+      snapshot: cloneSnapshot(this.snapshot),
     };
   }
 
@@ -80,11 +113,13 @@ export class MemoryRaftStorage {
   async appendEntries(entries) {
     if (!Array.isArray(entries) || entries.length === 0) throw new RaftError('BAD_ENTRY', 'entries must be a non-empty array');
     const cloned = entries.map(validateEntry);
-    let expected = this.entries.length + 1;
+    const base = this._baseIndex();
+    let expected = base + this.entries.length + 1;
     for (const entry of cloned) {
+      if (entry.index <= base) throw new RaftError('LOG_COMPACTED', `entry ${entry.index} is at or before snapshot index ${base}`);
       if (entry.index < expected) {
         // Overwrite existing slot (used after caller-side truncate or idempotent append).
-        this.entries[entry.index - 1] = entry;
+        this.entries[entry.index - base - 1] = entry;
       } else if (entry.index === expected) {
         this.entries.push(entry);
         expected += 1;
@@ -96,7 +131,16 @@ export class MemoryRaftStorage {
 
   async truncateFrom(index) {
     if (!Number.isInteger(index) || index < 1) throw new RaftError('BAD_ENTRY', 'truncate index must be >= 1');
-    if (index <= this.entries.length) this.entries.length = index - 1;
+    const base = this._baseIndex();
+    if (index <= base) throw new RaftError('LOG_COMPACTED', `truncate index ${index} is at or before snapshot index ${base}`);
+    if (index <= base + this.entries.length) this.entries.length = index - 1 - base;
+  }
+
+  async saveSnapshot(snapshot) {
+    const validated = validateSnapshot(snapshot);
+    this.snapshot = validated;
+    const base = validated.lastIncludedIndex;
+    this.entries = this.entries.filter((entry) => entry.index > base);
   }
 }
 
@@ -109,6 +153,7 @@ export class RaftNode {
     storage = new MemoryRaftStorage(),
     send = null,
     apply = null,
+    applySnapshot = null,
     clock = () => Date.now(),
     random = Math.random,
     electionTimeoutMs = 150,
@@ -130,6 +175,7 @@ export class RaftNode {
     }
     if (send !== null && typeof send !== 'function') throw new TypeError('send must be a function or null');
     if (apply !== null && typeof apply !== 'function') throw new TypeError('apply must be a function or null');
+    if (applySnapshot !== null && typeof applySnapshot !== 'function') throw new TypeError('applySnapshot must be a function or null');
     if (typeof clock !== 'function') throw new TypeError('clock must be a function');
     if (typeof random !== 'function') throw new TypeError('random must be a function');
     if (!Number.isFinite(electionTimeoutMs) || electionTimeoutMs <= 0) throw new RangeError('electionTimeoutMs must be > 0');
@@ -147,6 +193,7 @@ export class RaftNode {
     this.storage = storage;
     this.send = send;
     this.apply = apply;
+    this.applySnapshot = applySnapshot;
     this.clock = clock;
     this.random = random;
     this.electionTimeoutMs = electionTimeoutMs;
@@ -159,6 +206,9 @@ export class RaftNode {
     this.currentTerm = 0;
     this.votedFor = null;
     this.log = [];
+    this.snapshotIndex = 0;
+    this.snapshotTerm = 0;
+    this.snapshotData = null;
     this.commitIndex = 0;
     this.lastApplied = 0;
     this.leaderId = null;
@@ -182,11 +232,24 @@ export class RaftNode {
     this.leadersElected = 0;
   }
 
-  get lastLogIndex() { return this.log.length; }
+  get lastLogIndex() { return this.snapshotIndex + this.log.length; }
 
-  get lastLogTerm() { return this.log.length ? this.log[this.log.length - 1].term : 0; }
+  get lastLogTerm() { return this.log.length ? this.log[this.log.length - 1].term : this.snapshotTerm; }
 
   get isLeader() { return this.role === RAFT_ROLES.LEADER; }
+
+  _entryAt(index) {
+    if (!Number.isInteger(index) || index <= this.snapshotIndex) return null;
+    const entry = this.log[index - this.snapshotIndex - 1];
+    return entry && entry.index === index ? entry : null;
+  }
+
+  _termAt(index) {
+    if (!Number.isInteger(index) || index < 0) return 0;
+    if (index === this.snapshotIndex) return this.snapshotTerm;
+    const entry = this._entryAt(index);
+    return entry ? entry.term : 0;
+  }
 
   _serialize(fn) {
     const run = this._lock.then(fn, fn);
@@ -283,19 +346,30 @@ export class RaftNode {
       if (this._initialized) return this.stats();
       const loaded = await this.storage.load();
       if (!loaded || typeof loaded !== 'object') throw new RaftError('BAD_STORAGE', 'storage.load() must return state');
+      const snapshot = loaded.snapshot ? validateSnapshot(loaded.snapshot) : null;
+      const base = snapshot ? snapshot.lastIncludedIndex : 0;
+      const baseTerm = snapshot ? snapshot.lastIncludedTerm : 0;
       const log = (loaded.log || []).map(validateEntry);
       for (let i = 0; i < log.length; i += 1) {
-        if (log[i].index !== i + 1) throw new RaftError('BAD_STORAGE', 'persisted log indexes must be contiguous from 1');
-        if (i > 0 && log[i].term < log[i - 1].term) throw new RaftError('BAD_STORAGE', 'persisted log terms must be monotonic');
+        if (log[i].index !== base + i + 1) {
+          throw new RaftError('BAD_STORAGE', `persisted log indexes must be contiguous from ${base + 1}`);
+        }
+        const prevTerm = i === 0 ? baseTerm : log[i - 1].term;
+        if (log[i].term < prevTerm) throw new RaftError('BAD_STORAGE', 'persisted log terms must be monotonic');
       }
       this.currentTerm = Math.max(0, Number.isInteger(loaded.currentTerm) ? loaded.currentTerm : 0);
       this.votedFor = typeof loaded.votedFor === 'string' ? loaded.votedFor : null;
+      this.snapshotIndex = base;
+      this.snapshotTerm = snapshot ? snapshot.lastIncludedTerm : 0;
+      this.snapshotData = snapshot ? snapshot.data : null;
       this.log = log;
-      this.commitIndex = Math.min(log.length, Math.max(0, Number.isInteger(loaded.commitIndex) ? loaded.commitIndex : 0));
-      this.lastApplied = 0;
+      const persistedCommit = Number.isInteger(loaded.commitIndex) && loaded.commitIndex >= 0 ? loaded.commitIndex : 0;
+      this.commitIndex = Math.min(base + log.length, Math.max(base, persistedCommit));
+      this.lastApplied = base;
       this.role = RAFT_ROLES.FOLLOWER;
       this.leaderId = null;
       this._electionDeadline = this._nextElectionDeadline(now);
+      if (snapshot && this.applySnapshot) await this.applySnapshot(cloneSnapshot(snapshot));
       this._initialized = true;
       await this._applyCommitted(true);
       return this.stats();
@@ -390,14 +464,30 @@ export class RaftNode {
     if (next > this.lastLogIndex + 1) next = this.lastLogIndex + 1;
     this.nextIndex[peer] = next;
     const prevIndex = next - 1;
-    const prevEntry = prevIndex > 0 ? this.log[prevIndex - 1] : null;
-    const entries = this.log.slice(next - 1, next - 1 + this.maxAppendEntries).map(cloneEntry);
+    if (next <= this.snapshotIndex) {
+      if (this.snapshotIndex < 1 || this.snapshotData === null) return;
+      const snapshotMessage = {
+        type: 'install_snapshot',
+        term: this.currentTerm,
+        leaderId: this.id,
+        lastIncludedIndex: this.snapshotIndex,
+        lastIncludedTerm: this.snapshotTerm,
+        data: normalizeSnapshotData(this.snapshotData),
+        leaderCommit: this.commitIndex,
+      };
+      if (Array.isArray(readIds) && readIds.length) snapshotMessage.readIds = readIds.slice(0, 64);
+      this._sendRpc(peer, snapshotMessage);
+      return;
+    }
+    const prevLogTerm = prevIndex === this.snapshotIndex ? this.snapshotTerm : (this._entryAt(prevIndex)?.term || 0);
+    const startOffset = next - this.snapshotIndex - 1;
+    const entries = this.log.slice(startOffset, startOffset + this.maxAppendEntries).map(cloneEntry);
     const message = {
       type: 'append_entries',
       term: this.currentTerm,
       leaderId: this.id,
       prevLogIndex: prevIndex,
-      prevLogTerm: prevEntry ? prevEntry.term : 0,
+      prevLogTerm,
       entries,
       leaderCommit: this.commitIndex,
     };
@@ -432,7 +522,7 @@ export class RaftNode {
     if (this.role !== RAFT_ROLES.LEADER) return;
     let newCommit = this.commitIndex;
     for (let n = this.lastLogIndex; n > this.commitIndex; n -= 1) {
-      const entry = this.log[n - 1];
+      const entry = this._entryAt(n);
       if (!entry || entry.term !== this.currentTerm) continue;
       let replicas = 1;
       for (const peer of this.others) {
@@ -454,7 +544,7 @@ export class RaftNode {
 
   async _applyCommitted(replay) {
     while (this.lastApplied < this.commitIndex) {
-      const entry = this.log[this.lastApplied];
+      const entry = this._entryAt(this.lastApplied + 1);
       if (!entry || entry.index !== this.lastApplied + 1) {
         throw new RaftError('BAD_STORAGE', 'log is missing committed entry');
       }
@@ -505,6 +595,39 @@ export class RaftNode {
     });
     return new Promise((resolve, reject) => {
       startPromise.then(() => resultPromise.then(resolve, reject), reject);
+    });
+  }
+
+  /**
+   * Compact the log up to `lastApplied` by persisting a state-machine snapshot.
+   * `dataOrFactory` is JSON-serializable snapshot data, or a (possibly async)
+   * factory invoked under the Raft lock with `{ index, term }` so the captured
+   * state always matches the compaction point. Requires storage.saveSnapshot().
+   */
+  async takeSnapshot(dataOrFactory) {
+    if (dataOrFactory === undefined) throw new RaftError('BAD_SNAPSHOT', 'snapshot data or factory is required');
+    if (typeof dataOrFactory !== 'function') normalizeSnapshotData(dataOrFactory);
+    return this._serialize(async () => {
+      if (this._closed) throw new RaftError('CLOSED', 'node is closed');
+      if (!this._initialized) throw new RaftError('NOT_READY', 'call init()/start() before takeSnapshot()');
+      if (typeof this.storage.saveSnapshot !== 'function') {
+        throw new RaftError('SNAPSHOT_UNSUPPORTED', 'storage must implement saveSnapshot');
+      }
+      const index = this.lastApplied;
+      if (index <= this.snapshotIndex) return { ...this.stats(), snapshotCreated: false };
+      const term = this._termAt(index);
+      if (!Number.isInteger(term) || term < 1) throw new RaftError('BAD_STORAGE', `missing term for snapshot index ${index}`);
+      const raw = typeof dataOrFactory === 'function'
+        ? await dataOrFactory({ index, term, snapshotIndex: this.snapshotIndex })
+        : dataOrFactory;
+      const snapshot = validateSnapshot({ lastIncludedIndex: index, lastIncludedTerm: term, data: raw });
+      await this.storage.saveSnapshot(cloneSnapshot(snapshot));
+      const previousBase = this.snapshotIndex;
+      this.snapshotIndex = index;
+      this.snapshotTerm = term;
+      this.snapshotData = snapshot.data;
+      this.log.splice(0, index - previousBase);
+      return { ...this.stats(), snapshotCreated: true };
     });
   }
 
@@ -564,6 +687,8 @@ export class RaftNode {
         case 'request_vote_resp': await this._handleRequestVoteResponse(from, message, now); break;
         case 'append_entries': await this._handleAppendEntries(from, message, now); break;
         case 'append_entries_resp': await this._handleAppendEntriesResponse(from, message, now); break;
+        case 'install_snapshot': await this._handleInstallSnapshot(from, message, now); break;
+        case 'install_snapshot_resp': await this._handleInstallSnapshotResponse(from, message, now); break;
         default: return null;
       }
       return null;
@@ -626,13 +751,33 @@ export class RaftNode {
     const prevIndex = Number(msg.prevLogIndex) || 0;
     if (!Number.isInteger(prevIndex) || prevIndex < 0) return;
     const prevTerm = Number(msg.prevLogTerm) || 0;
-    const prevEntry = prevIndex > 0 ? this.log[prevIndex - 1] : null;
-    if (prevIndex > this.lastLogIndex || (prevIndex > 0 && (!prevEntry || prevEntry.term !== prevTerm))) {
+    if (prevIndex < this.snapshotIndex) {
+      reply({ type: 'append_entries_resp', term: this.currentTerm, success: false, conflictIndex: this.snapshotIndex + 1 });
+      return;
+    }
+    let prevEntryTerm = 0;
+    if (prevIndex > 0) {
+      if (prevIndex === this.snapshotIndex) {
+        prevEntryTerm = this.snapshotTerm;
+      } else {
+        const prevEntry = this._entryAt(prevIndex);
+        if (!prevEntry) {
+          reply({ type: 'append_entries_resp', term: this.currentTerm, success: false, conflictIndex: this.lastLogIndex + 1 });
+          return;
+        }
+        prevEntryTerm = prevEntry.term;
+      }
+    }
+    if (prevIndex > this.lastLogIndex || (prevIndex > 0 && prevEntryTerm !== prevTerm)) {
       let conflictIndex = 1;
       if (prevIndex > this.lastLogIndex) conflictIndex = this.lastLogIndex + 1;
-      else if (prevEntry && prevEntry.term !== prevTerm) {
+      else if (prevIndex > 0 && prevEntryTerm !== prevTerm) {
         let i = prevIndex;
-        while (i > 1 && this.log[i - 2] && this.log[i - 2].term === prevEntry.term) i -= 1;
+        while (i > this.snapshotIndex + 1) {
+          const previous = this._entryAt(i - 1);
+          if (!previous || previous.term !== prevEntryTerm) break;
+          i -= 1;
+        }
         conflictIndex = i;
       }
       reply({
@@ -648,7 +793,7 @@ export class RaftNode {
       let entry;
       try { entry = validateEntry(incoming[i]); } catch { break; }
       if (entry.index !== prevIndex + 1 + i) break;
-      const existing = this.log[entry.index - 1];
+      const existing = this._entryAt(entry.index);
       if (!existing) { suffixStart = i; break; }
       if (existing.term !== entry.term) { conflictAt = entry.index; suffixStart = i; break; }
       matched = i + 1;
@@ -657,7 +802,7 @@ export class RaftNode {
     if (suffixStart !== null) {
       if (conflictAt !== null) {
         await this.storage.truncateFrom(conflictAt);
-        this.log.length = conflictAt - 1;
+        this.log.length = conflictAt - this.snapshotIndex - 1;
         this._rejectPendingFrom(conflictAt, new RaftError('LEADER_CHANGED', 'log entry overwritten by leader'));
       }
       const suffix = [];
@@ -709,6 +854,77 @@ export class RaftNode {
     }
   }
 
+  async _handleInstallSnapshot(from, msg, now) {
+    if (msg.leaderId !== undefined && msg.leaderId !== from) return;
+    const term = Number(msg.term);
+    if (!Number.isInteger(term) || term < 0) return;
+    const readIds = Array.isArray(msg.readIds)
+      ? msg.readIds.filter((id) => Number.isInteger(id) && id >= 1 && id <= 0x7fffffff).slice(0, 64)
+      : [];
+    const reply = (resp) => {
+      if (readIds.length) resp.readIds = readIds;
+      this._sendRpc(from, resp);
+    };
+    if (term < this.currentTerm) {
+      reply({ type: 'install_snapshot_resp', term: this.currentTerm, success: false, matchIndex: 0 });
+      return;
+    }
+    if (term > this.currentTerm) await this._adoptHigherTerm(term);
+    if (this.role !== RAFT_ROLES.FOLLOWER) {
+      this._stepDown(this.currentTerm, from, new RaftError('LEADER_CHANGED', 'leader snapshot observed'));
+    }
+    this.leaderId = from;
+    this._electionDeadline = this._nextElectionDeadline(now);
+    const idx = Number(msg.lastIncludedIndex);
+    const includedTerm = Number(msg.lastIncludedTerm);
+    if (!Number.isInteger(idx) || idx < 1 || !Number.isInteger(includedTerm) || includedTerm < 0) return;
+    let snapshot;
+    try {
+      snapshot = validateSnapshot({ lastIncludedIndex: idx, lastIncludedTerm: includedTerm, data: msg.data });
+    } catch {
+      return;
+    }
+    if (idx <= this.commitIndex) {
+      reply({ type: 'install_snapshot_resp', term: this.currentTerm, success: true, matchIndex: this.commitIndex });
+      return;
+    }
+    if (typeof this.storage.saveSnapshot !== 'function') {
+      reply({ type: 'install_snapshot_resp', term: this.currentTerm, success: false, matchIndex: 0 });
+      return;
+    }
+    await this.storage.saveSnapshot(cloneSnapshot(snapshot));
+    // Everything above idx was uncommitted locally (idx > commitIndex), so any
+    // suffix is safe to discard; the leader will resend entries from idx+1.
+    if (this.lastLogIndex > idx) await this.storage.truncateFrom(idx + 1);
+    await this._persistMeta({ commitIndex: idx });
+    this.snapshotIndex = idx;
+    this.snapshotTerm = includedTerm;
+    this.snapshotData = snapshot.data;
+    this.log = [];
+    this.commitIndex = idx;
+    this.lastApplied = idx;
+    if (this.applySnapshot) await this.applySnapshot(cloneSnapshot(snapshot));
+    reply({ type: 'install_snapshot_resp', term: this.currentTerm, success: true, matchIndex: idx });
+  }
+
+  async _handleInstallSnapshotResponse(from, msg, now) {
+    const term = Number(msg.term);
+    if (!Number.isInteger(term) || term < 0) return;
+    if (term > this.currentTerm) { await this._adoptHigherTerm(term); return; }
+    if (this.role !== RAFT_ROLES.LEADER || term !== this.currentTerm) return;
+    this._ackReadRounds(msg.readIds, from);
+    if (normalizeBool(msg.success)) {
+      const match = Math.min(this.lastLogIndex, Math.max(0, Number(msg.matchIndex) || 0));
+      if (match > (this.matchIndex[from] || 0)) this.matchIndex[from] = match;
+      this.nextIndex[from] = Math.max(this.nextIndex[from] || 1, match + 1);
+      await this._advanceCommit();
+      if (this.nextIndex[from] <= this.lastLogIndex) this._sendAppend(from);
+    } else {
+      // Follower rejected/could not persist the snapshot: retry on later heartbeats.
+      this._heartbeatDue = Math.min(this._heartbeatDue, now);
+    }
+  }
+
   async close() {
     return this._serialize(async () => {
       if (this._closed) return;
@@ -732,6 +948,9 @@ export class RaftNode {
       lastApplied: this.lastApplied,
       lastLogIndex: this.lastLogIndex,
       lastLogTerm: this.lastLogTerm,
+      snapshotIndex: this.snapshotIndex,
+      snapshotTerm: this.snapshotTerm,
+      logLength: this.log.length,
       quorum: this.quorum,
       peers: this.peers.slice(),
       pendingProposals: this._pending.size,

@@ -22,6 +22,8 @@ import { blake3 } from './blake3.js';
 import { RaftNode, RaftError } from './raft.js';
 
 const CODEC = '__pummel_codec';
+export const RAFT_LEDGER_SNAPSHOT_FORMAT = 'pummel-raft-ledger-snapshot';
+export const RAFT_LEDGER_SNAPSHOT_VERSION = 1;
 export const LINEARIZABLE_READ_METHODS = Object.freeze(['getAccount', 'getSession', 'getSettlement', 'getArbitration']);
 
 function encodeValue(value, seen = new Set()) {
@@ -140,7 +142,8 @@ export class RaftLedgerReplica {
     this._forwardFailures = 0;
     this._linearizableReads = 0;
     this.id = id;
-    this.ledger = new LedgerService({ walPath: null, ledgerSeed: ledgerSeed || null });
+    this._ledgerSeed = ledgerSeed || null;
+    this.ledger = new LedgerService({ walPath: null, ledgerSeed: this._ledgerSeed });
     this._sessionCounter = 0;
     this.raft = new RaftNode({
       id,
@@ -155,7 +158,43 @@ export class RaftLedgerReplica {
       maxAppendEntries,
       readTimeoutMs,
       apply: (entry) => this._applyEntry(entry),
+      applySnapshot: (snapshot) => this._restoreLedgerSnapshot(snapshot),
     });
+  }
+
+  _exportLedgerSnapshot() {
+    return {
+      format: RAFT_LEDGER_SNAPSHOT_FORMAT,
+      version: RAFT_LEDGER_SNAPSHOT_VERSION,
+      ledgerPubkey: this.ledger.stats().ledgerPubkey,
+      seq: this.ledger.seq,
+      events: this.ledger.exportEvents(),
+    };
+  }
+
+  _restoreLedgerSnapshot(snapshot) {
+    const data = snapshot && typeof snapshot === 'object' ? snapshot.data : null;
+    if (!data || typeof data !== 'object' || Array.isArray(data)
+      || data.format !== RAFT_LEDGER_SNAPSHOT_FORMAT || data.version !== RAFT_LEDGER_SNAPSHOT_VERSION
+      || typeof data.ledgerPubkey !== 'string' || !Array.isArray(data.events)) {
+      throw new RaftError('BAD_SNAPSHOT', 'malformed ledger snapshot payload');
+    }
+    const expectedPubkey = this.ledger.stats().ledgerPubkey;
+    if (data.ledgerPubkey !== expectedPubkey) {
+      throw new RaftError('BAD_SNAPSHOT', 'snapshot ledger identity does not match replica seed');
+    }
+    const restored = LedgerService.fromEvents(data.events, { ledgerSeed: this._ledgerSeed });
+    if (Number(data.seq) !== restored.seq) {
+      throw new RaftError('BAD_SNAPSHOT', `snapshot seq ${data.seq} does not match ${restored.seq} events`);
+    }
+    this.ledger = restored;
+    this._sessionCounter = 0;
+  }
+
+  /** Persist a ledger state-machine snapshot at the current lastApplied index and compact the log. */
+  async snapshot() {
+    const result = await this.raft.takeSnapshot(() => this._exportLedgerSnapshot());
+    return { ...this.stats(), snapshotCreated: result.snapshotCreated };
   }
 
   _applyEntry(entry) {
@@ -269,7 +308,11 @@ export class RaftLedgerReplica {
       role: raft.role,
       term: raft.currentTerm,
       leaderId: raft.leaderId,
-      logLength: raft.lastLogIndex,
+      logLength: raft.logLength,
+      lastLogIndex: raft.lastLogIndex,
+      lastLogTerm: raft.lastLogTerm,
+      snapshotIndex: raft.snapshotIndex,
+      snapshotTerm: raft.snapshotTerm,
       commitIndex: raft.commitIndex,
       lastApplied: raft.lastApplied,
       forwardedWrites: this._forwardedWrites,
