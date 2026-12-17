@@ -580,11 +580,13 @@ export function encodeSyncReq({ sessionId, epoch = 0 }) {
   return w.finish();
 }
 
-export function encodeSyncResp({ sessionId, epoch = 0, blocks = [] }) {
+export function encodeSyncResp({ sessionId, epoch = 0, blocks = [], endBlock = null }) {
   const w = new ByteWriter();
   w.u8(PROTOCOL_VERSION).u8(MSG.SYNC).u8(SYNC_SUBTYPE.RESP);
   w.fixed(sessionId, 16, 'sessionId').u32(epoch);
-  const payload = utf8(canonicalJson({ blocks }));
+  const data = { blocks };
+  if (typeof endBlock === 'string' && endBlock.length > 0) data.endBlock = endBlock;
+  const payload = utf8(canonicalJson(data));
   w.u32(payload.length).bytes(payload);
   return w.finish();
 }

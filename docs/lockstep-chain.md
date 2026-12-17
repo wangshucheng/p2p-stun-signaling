@@ -72,7 +72,7 @@
 | `TX_REVEAL` | 105+N B | `version1 + type1(0x03) + session16 + epoch4 + player_id1 + payload_len2 + payload N + nonce16 + sig64` | `bytes[0..41+N)` |
 | `EndBlock` | 96+n×65 B | `version1 + type1(0x07) + session16 + last_epoch4 + last_block_hash32 + rewards_root32 + total_fee8 + result1 + miner_sig_count1 + n×(miner_id1 + sig64)` | 前 95 B（不含 sig_count 与签名字段，支持部分签名合并） |
 | `Heartbeat` | 121 B | `version1 + type1(0x08) + session16 + epoch4 + view1 + phase1 + minerId1 + tipHash32 + sig64` | 前 57 B（`version..tipHash`） |
-| `SYNC_REQ/RESP` | 变长 | `version1 + type1(0x06) + subtype1(REQ=0/RESP=1) + session16 + epoch4 + payload_len u32 + payload`；payload 为 UTF-8 JSON：REQ `{fromEpoch}`、RESP canonicalJson `{blocks:[{epoch,view,header(hex),payloads(hex[]),commits(hex[])}]}` | 无独立签名；每个块在接收方逐块验签/验根/重放（header、payload、commits 与原块校验一致） |
+| `SYNC_REQ/RESP` | 变长 | `version1 + type1(0x06) + subtype1(REQ=0/RESP=1) + session16 + epoch4 + payload_len u32 + payload`；payload 为 UTF-8 JSON：REQ `{fromEpoch}`、RESP canonicalJson `{blocks:[{epoch,view,header(hex),payloads(hex[]),commits(hex[])}], endBlock?(hex)}`；`endBlock` 在响应方已有最终块或部分 EndBlock 时附带（Done 节点返回 `endBlockFinal`，结算阶段返回当前部分合并块） | 无独立签名；每个块在接收方逐块验签/验根/重放（header、payload、commits 与原块校验一致），`endBlock` 走 `_onEndBlock` 验签/字段/确认 tip 校验 |
 
 `vote_type`: 0=`APPROVE`，1=`REJECT`。`EndBlock.result`: 0=正常，1=审计冻结，2=平局。`FeeRecord` 未单列为消息类型，但作为创世块内嵌 109 B 结构：`pubkey32 + kind1(0=CREATE,1=JOIN) + amount u64 + nonce u32 + sig64`，签名域为 `"pummel-chain.session-fee.v1" ‖ session16 ‖ player_id1 ‖ kind1 ‖ amount u64 ‖ nonce u32`。
 
@@ -122,7 +122,7 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 
 ## 8. 共识状态机（矿工视角）
 
-`consensus.js` 的 `PHASE` 枚举与文档一致：`Init, Genesis, CommitWindow, RevealWindow, Propose, AwaitHeader, VoteCollect, FrozenAudit, EndSettlement, Done`（内部带数值编号）。`MinerNode` 状态含 `phase, epoch, view, commits[2], reveals[2], pendingHeader, votes[4], chain`，另有 `rewards`（内存 RewardRecord）、`violations[]`、`playerStreaks/lastViolationEpoch`、`divergences[]`、`dropped` 统计、`coreState`、`tipStateRoot`、`lastSeen`。
+`consensus.js` 的 `PHASE` 枚举与文档一致：`Init, Genesis, CommitWindow, RevealWindow, Propose, AwaitHeader, VoteCollect, FrozenAudit, EndSettlement, Done`（内部带数值编号）。`MinerNode` 状态含 `phase, epoch, view, commits[2], reveals[2], pendingHeader, votes[4], chain`，另有 `rewards`（内存 RewardRecord）、`violations[]`、`playerStreaks/lastViolationEpoch`、`divergences[]`、`dropped` 统计（`{duplicates, invalid, stale, late}`）、`finalityResends`、`coreState`、`tipStateRoot`、`lastSeen`。
 
 | 事件 | 动作 |
 | --- | --- |
@@ -134,8 +134,9 @@ E 判定：APPROVE ≥ 3 → 确认，奖励记内存 RewardRecord，E+=1，view
 | 收到 Header 且非 proposer | 校验 version/session/epoch/proposer/签名/prev_root/commit_root/reveal_root，独立执行同一批 Tx 比对 `new_state_root`：一致 APPROVE，不一致 REJECT 并写 `divergences`（签名/根/prev 问题归类 `cheat`，执行/状态根差异归类 `determinism_bug` 或 `network`，由 `classifyDivergence` 区分） |
 | VoteCollect 内 APPROVE ≥ 3 | `_confirmPendingBlock()`：入链、更新 `tipStateRoot/coreState`、记录 proposer 的 `RewardRecord`、`epoch+1, view=0`；若执行 `finished` 则进入 `EndSettlement` 并启动 EndBlock 签名收集 |
 | VoteCollect 出现 2:2（4 票且 approve<3）或超时 | 立即/超时 `_rotateView(reason)`：`view+1` 重试同 epoch；`view > maxView` → `FrozenAudit`，构造 `EndBlock(result=1)` 并使用本机签名广播，合并 ≥3 签名后 `Done` |
-| `_onEndBlock` | 结算阶段合并部分签名；非结算阶段只接受已有 ≥3 签名的 EndBlock；≥3 后 `Done`，写入 `endBlockFinal/endBlockFinalDecoded` |
-| `_onSyncReq/_onSyncResp` | 从 `fromEpoch` 起返回区块；接收方逐块验签/验根/执行补齐并 `_beginEpoch`，篡改块被拒绝不污染状态 |
+| `_onEndBlock` | 结算阶段合并部分签名；非结算阶段只接受已有 ≥3 签名且 `last_epoch/last_block_hash` 匹配本地已确认 tip 的 EndBlock（不匹配按 `stale` 丢弃，禁止无链跳 Done）；≥3 后 `Done`，写入 `endBlockFinal/endBlockFinalDecoded`。`Done` 后收到同字段但有效签名不足 3 的部分 EndBlock 时向来源矿工单播重发缓存 `endBlockFinal`（`finalityResends` 计数）；同字段达标块计 `duplicates`；字段冲突的合法签名块写 `conflicting_endblock_after_done` 分歧并计 `invalid` |
+| `_onSyncReq/_onSyncResp` | 从 `fromEpoch` 起返回区块；若本机已有最终块或部分 EndBlock 则随响应附带 `endBlock`；接收方逐块验签/验根/执行补齐并 `_beginEpoch`，遇到结束块启动结算并消费响应中的 `endBlock`，使断线矿工经一个 Done 矿工的 SYNC 响应即可追平至 `Done`；篡改块/不匹配 tip 的最终块被拒绝不污染状态 |
+| Done 后控制面 | `handleMessage` 在 `finished` 后不再全量早退：仍响应 `SYNC_REQ`（链+最终 EndBlock）、处理 `END_BLOCK`（单播回发/重复/冲突分歧）与 `HEARTBEAT`（更新 `lastSeen`）；迟到的 `BLOCK_HEADER`/`TX_COMMIT`/`TX_REVEAL`/`VOTE`/`SYNC_RESP` 只累计 `dropped.late`，不改变链、状态根、奖励或阶段 |
 | 玩家 Tx 接收 | CommitWindow 仅接受 session/epoch 匹配且签名有效的新 `TX_COMMIT`；RevealWindow 仅接受匹配承诺的新 `TX_REVEAL`；turn-based 模式在 CommitWindow 直接接收 `TX_REVEAL`。重复/过期/非法 tx 只计数丢弃。首个被接受的 tx 调用 `_relayPlayerTx` 沿矿工环转发给下一矿工（`gossipRelayed` 统计），并在同一窗口内按有界计划重传（`gossipRetransmits` 统计，最多 3 次、窗口关闭即清空），补齐玩家直连与矿工间链路的偶发丢包 |
 | 心跳 `0x08` | 周期性广播（间隔 `max(20, heartbeatTimeoutMs / 3)`）；`isPeerOffline(minerId, now)` 基于 `lastSeen` 与 `heartbeatTimeoutMs` 判定 |
 | `observeOnly` | 阶段 2 只存证模式：节点照常参与窗口/接收块并本地执行，但不投票、不确认 |
@@ -249,7 +250,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 
 | 故障 | 检测 | 处置（实现/测试） |
 | --- | --- | --- |
-| 1 矿工掉线 | 心跳超时 / 投票缺席 | 剩余 3 人继续（f=0）；离线者为 proposer 时 view 轮换；离线者恢复后 `SYNC_REQ/RESP` 逐块补齐（测试覆盖） |
+| 1 矿工掉线 | 心跳超时 / 投票缺席 | 剩余 3 人继续（f=0）；离线者为 proposer 时 view 轮换；离线者恢复后 `SYNC_REQ/RESP` 逐块补齐并附带最终 EndBlock 追平至 `Done`（测试覆盖） |
 | 2 矿工掉线 | 票数不足 3 | view 轮换超 `maxView` → `FrozenAudit`，生成 `result=1` 的 EndBlock，已确认 epoch 奖励保留（测试覆盖） |
 | proposer 掉线/作恶 | 提案超时 / 其余矿工 REJECT | `view+1` 换 proposer；坏签名/错根/伪造状态根投 REJECT 并写 `divergences`（`cheat`/`determinism_bug`）与 `faults`（测试覆盖） |
 | 2:2 僵局 | 票数统计 4 票且 approve<3 | 立即 `view+1` 重试，禁止强行多数确认（测试覆盖） |
@@ -260,6 +261,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | 会话取消/超时未结算 | 管理员调用 cancel / `expireSessions` 扫描 | pending 只改状态；active 原子退还 host 托管余额+创建费与 player1 加入费；WAL `session_cancel` 重放一致；已结算拒绝取消（测试覆盖账本与 HTTP） |
 | FrozenAudit 后剩余托管处置 | 管理员开仲裁案并提交分配提案 | 仅 `result=1` 已结算会话可开案；提案金额总和必须等于剩余 escrow 且收款人限于会话参与者；timelock 内可撤销/重开，期满显式 finalize 原子入账并将 escrow 归零；账本、WAL 重载、备份校验与 HTTP 路由测试覆盖 |
 | 网络分区 | 心跳失效 / 消息丢失 | 链停滞不确认；恢复后 SYNC 补齐；`SimNetwork` 支持 `partitionFn/offline/dropFn`（测试覆盖丢票/离线/SYNC 篡改） |
+| 矿工错过终局 / Done 后迟到消息 | 仅有最终 EndBlock 或恢复后补拉 | 未执行到最终 tip 的节点收到凭空最终 EndBlock 按 `stale` 拒绝（不跳过链）；落后矿工向 Done 矿工发 `SYNC_REQ` 一次拿到缺失区块+`endBlockFinal`，逐块验证并进入 `Done`；Done 节点对迟到部分 EndBlock 单播回发最终块，迟到投票/输入/区块头/同步响应只计 `dropped.late`，冲突终局块记 `conflicting_endblock_after_done`（测试覆盖） |
 | 账本不可用/拒付 | HTTP 错误/超时 | 可审查但无法篡改数额；矿工内存奖励保留直到合法 EndBlock 提交；客户端可离线上报证据 |
 
 ## 16. 攻击面与防护
@@ -300,7 +302,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 | --- | --- |
 | `chain-crypto.test.mjs` | Blake3/Ed25519/ChaCha20 官方向量；canonical bytes；Q32.32 定点与三角；Merkle/卡片承诺/分片根；定长消息布局与签名域；EndBlock 部分签名合并；FeeRecord+genesis 往返；sync/heartbeat；params 场景公式/窗口 clamp/回合制/调优器 |
 | `chain-core.test.mjs` | 初始状态仅哈希且确定（I6）；分片根定位；出牌/抽牌/过牌/伪装 proof 拒绝/非当前玩家输入忽略；K 帧脚本；畸形 payload 转空输入与违规；完整确定性决斗与重复根一致；卡牌效果定点确定性 |
-| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；矿工环 gossip 补齐（P0/P1 各 3/4 玩家直连 commit+reveal 丢包由环内传播补齐并确认原输入）；有界重传补齐矿工间链路首次 commit/reveal 丢包（`gossipRetransmits` 计数） |
+| `chain-consensus.test.mjs` | 单/多 epoch 确认、proposer 轮换、客户端校验；完整决斗到 EndBlock；1 矿工离线 view 1 + SYNC 补齐；2:2 僵局轮换；恶意 proposer 伪造根/坏签名被 REJECT；observeOnly 只存证不投票；missing/invalid reveal 违规；伪造手牌 proof 丢弃+连续 5 次审计标记；vote blackout → FrozenAudit(result=1) 已确认奖励保留；回合制快速路径；心跳/离线检测/自适应窗口 K 固定；SYNC 篡改逐块拒绝；矿工环 gossip 补齐（P0/P1 各 3/4 玩家直连 commit+reveal 丢包由环内传播补齐并确认原输入）；有界重传补齐矿工间链路首次 commit/reveal 丢包（`gossipRetransmits` 计数）；Done 后控制面与迟到消息（`dropped.late`、心跳更新、部分 EndBlock 触发单播回发最终块、同字段重复计数、冲突字段记 `conflicting_endblock_after_done` 且状态不变）；断线矿工通过 Done 矿工的 `SYNC_RESP`（blocks+`endBlockFinal`）一次追平至 Done，且不匹配本地 tip 的最终 EndBlock 被 `stale` 拒绝 |
 | `chain-ledger.test.mjs` | 开局扣费/托管、结算奖励与手续费、信誉+1、幂等重放不重复支付、冲突 EndBlock 拒绝、错奖励根/错手续费/坏签名/断链/坏 header 拒绝且状态不变；审计冻结 result=1 零奖励结算及非零 lastEpoch 无 header 拒绝；托管不足拒绝；账户/质押/罚没；玩家违规标记不扣币且幂等；WAL 重载一致与追加事件；HTTP 全路由/鉴权/权限/404/违规上报/重复结算幂等；取消/过期退款（pending/active 原子退款、幂等、已结算拒绝、WAL 重载、`expireSessions` 双 TTL、HTTP cancel 与 maintenance 路由）；FrozenAudit 仲裁（资格校验、open/propose/timelock/cancel/重开 attempt+1/finalize、分配校验与参与者限制、幂等与终态、WAL 重载/备份校验、HTTP admin 路由与错误码）；审计聚合/回调/5 连阈值/账本幂等上报；WAL 备份清单/摘要校验/完整重放/恢复/篡改拒绝 |
 | `chain-selection.test.mjs` | 混合提名 2+2、seed 公式确定性、单方改 nonce 改 seed、按公钥 hex 提名；质押门槛、一实体一席（公钥/支付账户/ASN）、玩家与其账户排除、重复提名拒绝、候选不足；连续提名冲突边界（≤3 允许，第 4 次拒绝/剔除，自定义 maxConsecutive）；信誉+质押加权抽样频率；攻击概率表；双签证据校验与账本罚没联动 |
 | `chain-client.test.mjs` | 顺序逐块校验与节点 tip 一致、重复跳块、gap 触发 needsSync 后 syncFromBlocks 补齐；payload/commit/签名篡改拒绝并停止同步保留前缀；proposer/prev_root/state_root 错误处理；预测本地渲染/回滚/确认时丢弃预测；连续 5 次不一致触发 anomaly/onAnomaly 且之后好块仍可应用；1 矿工离线 view=1 `(epoch+view)%4` 校验 |
@@ -357,7 +359,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken})` 路由：`GET /health
 2. **账本高可用**：单实例 + JSONL WAL + 自包含备份/校验/恢复工具（日备份可配 cron）+ 取消/过期退款运营接口（`cancelSession`/`expireSessions`/HTTP cancel 与 maintenance 路由，过期扫描需外部定时任务调用）+ FrozenAudit 后人工仲裁状态机（`openArbitration`/`proposeArbitration`/`finalizeArbitration`/`cancelArbitration` 与 HTTP 路由，timelock 期满需显式 finalize）；未实现 3 副本 Raft + Postgres；WAL 事件是确定性状态机迁移，可直接作为 Raft 日志复制。
 3. **阶段 0 运行时**：CI 已配置 Windows/macOS/Linux 桌面 Node 同 digest 断言，并在主 job 用无头 Chrome 验证 Web 运行时 1000 局同 digest（`chain-browser-determinism.mjs`）；Android 原生/WebView 宿主与自动化门禁未接入（纯 JS harness 可直接复用）。
 4. **真实矿工池/实名/保证金**：`miner-select.js` 提供算法约束与证据校验，未接入真实身份 KYC、支付账户冻结或链上托管；保证金为账本积分记录。
-5. **状态机边界**：`FrozenAudit/Done` 后的迟到消息仍被矿工忽略；FrozenAudit 后的剩余托管处置已提供账本人工仲裁运营状态机（`open → proposed → finalized`，`open/proposed → cancelled → 重新 open`；默认 1 小时 timelock；提案须把 `escrowRemaining` 精确分配给 host/player1/4 矿工；仅由 admin HTTP/API 触发），但**未实现**独立仲裁员身份/裁决签名、玩家链上申诉或去中心化争议法庭、自动化裁决策略；仲裁只分配已结算 FrozenAudit 会话的剩余 escrow，不更改 `result`、已入账手续费或已发矿工奖励，timelock 期满也不会自动打款，需运营显式 finalize。账本拒绝后的重试仍需调用方处理。`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负仍由结算调用方/运营依据违规与 `audit_required` 记录在结算时体现。
+5. **状态机边界**：`Done` 后不再是完全忽略：已实现控制面（响应 `SYNC_REQ` 返回链+最终/部分 EndBlock、迟到部分 EndBlock 单播回发最终块、心跳更新 `lastSeen`、迟到 tx/投票/区块头/同步响应计 `dropped.late` 且不改状态、冲突 EndBlock 记 `conflicting_endblock_after_done`），但**未实现** Done 节点的主动推送/持久化重传队列或传输层可靠重连——落后矿工仍需自行发起 `SYNC_REQ`（`SYNC_RESP` 为一次性全量返回，无分页/压缩/流控）；FrozenAudit 后的剩余托管处置已提供账本人工仲裁运营状态机（`open → proposed → finalized`，`open/proposed → cancelled → 重新 open`；默认 1 小时 timelock；提案须把 `escrowRemaining` 精确分配给 host/player1/4 矿工；仅由 admin HTTP/API 触发），但**未实现**独立仲裁员身份/裁决签名、玩家链上申诉或去中心化争议法庭、自动化裁决策略；仲裁只分配已结算 FrozenAudit 会话的剩余 escrow，不更改 `result`、已入账手续费或已发矿工奖励，timelock 期满也不会自动打款，需运营显式 finalize。账本拒绝后的重试仍需调用方处理。`settleSession` 的 `rewards` 入参要求是 `aggregateRewards` 聚合后的数组（与链上 EndBlock `rewards_root` 一致），直接传单 epoch `RewardRecord` 会按 `BAD_REWARDS` 拒绝，调用方应按 `aggregateRewards(node.rewards)` 传入。玩家违规标记为账本审计/判负依据，代币不自动划转；是否判负仍由结算调用方/运营依据违规与 `audit_required` 记录在结算时体现。
 
 ---
 

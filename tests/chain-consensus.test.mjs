@@ -10,6 +10,7 @@ import {
   PROTOCOL_VERSION, VOTE, END_RESULT, MSG, VOTE_SIZE, BLOCK_HEADER_SIZE,
   decodeBlockHeader, headerHash, decodeVote, signBlockHeader, signVote,
   computeCommitHash, computeCommitRoot, computeRevealRoot, verifyEndBlock,
+  encodeSyncResp, decodeSync, signEndBlock, signHeartbeat,
 } from '../src/chain/protocol.js';
 import {
   PHASE, PHASE_NAME, MinerNode, QUORUM, classifyDivergence, aggregateRewards, defaultEngine,
@@ -554,4 +555,161 @@ test('SYNC response tampering/replay is validated block-by-block (no state corru
   assert.equal(client.getStateRoot(), before);
   assert.equal(client.confirmedEpoch, -1);
   void node;
+});
+
+test('post-Done control plane: late messages stay counted, partial EndBlock gets finality resent', () => {
+  const sim = makeSim({ params: { k: 2, proposeTimeoutMs: 20, voteTimeoutMs: 30 } });
+  const { endBlockDecoded } = finishPlannedGame(sim);
+  const node0 = sim.nodes[0];
+  const peer = sim.nodes[1];
+  assert.equal(node0.phase, PHASE.Done);
+  assert.equal(node0.finished, true);
+  const before = {
+    chain: node0.chain.length,
+    tip: bytesToHex(node0.tipHash),
+    stateRoot: bytesToHex(node0.tipStateRoot),
+    final: bytesToHex(node0.endBlockFinal),
+    rewards: node0.rewards.length,
+    dropped: node0.dropped.late,
+  };
+
+  // Valid late chain messages after finality: counted as late, never mutate consensus state.
+  node0.handleMessage(node0.chain[0].headerBytes, 1);
+  const lateVote = signVote({
+    version: PROTOCOL_VERSION,
+    sessionId: node0.sessionId,
+    epoch: 0,
+    headerHash: node0.chain[0].hash,
+    voterId: 1,
+    voteType: VOTE.APPROVE,
+  }, sim.miners[1].signer.sign);
+  node0.handleMessage(lateVote, 1);
+  node0.handleMessage(encodeSyncResp({ sessionId: node0.sessionId, epoch: 0, blocks: [] }), 1);
+  assert.equal(node0.dropped.late, before.dropped + 3);
+
+  // Heartbeats remain accepted for liveness tracking after Done.
+  node0.lastSeen.set(1, -100);
+  const hb = signHeartbeat({
+    sessionId: node0.sessionId,
+    epoch: node0.epoch,
+    view: node0.view,
+    phase: node0.phase,
+    minerId: 1,
+    tipHash: node0.tipHash,
+  }, sim.miners[1].signer.sign);
+  node0.handleMessage(hb, 1);
+  assert.equal(node0.lastSeen.get(1), node0.now);
+  assert.equal(node0.chain.length, before.chain);
+  assert.equal(bytesToHex(node0.tipHash), before.tip);
+  assert.equal(bytesToHex(node0.tipStateRoot), before.stateRoot);
+  assert.equal(bytesToHex(node0.endBlockFinal), before.final);
+  assert.equal(node0.rewards.length, before.rewards);
+
+  // A late partial EndBlock (1 valid signature) triggers one unicast resend of the final block.
+  const fields = {
+    version: endBlockDecoded.version,
+    sessionId: endBlockDecoded.sessionId,
+    lastEpoch: endBlockDecoded.lastEpoch,
+    lastBlockHash: endBlockDecoded.lastBlockHash,
+    rewardsRoot: endBlockDecoded.rewardsRoot,
+    totalFee: endBlockDecoded.totalFee,
+    result: endBlockDecoded.result,
+  };
+  const signerId = endBlockDecoded.minerSigs[0].minerId;
+  const partial = signEndBlock(fields, [{ id: signerId, sign: sim.miners[signerId].signer.sign }]);
+  const resendsBefore = peer.finalityResends;
+  const node0ResendsBefore = node0.finalityResends;
+  const node0DuplicatesBefore = node0.dropped.duplicates;
+  const queueBefore = sim.net.queueSize();
+  peer.handleMessage(partial, 0);
+  assert.equal(peer.finalityResends, resendsBefore + 1);
+  assert.equal(sim.net.queueSize(), queueBefore + 1);
+  const resent = sim.net.queue[sim.net.queue.length - 1];
+  assert.equal(resent.to, 0);
+  assert.deepEqual(resent.bytes, peer.endBlockFinal);
+  sim.net.deliverDue(sim.net.now);
+  assert.equal(sim.net.queueSize(), 0);
+  assert.equal(peer.finalityResends, resendsBefore + 1);
+  assert.equal(node0.finalityResends, node0ResendsBefore);
+  assert.equal(node0.dropped.duplicates, node0DuplicatesBefore + 1);
+
+  // A validly signed conflicting EndBlock after Done is recorded as a cheat divergence.
+  const conflictFields = { ...fields, result: (fields.result + 1) % 3 };
+  const conflict = signEndBlock(conflictFields, [{ id: 1, sign: sim.miners[1].signer.sign }]);
+  const divBefore = node0.divergences.length;
+  const invalidBefore = node0.dropped.invalid;
+  node0.handleMessage(conflict, 1);
+  assert.equal(node0.divergences.length, divBefore + 1);
+  assert.equal(node0.divergences[node0.divergences.length - 1].reason, 'conflicting_endblock_after_done');
+  assert.equal(node0.dropped.invalid, invalidBefore + 1);
+  assert.equal(bytesToHex(node0.endBlockFinal), before.final);
+});
+
+test('offline miner catches up blocks and finality from a Done miner SYNC response', () => {
+  const sim = makeSim({ params: { k: 2, proposeTimeoutMs: 20, voteTimeoutMs: 30 } });
+  const lagId = 3;
+  sim.net.setOffline(lagId, true);
+  sim.start(0);
+  const online = sim.nodes.filter((n) => n.id !== lagId);
+  let shadow = sim.initialState;
+  let steps = 0;
+  while (!online[0].finished && steps < 600) {
+    if (online.some((n) => n.epoch !== online[0].epoch || n.phase !== PHASE.CommitWindow)) {
+      sim.advanceTo(sim.net.now + 1);
+      steps += 1;
+      continue;
+    }
+    const epoch = online[0].epoch;
+    const plan = planEpochPayloads(shadow, sim.params.k, sim.leafOpenings);
+    submitEpochZeroLatency(sim, plan.payloads, { epoch });
+    shadow = plan.nextState;
+    steps += 1;
+  }
+  let settle = 0;
+  while (!online.every((n) => n.finished) && settle < 100) {
+    sim.advanceTo(sim.net.now + 20);
+    settle += 1;
+  }
+  assert.ok(online.every((n) => n.finished));
+  assert.ok(online[0].chain.length > 0);
+  void shadow;
+
+  const lag = sim.nodes[lagId];
+  assert.equal(lag.chain.length, 0);
+  assert.equal(lag.phase, PHASE.CommitWindow);
+  assert.equal(lag.finished, false);
+
+  // A finalized EndBlock for a tip this miner never executed is rejected as stale (no chain jump).
+  const staleBefore = lag.dropped.stale;
+  lag.handleMessage(online[0].endBlockFinal, 0);
+  assert.equal(lag.finished, false);
+  assert.equal(lag.phase, PHASE.CommitWindow);
+  assert.equal(lag.dropped.stale, staleBefore + 1);
+
+  const req = lag.makeSyncReq();
+  sim.net.setOffline(lagId, false);
+  const queueBefore = sim.net.queueSize();
+  online[0].handleMessage(req, lagId);
+  assert.equal(sim.net.queueSize(), queueBefore + 1);
+  const respMsg = sim.net.queue.find((m) => m.to === lagId && m.bytes[1] === MSG.SYNC);
+  assert.ok(respMsg);
+  const decoded = decodeSync(respMsg.bytes);
+  assert.equal(decoded.data.endBlock, bytesToHex(online[0].endBlockFinal));
+  assert.ok(Array.isArray(decoded.data.blocks));
+  assert.equal(decoded.data.blocks.length, online[0].chain.length);
+
+  sim.net.deliverDue(sim.net.now);
+  assert.equal(lag.finished, true);
+  assert.equal(lag.phase, PHASE.Done);
+  assert.equal(lag.chain.length, online[0].chain.length);
+  assert.equal(bytesToHex(lag.tipHash), bytesToHex(online[0].tipHash));
+  assert.equal(bytesToHex(lag.tipStateRoot), bytesToHex(online[0].tipStateRoot));
+  const pubKeys = Object.fromEntries(sim.miners.map((m) => [m.id, m.publicKey]));
+  assert.equal(verifyEndBlock(lag.endBlockFinalDecoded, pubKeys, verifyBytes, QUORUM).ok, true);
+  assert.equal(lag.endBlockFinalDecoded.lastEpoch, online[0].endBlockFinalDecoded.lastEpoch);
+  assert.equal(bytesToHex(lag.endBlockFinalDecoded.lastBlockHash), bytesToHex(online[0].endBlockFinalDecoded.lastBlockHash));
+  assert.equal(bytesToHex(lag.endBlockFinalDecoded.rewardsRoot), bytesToHex(online[0].endBlockFinalDecoded.rewardsRoot));
+  assert.equal(lag.endBlockFinalDecoded.result, online[0].endBlockFinalDecoded.result);
+  assert.equal(lag.endBlockFinalDecoded.totalFee, online[0].endBlockFinalDecoded.totalFee);
+  assert.equal(sim.net.queueSize(), 0);
 });

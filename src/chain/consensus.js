@@ -148,10 +148,11 @@ export class MinerNode {
     this.lastViolationEpoch = [-Infinity, -Infinity];
     this.faults = [];
     this.divergences = [];
-    this.dropped = { duplicates: 0, invalid: 0, stale: 0 };
+    this.dropped = { duplicates: 0, invalid: 0, stale: 0, late: 0 };
     this.gossipRelayed = 0;
     this.gossipRetransmits = 0;
     this.gossipPending = new Map();
+    this.finalityResends = 0;
     this.started = false;
     this.finished = false;
     this.frozenReason = null;
@@ -272,6 +273,7 @@ export class MinerNode {
       dropped: { ...this.dropped },
       gossipRelayed: this.gossipRelayed,
       gossipRetransmits: this.gossipRetransmits,
+      finalityResends: this.finalityResends,
       frozenReason: this.frozenReason,
       endBlock: this.endBlockFinal ? bytesToHex(this.endBlockFinal) : null,
     };
@@ -733,7 +735,7 @@ export class MinerNode {
     this._checkEndBlockQuorum();
   }
 
-  _onEndBlock(bytes) {
+  _onEndBlock(bytes, fromId = null) {
     let block;
     try { block = decodeEndBlock(bytes); } catch { this.dropped.invalid += 1; return; }
     if (block.version !== PROTOCOL_VERSION || !bytesEqual(block.sessionId, this.sessionId)) { this.dropped.stale += 1; return; }
@@ -746,7 +748,29 @@ export class MinerNode {
     }
     if (!sigValid.length) { this.dropped.invalid += 1; return; }
 
-    if (this.phase === PHASE.Done) return;
+    if (this.phase === PHASE.Done) {
+      const final = this.endBlockFinalDecoded;
+      if (!final) { this.dropped.late += 1; return; }
+      const sameFields = block.lastEpoch === final.lastEpoch
+        && bytesEqual(block.lastBlockHash, final.lastBlockHash)
+        && bytesEqual(block.rewardsRoot, final.rewardsRoot)
+        && block.totalFee === final.totalFee
+        && block.result === final.result;
+      if (!sameFields) {
+        this.divergences.push({ epoch: block.lastEpoch, kind: 'cheat', reason: 'conflicting_endblock_after_done' });
+        this.dropped.invalid += 1;
+        return;
+      }
+      const signerCount = new Set(sigValid.map((ms) => ms.minerId)).size;
+      if (signerCount < QUORUM && fromId !== null && fromId !== undefined
+        && fromId !== this.id && this.minerPubKeys[fromId]) {
+        this.send(this.endBlockFinal.slice(), { to: fromId });
+        this.finalityResends += 1;
+      } else {
+        this.dropped.duplicates += 1;
+      }
+      return;
+    }
     if (this.phase === PHASE.EndSettlement || this.phase === PHASE.FrozenAudit) {
       if (!this.endBlockBase) {
         // Accept fields only if they refer to our known confirmed tip.
@@ -788,8 +812,15 @@ export class MinerNode {
       return;
     }
 
-    // Not in settlement: only a finalized (>=3 sig) EndBlock is accepted as a hard fact.
+    // Not in settlement: only a finalized (>=3 sig) EndBlock matching our confirmed tip is accepted as a hard fact.
     if (block.minerSigs.length >= QUORUM) {
+      const last = this.chain[this.chain.length - 1] || null;
+      const expectedLastHash = last ? last.hash : this.genesisHash;
+      const expectedLastEpoch = last ? last.epoch : 0;
+      if (block.lastEpoch !== expectedLastEpoch || !bytesEqual(block.lastBlockHash, expectedLastHash)) {
+        this.dropped.stale += 1;
+        return;
+      }
       const check = verifyEndBlock(block, this.minerPubKeys, this.verify, QUORUM);
       if (check.ok) {
         this.endBlockFinal = bytes.slice();
@@ -857,6 +888,13 @@ export class MinerNode {
     return encodeSyncReq({ sessionId: this.sessionId, epoch: this.chain.length });
   }
 
+  _currentEndBlockBytes() {
+    if (this.endBlockFinal) return this.endBlockFinal;
+    if (!this.endBlockBase || !this.endBlockSigs || !this.endBlockSigs.size) return null;
+    const minerSigs = [...this.endBlockSigs.entries()].sort((a, b) => a[0] - b[0]).map(([minerId, sig]) => ({ minerId, sig }));
+    return encodeEndBlock({ ...this.endBlockBase, minerSigs });
+  }
+
   _onSyncReq(msg, fromId) {
     if (fromId === null || fromId === undefined) return;
     if (!bytesEqual(msg.sessionId, this.sessionId)) return;
@@ -868,13 +906,20 @@ export class MinerNode {
       payloads: b.payloads.map((p) => bytesToHex(p)),
       commits: b.commits.map((c) => bytesToHex(c)),
     }));
-    const raw = encodeSyncResp({ sessionId: this.sessionId, epoch: from, blocks });
+    const eb = this._currentEndBlockBytes();
+    const raw = encodeSyncResp({
+      sessionId: this.sessionId,
+      epoch: from,
+      blocks,
+      endBlock: eb ? bytesToHex(eb) : null,
+    });
     this.send(raw, { to: fromId });
   }
 
-  _onSyncResp(msg) {
+  _onSyncResp(msg, fromId = null) {
     if (!bytesEqual(msg.sessionId, this.sessionId)) return;
     const blocks = msg.data && Array.isArray(msg.data.blocks) ? msg.data.blocks : [];
+    let reachedEnd = false;
     for (const rec of blocks) {
       const epoch = Number(rec.epoch);
       if (epoch < this.chain.length) continue;
@@ -915,9 +960,17 @@ export class MinerNode {
         this._resetEpochState();
         this.phase = PHASE.EndSettlement;
         this._startEndBlock(block.resultCode);
-        return;
+        reachedEnd = true;
+        break;
       }
     }
+    const ebHex = msg.data && typeof msg.data.endBlock === 'string' ? msg.data.endBlock : null;
+    if (ebHex) {
+      let eb = null;
+      try { eb = hexToBytes(ebHex); } catch { this.dropped.invalid += 1; }
+      if (eb) this._onEndBlock(eb, fromId);
+    }
+    if (reachedEnd) return;
     if (this.phase === PHASE.Done || this.phase === PHASE.EndSettlement || this.phase === PHASE.FrozenAudit) return;
     if (this.chain.length > this.epoch) {
       this.epoch = this.chain.length;
@@ -930,17 +983,44 @@ export class MinerNode {
   // -------------------------------------------------------------------------
 
   handleMessage(bytes, fromId = null) {
-    if (this.finished) return;
     const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     if (!buf.length) return;
     if (buf.length < 2) { this.dropped.invalid += 1; return; }
     // BLOCK_HEADER has no type byte (offset 0 is version); length + version identifies it.
     if (buf.length === BLOCK_HEADER_SIZE && buf[0] === PROTOCOL_VERSION) {
-      this._onHeader(buf);
+      if (this.finished) this.dropped.late += 1;
+      else this._onHeader(buf);
       return;
     }
     const type = buf[1];
     try {
+      if (this.finished) {
+        // Post-finality control plane: keep serving finality to lagging peers, accept
+        // heartbeats for liveness accounting, and ignore everything else as late.
+        switch (type) {
+          case MSG.SYNC: {
+            const msg = decodeSync(buf);
+            if (msg.subtype === SYNC_SUBTYPE.REQ) this._onSyncReq(msg, fromId);
+            else if (msg.subtype === SYNC_SUBTYPE.RESP) this.dropped.late += 1;
+            else this.dropped.invalid += 1;
+            break;
+          }
+          case MSG.END_BLOCK:
+            this._onEndBlock(buf, fromId);
+            break;
+          case MSG.HEARTBEAT:
+            this._onHeartbeat(buf);
+            break;
+          case MSG.TX_COMMIT:
+          case MSG.TX_REVEAL:
+          case MSG.VOTE:
+            this.dropped.late += 1;
+            break;
+          default:
+            this.dropped.invalid += 1;
+        }
+        return;
+      }
       switch (type) {
         case MSG.TX_COMMIT:
           this._onCommit(buf);
@@ -954,11 +1034,11 @@ export class MinerNode {
         case MSG.SYNC: {
           const msg = decodeSync(buf);
           if (msg.subtype === SYNC_SUBTYPE.REQ) this._onSyncReq(msg, fromId);
-          else if (msg.subtype === SYNC_SUBTYPE.RESP) this._onSyncResp(msg);
+          else if (msg.subtype === SYNC_SUBTYPE.RESP) this._onSyncResp(msg, fromId);
           break;
         }
         case MSG.END_BLOCK:
-          this._onEndBlock(buf);
+          this._onEndBlock(buf, fromId);
           break;
         case MSG.HEARTBEAT:
           this._onHeartbeat(buf);
