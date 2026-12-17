@@ -27,6 +27,10 @@ import {
 import { blake3 } from './blake3.js';
 import { cloneDuelState, deserializeCoreState, executeDuelEpoch, duelStateRoot } from './core.js';
 import { validateChainParams } from './params.js';
+import {
+  FinalityOutbox, DEFAULT_FINALITY_RETRY_MS, DEFAULT_FINALITY_MAX_ATTEMPTS,
+  finalityStorageKey as defaultFinalityStorageKey,
+} from './finality-outbox.js';
 
 export const QUORUM = 3;
 export const MINER_COUNT = 4;
@@ -103,6 +107,9 @@ export class MinerNode {
     onViolation = null, onPlayerAudit = null,
     syncPageSize = DEFAULT_SYNC_PAGE_SIZE, syncMaxRetries = DEFAULT_SYNC_MAX_RETRIES,
     syncRetryMs = DEFAULT_SYNC_RETRY_MS, syncMaxPages = DEFAULT_SYNC_MAX_PAGES,
+    finalityPush = true, finalityRetryMs = DEFAULT_FINALITY_RETRY_MS,
+    finalityMaxAttempts = DEFAULT_FINALITY_MAX_ATTEMPTS,
+    finalityStorage = null, finalityStorageKey = null,
   }) {
     if (!genesis) throw new Error('genesis required');
     if (!Number.isInteger(syncPageSize) || syncPageSize < 1 || syncPageSize > MAX_SYNC_PAGE_BLOCKS) {
@@ -111,6 +118,16 @@ export class MinerNode {
     if (!Number.isInteger(syncMaxRetries) || syncMaxRetries < 0) throw new RangeError('syncMaxRetries must be a non-negative integer');
     if (!Number.isInteger(syncRetryMs) || syncRetryMs < 1) throw new RangeError('syncRetryMs must be a positive integer');
     if (!Number.isInteger(syncMaxPages) || syncMaxPages < 1) throw new RangeError('syncMaxPages must be a positive integer');
+    if (typeof finalityPush !== 'boolean') throw new TypeError('finalityPush must be a boolean');
+    if (!Number.isInteger(finalityRetryMs) || finalityRetryMs < 1) throw new RangeError('finalityRetryMs must be a positive integer');
+    if (!Number.isInteger(finalityMaxAttempts) || finalityMaxAttempts < 1) throw new RangeError('finalityMaxAttempts must be a positive integer');
+    if (finalityStorage !== null && (typeof finalityStorage !== 'object'
+      || typeof finalityStorage.getItem !== 'function' || typeof finalityStorage.setItem !== 'function')) {
+      throw new TypeError('finalityStorage must provide getItem/setItem');
+    }
+    if (finalityStorageKey !== null && (typeof finalityStorageKey !== 'string' || !finalityStorageKey.length)) {
+      throw new TypeError('finalityStorageKey must be a non-empty string or null');
+    }
     this.id = id;
     this.sign = sign;
     this.verify = verify;
@@ -128,6 +145,15 @@ export class MinerNode {
     this.syncMaxRetries = syncMaxRetries;
     this.syncRetryMs = syncRetryMs;
     this.syncMaxPages = syncMaxPages;
+    this.finalityPush = finalityPush;
+    this.finalityRetryMs = finalityRetryMs;
+    this.finalityMaxAttempts = finalityMaxAttempts;
+    this.finalityStorage = finalityStorage;
+    this.finalityStorageKey = finalityStorageKey;
+    this.finalityOutbox = null;
+    this.finalityPushes = 0;
+    this.finalityAcksSent = 0;
+    this.finalityAcksReceived = 0;
 
     this.sessionId = fixed16(genesis.sessionId, 'sessionId');
     this.params = { ...genesis.params };
@@ -307,6 +333,7 @@ export class MinerNode {
   }
 
   stats() {
+    const fs = this.finalityOutbox ? this.finalityOutbox.stats() : null;
     return {
       id: this.id,
       phase: this.phase,
@@ -324,6 +351,14 @@ export class MinerNode {
       gossipRelayed: this.gossipRelayed,
       gossipRetransmits: this.gossipRetransmits,
       finalityResends: this.finalityResends,
+      finalityPush: this.finalityPush,
+      finalityStarted: Boolean(this.finalityOutbox),
+      finalityPushes: this.finalityPushes,
+      finalityAcksSent: this.finalityAcksSent,
+      finalityAcksReceived: this.finalityAcksReceived,
+      finalityDelivered: fs ? fs.delivered : 0,
+      finalityPending: fs ? fs.pending : 0,
+      finalityExhausted: fs ? fs.exhausted : 0,
       syncActive: this.sync.active,
       syncAwaiting: this.sync.awaiting,
       syncRequests: this.syncRequests,
@@ -349,7 +384,11 @@ export class MinerNode {
 
   tick(now) {
     this.now = Math.max(this.now, now);
-    if (!this.started || this.finished) return;
+    if (!this.started) return;
+    if (this.finished) {
+      if (this.finalityOutbox) this.finalityOutbox.tick(this.now);
+      return;
+    }
     if (this.sync.active && this.sync.awaiting) {
       this._maybeRetrySync();
       return;
@@ -829,6 +868,17 @@ export class MinerNode {
         this.finalityResends += 1;
       } else {
         this.dropped.duplicates += 1;
+        if (signerCount >= QUORUM && fromId !== null && fromId !== undefined
+          && fromId !== this.id && this.minerPubKeys[fromId] && this.finalityPush) {
+          // A finalized duplicate from a known peer proves that peer holds the final
+          // result; acknowledge it with a targeted Done heartbeat so the peer drains
+          // our direction of its outbox as well.
+          if (this.finalityOutbox && this.finalityOutbox.ack(fromId, this.now)) {
+            this.finalityAcksReceived += 1;
+          }
+          this._sendHeartbeat(fromId);
+          this.finalityAcksSent += 1;
+        }
       }
       return;
     }
@@ -884,12 +934,7 @@ export class MinerNode {
       }
       const check = verifyEndBlock(block, this.minerPubKeys, this.verify, QUORUM);
       if (check.ok) {
-        this.endBlockFinal = bytes.slice();
-        this.endBlockFinalDecoded = block;
-        this.phase = PHASE.Done;
-        this.finished = true;
-        this._closeSyncSessionOnFinish();
-        if (this.onEndBlock) this.onEndBlock(this.endBlockFinal, block);
+        this._enterDone(bytes.slice(), block);
       }
     }
   }
@@ -909,19 +954,83 @@ export class MinerNode {
     const decoded = decodeEndBlock(bytes);
     const check = verifyEndBlock(decoded, this.minerPubKeys, this.verify, QUORUM);
     if (!check.ok) return;
-    this.endBlockFinal = bytes;
+    this._enterDone(bytes, decoded);
+  }
+
+  _enterDone(endBlockBytes, decoded) {
+    this.endBlockFinal = endBlockBytes;
     this.endBlockFinalDecoded = decoded;
     this.phase = PHASE.Done;
     this.finished = true;
     this._closeSyncSessionOnFinish();
-    if (this.onEndBlock) this.onEndBlock(bytes, decoded);
+    this._startFinalityOutbox();
+    if (this.onEndBlock) this.onEndBlock(this.endBlockFinal, decoded);
+  }
+
+  _startFinalityOutbox() {
+    if (!this.finalityPush || this.finalityOutbox || !this.endBlockFinal) return;
+    const peers = this.minerIds.filter((mid) => mid !== this.id);
+    const storageKey = this.finalityStorage
+      ? (this.finalityStorageKey || defaultFinalityStorageKey(this.sessionId, this.id))
+      : null;
+    this.finalityOutbox = new FinalityOutbox({
+      sessionId: this.sessionId,
+      endBlock: this.endBlockFinal,
+      tipHash: this.tipHash,
+      peers,
+      send: (bytes, opts) => {
+        this.finalityPushes += 1;
+        this.send(bytes, opts);
+      },
+      now: this.now,
+      retryMs: this.finalityRetryMs,
+      maxAttempts: this.finalityMaxAttempts,
+      storage: this.finalityStorage,
+      storageKey,
+    });
+    this.finalityOutbox.start(this.now);
+  }
+
+  finalityState() {
+    const fs = this.finalityOutbox ? this.finalityOutbox.stats() : null;
+    return {
+      enabled: this.finalityPush,
+      started: Boolean(this.finalityOutbox),
+      restored: fs ? fs.restored : false,
+      totalPeers: this.minerIds.length - 1,
+      delivered: fs ? fs.delivered : 0,
+      pending: fs ? fs.pending : 0,
+      exhausted: fs ? fs.exhausted : 0,
+      attempts: fs ? fs.attempts : 0,
+      retries: fs ? fs.retries : 0,
+      sendErrors: fs ? fs.sendErrors : 0,
+      persistenceErrors: fs ? fs.persistenceErrors : 0,
+      storageKey: fs ? fs.storageKey : null,
+      pushes: this.finalityPushes,
+      acksSent: this.finalityAcksSent,
+      acksReceived: this.finalityAcksReceived,
+      peers: this.finalityOutbox ? this.finalityOutbox.peerStates() : [],
+    };
+  }
+
+  /** Re-arm exhausted/undelivered finality peers after reconnect. Returns peers retried. */
+  retryFinality(peerId = null, now = this.now) {
+    if (!this.finalityOutbox) return 0;
+    this.now = Math.max(this.now, now);
+    let count = 0;
+    for (const mid of this.minerIds) {
+      if (mid === this.id) continue;
+      if (peerId !== null && peerId !== undefined && mid !== peerId) continue;
+      if (this.finalityOutbox.retryPeer(mid, this.now) > 0) count += 1;
+    }
+    return count;
   }
 
   // -------------------------------------------------------------------------
   // Heartbeat / sync
   // -------------------------------------------------------------------------
 
-  _sendHeartbeat() {
+  _sendHeartbeat(toId = null) {
     const hb = signHeartbeat({
       sessionId: this.sessionId,
       epoch: this.epoch,
@@ -930,7 +1039,8 @@ export class MinerNode {
       minerId: this.id,
       tipHash: this.tipHash,
     }, this.sign);
-    this.send(hb);
+    if (toId === null || toId === undefined) this.send(hb);
+    else this.send(hb, { to: toId });
   }
 
   _onHeartbeat(bytes) {
@@ -940,6 +1050,10 @@ export class MinerNode {
     const pk = this.minerPubKeys[hb.minerId];
     if (!pk || !this.verify(pk, hb.preimage, hb.sig)) { this.dropped.invalid += 1; return; }
     this.lastSeen.set(hb.minerId, this.now);
+    if (this.finished && this.finalityOutbox && hb.phase === PHASE.Done
+      && bytesEqual(hb.tipHash, this.tipHash)) {
+      if (this.finalityOutbox.ack(hb.minerId, this.now)) this.finalityAcksReceived += 1;
+    }
   }
 
   isPeerOffline(minerId, now = this.now) {

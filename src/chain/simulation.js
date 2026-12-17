@@ -119,6 +119,8 @@ export function createSimulation({
   engine = defaultEngine, latencyMs = 0, dropFn = null, partitionFn = null, latencyFn = null,
   playerKeys = null, minerKeys = null, rulesHash = null, network = null,
   syncPageSize = undefined, syncMaxRetries = undefined, syncRetryMs = undefined, syncMaxPages = undefined,
+  finalityPush = undefined, finalityRetryMs = undefined, finalityMaxAttempts = undefined,
+  finalityStorage = null, finalityStorageKey = null,
 } = {}) {
   const pErrs = validateChainParams(params);
   if (pErrs.length) throw new Error(`invalid params: ${pErrs.join('; ')}`);
@@ -197,6 +199,13 @@ export function createSimulation({
       syncMaxRetries,
       syncRetryMs,
       syncMaxPages,
+      ...(finalityPush === undefined ? {} : { finalityPush }),
+      ...(finalityRetryMs === undefined ? {} : { finalityRetryMs }),
+      ...(finalityMaxAttempts === undefined ? {} : { finalityMaxAttempts }),
+      // Shared storage adapters stay collision-free because each node derives a
+      // miner-scoped key unless the caller explicitly supplies finalityStorageKey.
+      finalityStorage,
+      finalityStorageKey,
     });
     net.add(node);
     return node;
