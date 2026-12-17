@@ -260,6 +260,9 @@ test('MinerRuntime validates options, derives pure signers, routes events and cl
   assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, onEvent: 'x' }), /onEvent/);
   assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, syncOnPeerUp: 1 }), /syncOnPeerUp/);
   assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, retryFinalityOnPeerUp: 0 }), /retryFinalityOnPeerUp/);
+  assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, autoTick: 'yes' }), /autoTick/);
+  assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, tickIntervalMs: 0 }), /tickIntervalMs/);
+  assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, replayPeerUpOnStart: 1 }), /replayPeerUpOnStart/);
   assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, nodeOptions: [] }), /nodeOptions/);
   assert.throws(() => new MinerRuntime({ ...base, sign: sim.miners[0].signer.sign, transportOptions: null }), /transportOptions/);
   assert.throws(() => new MinerRuntime(base), /sign function or keyPair is required/);
@@ -302,15 +305,22 @@ test('MinerRuntime validates options, derives pure signers, routes events and cl
   assert.equal(verifyBytes(sim.miners[0].publicKey, sample, sig), true);
   assert.equal(pureVerifyBytes(sim.miners[0].publicKey, sample, sig), true);
 
-  // peer-up before start records action but does not send SYNC_REQ.
+  // peer-up before start is queued (deduped) and replayed once the runtime starts.
   mesh0._dispatch('link', { peerId: 'mesh-1', open: true });
-  assert.equal(peerUpEvents, 1);
+  mesh0._dispatch('link', { peerId: 'mesh-1', open: true });
+  assert.equal(peerUpEvents, 2);
   assert.equal(events[events.length - 1].payload.runtimeAction, 'not-started');
   assert.equal(runtime.stats().resyncRequests, 0);
-  assert.equal(runtime.stats().peerUps, 1);
+  assert.equal(runtime.stats().peerUps, 2);
+  assert.equal(runtime.stats().pendingPeerUps, 1);
 
   assert.equal(runtime.start(0), true);
   assert.equal(runtime.start(1), false);
+  assert.equal(runtime.stats().pendingPeerUps, 0);
+  assert.equal(runtime.stats().peerUpReplays, 1);
+  assert.equal(runtime.stats().resyncRequests, 1);
+  assert.ok(events.some((e) => e.type === 'peer-up-replay' && e.payload.peerId === 1 && e.payload.runtimeAction === 'sync-requested'));
+  assert.equal(runtime.stats().timerActive, false);
   runtime.tick(5);
   assert.equal(runtime.node.now, 5);
   assert.equal(runtime.receive({ k: 'game', text: 'ignore me' }, 'mesh-1'), 'ignored');
@@ -511,6 +521,119 @@ test('MinerRuntime auto-requests SYNC_REQ on peer-up and retries finality until 
   }
   assert.equal(lag.node.finalityState().attempts, 3);
   assert.equal(lag.node.finalityState().pushes, 3);
+});
+
+test('MinerRuntime timer, peer-up replay options and transport reliability pass-through', async () => {
+  const sim = makeSim();
+  const net = new RuntimeMeshNet();
+  const mesh0 = net.createMesh('mesh-0');
+  const mesh1 = net.createMesh('mesh-1');
+  const mapping = ['mesh-0', 'mesh-1', 'mesh-2', 'mesh-3'];
+  const base = {
+    id: 0,
+    genesis: sim.genesis,
+    peerIds: mapping,
+    sign: sim.miners[0].signer.sign,
+    clock: () => net.now,
+  };
+  const waitFor = async (predicate, label, tries = 240) => {
+    for (let i = 0; i < tries; i += 1) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  };
+
+  // peer-up before start: deduped, peer-down removes queued entry, start replays once.
+  const eventsA = [];
+  const runtimeA = new MinerRuntime({
+    ...base,
+    mesh: mesh0,
+    onEvent: (type, payload) => eventsA.push({ type, payload }),
+  });
+  mesh0._dispatch('link', { peerId: 'mesh-1', open: true });
+  mesh0._dispatch('link', { peerId: 'mesh-1', open: true });
+  mesh0._dispatch('link', { peerId: 'mesh-2', open: true });
+  mesh0._dispatch('link', { peerId: 'mesh-2', open: false });
+  assert.equal(runtimeA.stats().pendingPeerUps, 1);
+  runtimeA.start(0);
+  assert.equal(runtimeA.stats().pendingPeerUps, 0);
+  assert.equal(runtimeA.stats().peerUpReplays, 1);
+  assert.equal(runtimeA.stats().resyncRequests, 1);
+  const replayEvent = eventsA.find((e) => e.type === 'peer-up-replay');
+  assert.equal(replayEvent.payload.peerId, 1);
+  assert.equal(replayEvent.payload.runtimeAction, 'sync-requested');
+  await runtimeA.flush();
+  runtimeA.close();
+
+  const runtimeNoReplay = new MinerRuntime({
+    ...base,
+    mesh: mesh0,
+    replayPeerUpOnStart: false,
+  });
+  mesh0._dispatch('link', { peerId: 'mesh-1', open: false });
+  mesh0._dispatch('link', { peerId: 'mesh-1', open: true });
+  assert.equal(runtimeNoReplay.stats().pendingPeerUps, 0);
+  assert.equal(runtimeNoReplay.stats().peerUps, 1);
+  runtimeNoReplay.start(0);
+  assert.equal(runtimeNoReplay.stats().peerUpReplays, 0);
+  assert.equal(runtimeNoReplay.stats().resyncRequests, 0);
+  runtimeNoReplay.close();
+
+  // autoTick drives tick() from setInterval and close() stops the timer.
+  let clockValue = 0;
+  const auto = new MinerRuntime({
+    ...base,
+    id: 1,
+    mesh: mesh1,
+    sign: sim.miners[1].signer.sign,
+    clock: () => clockValue,
+    autoTick: true,
+    tickIntervalMs: 5,
+  });
+  assert.equal(auto.stats().autoTick, true);
+  assert.equal(auto.stats().timerActive, false);
+  auto.start(0);
+  assert.equal(auto.stats().timerActive, true);
+  await waitFor(() => auto.stats().timerTicks >= 2, 'timer ticks');
+  clockValue = 25;
+  await waitFor(() => auto.node.now === 25, 'auto tick clock advance');
+  const ticksAtClose = auto.stats().timerTicks;
+  auto.close();
+  assert.equal(auto.stats().timerActive, false);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(auto.stats().timerTicks, ticksAtClose);
+
+  // Invalid clock during a timer tick is isolated and counted.
+  let badClock = 0;
+  const flaky = new MinerRuntime({
+    ...base,
+    id: 1,
+    mesh: mesh1,
+    sign: sim.miners[1].signer.sign,
+    clock: () => badClock,
+    autoTick: true,
+    tickIntervalMs: 5,
+  });
+  flaky.start(0);
+  badClock = Number.NaN;
+  await waitFor(() => flaky.stats().timerErrors >= 1, 'timer error');
+  assert.equal(flaky.stats().timerActive, true);
+  flaky.close();
+  assert.equal(flaky.stats().timerActive, false);
+
+  // transportOptions.reliable passes through to the browser-safe transport.
+  const reliable = new MinerRuntime({
+    ...base,
+    id: 1,
+    mesh: mesh1,
+    sign: sim.miners[1].signer.sign,
+    transportOptions: { reliable: true, ackTimeoutMs: 30, ackMaxRetries: 1 },
+  });
+  assert.equal(reliable.stats().transport.reliable, true);
+  assert.equal(reliable.stats().transport.ackTimeoutMs, 30);
+  assert.equal(reliable.stats().transport.ackMaxRetries, 1);
+  reliable.close();
 });
 
 test('browser-safe chain runtime has no Node imports and build-site copies its full closure', async () => {

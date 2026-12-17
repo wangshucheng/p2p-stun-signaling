@@ -461,3 +461,175 @@ test('transport clears incomplete buffers on link close/reset and real PartyMesh
   transport.attach();
   assert.equal(transport.stats().attached, true);
 });
+
+test('transport reliable mode retries until ACK, suppresses duplicates and cancels on peer-down', async () => {
+  const mapping = ['peer-a', 'peer-b', 'peer-c'];
+  const meshA = new FakeMesh('peer-a', 'peer-a');
+  const meshB = new FakeMesh('peer-b', 'peer-a');
+  let clock = 0;
+  const receivedB = [];
+  const tA = new MeshChainTransport({
+    mesh: meshA,
+    localId: 0,
+    peerIds: mapping,
+    chunkBytes: 8,
+    maxMessageBytes: 32,
+    maxFragments: 4,
+    reliable: true,
+    ackTimeoutMs: 50,
+    ackMaxRetries: 2,
+    maxDeliveredIds: 2,
+    deliveredIdTtlMs: 1000,
+    reliableMaxPending: 4,
+    now: () => clock,
+  });
+  const tB = new MeshChainTransport({
+    mesh: meshB,
+    localId: 1,
+    peerIds: mapping,
+    chunkBytes: 8,
+    maxMessageBytes: 32,
+    maxFragments: 4,
+    now: () => clock,
+    onMessage: (bytes, from, meta) => receivedB.push({ bytes, from, meta }),
+  });
+
+  // Constructor validation and per-call override type check.
+  assert.throws(() => new MeshChainTransport({ mesh: meshA, localId: 0, peerIds: mapping, reliable: 'yes' }), /reliable/);
+  assert.throws(() => new MeshChainTransport({ mesh: meshA, localId: 0, peerIds: mapping, ackTimeoutMs: 0 }), /ackTimeoutMs/);
+  assert.throws(() => new MeshChainTransport({ mesh: meshA, localId: 0, peerIds: mapping, ackMaxRetries: 33 }), /ackMaxRetries/);
+  assert.throws(() => new MeshChainTransport({ mesh: meshA, localId: 0, peerIds: mapping, maxDeliveredIds: 0 }), /maxDeliveredIds/);
+  assert.throws(() => new MeshChainTransport({ mesh: meshA, localId: 0, peerIds: mapping, reliableMaxPending: 0 }), /reliableMaxPending/);
+  assert.throws(() => new MeshChainTransport({ mesh: meshA, localId: 0, peerIds: mapping, deliveredIdTtlMs: -1 }), /deliveredIdTtlMs/);
+  assert.throws(() => tA.send(new Uint8Array([1]), { to: 1, reliable: 'yes' }), /reliable must be a boolean/);
+
+  const deliverToB = (envs) => {
+    let status = '';
+    for (const env of envs) status = tB.receive(env, 'peer-a', 'dc');
+    return status;
+  };
+
+  // Initial reliable delivery: fragments carry a:1, receiver ACKs once, sender drains.
+  const payload = new Uint8Array(16);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = i + 1;
+  let start = meshA.sent.length;
+  assert.equal(await tA.send(payload, { to: 1 }), true);
+  await tA.flush();
+  const first = meshA.sent.slice(start);
+  assert.equal(first.length, 2);
+  assert.ok(first.every((item) => item.data[CHAIN_ENVELOPE_KEY].a === 1));
+  assert.equal(first[0].data[CHAIN_ENVELOPE_KEY].id, first[1].data[CHAIN_ENVELOPE_KEY].id);
+  assert.equal(tA.stats().reliableRequests, 1);
+  assert.equal(tA.stats().pendingReliable, 1);
+
+  assert.equal(deliverToB(first.map((item) => item.data)), 'delivered');
+  assert.equal(receivedB.length, 1);
+  assert.deepEqual(receivedB[0].bytes, payload);
+  const ack1 = meshB.sent[meshB.sent.length - 1].data;
+  assert.deepEqual(ack1, {
+    [CHAIN_ENVELOPE_KEY]: { v: 1, t: 'ack', id: first[0].data[CHAIN_ENVELOPE_KEY].id },
+  });
+  assert.equal(tA.receive(ack1, 'peer-b', 'dc'), 'ack');
+  assert.equal(tA.stats().acksReceived, 1);
+  assert.equal(tA.stats().reliableAcked, 1);
+  assert.equal(tA.stats().pendingReliable, 0);
+  assert.equal(tB.stats().acksSent, 1);
+  assert.equal(tB.stats().messagesReceived, 1);
+
+  // Drop the next ACK, retransmit after ackTimeoutMs, suppress duplicate delivery on the receiver.
+  start = meshA.sent.length;
+  assert.equal(await tA.send(payload, { to: 1 }), true);
+  await tA.flush();
+  const second = meshA.sent.slice(start);
+  assert.equal(second.length, 2);
+  assert.equal(deliverToB(second.map((item) => item.data)), 'delivered');
+  assert.equal(receivedB.length, 2);
+  const acksBefore = meshB.sent.length;
+  assert.equal(acksBefore, 2);
+  clock = 50;
+  tA.prune();
+  await tA.flush();
+  assert.equal(tA.stats().retransmitMessages, 1);
+  assert.equal(tA.stats().retransmitFragments, 2);
+  assert.equal(tA.stats().pendingReliable, 1);
+  const retried = meshA.sent.slice(start + second.length);
+  assert.equal(retried.length, 2);
+  assert.equal(deliverToB(retried.map((item) => item.data)), 'duplicate');
+  assert.equal(receivedB.length, 2, 'duplicate retransmission must not reach onMessage twice');
+  assert.equal(tB.stats().duplicateDelivered, 1);
+  assert.equal(meshB.sent.length, 3);
+  const ack2 = meshB.sent[2].data;
+  assert.equal(tA.receive(ack2, 'peer-b', 'dc'), 'ack');
+  assert.equal(tA.stats().reliableAcked, 2);
+  assert.equal(tA.stats().pendingReliable, 0);
+
+  // Bounded retries: initial + ackMaxRetries retransmissions, then timeout stats.
+  start = meshA.sent.length;
+  assert.equal(await tA.send(new Uint8Array([7, 7]), { to: 2 }), true);
+  await tA.flush();
+  assert.equal(meshA.sent.slice(start).length, 1);
+  assert.equal(tA.stats().pendingReliable, 1);
+  clock = 100;
+  tA.prune();
+  await tA.flush();
+  assert.equal(tA.stats().retransmitMessages, 2);
+  assert.equal(tA.stats().retransmitFragments, 3);
+  clock = 150;
+  tA.prune();
+  await tA.flush();
+  assert.equal(tA.stats().retransmitMessages, 3);
+  assert.equal(tA.stats().retransmitFragments, 4);
+  assert.equal(tA.stats().pendingReliable, 1);
+  clock = 200;
+  tA.prune();
+  assert.equal(tA.stats().reliableTimedOut, 1);
+  assert.equal(tA.stats().pendingReliable, 0);
+  clock = 500;
+  tA.prune();
+  assert.equal(tA.stats().retransmitMessages, 3);
+
+  // Unknown/malformed ACKs never corrupt pending state.
+  assert.equal(tA.receive({ [CHAIN_ENVELOPE_KEY]: { v: 1, t: 'ack', id: 'nope' } }, 'peer-b'), 'ack');
+  assert.equal(tA.stats().unknownAcks, 1);
+  const invalidBefore = tA.stats().invalidFragments;
+  assert.equal(tA.receive({ [CHAIN_ENVELOPE_KEY]: { v: 1, t: 'ack' } }, 'peer-b'), 'invalid');
+  assert.equal(tA.receive({ [CHAIN_ENVELOPE_KEY]: { v: 1, t: 'ack', id: 'x', extra: 1 } }, 'peer-b'), 'invalid');
+  assert.equal(tA.stats().invalidFragments, invalidBefore + 2);
+
+  // Reliable broadcast tracks each target independently; ack one target and peer-down cancels the rest.
+  start = meshA.sent.length;
+  assert.equal(await tA.send(new Uint8Array([1, 2, 3])), true);
+  await tA.flush();
+  const broadcast = meshA.sent.slice(start);
+  assert.equal(broadcast.length, 1);
+  assert.equal(broadcast[0].kind, 'broadcast');
+  assert.equal(broadcast[0].data[CHAIN_ENVELOPE_KEY].a, 1);
+  assert.equal(tA.stats().pendingReliable, 2);
+  const broadcastId = broadcast[0].data[CHAIN_ENVELOPE_KEY].id;
+  assert.equal(tA.receive({ [CHAIN_ENVELOPE_KEY]: { v: 1, t: 'ack', id: broadcastId } }, 'peer-b'), 'ack');
+  assert.equal(tA.stats().pendingReliable, 1);
+  meshA._emit('link', { peerId: 'peer-c', open: false });
+  assert.equal(tA.stats().pendingReliable, 0);
+  assert.equal(tA.stats().reliableCancelled, 1);
+
+  // Per-call reliable override and pending cap.
+  const overrideMesh = new FakeMesh('peer-a', 'peer-a');
+  const override = new MeshChainTransport({
+    mesh: overrideMesh, localId: 0, peerIds: mapping, chunkBytes: 8, maxMessageBytes: 32, maxFragments: 4, now: () => 0,
+  });
+  assert.equal(await override.send(new Uint8Array([9]), { to: 1, reliable: true }), true);
+  await override.flush();
+  assert.equal(override.stats().pendingReliable, 1);
+  assert.equal(overrideMesh.sent[0].data[CHAIN_ENVELOPE_KEY].a, 1);
+  override.detach();
+  assert.equal(override.stats().pendingReliable, 0);
+  assert.equal(override.stats().reliableCancelled, 1);
+
+  const limitedMesh = new FakeMesh('peer-a', 'peer-a');
+  const limited = new MeshChainTransport({
+    mesh: limitedMesh, localId: 0, peerIds: mapping, reliable: true, reliableMaxPending: 1, now: () => 0,
+  });
+  assert.equal(await limited.send(new Uint8Array([1])), false);
+  assert.equal(limited.stats().reliableRejected, 1);
+  assert.equal(limited.stats().pendingReliable, 0);
+});

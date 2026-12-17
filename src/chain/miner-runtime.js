@@ -8,11 +8,15 @@
  *   consensus node, and keeps the node clock driven by `start()` / `tick()`.
  * - On transport `peer-up`: if the node is finished, retries the bounded
  *   Done-finality outbox for that peer; otherwise sends one bounded `SYNC_REQ`
- *   (unless a sync request is already awaiting a response).
+ *   (unless a sync request is already awaiting a response). A `peer-up` seen
+ *   before `start()` is queued and replayed once the node starts.
+ * - Optional built-in ticker (`autoTick: true`, `tickIntervalMs`) can drive
+ *   `tick()` from `setInterval`; it is opt-in so deterministic harnesses keep
+ *   full control of virtual time. Timer handles are unref'd in Node.
  *
- * It deliberately does not create timers, WebRTC links or a domain UI. The page
- * (or a test harness) calls `start()` plus `tick()` on its own ticker and owns
- * the mesh lifecycle. No Node.js imports are used here.
+ * It deliberately does not create WebRTC links or a domain UI. The page (or a
+ * test harness) starts the runtime, optionally enables autoTick, and owns the
+ * mesh lifecycle. No Node.js imports are used here.
  */
 import { MinerNode } from './consensus.js';
 import { MeshChainTransport } from './transport.js';
@@ -58,6 +62,9 @@ export class MinerRuntime {
       onEvent = null,
       syncOnPeerUp = true,
       retryFinalityOnPeerUp = true,
+      autoTick = false,
+      tickIntervalMs = 50,
+      replayPeerUpOnStart = true,
     } = options;
 
     if (!mesh || typeof mesh.sendTo !== 'function') throw new TypeError('mesh.sendTo is required');
@@ -66,6 +73,11 @@ export class MinerRuntime {
     if (onEvent !== null && typeof onEvent !== 'function') throw new TypeError('onEvent must be a function or null');
     if (typeof syncOnPeerUp !== 'boolean') throw new TypeError('syncOnPeerUp must be a boolean');
     if (typeof retryFinalityOnPeerUp !== 'boolean') throw new TypeError('retryFinalityOnPeerUp must be a boolean');
+    if (typeof autoTick !== 'boolean') throw new TypeError('autoTick must be a boolean');
+    if (typeof tickIntervalMs !== 'number' || !Number.isFinite(tickIntervalMs) || tickIntervalMs < 1) {
+      throw new RangeError('tickIntervalMs must be a finite number >= 1');
+    }
+    if (typeof replayPeerUpOnStart !== 'boolean') throw new TypeError('replayPeerUpOnStart must be a boolean');
     if (!isPlainObject(nodeOptions)) throw new TypeError('nodeOptions must be an object');
     if (!isPlainObject(transportOptions)) throw new TypeError('transportOptions must be an object');
 
@@ -84,6 +96,9 @@ export class MinerRuntime {
     this.onEvent = onEvent;
     this.syncOnPeerUp = syncOnPeerUp;
     this.retryFinalityOnPeerUp = retryFinalityOnPeerUp;
+    this.autoTick = autoTick;
+    this.tickIntervalMs = tickIntervalMs;
+    this.replayPeerUpOnStart = replayPeerUpOnStart;
     this.started = false;
     this.closed = false;
     this.sendCalls = 0;
@@ -94,6 +109,11 @@ export class MinerRuntime {
     this.resyncSkipped = 0;
     this.finalityRetries = 0;
     this.eventErrors = 0;
+    this.timerTicks = 0;
+    this.timerErrors = 0;
+    this.peerUpReplays = 0;
+    this._timer = null;
+    this._pendingPeerUps = new Set();
 
     const {
       send: _send,
@@ -179,6 +199,15 @@ export class MinerRuntime {
     );
   }
 
+  _emitEvent(type, payload) {
+    if (!this.onEvent) return;
+    try {
+      this.onEvent(type, payload);
+    } catch {
+      this.eventErrors += 1;
+    }
+  }
+
   _handleTransportEvent(type, payload) {
     let enriched = payload;
     if (type === 'peer-up') {
@@ -187,7 +216,12 @@ export class MinerRuntime {
       let action = 'none';
       let finalityRetried = 0;
       if (peerId !== null && peerId !== undefined) {
-        if (this.node.finished) {
+        if (!this.node.started) {
+          if (this.replayPeerUpOnStart && this.syncOnPeerUp && !this.closed) {
+            this._pendingPeerUps.add(peerId);
+          }
+          action = this.syncOnPeerUp ? 'not-started' : 'sync-disabled';
+        } else if (this.node.finished) {
           if (this.retryFinalityOnPeerUp) {
             const retried = this.node.retryFinality(peerId, this.node.now);
             if (retried > 0) {
@@ -201,9 +235,7 @@ export class MinerRuntime {
             action = 'finality-disabled';
           }
         } else if (this.syncOnPeerUp) {
-          if (!this.node.started) {
-            action = 'not-started';
-          } else if (this.node.sync && this.node.sync.active && this.node.sync.awaiting) {
+          if (this.node.sync && this.node.sync.active && this.node.sync.awaiting) {
             this.resyncSkipped += 1;
             action = 'sync-busy';
           } else {
@@ -223,14 +255,72 @@ export class MinerRuntime {
       enriched = { ...(payload || {}), runtimeAction: action, finalityRetried };
     } else if (type === 'peer-down') {
       this.peerDowns += 1;
+      const peerId = payload ? payload.peerId : null;
+      if (peerId !== null && peerId !== undefined) this._pendingPeerUps.delete(peerId);
     }
-    if (this.onEvent) {
-      try {
-        this.onEvent(type, enriched);
-      } catch {
-        this.eventErrors += 1;
+    this._emitEvent(type, enriched);
+  }
+
+  _replayPendingPeerUps() {
+    if (this._pendingPeerUps.size === 0) return;
+    const peerIds = [...this._pendingPeerUps];
+    this._pendingPeerUps.clear();
+    for (const peerId of peerIds) {
+      this.peerUpReplays += 1;
+      let action = 'none';
+      let finalityRetried = 0;
+      if (this.node.finished) {
+        if (this.retryFinalityOnPeerUp) {
+          const retried = this.node.retryFinality(peerId, this.node.now);
+          if (retried > 0) {
+            this.finalityRetries += retried;
+            finalityRetried = retried;
+            action = 'finality-retry';
+          } else {
+            action = 'finality-idle';
+          }
+        } else {
+          action = 'finality-disabled';
+        }
+      } else if (this.syncOnPeerUp) {
+        if (this.node.sync && this.node.sync.active && this.node.sync.awaiting) {
+          this.resyncSkipped += 1;
+          action = 'sync-busy';
+        } else {
+          const req = this.node.requestSync(peerId);
+          if (req) {
+            this.resyncRequests += 1;
+            action = 'sync-requested';
+          } else {
+            this.resyncSkipped += 1;
+            action = 'sync-skipped';
+          }
+        }
+      } else {
+        action = 'sync-disabled';
       }
+      this._emitEvent('peer-up-replay', { peerId, runtimeAction: action, finalityRetried });
     }
+  }
+
+  _startTimer() {
+    if (this._timer !== null || this.closed || !this.autoTick) return;
+    this._timer = globalThis.setInterval(() => {
+      if (this.closed) return;
+      this.timerTicks += 1;
+      try {
+        this.tick();
+      } catch {
+        this.timerErrors += 1;
+      }
+    }, this.tickIntervalMs);
+    if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+  }
+
+  _stopTimer() {
+    if (this._timer === null) return;
+    try { globalThis.clearInterval(this._timer); } catch { /* ignore */ }
+    this._timer = null;
   }
 
   /** Start the consensus node at `now` (defaults to clock()). Returns false if already started. */
@@ -240,6 +330,8 @@ export class MinerRuntime {
     const t = now === undefined ? this._clockNow() : normalizeNow(now, 'now');
     this.started = true;
     this.node.start(t);
+    if (this.replayPeerUpOnStart) this._replayPendingPeerUps();
+    if (this.autoTick) this._startTimer();
     return true;
   }
 
@@ -269,6 +361,8 @@ export class MinerRuntime {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this._stopTimer();
+    this._pendingPeerUps.clear();
     this.transport.detach();
   }
 
@@ -277,10 +371,17 @@ export class MinerRuntime {
       id: this.id,
       started: this.started,
       closed: this.closed,
+      autoTick: this.autoTick,
+      tickIntervalMs: this.tickIntervalMs,
+      timerActive: this._timer !== null,
+      timerTicks: this.timerTicks,
+      timerErrors: this.timerErrors,
       sendCalls: this.sendCalls,
       sendFailures: this.sendFailures,
       peerUps: this.peerUps,
       peerDowns: this.peerDowns,
+      pendingPeerUps: this._pendingPeerUps.size,
+      peerUpReplays: this.peerUpReplays,
       resyncRequests: this.resyncRequests,
       resyncSkipped: this.resyncSkipped,
       finalityRetries: this.finalityRetries,

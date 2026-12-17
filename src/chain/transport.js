@@ -12,6 +12,11 @@ export const DEFAULT_MAX_MESSAGE_BYTES = 256 * 1024;
 export const DEFAULT_MAX_FRAGMENTS = 128;
 export const DEFAULT_FRAGMENT_TTL_MS = 30000;
 export const DEFAULT_MAX_IN_FLIGHT = 64;
+export const DEFAULT_ACK_TIMEOUT_MS = 200;
+export const DEFAULT_ACK_MAX_RETRIES = 3;
+export const DEFAULT_MAX_DELIVERED_IDS = 256;
+export const DEFAULT_RELIABLE_MAX_PENDING = 64;
+export const DEFAULT_DELIVERED_ID_TTL_MS = 30000;
 
 function toUint8(bytes, label = 'bytes') {
   if (bytes instanceof Uint8Array) return bytes;
@@ -37,30 +42,43 @@ export function isChainEnvelope(data) {
  * Split one opaque byte message into JSON-safe hex envelopes.
  * Each envelope fits well below the default signaling relay byte limit.
  * An empty byte array produces one valid empty fragment.
+ * When `ack` is true every fragment carries `a: 1`, asking the receiver to
+ * send a transport-level ACK envelope after delivering the complete message.
  */
-export function splitChainMessage(bytes, { msgId, chunkBytes = DEFAULT_CHUNK_BYTES } = {}) {
+export function splitChainMessage(bytes, { msgId, chunkBytes = DEFAULT_CHUNK_BYTES, ack = false } = {}) {
   const buf = toUint8(bytes, 'chain message');
   assertPositiveInt(chunkBytes, 'chunkBytes');
   if (typeof msgId !== 'string' || msgId.length < 1 || msgId.length > 128) {
     throw new TypeError('msgId must be a 1..128 character string');
   }
+  if (typeof ack !== 'boolean') throw new TypeError('ack must be a boolean');
   const n = Math.max(1, Math.ceil(buf.length / chunkBytes));
   const out = [];
   for (let i = 0; i < n; i += 1) {
     const start = i * chunkBytes;
     const chunk = buf.subarray(start, Math.min(buf.length, start + chunkBytes));
-    out.push({
-      [CHAIN_ENVELOPE_KEY]: {
-        v: CHAIN_ENVELOPE_VERSION,
-        id: msgId,
-        i,
-        n,
-        len: buf.length,
-        d: bytesToHex(chunk),
-      },
-    });
+    const env = {
+      v: CHAIN_ENVELOPE_VERSION,
+      id: msgId,
+      i,
+      n,
+      len: buf.length,
+      d: bytesToHex(chunk),
+    };
+    if (ack) env.a = 1;
+    out.push({ [CHAIN_ENVELOPE_KEY]: env });
   }
   return out;
+}
+
+function ackEnvelope(msgId) {
+  return {
+    [CHAIN_ENVELOPE_KEY]: {
+      v: CHAIN_ENVELOPE_VERSION,
+      t: 'ack',
+      id: msgId,
+    },
+  };
 }
 
 function normalizePeerMap(peerIds) {
@@ -99,7 +117,15 @@ function normalizePeerMap(peerIds) {
  *   Unknown/malformed/conflicting fragments are counted and dropped.
  * - Link close, reset/bye/peer-left clear incomplete buffers and emit
  *   `peer-down`; a later link open emits `peer-up` so the chain layer can
- *   resend `SYNC_REQ` (there is no automatic chain-layer retransmission here).
+ *   resend `SYNC_REQ`.
+ * - Optional reliable mode (`reliable` constructor option or per-send override)
+ *   marks fragments with `a:1`; the receiver emits a small ACK envelope after a
+ *   complete delivery and suppresses duplicate retransmissions using a bounded
+ *   delivered-id cache. The sender retries pending per-peer messages with
+ *   `ackTimeoutMs` / `ackMaxRetries` bounds when `prune(now)` runs; peer-down or
+ *   detach cancels pending entries. ACKs are advisory application-layer
+ *   envelopes (not signed, not a QUIC replacement) and stay opt-in so legacy
+ *   peers and deterministic tests remain unchanged.
  */
 export class MeshChainTransport {
   constructor({
@@ -114,6 +140,12 @@ export class MeshChainTransport {
     maxFragments = DEFAULT_MAX_FRAGMENTS,
     fragmentTtlMs = DEFAULT_FRAGMENT_TTL_MS,
     maxInFlight = DEFAULT_MAX_IN_FLIGHT,
+    reliable = false,
+    ackTimeoutMs = DEFAULT_ACK_TIMEOUT_MS,
+    ackMaxRetries = DEFAULT_ACK_MAX_RETRIES,
+    maxDeliveredIds = DEFAULT_MAX_DELIVERED_IDS,
+    reliableMaxPending = DEFAULT_RELIABLE_MAX_PENDING,
+    deliveredIdTtlMs = DEFAULT_DELIVERED_ID_TTL_MS,
     now = () => Date.now(),
     useHostBroadcast = true,
     autoAttach = true,
@@ -130,6 +162,22 @@ export class MeshChainTransport {
     if (maxMessageBytes > chunkBytes * maxFragments) {
       throw new RangeError('maxMessageBytes must not exceed chunkBytes * maxFragments');
     }
+    if (typeof reliable !== 'boolean') throw new TypeError('reliable must be a boolean');
+    if (typeof ackTimeoutMs !== 'number' || !Number.isFinite(ackTimeoutMs) || ackTimeoutMs < 1) {
+      throw new RangeError('ackTimeoutMs must be a finite number >= 1');
+    }
+    if (!Number.isInteger(ackMaxRetries) || ackMaxRetries < 0 || ackMaxRetries > 32) {
+      throw new RangeError('ackMaxRetries must be an integer in 0..32');
+    }
+    if (!Number.isInteger(maxDeliveredIds) || maxDeliveredIds < 1) {
+      throw new RangeError('maxDeliveredIds must be an integer >= 1');
+    }
+    if (!Number.isInteger(reliableMaxPending) || reliableMaxPending < 1) {
+      throw new RangeError('reliableMaxPending must be an integer >= 1');
+    }
+    if (typeof deliveredIdTtlMs !== 'number' || !Number.isFinite(deliveredIdTtlMs) || deliveredIdTtlMs < 0) {
+      throw new RangeError('deliveredIdTtlMs must be a finite number >= 0');
+    }
 
     const { byLogical, byPeer } = normalizePeerMap(peerIds);
     this.mesh = mesh;
@@ -140,6 +188,12 @@ export class MeshChainTransport {
     this.maxFragments = maxFragments;
     this.fragmentTtlMs = fragmentTtlMs;
     this.maxInFlight = maxInFlight;
+    this.reliable = reliable;
+    this.ackTimeoutMs = ackTimeoutMs;
+    this.ackMaxRetries = ackMaxRetries;
+    this.maxDeliveredIds = maxDeliveredIds;
+    this.reliableMaxPending = reliableMaxPending;
+    this.deliveredIdTtlMs = deliveredIdTtlMs;
     this.useHostBroadcast = !!useHostBroadcast;
     this.selfPeerId = byLogical.get(localId) || localPeerId || mesh.peerId || null;
 
@@ -150,6 +204,8 @@ export class MeshChainTransport {
     this._tag = Math.floor(Math.random() * 0xffffffff).toString(36).padStart(7, '0');
     this._seq = 0;
     this._inbound = new Map();
+    this._reliable = new Map();
+    this._delivered = new Map();
     this._peerQueues = new Map();
     this._broadcastQueue = null;
     this._pendingTasks = new Set();
@@ -172,6 +228,17 @@ export class MeshChainTransport {
       sendErrors: 0,
       unknownTargets: 0,
       peerResets: 0,
+      reliableRequests: 0,
+      reliableAcked: 0,
+      reliableTimedOut: 0,
+      reliableCancelled: 0,
+      reliableRejected: 0,
+      retransmitMessages: 0,
+      retransmitFragments: 0,
+      duplicateDelivered: 0,
+      acksSent: 0,
+      acksReceived: 0,
+      unknownAcks: 0,
     };
 
     if (autoAttach) this.attach();
@@ -188,6 +255,7 @@ export class MeshChainTransport {
     if (!this._unsubscribe) return;
     try { this._unsubscribe(); } catch { /* ignore */ }
     this._unsubscribe = null;
+    this._cancelReliable(null);
   }
 
   peerIdFor(logicalId) {
@@ -197,11 +265,17 @@ export class MeshChainTransport {
   /**
    * Send one chain binary message to a logical peer or broadcast to all mapped
    * peers. Returns true when every fragment was submitted without a transport
-   * exception; relay fallback has no ACK, so true does not mean delivered.
+   * exception. Without reliable mode there is no ACK, so true does not mean
+   * delivered; with reliable mode ACKs and bounded retries are handled by
+   * prune(now) and reflected in stats().
    */
   send(bytes, opts = {}) {
     const buf = toUint8(bytes, 'chain message');
     const options = opts || {};
+    if (options.reliable !== undefined && typeof options.reliable !== 'boolean') {
+      throw new TypeError('reliable must be a boolean');
+    }
+    const reliable = options.reliable === undefined ? this.reliable : options.reliable;
     const to = options.to === undefined || options.to === null ? null : options.to;
     if (buf.length > this.maxMessageBytes) {
       this._stats.droppedMessages += 1;
@@ -226,12 +300,39 @@ export class MeshChainTransport {
       this._stats.droppedMessages += 1;
       return Promise.resolve(false);
     }
+    if (reliable && this._reliable.size + targets.length > this.reliableMaxPending) {
+      this._stats.reliableRejected += 1;
+      return Promise.resolve(false);
+    }
+    let nowMs = 0;
+    if (reliable) {
+      nowMs = this._now();
+      if (typeof nowMs !== 'number' || !Number.isFinite(nowMs) || nowMs < 0) {
+        throw new RangeError('now() must return a finite number >= 0');
+      }
+    }
     this._seq += 1;
+    const msgId = `${this._tag}:${this._seq}`;
     const envelopes = splitChainMessage(buf, {
-      msgId: `${this._tag}:${this._seq}`,
+      msgId,
       chunkBytes: this.chunkBytes,
+      ack: reliable,
     });
     this._stats.messagesSent += 1;
+    if (reliable) {
+      for (const peerId of targets) {
+        this._reliable.set(this._reliableKey(peerId, msgId), {
+          meshPeerId: peerId,
+          logicalTo: this._logicalByPeer.get(peerId),
+          msgId,
+          envelopes,
+          attempts: 1,
+          retries: 0,
+          nextRetryAt: nowMs + this.ackTimeoutMs,
+        });
+        this._stats.reliableRequests += 1;
+      }
+    }
 
     const useBroadcast = to === null
       && this.useHostBroadcast
@@ -242,6 +343,39 @@ export class MeshChainTransport {
 
     const tasks = targets.map((peerId) => this._enqueuePeer(peerId, envelopes));
     return Promise.all(tasks).then((results) => results.every(Boolean));
+  }
+
+  _reliableKey(meshPeerId, msgId) {
+    return `${meshPeerId}\u0000${msgId}`;
+  }
+
+  _cancelReliable(meshPeerId) {
+    let cancelled = 0;
+    if (meshPeerId === null) {
+      cancelled = this._reliable.size;
+      this._reliable.clear();
+    } else {
+      for (const [key, entry] of [...this._reliable]) {
+        if (entry.meshPeerId === meshPeerId) {
+          this._reliable.delete(key);
+          cancelled += 1;
+        }
+      }
+    }
+    this._stats.reliableCancelled += cancelled;
+    return cancelled;
+  }
+
+  _sendAck(meshPeerId, msgId) {
+    try {
+      const pending = this.mesh.sendTo(meshPeerId, ackEnvelope(msgId));
+      this._stats.acksSent += 1;
+      if (pending && typeof pending.then === 'function') {
+        pending.then(() => {}, () => { this._stats.sendErrors += 1; });
+      }
+    } catch {
+      this._stats.sendErrors += 1;
+    }
   }
 
   _track(promise) {
@@ -311,9 +445,10 @@ export class MeshChainTransport {
 
   /**
    * Feed one mesh message into the adapter. Returns:
-   * 'ignored' (not a chain envelope), 'fragment', 'duplicate', 'delivered'
-   * or 'invalid'. This is public so tests and custom mesh bindings can call it
-   * directly; the constructor's attach() wires it to PartyMesh events.
+   * 'ignored' (not a chain envelope), 'fragment', 'duplicate', 'delivered',
+   * 'ack' (a transport-level ACK envelope) or 'invalid'. This is public so
+   * tests and custom mesh bindings can call it directly; the constructor's
+   * attach() wires it to PartyMesh events.
    */
   receive(data, fromPeerId, via = 'unknown') {
     if (!isChainEnvelope(data)) return 'ignored';
@@ -322,18 +457,41 @@ export class MeshChainTransport {
       this._stats.invalidFragments += 1;
       return 'invalid';
     }
-    const env = data[CHAIN_ENVELOPE_KEY];
-    const nowMs = this._now();
-    this.prune(nowMs);
-
+    const rawEnv = data[CHAIN_ENVELOPE_KEY];
     const reject = (dropKey = null) => {
       this._stats.invalidFragments += 1;
       if (dropKey && this._inbound.delete(dropKey)) this._stats.droppedMessages += 1;
       return 'invalid';
     };
 
+    // ACK control envelopes are checked before prune() so an ACK arriving at
+    // the retry boundary settles the pending entry instead of triggering a retry.
+    if (rawEnv && typeof rawEnv === 'object' && !Array.isArray(rawEnv)
+      && rawEnv.v === CHAIN_ENVELOPE_VERSION && rawEnv.t === 'ack') {
+      const keys = Object.keys(rawEnv);
+      if (keys.some((k) => k !== 'v' && k !== 't' && k !== 'id')) return reject();
+      const ackId = rawEnv.id;
+      if (typeof ackId !== 'string' || ackId.length < 1 || ackId.length > 128) return reject();
+      const ackKey = this._reliableKey(fromPeerId, ackId);
+      if (this._reliable.has(ackKey)) {
+        this._reliable.delete(ackKey);
+        this._stats.acksReceived += 1;
+        this._stats.reliableAcked += 1;
+      } else {
+        this._stats.unknownAcks += 1;
+      }
+      return 'ack';
+    }
+
+    const env = rawEnv;
+    const nowMs = this._now();
+    this.prune(nowMs);
+
     if (!env || typeof env !== 'object' || Array.isArray(env)) return reject();
     if (env.v !== CHAIN_ENVELOPE_VERSION) return reject();
+    if (env.t !== undefined) return reject();
+    if (env.a !== undefined && env.a !== 1) return reject();
+    const wantsAck = env.a === 1;
     const { id, i, n, len, d } = env;
     if (typeof id !== 'string' || id.length < 1 || id.length > 128) return reject();
     if (!Number.isInteger(n) || n < 1 || n > this.maxFragments) return reject();
@@ -373,13 +531,14 @@ export class MeshChainTransport {
         msgId: id,
         n,
         len,
+        ack: wantsAck,
         parts: new Array(n).fill(null),
         received: 0,
         bytes: 0,
         createdAt: nowMs,
       };
       this._inbound.set(key, entry);
-    } else if (entry.n !== n || entry.len !== len) {
+    } else if (entry.n !== n || entry.len !== len || entry.ack !== wantsAck) {
       return reject(key);
     }
 
@@ -421,6 +580,22 @@ export class MeshChainTransport {
       this._stats.droppedMessages += 1;
       return 'invalid';
     }
+    if (entry.ack) {
+      const deliveredKey = this._reliableKey(fromPeerId, entry.msgId);
+      const seenAt = this._delivered.get(deliveredKey);
+      if (seenAt !== undefined && nowMs - seenAt <= this.deliveredIdTtlMs) {
+        this._stats.duplicateDelivered += 1;
+        this._sendAck(fromPeerId, entry.msgId);
+        return 'duplicate';
+      }
+      if (seenAt !== undefined) this._delivered.delete(deliveredKey);
+      this._delivered.set(deliveredKey, nowMs);
+      while (this._delivered.size > this.maxDeliveredIds) {
+        const oldest = this._delivered.keys().next().value;
+        this._delivered.delete(oldest);
+      }
+      this._sendAck(fromPeerId, entry.msgId);
+    }
     this._stats.messagesReceived += 1;
     this._onMessage(out, logicalFrom, {
       msgId: entry.msgId,
@@ -431,6 +606,10 @@ export class MeshChainTransport {
     return 'delivered';
   }
 
+  /**
+   * Expire incomplete inbound buffers and delivered-id cache entries, and run
+   * bounded reliable retransmissions/timeouts. Returns expired fragment count.
+   */
   prune(nowMs = this._now()) {
     let expired = 0;
     for (const [key, entry] of [...this._inbound]) {
@@ -442,6 +621,23 @@ export class MeshChainTransport {
     if (expired > 0) {
       this._stats.expiredIncomplete += expired;
       this._stats.droppedMessages += expired;
+    }
+    for (const [key, seenAt] of [...this._delivered]) {
+      if (nowMs - seenAt > this.deliveredIdTtlMs) this._delivered.delete(key);
+    }
+    for (const [key, entry] of [...this._reliable]) {
+      if (!(nowMs >= entry.nextRetryAt)) continue;
+      if (entry.retries >= this.ackMaxRetries) {
+        this._reliable.delete(key);
+        this._stats.reliableTimedOut += 1;
+        continue;
+      }
+      entry.retries += 1;
+      entry.attempts += 1;
+      entry.nextRetryAt = nowMs + this.ackTimeoutMs;
+      this._stats.retransmitMessages += 1;
+      this._stats.retransmitFragments += entry.envelopes.length;
+      this._enqueuePeer(entry.meshPeerId, entry.envelopes);
     }
     return expired;
   }
@@ -467,6 +663,7 @@ export class MeshChainTransport {
     const logical = this._logicalByPeer.get(meshPeerId);
     if (logical === undefined) return;
     const cleared = this.clearPeer(meshPeerId);
+    this._cancelReliable(meshPeerId);
     if (this._downPeers.has(meshPeerId)) return;
     this._downPeers.add(meshPeerId);
     this._stats.peerResets += 1;
@@ -500,9 +697,14 @@ export class MeshChainTransport {
   stats() {
     return {
       ...this._stats,
+      reliable: this.reliable,
+      ackTimeoutMs: this.ackTimeoutMs,
+      ackMaxRetries: this.ackMaxRetries,
       inFlight: this._inbound.size,
       queuedPeers: this._peerQueues.size,
       pendingTasks: this._pendingTasks.size,
+      pendingReliable: this._reliable.size,
+      deliveredCache: this._delivered.size,
       attached: !!this._unsubscribe,
     };
   }
