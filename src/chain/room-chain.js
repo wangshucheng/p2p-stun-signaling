@@ -17,9 +17,28 @@ import {
   verifyGenesis,
 } from './protocol.js';
 import { MinerRuntime } from './miner-runtime.js';
+import { decodePlayerTxEnvelope, encodePlayerTxEnvelope } from './player-envelope.js';
+import { DuelMatchBridge } from './duel-match.js';
 
 export const ROOM_CHAIN_MINERS = 4;
 export const ROOM_CHAIN_DOMAIN = 'pummel-chain.room.v1';
+/**
+ * Room demo duel params: generous commit/reveal windows so 100ms browser ticks and
+ * PartyMesh delivery/reconnect jitter still land player transactions inside the
+ * active window. Used automatically by RoomChainSession when autoMatch=true and no
+ * explicit params were supplied.
+ */
+export const ROOM_DUEL_PARAMS = Object.freeze({
+  ...DEFAULT_CHAIN_PARAMS,
+  k: 4,
+  wcMs: 400,
+  wrMs: 400,
+  proposeTimeoutMs: 600,
+  voteTimeoutMs: 600,
+  heartbeatTimeoutMs: 3000,
+  commitReveal: true,
+  turnBased: false,
+});
 
 function normalizePeerIds(peers) {
   if (!Array.isArray(peers)) throw new TypeError('peerIds must be an array');
@@ -79,6 +98,7 @@ export function buildRoomChainSession({
       roomId,
       peerIds: sortedPeers,
       minerPeers,
+      playerPeers: [],
       sessionId: null,
       sessionIdHex: null,
       seed: null,
@@ -95,7 +115,9 @@ export function buildRoomChainSession({
       params: normalizedParams,
       escrowRef,
       minerForPeer: () => -1,
+      playerForPeer: () => -1,
       keyPairForMiner: () => { throw new Error('room chain session is not ready'); },
+      keyPairForPlayer: () => { throw new Error('room chain session is not ready'); },
     };
   }
 
@@ -148,7 +170,10 @@ export function buildRoomChainSession({
     peerId,
     publicKeyHex: minerKeys[id].publicKeyHex,
   }));
-  const players = playerKeys.map((kp, id) => ({ id, publicKeyHex: kp.publicKeyHex }));
+  // The two deterministic dev players are driven by the first two miner seats
+  // (lexicographically smallest peerIds), so every room peer agrees on ownership.
+  const playerPeers = minerPeers.slice(0, 2);
+  const players = playerKeys.map((kp, id) => ({ id, publicKeyHex: kp.publicKeyHex, peerId: playerPeers[id] }));
 
   return {
     ready: true,
@@ -156,6 +181,7 @@ export function buildRoomChainSession({
     roomId,
     peerIds: sortedPeers,
     minerPeers,
+    playerPeers,
     sessionId,
     sessionIdHex: bytesToHex(sessionId),
     seed,
@@ -173,6 +199,15 @@ export function buildRoomChainSession({
     escrowRef,
     minerForPeer(peerId) {
       return minerPeers.indexOf(peerId);
+    },
+    playerForPeer(peerId) {
+      return playerPeers.indexOf(peerId);
+    },
+    keyPairForPlayer(id) {
+      if (!Number.isInteger(id) || id < 0 || id >= 2) {
+        throw new RangeError('player id must be an integer in 0..1');
+      }
+      return keyPairFromSeed(roomChainSeed(roomId, `player:${id}`));
     },
     keyPairForMiner(id) {
       if (!Number.isInteger(id) || id < 0 || id >= ROOM_CHAIN_MINERS) {
@@ -196,11 +231,12 @@ export class RoomChainSession {
     roomId,
     localPeerId,
     peers = [],
-    params = DEFAULT_CHAIN_PARAMS,
+    params = null,
     autoStart = true,
     autoTick = false,
     tickIntervalMs = 100,
     reliable = true,
+    autoMatch = false,
     runtimeOptions = {},
     clock = () => Date.now(),
     onUpdate = null,
@@ -214,6 +250,7 @@ export class RoomChainSession {
       throw new RangeError('tickIntervalMs must be a finite number >= 1');
     }
     if (typeof reliable !== 'boolean') throw new TypeError('reliable must be a boolean');
+    if (typeof autoMatch !== 'boolean') throw new TypeError('autoMatch must be a boolean');
     if (!runtimeOptions || typeof runtimeOptions !== 'object' || Array.isArray(runtimeOptions)) {
       throw new TypeError('runtimeOptions must be an object');
     }
@@ -223,15 +260,19 @@ export class RoomChainSession {
     this.mesh = mesh;
     this.roomId = roomId;
     this.localPeerId = localPeerId;
-    this.params = params;
+    this.params = params === null || params === undefined
+      ? (autoMatch ? ROOM_DUEL_PARAMS : DEFAULT_CHAIN_PARAMS)
+      : params;
     this.autoStart = autoStart;
     this.autoTick = autoTick;
     this.tickIntervalMs = tickIntervalMs;
     this.reliable = reliable;
+    this.autoMatch = autoMatch;
     this.runtimeOptions = runtimeOptions;
     this.clock = clock;
     this.onUpdate = onUpdate;
     this._userOnEvent = typeof runtimeOptions.onEvent === 'function' ? runtimeOptions.onEvent : null;
+    this._userOnTick = typeof runtimeOptions.onTick === 'function' ? runtimeOptions.onTick : null;
 
     this.closed = false;
     this.state = 'idle';
@@ -241,6 +282,9 @@ export class RoomChainSession {
     this.localMinerId = null;
     this.descriptor = null;
     this.runtime = null;
+    this._matchBridge = null;
+    this._matchFinishedNotified = false;
+    this._meshUnsubscribe = null;
     this.peerIds = [];
     this._rosterKey = null;
     this._builtReady = false;
@@ -252,9 +296,98 @@ export class RoomChainSession {
     this.events = 0;
     this.errors = 0;
     this.callbackErrors = 0;
+    this.playerTxBroadcasts = 0;
+    this.playerTxNetworkSends = 0;
+    this.playerTxSendFailures = 0;
+    this.playerTxsReceived = 0;
+    this.playerTxsInvalid = 0;
+    this.playerTxInjects = 0;
+
+    if (typeof mesh.subscribe === 'function') {
+      const off = mesh.subscribe((type, payload) => this._onMeshEnvelope(type, payload));
+      this._meshUnsubscribe = typeof off === 'function' ? off : null;
+    }
 
     this.reconcile(peers);
     this._initializing = false;
+  }
+
+  _onMeshEnvelope(type, payload) {
+    if (type !== 'message' || !payload || !payload.data) return;
+    const data = payload.data;
+    if (!data || typeof data !== 'object' || !Object.prototype.hasOwnProperty.call(data, '__chainTx')) return;
+    const bytes = decodePlayerTxEnvelope(data);
+    if (!bytes) {
+      this.playerTxsInvalid += 1;
+      return;
+    }
+    const from = payload.from;
+    if (typeof from !== 'string' || !this.peerIds.includes(from)) {
+      this.playerTxsInvalid += 1;
+      return;
+    }
+    this.playerTxsReceived += 1;
+    this._injectPlayerTx(bytes);
+  }
+
+  _injectPlayerTx(bytes) {
+    if (!this.runtime || !this.runtime.started || this.runtime.closed) return;
+    this.playerTxInjects += 1;
+    this.runtime.node.handleMessage(bytes, null);
+  }
+
+  /** Broadcast a signed player transaction envelope to all four miners (local self injection). */
+  _sendPlayerTx(bytes) {
+    let envelope;
+    try {
+      envelope = encodePlayerTxEnvelope(bytes);
+    } catch (err) {
+      this.errors += 1;
+      this.lastError = err && err.message ? err.message : String(err);
+      return false;
+    }
+    this.playerTxBroadcasts += 1;
+    const targets = this.descriptor && this.descriptor.ready ? this.descriptor.minerPeers : [];
+    for (const peerId of targets) {
+      if (peerId === this.localPeerId) {
+        this._injectPlayerTx(bytes);
+        continue;
+      }
+      this.playerTxNetworkSends += 1;
+      try {
+        const pending = this.mesh.sendTo(peerId, envelope);
+        if (pending === false) {
+          this.playerTxSendFailures += 1;
+        } else if (pending && typeof pending.catch === 'function') {
+          pending.catch(() => { this.playerTxSendFailures += 1; });
+        }
+      } catch {
+        this.playerTxSendFailures += 1;
+      }
+    }
+    return true;
+  }
+
+  _handleRuntimeTick(t) {
+    if (this._userOnTick) {
+      try { this._userOnTick(t); } catch { this.callbackErrors += 1; }
+    }
+    if (this._matchBridge) {
+      try {
+        this._matchBridge.tick(t);
+      } catch (err) {
+        this.errors += 1;
+        this.lastError = err && err.message ? err.message : String(err);
+      }
+      if (this._matchBridge.finished && !this._matchFinishedNotified) {
+        this._matchFinishedNotified = true;
+        this._notify();
+      }
+    }
+  }
+
+  settlementPayload() {
+    return this._matchBridge ? this._matchBridge.settlementPayload() : null;
   }
 
   _notify() {
@@ -267,6 +400,8 @@ export class RoomChainSession {
   }
 
   _teardownRuntime() {
+    this._matchBridge = null;
+    this._matchFinishedNotified = false;
     if (!this.runtime) return;
     const runtime = this.runtime;
     this.runtime = null;
@@ -348,11 +483,28 @@ export class RoomChainSession {
         },
         nodeOptions: { ...(this.runtimeOptions.nodeOptions || {}) },
         onEvent: (type, payload) => this._handleRuntimeEvent(type, payload),
+        onTick: (t) => this._handleRuntimeTick(t),
       });
       this.runtime = runtime;
       this.runtimeCreates += 1;
+      const localPlayerId = descriptor.playerForPeer(this.localPeerId);
+      if (this.autoMatch && localPlayerId >= 0) {
+        const matchOptions = this.runtimeOptions.matchOptions && typeof this.runtimeOptions.matchOptions === 'object'
+          ? this.runtimeOptions.matchOptions
+          : {};
+        this._matchBridge = new DuelMatchBridge({
+          ...matchOptions,
+          descriptor,
+          localPeerId: this.localPeerId,
+          playerId: localPlayerId,
+          node: runtime.node,
+          sendTx: (bytes) => this._sendPlayerTx(bytes),
+          verify: this.runtimeOptions.verify || pureVerifyBytes,
+        });
+      }
       if (this.autoStart) {
         runtime.start();
+        if (this._matchBridge) this._matchBridge.tick(runtime.node.now);
         this.state = 'active';
         this.reason = `矿工 #${minerId} 运行中`;
       } else {
@@ -376,6 +528,7 @@ export class RoomChainSession {
     if (this.closed) throw new Error('room chain session is closed');
     if (!this.runtime || this.runtime.started) return false;
     this.runtime.start(now);
+    if (this._matchBridge) this._matchBridge.tick(this.runtime.node.now);
     this.state = 'active';
     this.reason = `矿工 #${this.localMinerId} 运行中`;
     this._notify();
@@ -392,6 +545,10 @@ export class RoomChainSession {
   close() {
     if (this.closed) return false;
     this.closed = true;
+    if (this._meshUnsubscribe) {
+      try { this._meshUnsubscribe(); } catch { /* ignore */ }
+      this._meshUnsubscribe = null;
+    }
     this._teardownRuntime();
     this.descriptor = null;
     this.localMinerId = null;
@@ -412,7 +569,21 @@ export class RoomChainSession {
     if (this.state === 'active' && this.runtime) {
       const node = this.runtime.stats().node || {};
       const phase = node.phaseName || String(node.phase || '同步中');
-      return `⛓ 链演示：矿工 #${this.localMinerId} · ${phase} · 链高 ${node.chainLen || 0}`;
+      const localPlayerId = this.descriptor ? this.descriptor.playerForPeer(this.localPeerId) : -1;
+      const seat = localPlayerId >= 0 ? `矿工 #${this.localMinerId}/玩家 #${localPlayerId}` : `矿工 #${this.localMinerId}`;
+      const match = this._matchBridge ? this._matchBridge.stats() : null;
+      const chainLen = node.chainLen || 0;
+      if (match && match.finished) {
+        const who = match.winner === 0 || match.winner === 1 ? `玩家 #${match.winner + 1} 获胜` : '平局/无胜者';
+        return `⛓ 链演示：${seat} · 对局结束（${who}） · 链高 ${chainLen}`;
+      }
+      if (match && match.errors > 0) {
+        return `⛓ 链演示：${seat} · 对局异常：${match.lastError || '未知错误'} · 链高 ${chainLen}`;
+      }
+      if (match && chainLen > 0) {
+        return `⛓ 链演示：${seat} · ${phase} · 对局中 · 链高 ${chainLen}`;
+      }
+      return `⛓ 链演示：${seat} · ${phase} · 链高 ${chainLen}`;
     }
     return '⛓ 链演示：等待初始化';
   }
@@ -434,9 +605,21 @@ export class RoomChainSession {
       autoTick: this.autoTick,
       tickIntervalMs: this.tickIntervalMs,
       reliable: this.reliable,
+      autoMatch: this.autoMatch,
+      localPlayerId: d && d.ready && d.playerForPeer(this.localPeerId) >= 0 ? d.playerForPeer(this.localPeerId) : null,
+      playerPeers: d && d.ready ? d.playerPeers.slice() : [],
       sessionIdHex: d && d.ready ? d.sessionIdHex : null,
       genesisHashHex: d && d.ready ? d.genesisHashHex : null,
       miners: d && d.ready ? d.miners.map((m) => ({ ...m, local: m.id === this.localMinerId })) : [],
+      playerTx: {
+        broadcasts: this.playerTxBroadcasts,
+        networkSends: this.playerTxNetworkSends,
+        sendFailures: this.playerTxSendFailures,
+        received: this.playerTxsReceived,
+        invalid: this.playerTxsInvalid,
+        injected: this.playerTxInjects,
+      },
+      match: this._matchBridge ? this._matchBridge.stats() : null,
       builds: this.builds,
       rebuilds: this.rebuilds,
       runtimeCreates: this.runtimeCreates,

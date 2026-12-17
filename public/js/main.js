@@ -64,6 +64,11 @@ class App {
     let chainMode = !!window.__P2P_CHAIN_MODE__;
     try { chainMode = chainMode || new URLSearchParams(location.search).get('chain') === '1'; } catch { /* ignore */ }
     this.chainMode = chainMode;
+    // ?chain=1&duel=1 additionally lets the first two miner peers drive the two
+    // deterministic dev players through a full on-chain duel to EndBlock.
+    let duelMode = chainMode && !!window.__P2P_DUEL_MODE__;
+    try { duelMode = duelMode || (chainMode && new URLSearchParams(location.search).get('duel') === '1'); } catch { /* ignore */ }
+    this.duelMode = duelMode;
     this.chain = null;
     this.chainLoadError = null;
     this._chainToken = 0;
@@ -179,6 +184,7 @@ class App {
           autoTick: true,
           tickIntervalMs: 100,
           reliable: true,
+          autoMatch: this.duelMode,
           onUpdate: () => this._renderChainStatus(),
         });
         this.chainLoadError = null;

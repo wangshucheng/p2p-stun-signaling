@@ -638,7 +638,7 @@ test('MinerRuntime timer, peer-up replay options and transport reliability pass-
 
 test('browser-safe chain runtime has no Node imports and build-site copies its full closure', async () => {
   const chainDir = path.join(ROOT, 'src', 'chain');
-  const entryFiles = ['miner-runtime.js', 'keys-pure.js', 'client.js', 'room-chain.js'];
+  const entryFiles = ['miner-runtime.js', 'keys-pure.js', 'client.js', 'room-chain.js', 'duel-match.js', 'player-envelope.js'];
   const closure = new Set();
   const visit = (file) => {
     const full = path.resolve(chainDir, file);
@@ -652,6 +652,8 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
   assert.ok(closure.size >= 12);
   assert.ok(closure.has(path.join(chainDir, 'miner-runtime.js')));
   assert.ok(closure.has(path.join(chainDir, 'consensus.js')));
+  assert.ok(closure.has(path.join(chainDir, 'duel-match.js')));
+  assert.ok(closure.has(path.join(chainDir, 'player-envelope.js')));
   assert.ok(!closure.has(path.join(chainDir, 'keys.js')));
   assert.ok(!closure.has(path.join(chainDir, 'simulation.js')));
 
@@ -660,10 +662,12 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     const stdout = execFileSync(process.execPath, [
       path.join(ROOT, 'scripts', 'build-site.mjs'), '--out', outDir,
     ], { cwd: ROOT, encoding: 'utf8' });
-    assert.match(stdout, /chain modules: 16 browser-safe files/);
+    assert.match(stdout, /chain modules: 18 browser-safe files/);
     const chainOut = path.join(outDir, 'chain');
     assert.ok(fs.existsSync(path.join(outDir, 'index.html')));
     assert.ok(fs.existsSync(path.join(chainOut, 'room-chain.js')));
+    assert.ok(fs.existsSync(path.join(chainOut, 'duel-match.js')));
+    assert.ok(fs.existsSync(path.join(chainOut, 'player-envelope.js')));
     for (const file of fs.readdirSync(chainOut)) {
       assert.match(file, /\.js$/);
       const src = fs.readFileSync(path.join(chainOut, file), 'utf8');
@@ -675,6 +679,7 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     assert.equal(fs.existsSync(path.join(chainOut, 'keys.js')), false);
     assert.equal(fs.existsSync(path.join(chainOut, 'simulation.js')), false);
     assert.equal(fs.existsSync(path.join(chainOut, 'ledger.js')), false);
+    assert.equal(fs.existsSync(path.join(chainOut, 'room-ledger.js')), false);
 
     // The copied ESM graph resolves end-to-end from the static bundle.
     // (Browsers infer module type from <script type="module">; Node needs a marker.)
@@ -692,6 +697,23 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     assert.equal(descriptor.ready, true);
     assert.equal(descriptor.genesis.miners.length, 4);
     assert.equal(builtKeys.verifyBytes(descriptor.genesis.miners[0].pubkey, descriptor.genesis.preimage, descriptor.genesis.minerSigs[0].sig), true);
+    const builtDuel = await import(`${pathToFileURL(path.join(chainOut, 'duel-match.js')).href}?t=${Date.now()}`);
+    assert.equal(typeof builtDuel.DuelPlayer, 'function');
+    assert.equal(typeof builtDuel.DuelMatchBridge, 'function');
+    const builtPlayer = new builtDuel.DuelPlayer({
+      genesis: descriptor.genesis,
+      playerId: 0,
+      keyPair: descriptor.keyPairForPlayer(0),
+      dealSeed: descriptor.dealSeed,
+    });
+    const builtPlan = builtPlayer.planEpoch(0);
+    const builtCommit = builtPlayer.makeCommit(0);
+    const builtProtocol = await import(`${pathToFileURL(path.join(chainOut, 'protocol.js')).href}?t=${Date.now()}`);
+    const builtDecoded = builtProtocol.decodeTxCommit(builtCommit);
+    assert.equal(pureVerifyBytes(descriptor.genesis.players[0].pubkey, builtProtocol.encodeCommitPreimage(builtDecoded), builtDecoded.sig), true);
+    assert.deepEqual([...builtDecoded.commit], [...builtPlan.commit]);
+    const builtEnvelope = await import(`${pathToFileURL(path.join(chainOut, 'player-envelope.js')).href}?t=${Date.now()}`);
+    assert.deepEqual([...builtEnvelope.decodePlayerTxEnvelope(builtEnvelope.encodePlayerTxEnvelope(builtCommit))], [...builtCommit]);
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
   }

@@ -1,0 +1,601 @@
+/**
+ * Browser-safe on-chain duel player bridge.
+ *
+ * DuelPlayer: one on-chain player's local state machine. It keeps a verified
+ * ChainClient, plans its own K-frame payload from the public duel state using
+ * the deterministic planner (or an injected planner), and signs TX_COMMIT /
+ * TX_REVEAL with the player's key.
+ *
+ * DuelMatchBridge: runs inside the first two miner peers of a RoomChainSession
+ * when autoMatch is enabled. It watches the local MinerNode phase, submits the
+ * player's signed transactions through the mesh (bounded retries while the
+ * corresponding window is still open), verifies every confirmed block locally,
+ * and packages the final EndBlock + rewards + header chain into a JSON-safe
+ * settlement payload that the Node ledger can settle.
+ *
+ * SECURITY NOTE (dev/demo): when used from RoomChainSession, player keys and the
+ * deal seed are derived from public room information. This is a reference bridge
+ * for the demo, not a trustless wagering client.
+ */
+import { blake3 } from './blake3.js';
+import { bytesToHex, hexToBytes, utf8, bytesEqual } from './bytes.js';
+import { signBytes as pureSignBytes, verifyBytes as pureVerifyBytes } from './keys-pure.js';
+import { createDeckOpenings } from './core.js';
+import { merkleProofFromNodes } from './state.js';
+import { planEpochPayloads } from './planner.js';
+import {
+  PROTOCOL_VERSION,
+  computeCommitHash,
+  signTxCommit,
+  signTxReveal,
+  decodeEndBlock,
+  verifyEndBlock,
+} from './protocol.js';
+import { ChainClient } from './client.js';
+import { aggregateRewards, PHASE, PHASE_NAME } from './consensus.js';
+
+export const SETTLEMENT_PAYLOAD_VERSION = 1;
+
+function seedFromKeyPair(keyPair) {
+  if (!keyPair || typeof keyPair !== 'object') throw new TypeError('keyPair must be an object');
+  const raw = keyPair.seed !== undefined ? keyPair.seed : keyPair.privateKey;
+  if (raw instanceof Uint8Array) {
+    if (raw.length !== 32) throw new RangeError('keyPair seed must be 32 bytes');
+    return raw;
+  }
+  if (typeof raw === 'string' && /^[0-9a-fA-F]{64}$/.test(raw)) return raw;
+  throw new TypeError('keyPair must include a 32-byte seed (or pass a sign callback)');
+}
+
+function isHex(str, bytesLen = null) {
+  if (typeof str !== 'string' || str.length === 0 || str.length % 2 !== 0) return false;
+  if (bytesLen !== null && str.length !== bytesLen * 2) return false;
+  return /^[0-9a-f]+$/.test(str);
+}
+
+/** Build the leaf→opening map used by the deterministic planner from a 32-byte deal seed. */
+export function buildLeafOpenings(dealSeed) {
+  if (!(dealSeed instanceof Uint8Array) || dealSeed.length !== 32) {
+    throw new TypeError('dealSeed must be 32 bytes');
+  }
+  const deck = createDeckOpenings(dealSeed);
+  const map = new Map();
+  for (let i = 0; i < deck.leaves.length; i += 1) {
+    const o = deck.openings[i];
+    map.set(bytesToHex(deck.leaves[i]), {
+      index: i,
+      cardId: o.cardId,
+      nonce: o.nonce,
+      proof: merkleProofFromNodes(deck.leaves, i),
+    });
+  }
+  return map;
+}
+
+/** One player's key-holding, chain-verifying local duel client. */
+export class DuelPlayer {
+  constructor({
+    genesis,
+    playerId,
+    keyPair = null,
+    sign = null,
+    verify = pureVerifyBytes,
+    dealSeed = null,
+    leafOpenings = null,
+    planner = planEpochPayloads,
+    nonceFor = null,
+    mismatchThreshold = 5,
+    onAnomaly = null,
+  } = {}) {
+    if (!genesis || typeof genesis !== 'object' || !genesis.sessionId || !genesis.params) {
+      throw new TypeError('genesis is required');
+    }
+    if (playerId !== 0 && playerId !== 1) throw new RangeError('playerId must be 0 or 1');
+    if (typeof verify !== 'function') throw new TypeError('verify must be a function');
+    if (typeof planner !== 'function') throw new TypeError('planner must be a function');
+    if (nonceFor !== null && typeof nonceFor !== 'function') throw new TypeError('nonceFor must be a function or null');
+    if (onAnomaly !== null && typeof onAnomaly !== 'function') throw new TypeError('onAnomaly must be a function or null');
+
+    let effectiveSign = sign;
+    if (effectiveSign !== null && effectiveSign !== undefined) {
+      if (typeof effectiveSign !== 'function') throw new TypeError('sign must be a function');
+    } else if (keyPair !== null && keyPair !== undefined) {
+      const seed = seedFromKeyPair(keyPair);
+      effectiveSign = (message) => pureSignBytes(seed, message);
+    } else {
+      throw new TypeError('sign function or keyPair is required');
+    }
+
+    let openings = leafOpenings;
+    if (openings === null || openings === undefined) {
+      if (dealSeed === null || dealSeed === undefined) {
+        throw new TypeError('dealSeed or leafOpenings is required');
+      }
+      openings = buildLeafOpenings(dealSeed);
+    }
+    if (!(openings instanceof Map)) throw new TypeError('leafOpenings must be a Map');
+
+    this.playerId = playerId;
+    this.genesis = genesis;
+    this.sessionId = genesis.sessionId;
+    this.sessionIdHex = bytesToHex(genesis.sessionId);
+    this.k = genesis.params.k;
+    this.sign = effectiveSign;
+    this.verify = verify;
+    this.planner = planner;
+    this.nonceFor = nonceFor;
+    this.leafOpenings = openings;
+    this.client = new ChainClient({
+      genesis, verify, mismatchThreshold, onAnomaly,
+    });
+    this.minerPubKeys = {};
+    for (const m of genesis.miners || []) this.minerPubKeys[m.id] = m.pubkey;
+
+    this._plans = new Map();
+    this.blocksApplied = 0;
+    this.blocksDuplicate = 0;
+    this.mismatches = 0;
+    this.commitsBuilt = 0;
+    this.revealsBuilt = 0;
+    this.endBlockBytes = null;
+    this.endBlockDecoded = null;
+    this.endBlockCheck = null;
+    this.errors = 0;
+    this.lastError = null;
+  }
+
+  get nextEpoch() {
+    return this.client.nextEpoch;
+  }
+
+  getStateRootHex() {
+    return this.client.getStateRoot();
+  }
+
+  _defaultNonce(epoch) {
+    return blake3(utf8(`pummel-duel:nonce:v1:${this.sessionIdHex}:${epoch}:${this.playerId}`)).slice(0, 16);
+  }
+
+  /** Plan this player's payload + nonce for `epoch` from the confirmed local state. */
+  planEpoch(epoch) {
+    if (!Number.isInteger(epoch) || epoch < 0) throw new RangeError('epoch must be a non-negative integer');
+    const cached = this._plans.get(epoch);
+    if (cached) return { epoch, payload: cached.payload.slice(), nonce: cached.nonce.slice(), commit: cached.commit.slice() };
+    if (epoch !== this.client.nextEpoch) {
+      throw new Error(`epoch must equal nextEpoch (${this.client.nextEpoch}), got ${epoch}`);
+    }
+    const plan = this.planner(this.client.confirmedState, this.k, this.leafOpenings);
+    if (!plan || !Array.isArray(plan.payloads) || !(plan.payloads[this.playerId] instanceof Uint8Array)) {
+      throw new Error('planner must return payloads[0] and payloads[1] as Uint8Array');
+    }
+    const payload = plan.payloads[this.playerId].slice();
+    let nonce;
+    if (this.nonceFor) {
+      const custom = this.nonceFor({ epoch, playerId: this.playerId, sessionId: this.sessionId });
+      if (!(custom instanceof Uint8Array) || custom.length !== 16) {
+        throw new Error('nonceFor must return 16 bytes');
+      }
+      nonce = custom.slice();
+    } else {
+      nonce = this._defaultNonce(epoch);
+    }
+    const commit = computeCommitHash(this.sessionId, epoch, this.playerId, payload, nonce);
+    this._plans.set(epoch, { epoch, payload, nonce, commit });
+    return { epoch, payload: payload.slice(), nonce: nonce.slice(), commit: commit.slice() };
+  }
+
+  _planFor(epoch) {
+    if (!this._plans.has(epoch)) this.planEpoch(epoch);
+    return this._plans.get(epoch);
+  }
+
+  /** Signed TX_COMMIT bytes for `epoch` (plans the epoch on first use). */
+  makeCommit(epoch) {
+    const plan = this._planFor(epoch);
+    const bytes = signTxCommit({
+      version: PROTOCOL_VERSION,
+      sessionId: this.sessionId,
+      epoch,
+      playerId: this.playerId,
+      commit: plan.commit,
+    }, this.sign);
+    this.commitsBuilt += 1;
+    return bytes;
+  }
+
+  /** Signed TX_REVEAL bytes for `epoch` (plans the epoch on first use). */
+  makeReveal(epoch) {
+    const plan = this._planFor(epoch);
+    const bytes = signTxReveal({
+      version: PROTOCOL_VERSION,
+      sessionId: this.sessionId,
+      epoch,
+      playerId: this.playerId,
+      payload: plan.payload,
+      nonce: plan.nonce,
+    }, this.sign);
+    this.revealsBuilt += 1;
+    return bytes;
+  }
+
+  /** Verify + apply one confirmed block from the miner node. */
+  applyBlock(block) {
+    if (!block || !(block.headerBytes instanceof Uint8Array)) {
+      this.errors += 1;
+      this.lastError = 'block missing headerBytes';
+      return { ok: false, error: this.lastError };
+    }
+    const res = this.client.applyConfirmedBlock({
+      epoch: block.epoch,
+      view: block.view || 0,
+      headerBytes: block.headerBytes,
+      payloads: block.payloads,
+      commits: block.commits,
+    });
+    if (res.ok) {
+      if (res.duplicate) this.blocksDuplicate += 1;
+      else this.blocksApplied += 1;
+    } else {
+      this.mismatches += 1;
+      this.lastError = res.reason || res.error || 'block verification failed';
+    }
+    return res;
+  }
+
+  /** Verify an EndBlock's quorum signatures and bind it to this session. */
+  applyEndBlock(bytes) {
+    let raw;
+    try {
+      raw = bytes instanceof Uint8Array ? bytes : hexToBytes(bytes);
+      const decoded = decodeEndBlock(raw);
+      if (decoded.version !== PROTOCOL_VERSION || !bytesEqual(decoded.sessionId, this.sessionId)) {
+        this.errors += 1;
+        this.lastError = 'EndBlock session/version mismatch';
+        return { ok: false, error: this.lastError };
+      }
+      const check = verifyEndBlock(decoded, this.minerPubKeys, this.verify, 3);
+      if (!check.ok) {
+        this.errors += 1;
+        this.lastError = check.error || 'invalid EndBlock signatures';
+        return { ok: false, error: this.lastError };
+      }
+      this.endBlockBytes = raw.slice();
+      this.endBlockDecoded = decoded;
+      this.endBlockCheck = { ok: true, valid: check.valid };
+      return { ok: true, valid: check.valid, decoded };
+    } catch (err) {
+      this.errors += 1;
+      this.lastError = err && err.message ? err.message : String(err);
+      return { ok: false, error: this.lastError };
+    }
+  }
+
+  stats() {
+    return {
+      playerId: this.playerId,
+      k: this.k,
+      confirmedEpoch: this.client.confirmedEpoch,
+      nextEpoch: this.nextEpoch,
+      stateRootHex: this.client.getStateRoot(),
+      blocksApplied: this.blocksApplied,
+      blocksDuplicate: this.blocksDuplicate,
+      mismatches: this.mismatches,
+      commitsBuilt: this.commitsBuilt,
+      revealsBuilt: this.revealsBuilt,
+      endBlockReady: !!this.endBlockBytes,
+      endBlockValidSigs: this.endBlockCheck ? this.endBlockCheck.valid : 0,
+      errors: this.errors,
+      lastError: this.lastError,
+    };
+  }
+}
+
+/**
+ * JSON-safe settlement payload derived from a final miner EndBlock + rewards + headers.
+ * `decodeSettlementPayload` turns it back into LedgerService.settleSession arguments.
+ */
+export function buildSettlementPayload({
+  sessionIdHex,
+  endBlockBytes,
+  rewards,
+  headers = [],
+  winner = null,
+  resultCode = null,
+}) {
+  if (!isHex(sessionIdHex, 16)) throw new TypeError('sessionIdHex must be 16-byte lowercase hex');
+  if (!(endBlockBytes instanceof Uint8Array)) throw new TypeError('endBlockBytes must be a Uint8Array');
+  const decoded = decodeEndBlock(endBlockBytes);
+  if (bytesToHex(decoded.sessionId) !== sessionIdHex) throw new Error('EndBlock session mismatch');
+  if (!Array.isArray(rewards)) throw new TypeError('rewards must be an array');
+  const normalizedRewards = rewards.map((r) => {
+    const minerId = Number(r.minerId);
+    const epochs = Number(r.epochs);
+    if (!Number.isInteger(minerId) || minerId < 0 || minerId > 255) throw new RangeError('bad reward minerId');
+    if (!Number.isInteger(epochs) || epochs < 0) throw new RangeError('bad reward epochs');
+    return { minerId, epochs, amount: String(r.amount) };
+  }).sort((a, b) => a.minerId - b.minerId);
+  if (!Array.isArray(headers)) throw new TypeError('headers must be an array');
+  const headersHex = headers.map((h) => {
+    const raw = h instanceof Uint8Array ? h : hexToBytes(h);
+    if (raw.length === 0) throw new RangeError('empty header');
+    return bytesToHex(raw);
+  });
+  return {
+    version: SETTLEMENT_PAYLOAD_VERSION,
+    sessionIdHex,
+    endBlockHex: bytesToHex(endBlockBytes),
+    rewards: normalizedRewards,
+    headersHex,
+    lastEpoch: decoded.lastEpoch,
+    result: decoded.result,
+    winner: winner === undefined ? null : winner,
+    resultCode: resultCode === undefined ? null : resultCode,
+  };
+}
+
+/** Decode a JSON settlement payload into LedgerService.settleSession arguments. */
+export function decodeSettlementPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new TypeError('settlement payload must be an object');
+  }
+  if (payload.version !== SETTLEMENT_PAYLOAD_VERSION) throw new Error('unsupported settlement payload version');
+  if (!isHex(payload.sessionIdHex, 16)) throw new TypeError('sessionIdHex must be 16-byte lowercase hex');
+  if (!isHex(payload.endBlockHex)) throw new TypeError('endBlockHex must be lowercase hex');
+  if (!Array.isArray(payload.rewards)) throw new TypeError('rewards must be an array');
+  const rewards = payload.rewards.map((r) => {
+    if (!r || typeof r !== 'object') throw new TypeError('reward entry must be an object');
+    const minerId = Number(r.minerId);
+    const epochs = Number(r.epochs);
+    if (!Number.isInteger(minerId) || minerId < 0 || minerId > 255) throw new RangeError('bad reward minerId');
+    if (!Number.isInteger(epochs) || epochs < 0) throw new RangeError('bad reward epochs');
+    if (typeof r.amount !== 'string' || !/^\d+$/.test(r.amount)) throw new TypeError('reward amount must be a decimal string');
+    return { minerId, epochs, amount: BigInt(r.amount) };
+  });
+  if (!Array.isArray(payload.headersHex)) throw new TypeError('headersHex must be an array');
+  const headers = payload.headersHex.map((h) => {
+    if (!isHex(h)) throw new TypeError('header hex invalid');
+    return hexToBytes(h);
+  });
+  return {
+    sessionIdHex: payload.sessionIdHex,
+    endBlock: hexToBytes(payload.endBlockHex),
+    rewards,
+    headers,
+    lastEpoch: payload.lastEpoch,
+    result: payload.result,
+    winner: payload.winner === undefined ? null : payload.winner,
+    resultCode: payload.resultCode === undefined ? null : payload.resultCode,
+  };
+}
+
+/**
+ * Drives one deterministic on-chain player from a live MinerNode: submits commit/reveal
+ * in the local node's windows with bounded retries, verifies blocks/EndBlock, and
+ * exposes a settlement payload once the match finishes.
+ */
+export class DuelMatchBridge {
+  constructor({
+    descriptor,
+    localPeerId,
+    playerId,
+    node,
+    sendTx,
+    verify = pureVerifyBytes,
+    planner = planEpochPayloads,
+    nonceFor = null,
+    retryMs = 90,
+    maxPhaseSends = 4,
+    maxEpochs = 80,
+    mismatchThreshold = 5,
+  } = {}) {
+    if (!descriptor || !descriptor.ready || !descriptor.genesis) throw new TypeError('ready room chain descriptor is required');
+    if (typeof localPeerId !== 'string' || localPeerId.length < 1) throw new TypeError('localPeerId is required');
+    if (playerId !== 0 && playerId !== 1) throw new RangeError('playerId must be 0 or 1');
+    if (playerId !== descriptor.playerForPeer(localPeerId)) {
+      throw new Error('localPeerId does not own this player seat');
+    }
+    if (!node || typeof node.handleMessage !== 'function') throw new TypeError('node is required');
+    if (typeof sendTx !== 'function') throw new TypeError('sendTx must be a function');
+    if (typeof retryMs !== 'number' || !Number.isFinite(retryMs) || retryMs < 0) {
+      throw new RangeError('retryMs must be a finite number >= 0');
+    }
+    if (!Number.isInteger(maxPhaseSends) || maxPhaseSends < 1) throw new RangeError('maxPhaseSends must be >= 1');
+    if (!Number.isInteger(maxEpochs) || maxEpochs < 1) throw new RangeError('maxEpochs must be >= 1');
+
+    this.descriptor = descriptor;
+    this.localPeerId = localPeerId;
+    this.playerId = playerId;
+    this.node = node;
+    this.sendTx = sendTx;
+    this.retryMs = retryMs;
+    this.maxPhaseSends = maxPhaseSends;
+    this.maxEpochs = maxEpochs;
+    this.player = new DuelPlayer({
+      genesis: descriptor.genesis,
+      playerId,
+      keyPair: descriptor.keyPairForPlayer(playerId),
+      verify,
+      dealSeed: descriptor.dealSeed,
+      planner,
+      nonceFor,
+      mismatchThreshold,
+    });
+    this._appliedChainLen = 0;
+    this._commit = null;
+    this._reveal = null;
+    this._direct = null;
+    this._skippedRevealEpochs = new Set();
+    this._endBlockApplied = false;
+    this.blocksSeen = 0;
+    this.blocksApplied = 0;
+    this.mismatches = 0;
+    this.commitEpochs = 0;
+    this.revealEpochs = 0;
+    this.commitTxSends = 0;
+    this.revealTxSends = 0;
+    this.txRetries = 0;
+    this.revealsSkipped = 0;
+    this.errors = 0;
+    this.lastError = null;
+    this.finished = false;
+    this.settlement = null;
+    this._sendError = null;
+  }
+
+  _recordError(err) {
+    this.errors += 1;
+    this.lastError = err && err.message ? err.message : String(err);
+  }
+
+  _syncBlocks() {
+    const chain = Array.isArray(this.node.chain) ? this.node.chain : [];
+    while (this._appliedChainLen < chain.length) {
+      const block = chain[this._appliedChainLen];
+      this.blocksSeen += 1;
+      const res = this.player.applyBlock(block);
+      this._appliedChainLen += 1;
+      if (!res || !res.ok) {
+        this.mismatches += 1;
+        this._recordError(res && (res.reason || res.error) ? (res.reason || res.error) : 'block verification failed');
+        continue;
+      }
+      if (!res.duplicate) this.blocksApplied += 1;
+    }
+  }
+
+  _syncEndBlock() {
+    const raw = this.node.endBlockFinal;
+    if (!raw || this._endBlockApplied) return;
+    const res = this.player.applyEndBlock(raw);
+    if (!res.ok) {
+      this._recordError(res.error || 'EndBlock verification failed');
+      return;
+    }
+    this._endBlockApplied = true;
+    const lastEpoch = res.decoded.lastEpoch;
+    const finalResult = this.node.finalResult || {};
+    this.settlement = buildSettlementPayload({
+      sessionIdHex: this.descriptor.sessionIdHex,
+      endBlockBytes: raw,
+      rewards: aggregateRewards(this.node.rewards || []),
+      headers: (this.node.chain || []).map((b) => b.headerBytes),
+      winner: finalResult.winner === undefined ? null : finalResult.winner,
+      resultCode: finalResult.resultCode === undefined ? null : finalResult.resultCode,
+    });
+    this.settlement.lastEpoch = lastEpoch;
+    this.finished = true;
+  }
+
+  _send(kind, state, now) {
+    if (state.sends >= this.maxPhaseSends) return;
+    if (now >= this.node.phaseDeadline) return;
+    if (state.lastAt !== null && now - state.lastAt < this.retryMs) return;
+    const isRetry = state.lastAt !== null;
+    state.lastAt = now;
+    state.sends += 1;
+    if (isRetry) this.txRetries += 1;
+    if (kind === 'commit') {
+      if (!isRetry) this.commitEpochs += 1;
+      this.commitTxSends += 1;
+    } else {
+      if (!isRetry) this.revealEpochs += 1;
+      this.revealTxSends += 1;
+    }
+    try {
+      const pending = this.sendTx(state.bytes, { epoch: state.epoch, playerId: this.playerId, kind });
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch((err) => { this._sendError = err && err.message ? err.message : String(err); });
+      }
+    } catch (err) {
+      this._recordError(err);
+    }
+  }
+
+  /** Advance the player bridge using the local node's current phase and confirmed chain. */
+  tick(now = this.node.now) {
+    try {
+      this._syncBlocks();
+      this._syncEndBlock();
+      if (this.finished) return this.stats();
+      if (this.mismatches > 0) return this.stats();
+      const phase = this.node.phase;
+      const epoch = this.node.epoch;
+      const commitReveal = !!(this.descriptor.params && this.descriptor.params.commitReveal);
+      if (epoch >= this.maxEpochs) return this.stats();
+
+      if (commitReveal) {
+        if (phase === PHASE.CommitWindow) {
+          if (!this._commit || this._commit.epoch !== epoch) {
+            this.player.planEpoch(epoch);
+            const bytes = this.player.makeCommit(epoch);
+            this._commit = { epoch, bytes, sends: 0, lastAt: null };
+          }
+          this._send('commit', this._commit, now);
+        } else if (phase === PHASE.RevealWindow) {
+          if (!this._commit || this._commit.epoch !== epoch) {
+            if (!this._skippedRevealEpochs.has(epoch)) {
+              this._skippedRevealEpochs.add(epoch);
+              this.revealsSkipped += 1;
+            }
+            return this.stats();
+          }
+          if (!this._reveal || this._reveal.epoch !== epoch) {
+            const bytes = this.player.makeReveal(epoch);
+            this._reveal = { epoch, bytes, sends: 0, lastAt: null };
+          }
+          this._send('reveal', this._reveal, now);
+        }
+      } else if (phase === PHASE.CommitWindow) {
+        if (!this._direct || this._direct.epoch !== epoch) {
+          this.player.planEpoch(epoch);
+          const bytes = this.player.makeReveal(epoch);
+          this._direct = { epoch, bytes, sends: 0, lastAt: null };
+        }
+        this._send('reveal', this._direct, now);
+      }
+    } catch (err) {
+      this._recordError(err);
+    }
+    return this.stats();
+  }
+
+  settlementPayload() {
+    return this.settlement;
+  }
+
+  stats() {
+    const m = this.player.stats();
+    const nodeStats = this.node && typeof this.node.stats === 'function' ? this.node.stats() : {};
+    return {
+      playerId: this.playerId,
+      localPeerId: this.localPeerId,
+      phase: this.node.phase,
+      phaseName: PHASE_NAME[this.node.phase] || String(this.node.phase),
+      epoch: this.node.epoch,
+      chainLen: Array.isArray(this.node.chain) ? this.node.chain.length : 0,
+      blocksSeen: this.blocksSeen,
+      blocksApplied: this.blocksApplied,
+      mismatches: this.mismatches,
+      commitEpochs: this.commitEpochs,
+      revealEpochs: this.revealEpochs,
+      commitTxSends: this.commitTxSends,
+      revealTxSends: this.revealTxSends,
+      txRetries: this.txRetries,
+      revealsSkipped: this.revealsSkipped,
+      errors: this.errors,
+      lastError: this.lastError,
+      sendError: this._sendError,
+      finished: this.finished,
+      settlementReady: !!this.settlement,
+      lastEpoch: this.settlement ? this.settlement.lastEpoch : null,
+      rewardTotal: this.settlement
+        ? this.settlement.rewards.reduce((sum, r) => sum + BigInt(r.amount), 0n).toString()
+        : null,
+      winner: this.settlement ? this.settlement.winner : null,
+      resultCode: this.settlement ? this.settlement.resultCode : null,
+      result: this.settlement ? this.settlement.result : null,
+      player: m,
+      node: nodeStats,
+    };
+  }
+}

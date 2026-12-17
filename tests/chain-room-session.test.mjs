@@ -111,6 +111,12 @@ test('room chain descriptor is deterministic, sorted and verifies genesis + fee 
   assert.deepEqual(a.miners.map((m) => [m.id, m.peerId]), [[0, 'p0'], [1, 'p1'], [2, 'p2'], [3, 'p3']]);
   assert.equal(a.minerForPeer('p2'), 2);
   assert.equal(a.minerForPeer('missing'), -1);
+  assert.deepEqual(a.playerPeers, ['p0', 'p1']);
+  assert.equal(a.playerForPeer('p0'), 0);
+  assert.equal(a.playerForPeer('p1'), 1);
+  assert.equal(a.playerForPeer('p2'), -1);
+  assert.equal(a.keyPairForPlayer(0).publicKeyHex, a.players[0].publicKeyHex);
+  assert.equal(a.keyPairForPlayer(1).publicKeyHex, a.players[1].publicKeyHex);
 
   const check = verifyGenesis(a.genesis, pureVerifyBytes, 3);
   assert.equal(check.ok, true);
@@ -143,7 +149,10 @@ test('room chain descriptor is deterministic, sorted and verifies genesis + fee 
   assert.equal(waiting.genesisBytes, null);
   assert.equal(waiting.genesis, null);
   assert.equal(waiting.minerForPeer('p1'), -1);
+  assert.equal(waiting.playerForPeer('p1'), -1);
+  assert.deepEqual(waiting.playerPeers, []);
   assert.throws(() => waiting.keyPairForMiner(0), /not ready/);
+  assert.throws(() => waiting.keyPairForPlayer(0), /not ready/);
   assert.throws(() => buildRoomChainSession({ roomId: '', peerIds: [] }), /roomId must be/);
   assert.throws(() => buildRoomChainSession({ roomId: 'r', peerIds: 'p0' }), /peerIds must be an array/);
   assert.throws(() => buildRoomChainSession({ roomId: 'r', peerIds: [123] }), /peerIds entries/);
@@ -442,6 +451,9 @@ test('page main flow and lobby/party UI wire the lazy RoomChainSession status', 
   assert.match(main, /this\.chain\.reconcile\(l\.peers\)/);
   assert.match(main, /this\.chain\.close\(\)/);
   assert.match(main, /get\('chain'\) === '1'/);
+  assert.match(main, /get\('duel'\) === '1'/);
+  assert.match(main, /autoMatch: this\.duelMode/);
+  assert.match(main, /__P2P_DUEL_MODE__/);
 
   const lobby = fs.readFileSync(path.join(ROOT, 'public/js/ui/lobby.js'), 'utf8');
   const party = fs.readFileSync(path.join(ROOT, 'public/js/ui/party.js'), 'utf8');
@@ -453,8 +465,11 @@ test('page main flow and lobby/party UI wire the lazy RoomChainSession status', 
   assert.match(chainUi, /chain\.summary\(\)/);
 
   assert.ok(BROWSER_CHAIN_FILES.includes('room-chain.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('duel-match.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('player-envelope.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('keys.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('ledger.js'));
+  assert.ok(!BROWSER_CHAIN_FILES.includes('room-ledger.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('simulation.js'));
   const buildSite = fs.readFileSync(path.join(ROOT, 'scripts/build-site.mjs'), 'utf8');
   assert.match(buildSite, /shared\|chain/);

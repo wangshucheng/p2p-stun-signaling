@@ -22,4 +22,6 @@ export const BROWSER_CHAIN_FILES = [
   'room-chain.js',
   'client.js',
   'planner.js',
+  'player-envelope.js',
+  'duel-match.js',
 ];

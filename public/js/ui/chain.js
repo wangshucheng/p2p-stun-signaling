@@ -32,5 +32,10 @@ export function renderChainStatus(app) {
   let title = `房间 ${st.roomId} · 在线 ${st.peerCount}/${st.requiredPeers} · 仅 dev 演示（密钥可由房间信息推导）`;
   if (st.sessionIdHex) title += ` · session ${st.sessionIdHex.slice(0, 12)}… · genesis ${st.genesisHashHex.slice(0, 12)}…`;
   if (st.localMinerId !== null && st.localMinerId !== undefined) title += ` · 本机矿工 #${st.localMinerId}`;
+  if (st.localPlayerId !== null && st.localPlayerId !== undefined) title += ` · 自动对局玩家 #${st.localPlayerId}`;
+  if (st.match) {
+    title += ` · 区块 ${st.match.blocksApplied}/${st.match.chainLen}`;
+    if (st.match.finished) title += ' · 对局已结束';
+  }
   el.title = title;
 }

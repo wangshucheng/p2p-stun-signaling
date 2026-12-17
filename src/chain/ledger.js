@@ -458,9 +458,14 @@ export class LedgerService {
   // Sessions
   // ------------------------------------------------------------------
 
-  /** Step 1: host requests a ledger-issued 16-byte session_id (pending, no funds moved yet). */
+  /**
+ * Step 1: host requests a ledger-issued 16-byte session_id (pending, no funds moved yet).
+ * `sessionId` may be supplied when adopting an externally pre-allocated 16-byte id (for
+ * example a deterministic dev room-chain session); it must be 16 bytes and unused.
+ */
   requestSession({
     hostPubkey, rulesHash, rewardBudget = 0n, feeCreate = 10n, feeJoin = 5n, escrowRef = '', nowMs = null,
+    sessionId: requestedSessionId = null,
   }) {
     const host = normPubkey(hostPubkey);
     if (!this.accounts.has(host)) throw new LedgerError('NO_ACCOUNT', 'host account does not exist');
@@ -470,7 +475,21 @@ export class LedgerService {
     const fj = toAmount(feeJoin, 'feeJoin');
     const h = this.accounts.get(host);
     if (h.balance < budget + fc) throw new LedgerError('INSUFFICIENT_BALANCE', 'host cannot cover reward budget + create fee');
-    const sessionId = new Uint8Array(crypto.randomBytes(16));
+    let sessionId;
+    if (requestedSessionId === null || requestedSessionId === undefined) {
+      sessionId = new Uint8Array(crypto.randomBytes(16));
+    } else {
+      const raw = requestedSessionId instanceof Uint8Array
+        ? requestedSessionId
+        : (typeof requestedSessionId === 'string' && /^[0-9a-fA-F]{32}$/.test(requestedSessionId)
+          ? hexToBytes(requestedSessionId)
+          : null);
+      if (!raw || raw.length !== 16) throw new LedgerError('BAD_SESSION_ID', 'sessionId must be 16 bytes');
+      sessionId = new Uint8Array(raw);
+      if (this.sessions.has(bytesToHex(sessionId))) {
+        throw new LedgerError('SESSION_EXISTS', 'sessionId already exists');
+      }
+    }
     const sessionIdHex = bytesToHex(sessionId);
     const createdMs = normalizeNowMs(nowMs);
     this._commit({

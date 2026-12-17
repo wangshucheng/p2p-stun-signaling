@@ -60,6 +60,7 @@ export class MinerRuntime {
       nodeOptions = {},
       transportOptions = {},
       onEvent = null,
+      onTick = null,
       syncOnPeerUp = true,
       retryFinalityOnPeerUp = true,
       autoTick = false,
@@ -71,6 +72,7 @@ export class MinerRuntime {
     if (typeof verify !== 'function') throw new TypeError('verify must be a function');
     if (typeof clock !== 'function') throw new TypeError('clock must be a function');
     if (onEvent !== null && typeof onEvent !== 'function') throw new TypeError('onEvent must be a function or null');
+    if (onTick !== null && typeof onTick !== 'function') throw new TypeError('onTick must be a function or null');
     if (typeof syncOnPeerUp !== 'boolean') throw new TypeError('syncOnPeerUp must be a boolean');
     if (typeof retryFinalityOnPeerUp !== 'boolean') throw new TypeError('retryFinalityOnPeerUp must be a boolean');
     if (typeof autoTick !== 'boolean') throw new TypeError('autoTick must be a boolean');
@@ -94,6 +96,7 @@ export class MinerRuntime {
     this.id = id;
     this.clock = clock;
     this.onEvent = onEvent;
+    this.onTick = onTick;
     this.syncOnPeerUp = syncOnPeerUp;
     this.retryFinalityOnPeerUp = retryFinalityOnPeerUp;
     this.autoTick = autoTick;
@@ -109,6 +112,7 @@ export class MinerRuntime {
     this.resyncSkipped = 0;
     this.finalityRetries = 0;
     this.eventErrors = 0;
+    this.tickCallbackErrors = 0;
     this.timerTicks = 0;
     this.timerErrors = 0;
     this.peerUpReplays = 0;
@@ -341,6 +345,13 @@ export class MinerRuntime {
     const t = now === undefined ? this._clockNow() : normalizeNow(now, 'now');
     this.transport.prune(t);
     this.node.tick(t);
+    if (this.onTick) {
+      try {
+        this.onTick(t);
+      } catch {
+        this.tickCallbackErrors += 1;
+      }
+    }
   }
 
   /** Inject one mesh message directly (custom bindings / tests). */
@@ -386,6 +397,7 @@ export class MinerRuntime {
       resyncSkipped: this.resyncSkipped,
       finalityRetries: this.finalityRetries,
       eventErrors: this.eventErrors,
+      tickCallbackErrors: this.tickCallbackErrors,
       node: {
         ...this.node.stats(),
         started: this.node.started,
