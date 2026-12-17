@@ -136,6 +136,7 @@ test('chain-ledger-server CLI: boots with WAL, serves /health, stops cleanly', a
     cwd: REPO_ROOT,
     env: {
       ...process.env,
+      P2P_LEDGER_MODE: 'wal',
       P2P_LEDGER_PORT: String(port),
       P2P_LEDGER_HOST: '127.0.0.1',
       P2P_LEDGER_WAL: walPath,

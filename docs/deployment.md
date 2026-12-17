@@ -140,7 +140,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 96 项自动化测试（含房主检查点、banByIp auto、跨域 cookie、按 peer 限流、回放导入）
+npm test                      # 250 项自动化测试（含链/账本/Raft 部署测试）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
@@ -154,3 +154,30 @@ curl -s $BASE/api/health      # 观察 rooms/peers/players/spectators/activePoll
 以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、`npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`（使用 runner 自带 Chrome 的无头 CDP）。
 
 排障提示：若怀疑是网络/中继路径问题，可在客户端 URL 后加 `?relay=1` 强制该端跳过 DataChannel 全程走信令 relay，对比是否恢复即可区分 NAT/ICE 问题与业务逻辑问题；`window.__p2pApp.mesh.stats()` 可查看 `links/open/relayTx/relayRx`。
+
+## 10. 账本服务部署（Raft 默认 / WAL 可选）
+
+`npm run chain:ledger` 默认以 Raft 模式运行（`P2P_LEDGER_MODE=raft`）；本地零依赖默认使用 `FileRaftStorage` 原子 JSON 文件（`P2P_RAFT_DATA_DIR`，默认 `data/raft`），单节点启动后立即成为 leader 并默认每 60s 触发一次日志压缩快照（`P2P_RAFT_SNAPSHOT_INTERVAL_MS=0` 关闭）。
+
+单节点：
+
+```bash
+P2P_RAFT_ID=raft-0 P2P_RAFT_DATA_DIR=data/raft \
+P2P_LEDGER_HOST=127.0.0.1 P2P_LEDGER_PORT=8790 P2P_LEDGER_ADMIN_TOKEN=change-me \
+npm run chain:ledger
+```
+
+3 副本（每个节点分别设置 `P2P_RAFT_ID` 与 `P2P_LEDGER_PORT`；`P2P_RAFT_PEERS` 三节点相同；共享 `P2P_LEDGER_SEED` 与 `P2P_RAFT_CLUSTER_TOKEN`）：
+
+```bash
+P2P_RAFT_ID=raft-0 P2P_LEDGER_PORT=8790 \
+P2P_RAFT_PEERS=raft-0=http://10.0.0.1:8790,raft-1=http://10.0.0.2:8790,raft-2=http://10.0.0.3:8790 \
+P2P_RAFT_CLUSTER_TOKEN=change-cluster-token P2P_LEDGER_SEED=<64hex> \
+P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
+```
+
+- 存储：设置 `P2P_RAFT_PG_HOST`（或 `P2P_RAFT_STORAGE=postgres`）时使用 `PostgresRaftStorage`，另配 `P2P_RAFT_PG_PORT/USER/PASSWORD/DATABASE/SSL/REJECT_UNAUTHORIZED` 与 `P2P_RAFT_NAMESPACE`（默认 `pummel_raft`）。仓库不随附 PostgreSQL 实例；Raft 写入/清理非单事务，当前无连接池/迁移工具。
+- 跨节点请求：`P2P_RAFT_PROXY_TO_LEADER=1`（默认）时 follower 自动把写/线性一致读请求代理到 leader（最多 `P2P_RAFT_PROXY_MAX_REDIRECTS=2` 跳并防环）；关闭后返回 421 + `X-Raft-Leader-Url`，`LedgerHttpClient` 客户端自动重定向。`/raft/snapshot` 与 `/raft/backup` 为 admin-only leader 路由。
+- 备份：`npm run chain:backup -- raft-backup http://<任意节点>:8790 backup.json --token=<admin>` 自动重定向到 leader，触发快照并下载带 BLAKE3 摘要与账本 Ed25519 签名的清单；`verify backup.json` 重放校验，`restore backup.json recovered.wal.jsonl --force [--seed=<64hex>]` 还原为单实例 WAL。定期备份可配 cron。
+- 旧单实例 WAL：显式设置 `P2P_LEDGER_MODE=wal P2P_LEDGER_WAL=data/ledger.wal.jsonl`，使用原 WAL 备份命令 `backup/verify/restore`。
+- 仍属零依赖参考实现：无动态成员/pre-vote/leadership transfer、无增量快照、Raft RPC/代理/Postgres 默认无生产级 TLS/双向认证/重试封装（cluster token 为明文共享头），生产使用请置于可信内网/反向代理 TLS 后并自行评估。
