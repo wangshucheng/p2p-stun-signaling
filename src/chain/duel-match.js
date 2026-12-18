@@ -422,6 +422,7 @@ export class DuelMatchBridge {
     inputCommitReserveMs = 500,
     maxInputsPerEpoch = MAX_INPUTS_PER_BUNDLE,
     inputMaxSends = 4,
+    txDelivered = null,
   } = {}) {
     if (!descriptor || !descriptor.ready || !descriptor.genesis) throw new TypeError('ready room chain descriptor is required');
     if (typeof localPeerId !== 'string' || localPeerId.length < 1) throw new TypeError('localPeerId is required');
@@ -441,6 +442,9 @@ export class DuelMatchBridge {
       throw new TypeError('partyInputFeed must expose takeOne() or be null');
     }
     if (typeof crossPeerInput !== 'boolean') throw new TypeError('crossPeerInput must be a boolean');
+    if (txDelivered !== null && txDelivered !== undefined && typeof txDelivered !== 'function') {
+      throw new TypeError('txDelivered must be a function or null');
+    }
     if (crossPeerInput) {
       if (typeof sendInput !== 'function') throw new TypeError('sendInput must be a function when crossPeerInput is enabled');
       if (typeof inputRetryMs !== 'number' || !Number.isFinite(inputRetryMs) || inputRetryMs < 0) {
@@ -469,6 +473,7 @@ export class DuelMatchBridge {
     this.inputCommitReserveMs = inputCommitReserveMs;
     this.maxInputsPerEpoch = maxInputsPerEpoch;
     this.inputMaxSends = inputMaxSends;
+    this.txDelivered = txDelivered || null;
     this.partyInputFeed = partyInputFeed || null;
     this._crossInput = null;
     this._epochModes = new Map();
@@ -536,6 +541,7 @@ export class DuelMatchBridge {
     this.commitTxSends = 0;
     this.revealTxSends = 0;
     this.txRetries = 0;
+    this.txConfirmed = 0;
     this.revealsSkipped = 0;
     this.errors = 0;
     this.lastError = null;
@@ -589,6 +595,21 @@ export class DuelMatchBridge {
   }
 
   _send(kind, state, now) {
+    if (this.txDelivered) {
+      let delivered = false;
+      try {
+        delivered = !!this.txDelivered(state.bytes);
+      } catch (err) {
+        this._recordError(err);
+      }
+      if (delivered) {
+        if (!state.confirmed) {
+          state.confirmed = true;
+          this.txConfirmed += 1;
+        }
+        return;
+      }
+    }
     if (state.sends >= this.maxPhaseSends) return;
     if (now >= this.node.phaseDeadline) return;
     if (state.lastAt !== null && now - state.lastAt < this.retryMs) return;
@@ -772,7 +793,7 @@ export class DuelMatchBridge {
             this._crossPlanningEpoch = epoch;
             this.player.planEpoch(epoch);
             const bytes = this.player.makeCommit(epoch);
-            this._commit = { epoch, bytes, sends: 0, lastAt: null };
+            this._commit = { epoch, bytes, sends: 0, lastAt: null, confirmed: false };
           }
           this._send('commit', this._commit, now);
         } else if (phase === PHASE.RevealWindow) {
@@ -785,7 +806,7 @@ export class DuelMatchBridge {
           } else {
             if (!this._reveal || this._reveal.epoch !== epoch) {
               const bytes = this.player.makeReveal(epoch);
-              this._reveal = { epoch, bytes, sends: 0, lastAt: null };
+              this._reveal = { epoch, bytes, sends: 0, lastAt: null, confirmed: false };
             }
             this._send('reveal', this._reveal, now);
           }
@@ -797,7 +818,7 @@ export class DuelMatchBridge {
           this._crossPlanningEpoch = epoch;
           this.player.planEpoch(epoch);
           const bytes = this.player.makeReveal(epoch);
-          this._direct = { epoch, bytes, sends: 0, lastAt: null };
+          this._direct = { epoch, bytes, sends: 0, lastAt: null, confirmed: false };
         }
         this._send('reveal', this._direct, now);
       }
@@ -829,6 +850,7 @@ export class DuelMatchBridge {
       commitTxSends: this.commitTxSends,
       revealTxSends: this.revealTxSends,
       txRetries: this.txRetries,
+      txConfirmed: this.txConfirmed,
       revealsSkipped: this.revealsSkipped,
       errors: this.errors,
       lastError: this.lastError,

@@ -226,6 +226,7 @@ async function readChain(pg) {
         commitTxSends: m.commitTxSends,
         revealTxSends: m.revealTxSends,
         txRetries: m.txRetries,
+        txConfirmed: m.txConfirmed,
         revealsSkipped: m.revealsSkipped,
         finished: m.finished,
         settlementReady: m.settlementReady,
@@ -501,8 +502,9 @@ async function main() {
         `${names[i]} reached Done at chainLen=${s.node.chainLen} with shared stateRoot`);
       assert(s.node.faults === 0 && s.node.violations === 0 && s.node.divergences === 0 && s.node.dropped.invalid === 0,
         `${names[i]} has zero faults/violations/divergences/invalid drops`);
-      assert(s.playerTx.received > 0 && s.playerTx.injected > 0 && s.playerTx.invalid === 0,
-        `${names[i]} received/injected player TX envelopes without invalid ones (received=${s.playerTx.received}, injected=${s.playerTx.injected})`);
+      assert(s.playerTx.received > 0 && s.playerTx.injected > 0 && s.playerTx.invalid === 0
+        && s.playerTx.acksInvalid === 0 && s.playerTx.ackSendFailures === 0,
+        `${names[i]} received/injected player TX envelopes without invalid ones (received=${s.playerTx.received}, injected=${s.playerTx.injected}, ackInvalid=${s.playerTx.acksInvalid})`);
       const terminalBadge = s.localPlayerId === null ? s.uiText.includes('Done') : s.uiText.includes('对局结束');
       assert(s.uiVisible && s.uiText.includes('链演示') && terminalBadge && s.uiText.includes(`链高 ${chainLen}`),
         `${names[i]} chain status badge reflects the finished chain height ${chainLen} (${s.uiText.slice(0, 64)})`);
@@ -515,6 +517,8 @@ async function main() {
           `${names[i]} player verified every block and committed/revealed every epoch`);
         assert(m.commitTxSends >= chainLen && m.revealTxSends >= chainLen && s.playerTx.broadcasts > 0 && s.playerTx.networkSends > 0,
           `${names[i]} player broadcast signed commit/reveal envelopes over the floor (sends=${s.playerTx.networkSends}, retries=${m.txRetries})`);
+        assert(s.playerTx.acksReceived > 0 && s.playerTx.confirmed > 0 && m.txConfirmed > 0,
+          `${names[i]} player TX ACK hints confirmed phases (acks=${s.playerTx.acksReceived}, confirmed=${s.playerTx.confirmed}, bridgeConfirmed=${m.txConfirmed})`);
         assert(m.player && m.player.endBlockReady && m.player.endBlockValidSigs >= 3,
           `${names[i]} player verified EndBlock quorum signatures (${m.player ? m.player.endBlockValidSigs : 0} valid)`);
         assert(s.uiText.includes('对局结束'), `${names[i]} UI reports duel finished (${s.uiText.slice(0, 64)})`);

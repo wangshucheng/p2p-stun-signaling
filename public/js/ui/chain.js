@@ -42,6 +42,10 @@ export function renderChainStatus(app) {
         title += ` · 输入信封 发${st.inputEnvelopes.sent}/收${st.inputEnvelopes.received}/错${st.inputEnvelopes.invalid}`;
       }
     }
+    if (st.playerTx && st.playerTx.broadcasts > 0) {
+      title += ` · 玩家TX 发${st.playerTx.networkSends}/ACK收${st.playerTx.acksReceived}/确认${st.match.txConfirmed}/重试${st.match.txRetries}`;
+      if (st.playerTx.suppressed > 0) title += `/抑制${st.playerTx.suppressed}`;
+    }
     if (st.match.finished) title += ' · 对局已结束';
   }
   el.title = title;
