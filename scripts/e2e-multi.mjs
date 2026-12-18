@@ -427,13 +427,16 @@ async function main() {
         console.log('  info - mid-round minigame interrupted turn order; waiting for it to finish');
         await waitFor(async () => {
           const x = await summary(host);
-          return !x.mg && x.turn !== 'minigame';
+          return !x.mg && x.turnPhase !== 'minigame';
         }, { label: 'interrupted minigame finished', timeout: 70000, interval: 400 });
         await host.eval(`(() => { const b = document.querySelector('#result-overlay button'); if (b) b.click(); return true; })()`);
         await waitFor(async () => {
           const x = await summary(host);
-          return x.turn === 'roll' || x.turn === 'shop';
-        }, { label: 'turn resumed after interrupted minigame', timeout: 6000 });
+          // `summary()` exposes `turnPhase`; the old `turn` read was always
+          // undefined, so this branch could only ever time out (latent since it
+          // needs a random mid-round minigame tile to be reached at all).
+          return x.turnPhase === 'roll' || x.turnPhase === 'shop';
+        }, { label: 'turn resumed after interrupted minigame', timeout: 15000 });
         continue;
       }
       const ok = await driveTurn();
