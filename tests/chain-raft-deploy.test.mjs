@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
 import tls from 'node:tls';
 import http from 'node:http';
 import https from 'node:https';
@@ -26,6 +25,7 @@ import {
 import { LedgerService } from '../src/chain/ledger.js';
 import { bytesToHex } from '../src/chain/bytes.js';
 import { fetchWithRetry } from './chain-helpers.mjs';
+import { allocPortBlock, launchClusterOnPortBlock } from './port-block.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LEDGER_SERVER = path.join(REPO_ROOT, 'scripts', 'chain-ledger-server.mjs');
@@ -46,21 +46,13 @@ const tlsServerOptions = (name, extra = {}) => ({
   requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3', ...extra,
 });
 
-// Only for cases that genuinely need a port number before the server exists:
-// multi-node clusters (every peer URL has to be known before the first process
-// boots) and "the target is not up yet" retry tests. Single-process fixtures pass
-// `P2P_LEDGER_PORT=0` and read the bound port back from the startup banner instead,
-// so they never race with another suite allocating loopback ports.
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.on('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
-}
+// Single-process fixtures pass `P2P_LEDGER_PORT=0` and read the bound port back
+// from the startup banner, so they never race with another suite allocating
+// loopback ports. Cases that genuinely need a port number before the server
+// exists — multi-node clusters (every peer URL must be known before the first
+// process boots) and "the target is not up yet" retry tests — allocate from
+// ./port-block.mjs instead; clusters additionally relaunch on a fresh block if
+// a node still reports EADDRINUSE.
 
 function listenServer(server, scheme = 'http') {
   return new Promise((resolve, reject) => {
@@ -435,7 +427,7 @@ test('httpRequest and LedgerHttpClient enforce TLS/mTLS, safe retries and HTTPS 
   });
   const downgradeTlsUrl = await listenServer(downgradeTlsServer, 'https');
 
-  const latePort = await freePort();
+  const [latePort] = await allocPortBlock(1);
   let lateServer = null;
   let lateTimer = null;
   t.after(async () => {
@@ -880,38 +872,36 @@ test('default ledger server CLI runs Raft on file storage, auto-snapshots and re
 
 test('3-node Raft deployment over HTTP: transport, 421 auto redirect, backup CLI verify/restore', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-raft-3node-'));
-  const dataDir = path.join(dir, 'raft');
   const seedHex = '33'.repeat(32);
   const adminToken = 'cluster-admin';
   const clusterToken = 'cluster-secret';
-  const ports = [await freePort(), await freePort(), await freePort()];
   const ids = ['raft-0', 'raft-1', 'raft-2'];
-  const urls = Object.fromEntries(ids.map((id, i) => [id, `http://127.0.0.1:${ports[i]}`]));
-  const peersSpec = ids.map((id) => `${id}=${urls[id]}`).join(',');
   const handles = [];
   try {
-    for (let i = 0; i < ids.length; i += 1) {
-      const handle = startLedger({
+    const cluster = await launchClusterOnPortBlock({
+      count: ids.length,
+      start: (ports, attempt, i) => startLedger({
         P2P_LEDGER_MODE: 'raft',
         P2P_LEDGER_HOST: '127.0.0.1',
         P2P_LEDGER_PORT: String(ports[i]),
         P2P_LEDGER_ADMIN_TOKEN: adminToken,
         P2P_LEDGER_SEED: seedHex,
         P2P_RAFT_ID: ids[i],
-        P2P_RAFT_PEERS: peersSpec,
+        P2P_RAFT_PEERS: ids.map((id, k) => `${id}=http://127.0.0.1:${ports[k]}`).join(','),
         P2P_RAFT_CLUSTER_TOKEN: clusterToken,
         P2P_RAFT_STORAGE: 'file',
-        P2P_RAFT_DATA_DIR: dataDir,
+        P2P_RAFT_DATA_DIR: path.join(dir, `raft-try${attempt}`),
         P2P_RAFT_TICK_MS: '15',
         P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
         P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
         P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
         P2P_RAFT_PROXY_TO_LEADER: '0',
         P2P_RAFT_RPC_TIMEOUT_MS: '1500',
-      });
-      handles.push(handle);
-      await handle.banner;
-    }
+      }),
+      stop: stopLedger,
+    });
+    handles.push(...cluster.handles);
+    const urls = Object.fromEntries(ids.map((id, i) => [id, `http://127.0.0.1:${cluster.ports[i]}`]));
     const elected = await waitFor(async () => {
       const healths = await Promise.all(ids.map(async (id) => ({ id, health: await fetchHealth(urls[id]) })));
       const leader = healths.find((h) => h.health.role === 'leader');
@@ -1012,53 +1002,55 @@ test('3-node Raft deployment over HTTP: transport, 421 auto redirect, backup CLI
 
 test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and client-cert auth', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-raft-3node-tls-'));
-  const dataDir = path.join(dir, 'raft');
   const seedHex = '66'.repeat(32);
   const adminToken = 'tls-admin';
   const clusterToken = 'tls-cluster';
   const ids = ['raft-0', 'raft-1', 'raft-2'];
   const certNames = { 'raft-0': 'peer-a', 'raft-1': 'peer-b', 'raft-2': 'peer-c' };
-  const ports = [await freePort(), await freePort(), await freePort()];
-  const urls = Object.fromEntries(ids.map((id, i) => [id, `https://127.0.0.1:${ports[i]}`]));
-  const peersSpec = ids.map((id) => `${id}=${urls[id]}`).join(',');
   const allowlist = ['peer-a', 'peer-b', 'peer-c', 'peer-d'].map(tlsFingerprint).join(',');
   const handles = [];
   try {
-    for (let i = 0; i < ids.length; i += 1) {
-      const id = ids[i];
-      const certName = certNames[id];
-      const handle = startLedger({
-        P2P_LEDGER_MODE: 'raft',
-        P2P_LEDGER_HOST: '127.0.0.1',
-        P2P_LEDGER_PORT: String(ports[i]),
-        P2P_LEDGER_ADMIN_TOKEN: adminToken,
-        P2P_LEDGER_SEED: seedHex,
-        P2P_RAFT_ID: id,
-        P2P_RAFT_PEERS: peersSpec,
-        P2P_RAFT_CLUSTER_TOKEN: clusterToken,
-        P2P_RAFT_STORAGE: 'file',
-        P2P_RAFT_DATA_DIR: dataDir,
-        P2P_RAFT_TICK_MS: '15',
-        P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
-        P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
-        P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
-        P2P_RAFT_PROXY_TO_LEADER: '1',
-        P2P_RAFT_RPC_TIMEOUT_MS: '1500',
-        P2P_RAFT_RPC_RETRIES: '2',
-        P2P_RAFT_RPC_RETRY_DELAY_MS: '10',
-        P2P_RAFT_RPC_MAX_RETRY_DELAY_MS: '50',
-        P2P_RAFT_PROXY_RETRIES: '2',
-        P2P_RAFT_PROXY_RETRY_DELAY_MS: '10',
-        P2P_RAFT_PROXY_MAX_RETRY_DELAY_MS: '50',
-        P2P_LEDGER_TLS_CERT: tlsCertPath(certName),
-        P2P_LEDGER_TLS_KEY: tlsKeyPath(certName),
-        P2P_LEDGER_TLS_CA: TLS_CA_PATH,
-        P2P_LEDGER_TLS_REQUEST_CERT: '1',
-        P2P_LEDGER_TLS_REJECT_UNAUTHORIZED: '1',
-        P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS: allowlist,
-      });
-      handles.push(handle);
-      const banner = await handle.banner;
+    const cluster = await launchClusterOnPortBlock({
+      count: ids.length,
+      start: (ports, attempt, i) => {
+        const id = ids[i];
+        const certName = certNames[id];
+        return startLedger({
+          P2P_LEDGER_MODE: 'raft',
+          P2P_LEDGER_HOST: '127.0.0.1',
+          P2P_LEDGER_PORT: String(ports[i]),
+          P2P_LEDGER_ADMIN_TOKEN: adminToken,
+          P2P_LEDGER_SEED: seedHex,
+          P2P_RAFT_ID: id,
+          P2P_RAFT_PEERS: ids.map((peerId, k) => `${peerId}=https://127.0.0.1:${ports[k]}`).join(','),
+          P2P_RAFT_CLUSTER_TOKEN: clusterToken,
+          P2P_RAFT_STORAGE: 'file',
+          P2P_RAFT_DATA_DIR: path.join(dir, `raft-try${attempt}`),
+          P2P_RAFT_TICK_MS: '15',
+          P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
+          P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
+          P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
+          P2P_RAFT_PROXY_TO_LEADER: '1',
+          P2P_RAFT_RPC_TIMEOUT_MS: '1500',
+          P2P_RAFT_RPC_RETRIES: '2',
+          P2P_RAFT_RPC_RETRY_DELAY_MS: '10',
+          P2P_RAFT_RPC_MAX_RETRY_DELAY_MS: '50',
+          P2P_RAFT_PROXY_RETRIES: '2',
+          P2P_RAFT_PROXY_RETRY_DELAY_MS: '10',
+          P2P_RAFT_PROXY_MAX_RETRY_DELAY_MS: '50',
+          P2P_LEDGER_TLS_CERT: tlsCertPath(certName),
+          P2P_LEDGER_TLS_KEY: tlsKeyPath(certName),
+          P2P_LEDGER_TLS_CA: TLS_CA_PATH,
+          P2P_LEDGER_TLS_REQUEST_CERT: '1',
+          P2P_LEDGER_TLS_REJECT_UNAUTHORIZED: '1',
+          P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS: allowlist,
+        });
+      },
+      stop: stopLedger,
+    });
+    handles.push(...cluster.handles);
+    const urls = Object.fromEntries(ids.map((id, i) => [id, `https://127.0.0.1:${cluster.ports[i]}`]));
+    for (const banner of cluster.banners) {
       assert.equal(banner.scheme, 'https');
       assert.equal(banner.tls, true);
       assert.equal(banner.mtls, true);
@@ -1151,7 +1143,7 @@ test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and
     assert.equal(restored.getAccount(pubA).balance, 90n);
     assert.equal(restored.getAccount(pubB).balance, 10n);
 
-    const tlsPort = await freePort();
+    const [tlsPort, peerPort] = await allocPortBlock(2);
     const badPeerUrl = spawnSync(process.execPath, [LEDGER_SERVER], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
@@ -1164,7 +1156,7 @@ test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and
         P2P_RAFT_ID: 'raft-0',
         P2P_RAFT_STORAGE: 'file',
         P2P_RAFT_DATA_DIR: path.join(dir, 'bad-tls'),
-        P2P_RAFT_PEERS: `raft-0=http://127.0.0.1:${tlsPort},raft-1=http://127.0.0.1:${await freePort()}`,
+        P2P_RAFT_PEERS: `raft-0=http://127.0.0.1:${tlsPort},raft-1=http://127.0.0.1:${peerPort}`,
         P2P_LEDGER_TLS_CERT: tlsCertPath('peer-a'),
         P2P_LEDGER_TLS_KEY: tlsKeyPath('peer-a'),
       },
@@ -1179,7 +1171,7 @@ test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and
       env: {
         ...process.env,
         P2P_LEDGER_MODE: 'wal',
-        P2P_LEDGER_PORT: String(await freePort()),
+        P2P_LEDGER_PORT: String(tlsPort),
         P2P_LEDGER_WAL: path.join(dir, 'x.wal.jsonl'),
         P2P_LEDGER_TLS_CERT: tlsCertPath('peer-a'),
       },

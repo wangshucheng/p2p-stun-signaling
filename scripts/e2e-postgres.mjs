@@ -36,7 +36,6 @@
  *   P2P_PG_E2E_HOST/PORT/USER/PASSWORD/DATABASE (external server), P2P_PG_E2E_TIMEOUT_MS.
  */
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -50,6 +49,7 @@ import { PostgresRaftStorage, RAFT_PG_SCHEMA_VERSION } from '../src/chain/raft-p
 import { LedgerHttpClient } from '../src/chain/ledger-http-client.js';
 import { LedgerService } from '../src/chain/ledger.js';
 import { RAFT_BACKUP_FORMAT } from '../src/chain/raft-backup.js';
+import { allocPortBlock, launchClusterOnPortBlock } from '../tests/port-block.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LEDGER_SERVER = path.join(ROOT, 'scripts', 'chain-ledger-server.mjs');
@@ -77,17 +77,6 @@ function ok(cond, label, detail = '') {
 }
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 function randomHex(bytes) { return crypto.randomBytes(bytes).toString('hex'); }
-
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
-}
 
 function childEnv(overrides) {
   const env = {};
@@ -187,7 +176,9 @@ async function provisionPostgres() {
     console.log('[e2e-postgres] SKIP: no external P2P_PG_E2E_HOST and Docker daemon is unavailable');
     return null;
   }
-  const port = await freePort();
+  // Docker has to publish a concrete port before the container exists; take one
+  // from the same probed non-ephemeral band the Raft cluster block uses.
+  const [port] = await allocPortBlock(1);
   const password = randomHex(18);
   const container = `p2p-pg-e2e-${process.pid}-${randomHex(3)}`;
   const user = 'p2p_e2e';
@@ -610,53 +601,56 @@ async function checkRaftCluster(cfg, ns, tables, tmpDir, tlsInfo) {
   info('3-node default ledger server cluster over HTTP backed by real PostgreSQL');
   tables.push(...TABLE_SUFFIXES.map((s) => `${ns}_${s}`));
   const ids = ['pg-raft-0', 'pg-raft-1', 'pg-raft-2'];
-  const ports = [await freePort(), await freePort(), await freePort()];
-  const urls = Object.fromEntries(ids.map((id, i) => [id, `http://127.0.0.1:${ports[i]}`]));
-  const peersSpec = ids.map((id) => `${id}=${urls[id]}`).join(',');
   const adminToken = 'pg-e2e-admin-token';
   const clusterToken = 'pg-e2e-cluster-token';
   const seedHex = '5a'.repeat(32);
   const handles = new Map();
+  // Assigned by the port-block launch below; later restarts reuse the winning block.
+  let ports = [];
+  let urls = {};
+  let peersSpec = '';
   const raw = new PostgresClient({ ...cfg, applicationName: 'pummel-p2p-e2e-cluster-raw' });
+
+  const nodeEnv = (i) => ({
+    P2P_LEDGER_MODE: 'raft',
+    P2P_LEDGER_HOST: '127.0.0.1',
+    P2P_LEDGER_PORT: String(ports[i]),
+    P2P_LEDGER_ADMIN_TOKEN: adminToken,
+    P2P_LEDGER_SEED: seedHex,
+    P2P_RAFT_ID: ids[i],
+    P2P_RAFT_PEERS: peersSpec,
+    P2P_RAFT_CLUSTER_TOKEN: clusterToken,
+    P2P_RAFT_STORAGE: 'postgres',
+    P2P_RAFT_NAMESPACE: ns,
+    P2P_RAFT_PG_HOST: cfg.host,
+    P2P_RAFT_PG_PORT: String(cfg.port),
+    P2P_RAFT_PG_USER: cfg.user,
+    P2P_RAFT_PG_PASSWORD: cfg.password,
+    P2P_RAFT_PG_DATABASE: cfg.database,
+    P2P_RAFT_PG_POOL_MAX: '3',
+    P2P_RAFT_PG_POOL_IDLE_MS: '5000',
+    P2P_RAFT_PG_POOL_ACQUIRE_TIMEOUT_MS: '3000',
+    P2P_RAFT_PG_CONNECT_TIMEOUT_MS: '3000',
+    P2P_RAFT_PG_QUERY_TIMEOUT_MS: '5000',
+    P2P_RAFT_PG_QUERY_RETRIES: '2',
+    P2P_RAFT_PG_RETRY_DELAY_MS: '25',
+    ...(tlsInfo ? {
+      P2P_RAFT_PG_SSL: 'true',
+      P2P_RAFT_PG_SSL_CA: tlsInfo.caPath,
+      P2P_RAFT_PG_SSL_SERVERNAME: 'localhost',
+    } : {}),
+    P2P_RAFT_TICK_MS: '15',
+    P2P_RAFT_ELECTION_TIMEOUT_MS: '260',
+    P2P_RAFT_HEARTBEAT_INTERVAL_MS: '50',
+    P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
+    P2P_RAFT_RPC_TIMEOUT_MS: '1500',
+    P2P_LEDGER_LINEARIZABLE_READS: '1',
+    P2P_RAFT_PROXY_TO_LEADER: '1',
+  });
 
   const startNode = async (i) => {
     const id = ids[i];
-    const handle = startLedger({
-      P2P_LEDGER_MODE: 'raft',
-      P2P_LEDGER_HOST: '127.0.0.1',
-      P2P_LEDGER_PORT: String(ports[i]),
-      P2P_LEDGER_ADMIN_TOKEN: adminToken,
-      P2P_LEDGER_SEED: seedHex,
-      P2P_RAFT_ID: id,
-      P2P_RAFT_PEERS: peersSpec,
-      P2P_RAFT_CLUSTER_TOKEN: clusterToken,
-      P2P_RAFT_STORAGE: 'postgres',
-      P2P_RAFT_NAMESPACE: ns,
-      P2P_RAFT_PG_HOST: cfg.host,
-      P2P_RAFT_PG_PORT: String(cfg.port),
-      P2P_RAFT_PG_USER: cfg.user,
-      P2P_RAFT_PG_PASSWORD: cfg.password,
-      P2P_RAFT_PG_DATABASE: cfg.database,
-      P2P_RAFT_PG_POOL_MAX: '3',
-      P2P_RAFT_PG_POOL_IDLE_MS: '5000',
-      P2P_RAFT_PG_POOL_ACQUIRE_TIMEOUT_MS: '3000',
-      P2P_RAFT_PG_CONNECT_TIMEOUT_MS: '3000',
-      P2P_RAFT_PG_QUERY_TIMEOUT_MS: '5000',
-      P2P_RAFT_PG_QUERY_RETRIES: '2',
-      P2P_RAFT_PG_RETRY_DELAY_MS: '25',
-      ...(tlsInfo ? {
-        P2P_RAFT_PG_SSL: 'true',
-        P2P_RAFT_PG_SSL_CA: tlsInfo.caPath,
-        P2P_RAFT_PG_SSL_SERVERNAME: 'localhost',
-      } : {}),
-      P2P_RAFT_TICK_MS: '15',
-      P2P_RAFT_ELECTION_TIMEOUT_MS: '260',
-      P2P_RAFT_HEARTBEAT_INTERVAL_MS: '50',
-      P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
-      P2P_RAFT_RPC_TIMEOUT_MS: '1500',
-      P2P_LEDGER_LINEARIZABLE_READS: '1',
-      P2P_RAFT_PROXY_TO_LEADER: '1',
-    });
+    const handle = startLedger(nodeEnv(i));
     handles.set(id, handle);
     const banner = await handle.banner;
     return banner;
@@ -699,7 +693,21 @@ async function checkRaftCluster(cfg, ns, tables, tmpDir, tlsInfo) {
   try {
     // Start all three processes at once against a brand-new namespace so first-run
 // migration concurrency (pg_advisory_xact_lock) is exercised against real PostgreSQL.
-    const banners = await Promise.all(ids.map(async (id, i) => ({ id, banner: await startNode(i) })));
+    // A probed port block plus bounded EADDRINUSE relaunch replaces the old
+    // freePort() probes; `urls`/`peersSpec` are rebuilt for each attempt.
+    const launch = await launchClusterOnPortBlock({
+      count: ids.length,
+      concurrent: true,
+      start: (blockPorts, _attempt, i) => {
+        ports = blockPorts;
+        urls = Object.fromEntries(ids.map((id, k) => [id, `http://127.0.0.1:${blockPorts[k]}`]));
+        peersSpec = ids.map((id) => `${id}=${urls[id]}`).join(',');
+        return startLedger(nodeEnv(i));
+      },
+      stop: stopLedger,
+    });
+    launch.handles.forEach((handle, i) => handles.set(ids[i], handle));
+    const banners = ids.map((id, i) => ({ id, banner: launch.banners[i] }));
     for (const { id, banner } of banners) {
       ok(banner.ok && banner.mode === 'raft' && banner.storage === 'postgres', `node ${id} started in raft+postgres mode`, `role=${banner.role}`);
       ok(banner.pgSchemaVersion === RAFT_PG_SCHEMA_VERSION && banner.pgPoolMax === 3, `node ${id} reports schema v1 and pool max 3`);

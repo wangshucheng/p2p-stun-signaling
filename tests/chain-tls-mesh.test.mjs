@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +14,7 @@ import {
   planTlsDialPeers,
 } from '../src/chain/tls-mesh.js';
 import { makeSim, nonceFor, verifyBytes } from './chain-helpers.mjs';
+import { allocPortBlock } from './port-block.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES = path.join(HERE, 'fixtures', 'tls');
@@ -56,17 +56,6 @@ function makePeer(peerId, options = {}) {
     peerCerts: peerCerts || defaultPeerCerts,
     ...rest,
   });
-}
-
-async function reservePorts(count) {
-  const servers = await Promise.all(Array.from({ length: count }, () => new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  })));
-  const ports = servers.map((server) => server.address().port);
-  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
-  return ports;
 }
 
 function rawTlsConnect(port, peerId = 'peer-a') {
@@ -151,7 +140,7 @@ test('TlsMesh validates options, helpers normalize fingerprints and plan one-dir
 });
 
 test('TlsMesh exchanges framed JSON over mutual TLS 1.3 in both directions and emits mesh-compatible events', async (t) => {
-  const [port] = await reservePorts(1);
+  const [port] = await allocPortBlock(1);
   const eventsA = [];
   const eventsB = [];
   const server = makePeer('peer-b', {
@@ -214,7 +203,7 @@ test('TlsMesh exchanges framed JSON over mutual TLS 1.3 in both directions and e
 
 test('TlsMesh enforces mTLS certificate fingerprints in both directions and rejects duplicate links', async (t) => {
   // 1) Unknown CA-signed certificate (peer-e) rejected by the server's peerCerts fingerprint map.
-  const [port1] = await reservePorts(1);
+  const [port1] = await allocPortBlock(1);
   const server1 = makePeer('peer-b', { listen: { host: '127.0.0.1', port: port1 }, peerCerts: { 'peer-a': certOf('peer-a') }, reconnect: false });
   const rogue = new TlsMesh({
     peerId: 'peer-e',
@@ -241,7 +230,7 @@ test('TlsMesh enforces mTLS certificate fingerprints in both directions and reje
   await server1.stop();
 
   // 2) Client rejects a CA-valid server certificate whose fingerprint differs from the configured peer cert.
-  const [port2] = await reservePorts(1);
+  const [port2] = await allocPortBlock(1);
   const server2 = makePeer('peer-b', {
     listen: { host: '127.0.0.1', port: port2 },
     peerCerts: { 'peer-a': certOf('peer-a'), 'peer-c': certOf('peer-c') },
@@ -270,7 +259,7 @@ test('TlsMesh enforces mTLS certificate fingerprints in both directions and reje
   await server2.stop();
 
   // 3) A second connection with the same peer certificate is rejected while a link is active.
-  const [port3] = await reservePorts(1);
+  const [port3] = await allocPortBlock(1);
   const server3 = makePeer('peer-b', { listen: { host: '127.0.0.1', port: port3 }, peerCerts: { 'peer-a': certOf('peer-a') }, reconnect: false });
   const client3 = makePeer('peer-a', {
     peers: { 'peer-b': { host: '127.0.0.1', port: port3, servername: 'localhost' } },
@@ -296,7 +285,7 @@ test('TlsMesh enforces mTLS certificate fingerprints in both directions and reje
 });
 
 test('TlsMesh parses fragmented frames and fails closed on malformed, non-object, zero and oversized frames', async (t) => {
-  const [port] = await reservePorts(1);
+  const [port] = await allocPortBlock(1);
   const events = [];
   const server = makePeer('peer-b', {
     listen: { host: '127.0.0.1', port },
@@ -363,7 +352,7 @@ test('TlsMesh parses fragmented frames and fails closed on malformed, non-object
 });
 
 test('TlsMesh rejects oversized payloads, backpressure and unserializable data while keeping the link usable', async (t) => {
-  const [port] = await reservePorts(1);
+  const [port] = await allocPortBlock(1);
   const events = [];
   const server = makePeer('peer-b', { listen: { host: '127.0.0.1', port }, reconnect: false, onEvent: (type, payload) => events.push({ type, payload }) });
   const client = makePeer('peer-a', {
@@ -404,7 +393,7 @@ test('TlsMesh rejects oversized payloads, backpressure and unserializable data w
 });
 
 test('TlsMesh outbound peer auto-reconnects with backoff after socket loss and continues delivering frames', async (t) => {
-  const [port] = await reservePorts(1);
+  const [port] = await allocPortBlock(1);
   const eventsA = [];
   const eventsB = [];
   const server = makePeer('peer-b', {
@@ -467,7 +456,7 @@ test('TlsMesh rejects invalid reconnect configuration and stops cleanly before s
 });
 
 test('MinerRuntime completes a full game over a TLS 1.3 mesh and recovers a dropped link via peer-up events', async (t) => {
-  const ports = await reservePorts(PEER_IDS.length);
+  const ports = await allocPortBlock(PEER_IDS.length);
   const meshes = new Array(PEER_IDS.length);
   t.after(async () => {
     await Promise.all(meshes.filter(Boolean).map((mesh) => mesh.stop()));

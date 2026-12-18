@@ -166,6 +166,25 @@ function boundPort(server, requestedPort) {
   return requestedPort;
 }
 
+/**
+ * Report a listen failure (typically EADDRINUSE when another process grabbed the
+ * port) as one structured line instead of an uncaught exception stack, then exit
+ * non-zero. Test harnesses and supervisors match on the `error` code to tell a
+ * port collision (safe to relaunch on a fresh port block) from a config error.
+ */
+function failOnListenError(server, mode) {
+  server.once('error', (err) => {
+    console.error(JSON.stringify({
+      ok: false,
+      service: 'pummel-chain-ledger',
+      mode,
+      error: err && err.code ? err.code : 'LISTEN_ERROR',
+      message: String(err && err.message ? err.message : err),
+    }));
+    process.exit(1);
+  });
+}
+
 async function startWalMode({ port, host, adminToken, seedHex }) {
   const walPath = process.env.P2P_LEDGER_WAL || path.join(ROOT, 'data', 'ledger.wal.jsonl');
   const ledger = new LedgerService({ walPath, ledgerSeed: seedHex });
@@ -176,6 +195,7 @@ async function startWalMode({ port, host, adminToken, seedHex }) {
     tls: tlsConfig ? tlsConfig.serverTls : null,
     allowedClientFingerprints: tlsConfig ? tlsConfig.allowedClientFingerprints : null,
   });
+  failOnListenError(server, 'wal');
   server.listen(port, host, () => {
     logBanner({
       ok: true, service: 'pummel-chain-ledger', mode: 'wal', host, port: boundPort(server, port),
@@ -361,6 +381,7 @@ async function startRaftMode({ port, host, adminToken, seed }) {
     snapshotTimer.unref();
   }
 
+  failOnListenError(server, 'raft');
   server.listen(port, host, () => {
     logBanner({
       ok: true,
