@@ -143,3 +143,82 @@ export function settleGame(game) {
 }
 
 export { bytesToHex, hexToBytes, verifyBytes };
+
+// ---------------------------------------------------------------------------
+// Loopback fetch with bounded connect-phase retry (test-only)
+// ---------------------------------------------------------------------------
+//
+// `fetch` rejects with a bare `TypeError: fetch failed` when the socket layer
+// fails before any HTTP response exists, with the real reason hidden on
+// `.cause`. On a machine running the whole suite in parallel that can happen
+// against a listener that has already printed its startup banner (loopback
+// backlog pressure, a kept-alive socket the peer just closed, Windows TCP
+// hiccups). None of those say anything about the server logic under test, and
+// `node:test` only prints "fetch failed", which is why these failures looked
+// mysterious. Retry a bounded number of times — and only transport errors:
+// any HTTP response, including 5xx, is returned as-is and never retried.
+
+const TRANSIENT_CONNECT_CODES = new Set([
+  'ECONNREFUSED',            // listener not accepting yet / backlog full
+  'ECONNRESET',              // socket reset before a response was read
+  'EPIPE',                   // wrote to a socket the peer had already closed
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_CLOSED',          // fetch discarded a kept-alive socket the peer closed
+  'UND_ERR_SOCKET',          // "other side closed" on a pooled connection
+]);
+
+function isFetchTypeError(err) {
+  return Boolean(err) && err.name === 'TypeError' && /fetch failed/i.test(String(err.message));
+}
+
+/** Every `code` reachable through `cause` / AggregateError `errors` (depth <= 5). */
+export function errorCodeChain(err) {
+  const codes = [];
+  const seen = new Set();
+  const walk = (e, depth) => {
+    if (!e || typeof e !== 'object' || depth > 5 || seen.has(e)) return;
+    seen.add(e);
+    if (typeof e.code === 'string' && e.code && !codes.includes(e.code)) codes.push(e.code);
+    if (e.cause) walk(e.cause, depth + 1);
+    if (Array.isArray(e.errors)) for (const sub of e.errors) walk(sub, depth + 1);
+  };
+  walk(err, 0);
+  return codes;
+}
+
+/** True only for undici's `TypeError: fetch failed` whose cause chain is a connect-phase error. */
+export function isTransientConnectError(err) {
+  if (!isFetchTypeError(err)) return false;
+  return errorCodeChain(err).some((code) => TRANSIENT_CONNECT_CODES.has(code));
+}
+
+/**
+ * `fetch`, retried only on connect-phase transport failures.
+ * `delayMs: 0` keeps the retry on the microtask queue, which is what callers
+ * driving a manual tick loop (Raft `cluster.run`) need: a `setTimeout` there
+ * would never fire before the loop gives up.
+ */
+export async function fetchWithRetry(url, init = undefined, { retries = 3, delayMs = 20, fetchImpl = fetch, onRetry = null } = {}) {
+  let lastErr = null;
+  let attempts = 0;
+  for (let i = 0; i <= retries; i += 1) {
+    attempts = i + 1;
+    try {
+      return await fetchImpl(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (i === retries || !isTransientConnectError(err)) break;
+      if (onRetry) onRetry(attempts, err);
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  if (!isFetchTypeError(lastErr)) throw lastErr;
+  // Breadcrumb for the next failure: attempts + socket codes, keeping the
+  // original as `cause` so nothing is lost.
+  const codes = errorCodeChain(lastErr);
+  const wrapped = new Error(`fetch ${url} failed after ${attempts} attempt(s)${codes.length ? ` [${codes.join(', ')}]` : ''}`);
+  wrapped.code = codes[0] || lastErr.code || null;
+  wrapped.cause = lastErr;
+  throw wrapped;
+}

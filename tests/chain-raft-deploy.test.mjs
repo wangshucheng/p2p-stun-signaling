@@ -25,6 +25,7 @@ import {
 } from '../src/chain/raft-backup.js';
 import { LedgerService } from '../src/chain/ledger.js';
 import { bytesToHex } from '../src/chain/bytes.js';
+import { fetchWithRetry } from './chain-helpers.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LEDGER_SERVER = path.join(REPO_ROOT, 'scripts', 'chain-ledger-server.mjs');
@@ -143,7 +144,7 @@ async function waitFor(fn, { timeoutMs = 8000, intervalMs = 50, label = 'conditi
 }
 
 async function fetchHealth(url) {
-  const res = await fetch(`${url}/health`);
+  const res = await fetchWithRetry(`${url}/health`);
   if (!res.ok) throw new Error(`health HTTP ${res.status}`);
   return res.json();
 }
@@ -757,7 +758,7 @@ test('ledger HTTP server proxies follower writes to leader and exposes bounded 4
   t.after(async () => { await Promise.all([leaderServer, proxyServer, directServer].map(closeServer)); });
 
   const createBody = JSON.stringify({ pubkey: alice, balance: '7' });
-  const proxied = await fetch(`${proxyUrl}/accounts`, {
+  const proxied = await fetchWithRetry(`${proxyUrl}/accounts`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'secret' },
     body: createBody,
@@ -770,13 +771,13 @@ test('ledger HTTP server proxies follower writes to leader and exposes bounded 4
   assert.equal(proxiedBody.account.balance, '7');
 
   // Admin token is enforced locally before proxying.
-  const forbidden = await fetch(`${proxyUrl}/accounts`, {
+  const forbidden = await fetchWithRetry(`${proxyUrl}/accounts`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: createBody,
   });
   assert.equal(forbidden.status, 403);
 
   // Proxy disabled: returns 421 with both leader id and leader URL.
-  const denied = await fetch(`${directUrl}/accounts`, {
+  const denied = await fetchWithRetry(`${directUrl}/accounts`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'secret' },
     body: createBody,
@@ -790,16 +791,16 @@ test('ledger HTTP server proxies follower writes to leader and exposes bounded 4
   assert.equal(deniedBody.error.leaderUrl, leaderUrl);
 
   // Raft snapshot/backup routes require a Raft replica and admin token.
-  const notRaft = await fetch(`${proxyUrl}/raft/snapshot`, {
+  const notRaft = await fetchWithRetry(`${proxyUrl}/raft/snapshot`, {
     method: 'POST', headers: { 'x-ledger-admin-token': 'secret' },
   });
   assert.equal(notRaft.status, 400);
   assert.equal((await notRaft.json()).error.code, 'NOT_RAFT');
-  const noAdmin = await fetch(`${proxyUrl}/raft/backup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const noAdmin = await fetchWithRetry(`${proxyUrl}/raft/backup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(noAdmin.status, 403);
 
   // Raft RPC route auth/validation.
-  const badRpc = await fetch(`${proxyUrl}/raft/message`, {
+  const badRpc = await fetchWithRetry(`${proxyUrl}/raft/message`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: 'x', message: {} }),
   });
   assert.equal(badRpc.status, 404);
@@ -841,7 +842,7 @@ test('default ledger server CLI runs Raft on file storage, auto-snapshots and re
     assert.ok(Number.isInteger(banner.port) && banner.port > 0, 'banner must report the bound port');
     const url1 = `http://127.0.0.1:${banner.port}`;
 
-    const created = await fetch(`${url1}/accounts`, {
+    const created = await fetchWithRetry(`${url1}/accounts`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'raft-cli-token' },
       body: JSON.stringify({ pubkey: pub, balance: '42' }),
@@ -865,7 +866,7 @@ test('default ledger server CLI runs Raft on file storage, auto-snapshots and re
     assert.equal(banner2.role, 'leader');
     assert.ok(Number.isInteger(banner2.port) && banner2.port > 0, 'banner must report the bound port');
     const url2 = `http://127.0.0.1:${banner2.port}`;
-    const got = await fetch(`${url2}/accounts/${pub}`);
+    const got = await fetchWithRetry(`${url2}/accounts/${pub}`);
     assert.equal(got.status, 200);
     assert.equal((await got.json()).account.balance, '42');
     const h2 = await fetchHealth(url2);
@@ -987,11 +988,11 @@ test('3-node Raft deployment over HTTP: transport, 421 auto redirect, backup CLI
     assert.equal(restored.events.length, 2);
 
     // Cross-node HTTP Raft RPC rejects a bad/missing cluster token.
-    const badRpc = await fetch(`${urls[leaderId]}/raft/message`, {
+    const badRpc = await fetchWithRetry(`${urls[leaderId]}/raft/message`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: followerId, message: { type: 'request_vote' } }),
     });
     assert.equal(badRpc.status, 403);
-    const goodTokenBadBody = await fetch(`${urls[leaderId]}/raft/message`, {
+    const goodTokenBadBody = await fetchWithRetry(`${urls[leaderId]}/raft/message`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-raft-cluster-token': clusterToken }, body: JSON.stringify({}),
     });
     assert.equal(goodTokenBadBody.status, 400);

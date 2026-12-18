@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runChainDemo } from '../scripts/chain-demo.mjs';
 import { LedgerService } from '../src/chain/ledger.js';
+import { fetchWithRetry } from './chain-helpers.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEMO_CLI = path.join(REPO_ROOT, 'scripts', 'chain-demo.mjs');
@@ -160,20 +161,20 @@ test('chain-ledger-server CLI: boots with WAL, serves /health, stops cleanly', a
     assert.match(banner.ledgerPubkey, /^[0-9a-f]{64}$/);
     assert.ok(fs.existsSync(path.join(dir, 'ledger.wal.jsonl')) === false || true); // WAL created on first event or pre-created
 
-    const res = await fetch(`http://127.0.0.1:${port}/health`);
+    const res = await fetchWithRetry(`http://127.0.0.1:${port}/health`);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.ok, true);
     assert.equal(body.service, 'pummel-chain-ledger');
     assert.equal(body.accounts, 0);
     // admin route without token is forbidden even with a bogus body
-    const forbidden = await fetch(`http://127.0.0.1:${port}/accounts`, {
+    const forbidden = await fetchWithRetry(`http://127.0.0.1:${port}/accounts`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ pubkey: '00'.repeat(32), balance: '1' }),
     });
     assert.equal(forbidden.status, 403);
     // with token creates an account (WAL event persisted)
-    const created = await fetch(`http://127.0.0.1:${port}/accounts`, {
+    const created = await fetchWithRetry(`http://127.0.0.1:${port}/accounts`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'cli-test-token' },
       body: JSON.stringify({ pubkey: '11'.repeat(32), balance: '7' }),
     });

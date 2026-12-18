@@ -15,6 +15,7 @@ import { bytesToHex } from '../src/chain/bytes.js';
 import {
   PostgresClient, PostgresError, sqlQuote, sqlIdent, frame as pgFrame, buildStartupMessage,
 } from '../src/chain/postgres.js';
+import { fetchWithRetry } from './chain-helpers.mjs';
 
 function timeoutPromise(promise, ms, label = 'operation') {
   let timer;
@@ -1438,8 +1439,12 @@ test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, l
   const followerUrl = await listenServer(followerSrv);
   const followerReadUrl = await listenServer(followerReadSrv);
   assert.throws(() => createLedgerHttpServer({ ledger: leader, linearizableReads: 'yes' }), /linearizableReads/);
+  // `cluster.run` drives the cluster with `setImmediate` turns and gives up
+  // after 120 of them, so a retry here must not wait on a timer: delayMs 0
+  // keeps it on the microtask queue. Only connect-phase failures are retried.
+  const rfetch = (url, init) => fetchWithRetry(url, init, { delayMs: 0 });
 
-  const createResp = await cluster.run(() => fetch(`${followerUrl}/accounts`, {
+  const createResp = await cluster.run(() => rfetch(`${followerUrl}/accounts`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'secret' },
     body: JSON.stringify({ pubkey: alice, balance: '1000', staked: '0', reputation: 0 }),
@@ -1450,7 +1455,7 @@ test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, l
   assert.equal(createBody.account.balance, '1000');
   assert.deepEqual(forwarded[0], { fromId: 'raft-1', leaderId: 'raft-0', method: 'createAccount' });
 
-  const badAuth = await cluster.run(() => fetch(`${leaderUrl}/accounts`, {
+  const badAuth = await cluster.run(() => rfetch(`${leaderUrl}/accounts`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'wrong' },
     body: JSON.stringify({ pubkey: alice, balance: '1' }),
@@ -1459,7 +1464,7 @@ test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, l
 
   // GET on leader with linearizableReads=true performs a read-index round.
   const beforeLinear = leader.stats().linearizableReads;
-  const getLeader = await cluster.run(() => fetch(`${leaderUrl}/accounts/${alice}`), 162);
+  const getLeader = await cluster.run(() => rfetch(`${leaderUrl}/accounts/${alice}`), 162);
   assert.equal(getLeader.status, 200);
   const getLeaderBody = await getLeader.json();
   assert.equal(getLeaderBody.account.balance, '1000');
@@ -1467,7 +1472,7 @@ test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, l
 
   // Follower with forwarding disabled returns 421 + leader hint for writes and linearizable GET.
   allowForward = false;
-  const deniedWrite = await cluster.run(() => fetch(`${followerUrl}/maintenance/expire-sessions`, {
+  const deniedWrite = await cluster.run(() => rfetch(`${followerUrl}/maintenance/expire-sessions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-ledger-admin-token': 'secret' },
     body: '{}',
@@ -1477,16 +1482,16 @@ test('createLedgerHttpServer works with async RaftLedgerReplica: forward, 421, l
   assert.equal(deniedWrite.body.error.code, 'NOT_LEADER');
   assert.equal(deniedWrite.body.error.leaderId, 'raft-0');
 
-  const deniedRead = await cluster.run(() => fetch(`${followerReadUrl}/accounts/${alice}`).then(async (r) => ({ status: r.status, body: await r.json() })), 164);
+  const deniedRead = await cluster.run(() => rfetch(`${followerReadUrl}/accounts/${alice}`).then(async (r) => ({ status: r.status, body: await r.json() })), 164);
   assert.equal(deniedRead.status, 421);
   assert.equal(deniedRead.body.error.code, 'NOT_LEADER');
 
   // Local GET on a follower (linearizableReads=false) succeeds from local state.
-  const localGet = await cluster.run(() => fetch(`${followerUrl}/accounts/${alice}`), 165);
+  const localGet = await cluster.run(() => rfetch(`${followerUrl}/accounts/${alice}`), 165);
   assert.equal(localGet.status, 200);
   assert.equal((await localGet.json()).account.balance, '1000');
 
-  const health = await cluster.run(() => fetch(`${leaderUrl}/health`), 166);
+  const health = await cluster.run(() => rfetch(`${leaderUrl}/health`), 166);
   assert.equal(health.status, 200);
   const healthBody = await health.json();
   assert.equal(healthBody.ok, true);

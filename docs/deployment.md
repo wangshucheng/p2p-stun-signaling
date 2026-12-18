@@ -140,7 +140,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 308 项自动化测试（含链/账本/Raft 部署与 HTTPS/mTLS RPC/代理安全重试、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议/联合摘要、TLS 1.3 mTLS 矿工 mesh、FrozenAudit 追平恢复、相位错位/跨 epoch 输入缓冲、PartyMesh 自动重连与 reliable relay 回退测试）
+npm test                      # 314 项自动化测试（含链/账本/Raft 部署与 HTTPS/mTLS RPC/代理安全重试、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议/联合摘要、TLS 1.3 mTLS 矿工 mesh、FrozenAudit 追平恢复、相位错位/跨 epoch 输入缓冲、PartyMesh 自动重连与 reliable relay 回退测试）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
@@ -170,6 +170,8 @@ npm run chain:ledger
 ```
 
 `P2P_LEDGER_PORT=0` 时由内核分配临时端口，启动横幅里的 `port` 是**实际绑定**的端口（不是请求值）；单节点部署与测试都可用这种方式避免"先探测空闲端口、再让进程绑定"的竞态。多副本集群不适用——`P2P_RAFT_PEERS` 要求各节点的 URL 在启动前就互相已知。
+
+测试侧访问刚启动的环回 HTTP 服务统一走 `tests/chain-helpers.mjs` 的 `fetchWithRetry`：只在 undici 抛出 `TypeError: fetch failed` 且 `cause` 链是连接期错误（`ECONNREFUSED`/`ECONNRESET`/`EPIPE`/`ETIMEDOUT`/`UND_ERR_*`）时做有界重试（默认 3 次、20ms 退避；Raft `cluster.run` 的手动 tick 循环里用 `delayMs: 0`），任何 HTTP 响应（含 5xx）原样返回、绝不重试；重试耗尽时错误信息会带上尝试次数与 socket code 并保留原始 `cause`。
 
 3 副本（每个节点分别设置 `P2P_RAFT_ID` 与 `P2P_LEDGER_PORT`；`P2P_RAFT_PEERS` 三节点相同；共享 `P2P_LEDGER_SEED` 与 `P2P_RAFT_CLUSTER_TOKEN`）：
 
