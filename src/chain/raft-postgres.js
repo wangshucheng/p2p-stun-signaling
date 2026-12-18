@@ -14,8 +14,14 @@
  *
  * init() records schema migrations in `<namespace>_schema_migrations`; existing
  * pre-migration tables are adopted idempotently (CREATE TABLE IF NOT EXISTS + applied
- * migration row). `load()` runs in a REPEATABLE READ READ ONLY transaction when the
- * injected client exposes transaction() (PostgresClient/PostgresPool do); `saveSnapshot()`
+ * migration row). When the client exposes transaction() (PostgresClient/PostgresPool), the
+ * whole migration runs in one transaction guarded by a namespace-keyed
+ * `pg_advisory_xact_lock`, so several nodes/processes starting concurrently against a
+ * fresh schema serialize instead of racing `CREATE TABLE IF NOT EXISTS` (PostgreSQL can
+ * raise 23505 on pg_type_typname_nsp_index for concurrent DDL even with IF NOT EXISTS).
+ * Injected clients without transaction() keep the legacy sequential fallback (not
+ * cross-process serialized). `load()` runs in a REPEATABLE READ READ ONLY transaction when
+ * the injected client exposes transaction() (PostgresClient/PostgresPool do); `saveSnapshot()`
  * writes the snapshot row and deletes compacted log rows in one transaction so a crash
  * or SQL error never leaves a half-applied compaction. Injected clients without
  * transaction() fall back to the legacy sequential statements.
@@ -30,6 +36,19 @@
 import { PostgresClient, PostgresError, isRetryablePostgresError, sqlIdent, sqlQuote } from './postgres.js';
 
 export const RAFT_PG_SCHEMA_VERSION = 1;
+
+// First key of PostgreSQL's two-int4 advisory lock space for Raft schema migrations
+// (ASCII 'PPML'); the second key is a stable FNV-1a hash of the namespace.
+const SCHEMA_ADVISORY_LOCK_CLASS = 0x50504d4c;
+
+function schemaAdvisoryLockKey(namespace) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < namespace.length; i += 1) {
+    hash ^= namespace.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash | 0;
+}
 
 function requireReplicaId(replicaId) {
   if (typeof replicaId !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(replicaId)) {
@@ -165,30 +184,37 @@ export class PostgresRaftStorage {
   }
 
   async _createSchema() {
-    await this._query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.migrationTable)} (
+    const useLock = typeof this.client.transaction === 'function';
+    const run = async (runner) => {
+      if (useLock) {
+        await runner.query(
+          `SELECT pg_advisory_xact_lock(${SCHEMA_ADVISORY_LOCK_CLASS}, ${schemaAdvisoryLockKey(this.namespace)})`,
+        );
+      }
+      await runner.query(`CREATE TABLE IF NOT EXISTS ${sqlIdent(this.migrationTable)} (
       version INT PRIMARY KEY,
       name TEXT NOT NULL,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
-    const appliedRes = await this._query(`SELECT version FROM ${sqlIdent(this.migrationTable)} ORDER BY version ASC`);
-    const applied = new Set((appliedRes.rows || []).map((row) => Number(row.version)));
-    let latest = 0;
-    for (const migration of this._migrations) {
-      if (applied.has(migration.version)) {
-        latest = Math.max(latest, migration.version);
-        continue;
-      }
-      await this._transaction(async (tx) => {
-        for (const stmt of migration.statements) await tx.query(stmt);
-        await tx.query(
+      const appliedRes = await runner.query(`SELECT version FROM ${sqlIdent(this.migrationTable)} ORDER BY version ASC`);
+      const applied = new Set((appliedRes.rows || []).map((row) => Number(row.version)));
+      let latest = 0;
+      for (const migration of this._migrations) {
+        if (applied.has(migration.version)) {
+          latest = Math.max(latest, migration.version);
+          continue;
+        }
+        for (const stmt of migration.statements) await runner.query(stmt);
+        await runner.query(
           `INSERT INTO ${sqlIdent(this.migrationTable)} (version, name) `
           + `VALUES (${migration.version}, ${sqlQuote(migration.name)}) ON CONFLICT (version) DO NOTHING`,
         );
-      }, {});
-      applied.add(migration.version);
-      latest = Math.max(latest, migration.version);
-    }
-    this.schemaVersion = latest;
+        applied.add(migration.version);
+        latest = Math.max(latest, migration.version);
+      }
+      return latest;
+    };
+    this.schemaVersion = await this._transaction(run, {});
   }
 
   async init() {

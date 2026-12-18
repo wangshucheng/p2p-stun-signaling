@@ -19,6 +19,7 @@
     "e2e:browser": "node scripts/e2e-browser.mjs",
     "e2e:chain": "node scripts/e2e-chain-duel.mjs",
     "e2e:chain:cross-input": "node scripts/e2e-chain-duel.mjs --cross-input",
+    "e2e:postgres": "node scripts/e2e-postgres.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",
     "test:chain": "node --test \"tests/chain-*.test.mjs\"",
     "chain:demo": "node scripts/chain-demo.mjs",

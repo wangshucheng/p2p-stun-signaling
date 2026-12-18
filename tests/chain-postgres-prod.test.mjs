@@ -658,6 +658,9 @@ class TxFakePgClient {
   async _run(sql) {
     this.queries.push(sql);
     this._maybeFail(sql);
+    if (sql.startsWith('SELECT pg_advisory_xact_lock(')) {
+      return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1, command: 'SELECT' };
+    }
     if (sql.startsWith('CREATE TABLE IF NOT EXISTS ')) return { rows: [], rowCount: 0, command: 'CREATE', tag: 'CREATE TABLE' };
     if (sql.startsWith('SELECT version FROM ') && sql.includes('_schema_migrations"')) {
       const rows = [...this.migrations.entries()]
@@ -763,6 +766,11 @@ test('PostgresRaftStorage migrates schema, loads in repeatable-read tx, compacts
   assert.equal(initInfo.migrationTable, 'pummel_raft_schema_migrations');
   assert.equal(storage.schemaVersion, RAFT_PG_SCHEMA_VERSION);
   assert.ok(client.queries.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "pummel_raft_schema_migrations"')));
+  const advisoryIdx = client.queries.findIndex((q) => q.startsWith('SELECT pg_advisory_xact_lock('));
+  const migrationCreateIdx = client.queries.findIndex((q) => q.includes('CREATE TABLE IF NOT EXISTS "pummel_raft_schema_migrations"'));
+  assert.ok(advisoryIdx >= 0, 'migration takes namespace advisory lock in transaction');
+  assert.match(client.queries[advisoryIdx], /^SELECT pg_advisory_xact_lock\(1347439948, -?\d+\)$/);
+  assert.ok(advisoryIdx < migrationCreateIdx, 'advisory lock precedes migration DDL');
   assert.ok(client.queries.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "pummel_raft_meta"')));
   assert.equal(client.migrations.size, 1);
   assert.equal(client.migrations.get(1), 'initial_raft_tables');
@@ -775,6 +783,11 @@ test('PostgresRaftStorage migrates schema, loads in repeatable-read tx, compacts
   const reopenedInfo = await reopenedStorage.init();
   assert.equal(reopenedInfo.schemaVersion, RAFT_PG_SCHEMA_VERSION);
   assert.equal(client.migrations.size, 1);
+  assert.equal(
+    client.queries.filter((q) => q.startsWith('SELECT pg_advisory_xact_lock(')).length,
+    2,
+    'every init() takes the advisory lock, including already-migrated namespaces',
+  );
   assert.equal(
     client.queries.filter((q) => q.includes('_schema_migrations" (') && q.startsWith('INSERT')).length,
     migrationInserts,
