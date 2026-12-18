@@ -276,6 +276,15 @@ export function exitParty(app) {
 
 export function startPartyLoop(app) {
   if (app.partyRaf) cancelAnimationFrame(app.partyRaf);
+  // Paint once synchronously before the first rAF: the canvas must never be
+  // blank between mount and the first animation frame (a screen reader, a slow
+  // device or a headless checker that samples pixels right after mount would
+  // otherwise read an empty canvas).
+  const els0 = app.partyEls;
+  if (els0 && app.screen === 'party' && app.session && !app.replay) {
+    els0.boardCanvas.classList.remove('dim');
+    drawBoard(els0.boardCtx, app.session.state, { t: 0, nowMs: 0, fx: app._boardFx, shake: null });
+  }
   const loop = (ts) => {
     if (app.screen !== 'party' || !app.session) return;
     const s = app.session;
