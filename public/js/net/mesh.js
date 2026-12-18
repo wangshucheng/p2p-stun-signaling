@@ -372,6 +372,13 @@ export class PartyMesh {
       } catch (err) {
         if (!this.running) break;
         if (err && err.name === 'AbortError') continue;
+        // 403 KICKED: the host removed this seat. Surface it as a kick, not a stale room.
+        if (err instanceof ApiError && err.status === 403 && err.code === 'KICKED') {
+          this.running = false;
+          this._clearReconnect({ countCancel: false, resetAttempts: true });
+          this._emit('kicked', { peerId: this.peerId, reason: 'kicked' });
+          break;
+        }
         if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
           this.running = false;
           this._emit('fatal', { err });

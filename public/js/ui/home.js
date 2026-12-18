@@ -1,4 +1,5 @@
 import { h } from './dom.js';
+import { mountScreen, staggerIn } from './motion.js';
 import { LocalSession } from '../game/local-session.js';
 import { SCHEME_LABELS } from '../game/input.js';
 import { BOARD_IDS } from '/shared/constants.js';
@@ -48,12 +49,12 @@ export function showHome(app) {
       h('p', { class: 'tagline' }, '欢乐派对桌游 + 迷你小游戏 · 抢道具互相坑队友，主打“友尽” · 支持本地同屏与线上联机 · 最多 8 人')
     ),
     h('div', { class: 'home-grid' },
-      h('section', { class: 'card' },
+      h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🙋 你的昵称'),
         nick,
         h('p', { class: 'muted small' }, '昵称与本地身份保存在浏览器中。线上房间通过信令服务器 + WebRTC 直连，无 TURN 时自动走信令中继。')
       ),
-      h('section', { class: 'card' },
+      h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🏠 创建房间'),
         h('label', {}, '房间名', roomName),
         h('label', {}, '房间密码', roomPass),
@@ -72,7 +73,7 @@ export function showHome(app) {
           },
         }, '创建并进入大厅')
       ),
-      h('section', { class: 'card' },
+      h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🚪 加入房间'),
         h('label', {}, '房间码', joinCode),
         h('label', {}, '密码', joinPass),
@@ -88,7 +89,7 @@ export function showHome(app) {
         ),
         h('p', { class: 'muted small' }, '房间满员时仍可以观战身份加入；观战不占玩家座位，有座位时下一局自动转为正式玩家。')
       ),
-      h('section', { class: 'card' },
+      h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🎮 本地同屏'),
         h('label', {}, '人类玩家', humansSel),
         h('label', {}, '机器人数量', botsSel),
@@ -114,7 +115,7 @@ export function showHome(app) {
         }, '开始本地游戏'),
         h('p', { class: 'muted small' }, '2 人以上自动开始；多人同屏键位见开局提示。')
       ),
-      h('section', { class: 'card' },
+      h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🎬 回放'),
         h('p', { class: 'muted small' }, '导入对局中「⬇ 导出」得到的 pummel-p2p.replay JSON 文件，在本地回放器中查看棋盘帧（只在本机解析，不上传）。'),
         h('button', {
@@ -144,7 +145,8 @@ export function showHome(app) {
     ),
     h('footer', { class: 'home-foot muted small' }, 'Pummel Party like · 零依赖 Node 信令 + 独立 STUN + coturn TURN 支持 · v2.0')
   );
-  app.root.replaceChildren(screen);
+  mountScreen(app, screen);
+  staggerIn(screen, '.card', { step: 70, max: 420 });
   const hash = /#room=([A-Za-z0-9_-]+)/.exec(location.hash || '');
   if (hash) joinCode.value = hash[1].toUpperCase();
   loadRooms(app, roomListBox);
@@ -181,6 +183,7 @@ export async function loadRooms(app, box) {
         }, canSpectate ? '👁 观战' : (r.full ? '已满' : '填入'))
       ));
     }
+    staggerIn(box, '.room-row', { step: 55, max: 400 });
   } catch (err) {
     box.replaceChildren(h('div', { class: 'muted' }, '无法获取房间列表：' + (err.message || err.code || '网络错误')));
   }

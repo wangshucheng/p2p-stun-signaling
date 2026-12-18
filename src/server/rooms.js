@@ -129,6 +129,7 @@ export class RoomManager {
   _purgeBans(room) {
     const now = this.now();
     for (const [playerId, until] of room.banned) if (until <= now) room.banned.delete(playerId);
+    for (const [peerId, until] of room.kicked) if (until <= now) room.kicked.delete(peerId);
   }
 
   createRoom({ name, roomName, hostName, playerId, isPublic = true, password = '', maxPeers, cid = null, ip = null }) {
@@ -157,6 +158,9 @@ export class RoomManager {
       hostPeerId: null,
       phase: 'lobby',
       banned: new Map(),
+      // Short-lived tombstones for kicked peers: their next poll must learn *why* it
+      // lost the seat (403 KICKED) instead of a bare "peer gone" 404.
+      kicked: new Map(),
       // Last authoritative snapshot uploaded by the current host (memory only, cleared when
       // the host leaves/times out). Lets a reloading host recover without trusting a single guest.
       checkpoint: null,
@@ -344,6 +348,7 @@ export class RoomManager {
     }
     for (const key of banKeysFor({ playerId: target.playerId, cid: target.cid, ip: target.ip }, { banByIp: banIp })) room.banned.set(key, until);
     this.addMessage(room, hostPeerId, targetPeerId, 'kicked', { peerId: targetPeerId });
+    room.kicked.set(targetPeerId, this.now() + 60_000);
     this._dropPeer(room, targetPeerId);
     this.addMessage(room, null, null, 'peer-left', { peerId: targetPeerId, name: target.name, playerId: target.playerId, reason: 'kicked' });
   }
@@ -362,7 +367,12 @@ export class RoomManager {
   poll(roomId, peerId, { since, hasSince, wait }, res, json) {
     const room = this.getRoom(roomId);
     const peer = room && room.peers.get(peerId);
-    if (!room || !peer) throw new RoomError(404, 'PEER_GONE', 'room or peer not found, re-join required');
+    if (!room || !peer) {
+      // A kicked peer polls one last time before the client notices; tell it the truth.
+      const kickedUntil = room ? room.kicked.get(peerId) : 0;
+      if (kickedUntil && kickedUntil > this.now()) throw new RoomError(403, 'KICKED', 'you were removed from the room by the host');
+      throw new RoomError(404, 'PEER_GONE', 'room or peer not found, re-join required');
+    }
     const cursor = hasSince && Number.isFinite(since) && since >= 0 ? Math.floor(since) : room.seq;
     const waitMs = Math.min(Math.max(Number(wait) || 0, 0), this.config.limits.maxWaitMs);
     const now = this.now();

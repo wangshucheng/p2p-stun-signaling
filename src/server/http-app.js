@@ -179,7 +179,13 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     if (!payload) throw new RoomError(401, 'UNAUTHORIZED', 'invalid or expired token');
     const room = rooms.getRoom(payload.room);
     const peer = room && room.peers.get(payload.sub);
-    if (!room || !peer) throw new RoomError(404, 'PEER_GONE', 'room or peer not found, re-join required');
+    if (!room || !peer) {
+      // A kicked seat still holds a valid token for a few seconds; report the kick so the
+      // client can show "被房主移出房间" instead of a generic reconnect error.
+      const kickedUntil = room ? room.kicked.get(payload.sub) : 0;
+      if (kickedUntil && kickedUntil > now()) throw new RoomError(403, 'KICKED', 'you were removed from the room by the host');
+      throw new RoomError(404, 'PEER_GONE', 'room or peer not found, re-join required');
+    }
     if (peer.playerId !== payload.playerId) throw new RoomError(401, 'UNAUTHORIZED', 'token does not match peer identity');
     return { payload, room, peer };
   }

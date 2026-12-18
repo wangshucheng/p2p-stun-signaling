@@ -7,3 +7,17 @@ interface Window {
   __p2pApp?: any;
   webkitAudioContext?: typeof AudioContext;
 }
+
+/** Idempotency markers for the delegated motion listeners (ui/motion.js). */
+interface Document {
+  __p2pRipple?: boolean;
+}
+
+interface Element {
+  __p2pTilt?: boolean;
+}
+
+/** Handle returned by ui/aura.js so the shader can be stopped on re-entry. */
+interface HTMLCanvasElement {
+  __p2pAura?: { stop: () => void };
+}

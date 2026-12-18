@@ -1,7 +1,9 @@
 import { h } from './dom.js';
 import { chainStatusEl } from './chain.js';
+import { mountScreen, staggerIn, pulseOnce, softIn, floatText, shake, rollDice, confetti } from './motion.js';
 import { drawBoard, PLAYER_COLORS, BOARD_W, BOARD_H } from '../game/board-view.js';
 import { drawMinigame, MG_W, MG_H } from '../game/minigame-view.js';
+import { moveSteps } from '../game/fx-math.js';
 import { ITEMS, ITEM_ORDER } from '/shared/items.js';
 import { MINIGAMES } from '/shared/minigames/index.js';
 
@@ -37,6 +39,88 @@ export function playEventSfx(app, events) {
       default: break;
     }
   }
+  handleFxEvents(app, events);
+}
+
+/** Index of a player's card in the side panel (used to anchor floating text). */
+function playerCard(app, playerId) {
+  const st = app.session ? app.session.state : null;
+  const els = app.partyEls;
+  if (!st || !els || !els.players) return null;
+  const idx = st.players.findIndex((p) => p.id === playerId);
+  if (idx < 0) return null;
+  const card = els.players.children[idx];
+  return card instanceof HTMLElement ? card : null;
+}
+
+/**
+ * Visual reactions for authoritative events: dice cube, coin floaters, trap shake,
+ * item pops, minigame flash and the winner burst. Sound is handled separately so
+ * muted players still see what happened.
+ */
+export function handleFxEvents(app, events) {
+  if (!Array.isArray(events) || !app.partyEls || app.replay) return;
+  const els = app.partyEls;
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  for (const ev of events) {
+    if (!ev || !ev.type) continue;
+    switch (ev.type) {
+      case 'roll':
+        rollDice(els.fxLayer, ev.dice, { bonus: Number(ev.bonus) || 0, steps: Number(ev.steps) || 0 });
+        pulseOnce(els.round, 'fx-pulse', 900);
+        break;
+      case 'coins': {
+        const delta = Number(ev.delta) || 0;
+        if (!delta) break;
+        const card = playerCard(app, ev.playerId);
+        floatText(card || els.players, `${delta > 0 ? '+' : ''}${delta} 🪙`, { tone: delta > 0 ? 'gold' : 'bad' });
+        if (delta < 0 && card) shake(card, { amp: 5, duration: 320 });
+        break;
+      }
+      case 'trap':
+      case 'trapPlaced':
+      case 'cursed':
+      case 'frozen':
+      case 'skip':
+      case 'turnSkipped':
+        app._boardShake = { t0: now, amp: 10 };
+        break;
+      case 'swap':
+        app._boardShake = { t0: now, amp: 5 };
+        break;
+      case 'itemUsed':
+      case 'itemStolen': {
+        const card = playerCard(app, ev.playerId);
+        if (card) pulseOnce(card, 'fx-pop', 460);
+        break;
+      }
+      case 'itemGain':
+      case 'itemBought': {
+        const card = playerCard(app, ev.playerId);
+        if (card) floatText(card, '🎁', { tone: 'cool', dy: -40 });
+        break;
+      }
+      case 'minigameStart':
+        pulseOnce(els.boardCanvas, 'fx-flash', 620);
+        break;
+      case 'gameOver':
+        burstWinner(app);
+        break;
+      default: break;
+    }
+  }
+}
+
+/** Confetti + trophy pop, fired once per winning state. */
+function burstWinner(app) {
+  const els = app.partyEls;
+  if (!els || !els.winnerOverlay) return;
+  const st = app.session ? app.session.state : null;
+  const res = app.session ? app.session.mgResult : null;
+  const key = String((res && res.winnerId) || (st && st.winnerId) || 'winner');
+  if (app._winnerBurstKey === key) return;
+  app._winnerBurstKey = key;
+  confetti({ count: 150, duration: 2800 });
 }
 
 export function soundButton(app) {
@@ -112,6 +196,9 @@ export function showParty(app, session) {
   );
   const resultOverlay = h('div', { class: 'overlay hidden', id: 'result-overlay' });
   const winnerOverlay = h('div', { class: 'overlay winner hidden', id: 'winner-overlay' });
+  // Transient layer for the dice cube / landing bursts — sits above the canvas,
+  // never intercepts pointer events (CSS `pointer-events: none`).
+  const fxLayer = h('div', { class: 'dice-layer', id: 'dice-layer', 'aria-hidden': 'true' });
   const soundBtn = soundButton(app);
   const replayBtn = h('button', {
     class: 'btn small', id: 'btn-replay', type: 'button', title: '观看本局回放',
@@ -137,15 +224,22 @@ export function showParty(app, session) {
     h('div', { class: 'party-main' },
       h('aside', { class: 'players-panel', id: 'players-panel' }),
       h('section', { class: 'stage' },
-        h('div', { class: 'board-wrap' }, boardCanvas, mgOverlay, resultOverlay, winnerOverlay),
+        h('div', { class: 'board-wrap' }, boardCanvas, fxLayer, mgOverlay, resultOverlay, winnerOverlay),
         replayBar,
         h('div', { class: 'action-panel', id: 'action-panel' }),
         touchControls(app)
       )
     )
   );
-  app.root.replaceChildren(screen);
+  mountScreen(app, screen);
   app.replay = null;
+  // Board animation bookkeeping: previous seat positions drive hop interpolation.
+  app._boardFx = { moves: {}, landings: [] };
+  app._boardShake = null;
+  app._fxPrev = null;
+  app._playersSig = '';
+  app._winnerBurstKey = '';
+  app._mgShownKey = '';
   app.partyEls = {
     title: screen.querySelector('#party-title'),
     round: screen.querySelector('#party-round'),
@@ -154,6 +248,7 @@ export function showParty(app, session) {
     action: screen.querySelector('#action-panel'),
     boardCanvas,
     boardCtx: boardCanvas.getContext('2d'),
+    fxLayer,
     mgOverlay,
     mgCanvas,
     mgCtx: mgCanvas.getContext('2d'),
@@ -169,6 +264,7 @@ export function showParty(app, session) {
     replayInfo: screen.querySelector('#replay-info'),
   };
   renderPartyChrome(app);
+  staggerIn(screen, '.pcard', { step: 60, max: 420 });
   startPartyLoop(app);
 }
 
@@ -199,6 +295,7 @@ export function startPartyLoop(app) {
       const frame = rp.frames[rp.idx];
       els.mgOverlay.classList.add('hidden');
       els.boardCanvas.classList.remove('dim');
+      app._fxPrev = null;
       if (frame) drawBoard(els.boardCtx, frame.state, { t: ts / 1000, replay: true });
       app.partyRaf = requestAnimationFrame(loop);
       return;
@@ -206,6 +303,11 @@ export function startPartyLoop(app) {
     if (mg) {
       els.mgOverlay.classList.remove('hidden');
       els.boardCanvas.classList.add('dim');
+      const mgOpenKey = `${mg.id || 'mg'}#${mg.index || 0}`;
+      if (app._mgShownKey !== mgOpenKey) {
+        app._mgShownKey = mgOpenKey;
+        pulseOnce(els.mgOverlay, 'mg-enter', 760);
+      }
       const meta = mg.meta || (mg.id && MINIGAMES[mg.id]) || null;
       els.mgTitle.textContent = meta ? `${meta.icon || '🎮'} ${meta.name}` : (mg.id || '小游戏');
       let timerText = '';
@@ -246,9 +348,16 @@ export function startPartyLoop(app) {
       app._lastMgKey = '';
       app._mgTickKey = '';
       app._lastTickSec = -1;
+      app._mgShownKey = '';
       els.mgOverlay.classList.add('hidden');
       els.boardCanvas.classList.remove('dim');
-      drawBoard(els.boardCtx, st, { t: ts / 1000 });
+      syncBoardFx(app, st, ts);
+      drawBoard(els.boardCtx, st, {
+        t: ts / 1000,
+        nowMs: ts,
+        fx: app._boardFx,
+        shake: app._boardShake,
+      });
     }
     if (app.chainMode && (!app._lastChainUiTs || ts - app._lastChainUiTs >= 500)) {
       app._lastChainUiTs = ts;
@@ -257,6 +366,36 @@ export function startPartyLoop(app) {
     app.partyRaf = requestAnimationFrame(loop);
   };
   app.partyRaf = requestAnimationFrame(loop);
+}
+
+/**
+ * Diffs seat positions between frames and turns each change into a timed hop so the
+ * renderer can interpolate instead of teleporting tokens. Runs every frame (cheap:
+ * one pass over ≤8 seats) and is kept outside `drawBoard` so replay stays static.
+ */
+export function syncBoardFx(app, st, ts) {
+  if (!st || !Array.isArray(st.players)) return;
+  const fx = app._boardFx || (app._boardFx = { moves: {}, landings: [] });
+  const tiles = st.board && Array.isArray(st.board.tiles) ? st.board.tiles.length : 0;
+  const prev = app._fxPrev;
+  const ids = st.players.map((p) => p.id).join('|');
+  if (!prev || prev.ids !== ids || !tiles) {
+    app._fxPrev = { ids, pos: st.players.map((p) => p.pos) };
+    fx.moves = {};
+    return;
+  }
+  st.players.forEach((p, i) => {
+    const before = prev.pos[i];
+    if (!Number.isFinite(before) || before === p.pos) return;
+    const steps = moveSteps(before, p.pos, tiles);
+    if (!steps) return;
+    const dur = Math.min(760, 120 + steps * 90);
+    fx.moves[i] = { from: before, to: p.pos, steps, t0: ts, dur };
+    fx.landings.push({ seat: i, pos: p.pos, t0: ts + dur });
+  });
+  app._fxPrev = { ids, pos: st.players.map((p) => p.pos) };
+  if (app._boardShake && ts - app._boardShake.t0 > 900) app._boardShake = null;
+  fx.landings = fx.landings.filter((l) => ts - l.t0 < 1600);
 }
 
 export function renderPartyChrome(app) {
@@ -286,6 +425,9 @@ export function renderPlayers(app, st) {
   if (!els) return;
   const controlled = app.session.controlledIds();
   const box = els.players;
+  const sig = st.players.map((p) => p.id).join('|');
+  const isNewSet = app._playersSig !== sig;
+  app._playersSig = sig;
   box.replaceChildren();
   st.players.forEach((p, i) => {
     const color = PLAYER_COLORS[i % PLAYER_COLORS.length];
@@ -316,14 +458,36 @@ export function renderPlayers(app, st) {
     );
     box.appendChild(card);
   });
+  // Entrance cascade only when the roster changes; per-turn changes just pop the
+  // active card so the panel does not re-animate on every state tick.
+  if (isNewSet) staggerIn(box, '.pcard', { step: 60, max: 420 });
+  const seat = st.phase === 'playing' ? st.currentSeat : -1;
+  if (seat >= 0 && app._curSeatFx !== seat) {
+    app._curSeatFx = seat;
+    const cur = box.children[seat];
+    if (cur instanceof HTMLElement) pulseOnce(cur, 'fx-pop', 520);
+  }
 }
 
 export function renderAction(app) {
   const s = app.session;
   const els = app.partyEls;
   if (!s || !els) return;
-  const st = s.state;
   const box = els.action;
+  if (!box) return;
+  const st = s.state;
+  const key = st
+    ? `${st.phase}|${st.round}|${st.currentSeat}|${st.turn ? st.turn.phase : ''}|${app.pendingTarget ? app.pendingTarget.itemId : ''}`
+    : 'sync';
+  const changed = app._actionKey !== key;
+  app._actionKey = key;
+  renderActionInto(app, s, st, box);
+  // Only animate when the panel actually changes role (roll → shop → target …),
+  // not on every state broadcast.
+  if (changed) softIn(box, 'fx-soft-in', 300);
+}
+
+function renderActionInto(app, s, st, box) {
   box.replaceChildren();
   if (!st) { box.appendChild(h('div', { class: 'action-hint' }, '正在同步游戏状态…')); return; }
   if (app.replay) {
@@ -462,6 +626,7 @@ export function renderOverlays(app) {
   const showResult = !!(res && !res.finished);
   els.winnerOverlay.classList.toggle('hidden', !showWinner);
   els.resultOverlay.classList.toggle('hidden', !showResult);
+  if (showWinner) burstWinner(app);
   if (showWinner) {
     const winnerId = res && res.winnerId ? res.winnerId : st.winnerId;
     const wp = st.players.find((p) => p.id === winnerId);
@@ -504,5 +669,10 @@ export function renderOverlays(app) {
         h('button', { class: 'btn primary', onclick: () => s.act('dismissResult') }, '继续 ▶')
       )
     );
+    const resKey = `${res.icon || ''}|${(res.ranking || []).join(',')}`;
+    if (app._resultFxKey !== resKey) {
+      app._resultFxKey = resKey;
+      staggerIn(els.resultOverlay, '.result-row', { step: 90, max: 420 });
+    }
   }
 }

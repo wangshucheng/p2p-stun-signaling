@@ -10,6 +10,8 @@ import * as lobbyUi from './ui/lobby.js';
 import * as partyUi from './ui/party.js';
 import * as replayUi from './ui/replay.js';
 import * as chainUi from './ui/chain.js';
+import { installRipple, installTilt, applyFxLevel, installFxGuard } from './ui/motion.js';
+import { startAura } from './ui/aura.js';
 
 const LS_ID = 'pummel-p2p.playerId';
 const LS_NAME = 'pummel-p2p.name';
@@ -125,6 +127,8 @@ class App {
   _setScreen(name) {
     this.screen = name;
     this.input.setEnabled(name === 'party');
+    // Lets CSS scope ambient/board effects per screen (e.g. dim the aura in-game).
+    document.body.dataset.screen = name;
   }
 
   _attachSession(session) {
@@ -304,6 +308,20 @@ class App {
   /* -------------------------------- boot -------------------------------- */
 
   async boot() {
+    // Motion is pure enhancement: boot the backdrop and input feedback before any
+    // network work so the first paint is already alive. The FX budget keeps
+    // decoration from starving the miner timers on heavy or chain-demo pages.
+    const auraCanvas = document.getElementById('aura');
+    const level = applyFxLevel();
+    if (auraCanvas instanceof HTMLCanvasElement) startAura(auraCanvas, { level });
+    installFxGuard({
+      now: (next) => {
+        if (next === 'full' || !(auraCanvas instanceof HTMLCanvasElement)) return;
+        startAura(auraCanvas, { level: next });
+      },
+    });
+    installRipple();
+    installTilt(document.body);
     window.addEventListener('pagehide', () => {
       if (!this.api.token) return;
       // A guest or host with a stored resume token keeps its seat on the server across reloads;

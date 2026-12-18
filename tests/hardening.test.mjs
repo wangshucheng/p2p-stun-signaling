@@ -165,6 +165,12 @@ test('kick ban covers identity cookie and optional IP scope; password salt is pe
   r = await call(base, 'POST', `/api/rooms/${roomId}/kick`, { token: host.token, body: { peerId: guest.peerId } });
   assert.equal(r.status, 200);
 
+  // The kicked seat's next poll learns the reason (403 KICKED) instead of a bare 404,
+  // so the guest UI shows "你已被房主移出房间" rather than a generic disconnect toast.
+  r = await call(base, 'GET', '/api/poll?since=0&wait=0', { token: guest.token });
+  assert.equal(r.status, 403);
+  assert.equal(r.data.error.code, 'KICKED');
+
   // Same playerId → banned.
   r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'G', playerId: 'ban_guest_001' } });
   assert.equal(r.status, 403);

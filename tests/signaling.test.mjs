@@ -184,8 +184,10 @@ test('auth, signaling, cursor replay, kick/ban, leave and host migration', async
   const kickedPoll = await pendingB;
   assert.ok(kickedPoll.data.messages.some((m) => m.type === 'kicked'));
   r = await call(base, 'GET', `/api/poll?since=${B.seq}&wait=0`, { token: B.token });
-  assert.equal(r.status, 404);
-  assert.equal(r.data.error.code, 'PEER_GONE');
+  // Within the tombstone window the kicked seat is told why (403 KICKED) instead of a
+  // generic 404, so the UI can distinguish "被移出" from "房间没了".
+  assert.equal(r.status, 403);
+  assert.equal(r.data.error.code, 'KICKED');
   r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'B', playerId: 'player_guest_13' } });
   assert.equal(r.status, 403);
   assert.equal(r.data.error.code, 'BANNED');

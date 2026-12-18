@@ -9,11 +9,23 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <!-- Ambient WebGL backdrop (half-res shader). Purely decorative: if WebGL is missing the
+       .aura-fallback gradient below takes over and nothing else changes. -->
+  <canvas id="aura" class="aura" aria-hidden="true"></canvas>
+  <div class="aura-fallback" aria-hidden="true"></div>
   <div id="app">
     <div class="boot-screen">
-      <div class="boot-logo">💥</div>
+      <div class="boot-logo">
+        <span class="boot-ring"></span>
+        <span class="boot-ring delay"></span>
+        <span class="boot-mark">💥</span>
+        <span class="boot-spark s1"></span>
+        <span class="boot-spark s2"></span>
+        <span class="boot-spark s3"></span>
+      </div>
       <h1>揍击派对 P2P</h1>
-      <p>正在加载…</p>
+      <p class="boot-hint">正在加载…</p>
+      <div class="boot-bar"><span></span></div>
     </div>
   </div>
   <noscript><p style="color:#fff;text-align:center;padding:2rem">需要启用 JavaScript 才能运行游戏。</p></noscript>

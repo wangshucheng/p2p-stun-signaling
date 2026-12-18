@@ -1,5 +1,6 @@
 import { h } from './dom.js';
 import { chainStatusEl } from './chain.js';
+import { mountScreen, staggerIn } from './motion.js';
 import { OnlineHostSession } from '../game/online-session.js';
 import { BOARD_IDS } from '/shared/constants.js';
 
@@ -102,12 +103,13 @@ export function renderLobby(app) {
       )
     )
   );
-  app.root.replaceChildren(screen);
+  mountScreen(app, screen);
   app.lobbyEls = { peers: peersBox, actions: actionsBox, settings: settingsBox, chatLog };
   renderLobbyPeers(app);
   renderLobbySettings(app);
   renderChatLog(app);
   app._renderChainStatus();
+  staggerIn(screen.querySelector('.lobby-grid') || screen, '.card', { step: 80, max: 400 });
 }
 
 export function renderLobbySettings(app) {
@@ -168,6 +170,10 @@ export function renderLobbyPeers(app) {
   }
   const seats = seatPeers(l).length;
   const total = seats + l.botCount;
+  if (app._peerCountFx !== box.children.length) {
+    app._peerCountFx = box.children.length;
+    staggerIn(box, '.peer-row', { step: 50, max: 320 });
+  }
   const maxPeers = Math.min(l.room.maxPeers || 8, app.caps.maxPeers || 8);
   const actions = els.actions;
   actions.replaceChildren();

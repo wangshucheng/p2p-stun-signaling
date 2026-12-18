@@ -1,4 +1,5 @@
 import { h } from './dom.js';
+import { pulseOnce } from './motion.js';
 
 /** Placeholder rendered inside the lobby / party header; stays hidden unless `?chain=1`. */
 export function chainStatusEl() {
@@ -27,8 +28,14 @@ export function renderChainStatus(app) {
     return;
   }
   const st = chain.stats();
-  el.className = 'chain-status ' + st.state;
+  const nextClass = 'chain-status ' + st.state;
+  const stateChanged = app._chainStateKey !== nextClass;
+  app._chainStateKey = nextClass;
+  el.className = nextClass;
   el.textContent = chain.summary();
+  // A miner state flip (waiting → ready → active) gets one glow pulse; plain
+  // counter updates stay still so the badge never flickers non-stop.
+  if (stateChanged) pulseOnce(el, 'fx-glow', 900);
   let title = `房间 ${st.roomId} · 在线 ${st.peerCount}/${st.requiredPeers} · 仅 dev 演示（密钥可由房间信息推导）`;
   if (st.sessionIdHex) title += ` · session ${st.sessionIdHex.slice(0, 12)}… · genesis ${st.genesisHashHex.slice(0, 12)}…`;
   if (st.localMinerId !== null && st.localMinerId !== undefined) title += ` · 本机矿工 #${st.localMinerId}`;

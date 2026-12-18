@@ -543,7 +543,12 @@ async function main() {
       return true;
     })()`);
     await guest.waitFor(`window.__p2pApp.screen === 'home'`, 'kicked guest sent back home', 8000);
-    const kickToast = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
+    // The kick notice and the socket-close notice can land in either order, so wait for
+    // the specific toast instead of reading the box once (this used to flake ~1 in 5 runs).
+    const kickToast = await waitFor(async () => {
+      const t = await guest.eval(`document.querySelector('.toast-box')?.textContent || ''`);
+      return t.includes('移出') ? t : false;
+    }, { label: 'kicked guest notified', timeout: 4000 });
     assert(kickToast.includes('移出'), `kicked guest notified (${kickToast.slice(0, 60)})`);
     await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 1`, 'host lobby shows 1 peer after kick');
 
