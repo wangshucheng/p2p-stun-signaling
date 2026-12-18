@@ -123,11 +123,15 @@ export function renderLobbySettings(app) {
     BOARD_IDS.map((id) => h('option', { value: id, selected: l.settings.boardId === id }, BOARD_NAMES[id] || id)));
   const trophySel = h('select', { disabled: !isHost, onchange: (e) => { l.settings.trophiesToWin = Number(e.target.value); } },
     [2, 3, 4, 5].map((v) => h('option', { value: v, selected: l.settings.trophiesToWin === v }, `${v} 座`)));
-  els.settings.replaceChildren(
+  // replaceChildren() stringifies non-Node arguments, so a conditional `null`
+  // child would render as the literal text "null" (hosts saw a stray "null"
+  // under the trophy select). Build the child list first and spread it.
+  const children = [
     h('label', {}, '棋盘', boardSel),
     h('label', {}, '获胜奖杯', trophySel),
-    isHost ? null : h('p', { class: 'muted small' }, '只有房主可以修改设置并开始游戏。')
-  );
+  ];
+  if (!isHost) children.push(h('p', { class: 'muted small' }, '只有房主可以修改设置并开始游戏。'));
+  els.settings.replaceChildren(...children);
 }
 
 /** Peers that occupy a player seat (explicit spectators do not). */

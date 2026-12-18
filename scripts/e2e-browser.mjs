@@ -234,6 +234,10 @@ async function main() {
     await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'host lobby');
     const code = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
     assert(/^[A-Z0-9_-]{4,32}$/.test(code), `host created room ${code}`);
+    // Regression: a conditional null child in settings.replaceChildren() used to
+    // render as the literal text "null" for the host.
+    const settingsText = await host.eval(`document.getElementById('lobby-settings').textContent`);
+    assert(!/null|undefined/.test(settingsText), `host lobby settings has no stray null/undefined text (got ${JSON.stringify(settingsText)})`);
 
     // 2. guest joins through the invite link
     await guest.goto(BASE + '/#room=' + code);

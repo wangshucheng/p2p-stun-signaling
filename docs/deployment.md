@@ -147,6 +147,7 @@ node scripts/build-site.mjs   # 静态打包冒烟
 npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；含房主离开→访客接管对局、房主刷新恢复、回放导入查看与非法回放拒绝）
 npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
 npm run e2e:motion            # 可选：FX 预算门禁（默认页 full 且有无限动画、?fx=off 归零且不启动 aura、?chain=1 默认 low、?fx=full 覆盖生效）
+npm run screens:fx            # 可选：采集 fx=full 视觉验收截图到 docs/screenshots/（真实 server + 双无头页面走建房→加入→聊天→开局→掷骰→移动端；文档见 docs/screenshots/README.md）
 npm run e2e:postgres          # 可选：真实 PostgreSQL 16 端到端验证（Docker 自动拉起临时 postgres:16-alpine + 测试证书 TLS，或设置 P2P_PG_E2E_HOST/PORT/USER/PASSWORD/DATABASE 指向外部实例并跳过 Docker TLS 段；无 Docker/外部配置时 SKIP；覆盖 SCRAM/事务/错误/重试/超时/真实 TLSv1.3/连接池/存储并发迁移 advisory lock/快照/3 进程集群/代理/线性一致读/停 follower 后 InstallSnapshot/重启/备份恢复）；CI 中由每日 18:30 UTC `schedule` 自动触发（定时事件仅运行 `postgres-e2e`）或 workflow_dispatch 勾选 run_postgres_e2e 触发可选 postgres-e2e job（Docker 模式）
 curl -s $BASE/api/health      # 观察 rooms/peers/players/spectators/activePolls/historyMessages/historyBytes/checkpoints/rateLimited
 ```
