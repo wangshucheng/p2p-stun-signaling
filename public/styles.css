@@ -162,6 +162,28 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .chain-status.waiting { color: var(--gold); border-color: rgba(255, 209, 102, 0.45); background: rgba(255, 209, 102, 0.1); }
 .chain-status.observer { color: #c8b4ff; border-color: rgba(168, 139, 250, 0.45); background: rgba(168, 139, 250, 0.1); }
 .chain-status.error { color: var(--danger); border-color: rgba(255, 92, 108, 0.45); background: rgba(255, 92, 108, 0.1); }
+
+/* ---------- FX boost chip (chain demo page only, low budget) ----------
+   Sits bottom-left (toasts own bottom-right). One click lends the page the full
+   effect level for N seconds; motion.js falls back to the low baseline on its
+   own, or immediately when the frame guard sees slow frames. */
+.fx-boost {
+  position: fixed; left: 16px; bottom: 16px; z-index: 95;
+  padding: 6px 12px; border-radius: 999px; cursor: pointer;
+  font-size: 12.5px; font-weight: 700; letter-spacing: 0.2px; color: #dbe4ff;
+  background: rgba(16, 22, 48, 0.9); border: 1px solid rgba(120, 170, 255, 0.4);
+  backdrop-filter: blur(6px);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.12s ease, background 0.2s ease;
+}
+.fx-boost:hover { border-color: rgba(74, 168, 255, 0.85); box-shadow: 0 0 0 3px rgba(74, 168, 255, 0.16); }
+.fx-boost:active { transform: scale(0.96); }
+.fx-boost:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.fx-boost.active {
+  color: #0b1024; border-color: transparent;
+  background: linear-gradient(135deg, #ffd166, #ff9c6b);
+  box-shadow: 0 0 18px rgba(255, 209, 102, 0.45);
+}
+@media (max-width: 760px) { .fx-boost { left: 8px; bottom: 8px; padding: 5px 10px; font-size: 12px; } }
 .settings-box label { margin-bottom: 12px; }
 .chat-card { display: flex; flex-direction: column; min-height: 320px; }
 .chat-log {

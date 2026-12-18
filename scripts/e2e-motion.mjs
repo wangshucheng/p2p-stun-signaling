@@ -11,7 +11,10 @@
 //   - `?fx=off`      -> html[data-fx=off], zero infinite animations, no aura loop
 //   - `/`            -> html[data-fx=full], at least one infinite animation, aura running
 //   - `?chain=1`     -> html[data-fx=low], zero infinite animations (miner timers win)
+//   - `?chain=1&fxboost=<ms>` -> #fx-boost click lifts to `full` for that long, then
+//                       falls back to `low` on its own (chip state included)
 //   - `?chain=1&fx=full` -> explicit override wins (visual acceptance only)
+//   - `?chain=1&fx=low`  -> explicit low hides the boost chip
 //
 // Usage:
 //   npm run e2e:motion
@@ -168,6 +171,7 @@ const PROBE = `(() => {
     noWebgl: document.documentElement.classList.contains('no-webgl'),
     reduced: window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false,
     homeReady: !!document.getElementById('btn-create'),
+    boostBtn: document.querySelectorAll('#fx-boost').length,
   };
 })()`;
 
@@ -233,22 +237,47 @@ async function main() {
     assert(full.infinite > 0, `default page has ambient loops running (${full.infinite} infinite animations)`);
     assert(full.auraHandle || full.noWebgl,
       `default page paints the WebGL backdrop or fell back explicitly (handle=${full.auraHandle}, no-webgl=${full.noWebgl})`);
+    assert(full.boostBtn === 0, `default page shows no boost control (got ${full.boostBtn})`);
 
     // 2. explicit opt-out kills every ambient loop and the backdrop
     const off = await probe(BASE + '/?fx=off', 'fx=off');
     assert(off.fx === 'off', `?fx=off sets html[data-fx=off] (got ${off.fx})`);
     assert(off.infinite === 0, `?fx=off leaves zero infinite animations (got ${off.infinite})`);
     assert(!off.auraHandle, '?fx=off never starts the aura loop');
+    assert(off.boostBtn === 0, '?fx=off shows no boost control');
 
     // 3. the chain demo page defaults to the low budget: miner timers own the thread
-    const chain = await probe(BASE + '/?chain=1', 'chain=1');
+    const chain = await probe(BASE + '/?chain=1&fxboost=1500', 'chain=1');
     assert(chain.fx === 'low', `?chain=1 defaults to html[data-fx=low] (got ${chain.fx})`);
     assert(chain.infinite === 0, `?chain=1 freezes every ambient loop (got ${chain.infinite} infinite animations)`);
     assert(chain.auraHandle || chain.noWebgl, '?chain=1 still paints one static backdrop frame (or falls back)');
+    assert(chain.boostBtn === 1, `?chain=1 renders the #fx-boost control (got ${chain.boostBtn})`);
 
-    // 4. ...and the override still works for visual acceptance
+    // 3b. one click borrows the full show, then the chip falls back to low on its own
+    const clicked = await page.eval(`(() => {
+      const b = document.getElementById('fx-boost');
+      if (!b) return null;
+      b.click();
+      return { fx: document.documentElement.dataset.fx, active: b.classList.contains('active'), text: b.textContent };
+    })()`);
+    assert(clicked && clicked.fx === 'full' && clicked.active,
+      `#fx-boost click lifts the page to full and marks the chip active (fx=${clicked && clicked.fx}, text=${clicked && clicked.text})`);
+    await sleep(250);
+    const boosted = await page.eval(PROBE);
+    assert(boosted.fx === 'full' && boosted.infinite > 0,
+      `boosted chain page resumes ambient loops (got fx=${boosted.fx}, ${boosted.infinite} infinite animations)`);
+    await page.waitFor(`document.documentElement.dataset.fx === 'low' && !document.querySelector('#fx-boost.active')`, 'boost auto-fallback to low', 10000);
+    const reverted = await page.eval(PROBE);
+    assert(reverted.fx === 'low' && reverted.infinite === 0,
+      `boost auto-reverts to the low budget (got fx=${reverted.fx}, ${reverted.infinite} infinite animations)`);
+
+    // 4. ...and the override still works for visual acceptance; explicit levels never show the chip
     const forced = await probe(BASE + '/?chain=1&fx=full', 'chain=1&fx=full');
     assert(forced.fx === 'full', `?chain=1&fx=full wins over the page default (got ${forced.fx})`);
+    assert(forced.boostBtn === 0, '?chain=1&fx=full shows no boost control (already full)');
+    const explicitLow = await probe(BASE + '/?chain=1&fx=low', 'chain=1&fx=low');
+    assert(explicitLow.fx === 'low' && explicitLow.boostBtn === 0,
+      `?chain=1&fx=low keeps low and hides the boost control (fx=${explicitLow.fx}, chip=${explicitLow.boostBtn})`);
 
     // 5. no page threw while toggling the budget
     for (const p of pages) assert(p.errors.length === 0, `${p.name} page had no JS errors${p.errors.length ? ': ' + p.errors.slice(0, 2).join(' | ') : ''}`);

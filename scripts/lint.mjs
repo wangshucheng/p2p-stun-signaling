@@ -62,15 +62,18 @@ for (const file of files) {
   IMPORT_RE.lastIndex = 0;
   while ((m = IMPORT_RE.exec(src))) {
     const spec = m[1];
+    // `?query` / `#hash` suffixes are legal ESM specifiers (used by tests to get
+    // a fresh module instance); resolve the path part only.
+    const specPath = spec.replace(/[?#].*$/, '');
     importsChecked += 1;
-    if (spec.startsWith('/shared/')) {
-      const target = path.join(ROOT, 'src', 'shared', spec.slice('/shared/'.length));
+    if (specPath.startsWith('/shared/')) {
+      const target = path.join(ROOT, 'src', 'shared', specPath.slice('/shared/'.length));
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved import '${spec}' -> ${path.relative(ROOT, target)}`);
-    } else if (spec.startsWith('/chain/')) {
-      const target = path.join(ROOT, 'src', 'chain', spec.slice('/chain/'.length));
+    } else if (specPath.startsWith('/chain/')) {
+      const target = path.join(ROOT, 'src', 'chain', specPath.slice('/chain/'.length));
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved import '${spec}' -> ${path.relative(ROOT, target)}`);
-    } else if (spec.startsWith('.')) {
-      const target = path.resolve(path.dirname(file), spec);
+    } else if (specPath.startsWith('.')) {
+      const target = path.resolve(path.dirname(file), specPath);
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved relative import '${spec}'`);
     }
     // bare / node: imports are left to the runtime

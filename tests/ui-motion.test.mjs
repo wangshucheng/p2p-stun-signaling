@@ -5,6 +5,7 @@ import {
   moveSteps, hopOffset, staggerDelay,
   diceFaceRotation, diceFaceTransform, dicePips, landingPulse,
   parseFxLevel, resolveFxLevel, degradeFxLevel, recoverFxLevel,
+  parseBoostMs, canBoostFx, FX_BOOST_MS_DEFAULT, FX_BOOST_MS_MIN, FX_BOOST_MS_MAX,
 } from '../public/js/game/fx-math.js';
 
 test('clamp01 bounds and rejects non-finite input', () => {
@@ -176,4 +177,33 @@ test('recoverFxLevel never exceeds the level the page booted with', () => {
   // (that is degradeFxLevel's job, and it needs a bad measurement to act).
   assert.equal(recoverFxLevel('full', 16.7, 'low'), 'full');
   assert.equal(recoverFxLevel('low', 16.7, 'bogus'), 'full');
+});
+
+test('parseBoostMs reads ?fxboost= and clamps into the legal range', () => {
+  assert.equal(FX_BOOST_MS_DEFAULT, 8000);
+  assert.equal(parseBoostMs(''), FX_BOOST_MS_DEFAULT);
+  assert.equal(parseBoostMs('?chain=1'), FX_BOOST_MS_DEFAULT);
+  assert.equal(parseBoostMs('?chain=1&fxboost=1500'), 1500);
+  assert.equal(parseBoostMs('?fxboost=60000'), 60000);
+  // Clamped at both ends so a stray URL can neither flash nor hang the budget.
+  assert.equal(parseBoostMs('?fxboost=1'), FX_BOOST_MS_MIN);
+  assert.equal(parseBoostMs('?fxboost=999999'), FX_BOOST_MS_MAX);
+  // Non-numeric or negative values fall back to the default.
+  assert.equal(parseBoostMs('?fxboost=abc'), FX_BOOST_MS_DEFAULT);
+  assert.equal(parseBoostMs('?fxboost=-500'), FX_BOOST_MS_DEFAULT);
+  assert.equal(parseBoostMs(undefined), FX_BOOST_MS_DEFAULT);
+});
+
+test('canBoostFx only allows the implicit chain-page low budget', () => {
+  // The real boost case: chain page booted at `low`, nothing explicit.
+  assert.equal(canBoostFx({ level: 'low' }), true);
+  // Nothing to boost on a page that already runs full, and never wake `off`.
+  assert.equal(canBoostFx({ level: 'full' }), false);
+  assert.equal(canBoostFx({ level: 'off' }), false);
+  assert.equal(canBoostFx({}), false);
+  // Explicit `?fx=` overrides and reduced motion are user decisions.
+  assert.equal(canBoostFx({ level: 'low', explicit: 'low' }), false);
+  assert.equal(canBoostFx({ level: 'low', explicit: 'full' }), false);
+  assert.equal(canBoostFx({ level: 'low', explicit: 'off' }), false);
+  assert.equal(canBoostFx({ level: 'low', reducedMotion: true }), false);
 });

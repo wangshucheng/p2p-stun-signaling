@@ -9,11 +9,18 @@ import { h } from './dom.js';
 import {
   clamp01, easeOutCubic, staggerDelay, dicePips, diceFaceRotation,
   parseFxLevel, resolveFxLevel, degradeFxLevel, recoverFxLevel,
+  parseBoostMs, canBoostFx, FX_BOOST_MS_DEFAULT,
 } from '../game/fx-math.js';
 
 const CONFETTI_COLORS = ['#ff7a9c', '#4aa8ff', '#3ddc97', '#ffd166', '#c792ea', '#ffb454'];
 
 let fxLevelCache = null;
+
+/** Shared FX runtime: the frame guard and the temporary boost coordinate through it. */
+const fxRt = {
+  guard: null, // { ceiling, frames, onLevel, raf, running, count, started, prev }
+  boost: null, // { baseline, until, timer, tickTimer, onTick, onChange }
+};
 
 function reduced() {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
@@ -43,6 +50,65 @@ export function applyFxLevel(level = fxLevel()) {
 }
 
 /**
+ * Whether this page should offer the temporary boost control, and for how long
+ * (`?fxboost=<ms>`, default 8s). Only the implicit chain-page `low` budget
+ * qualifies: explicit `?fx=` choices and reduced motion are never overridden.
+ */
+export function fxBoostConfig(search = typeof location === 'undefined' ? '' : location.search) {
+  const raw = String(search || '');
+  return {
+    allowed: canBoostFx({ level: fxLevel(), explicit: parseFxLevel(raw), reducedMotion: reduced() }),
+    ms: parseBoostMs(raw, FX_BOOST_MS_DEFAULT),
+  };
+}
+
+function guardStop(guard) {
+  guard.running = false;
+  if (guard.raf) cancelAnimationFrame(guard.raf);
+  guard.raf = 0;
+}
+
+function guardStart(guard) {
+  if (!guard || guard.running) return;
+  guard.running = true;
+  guard.count = 0;
+  guard.started = 0;
+  guard.prev = 0;
+  guard.raf = requestAnimationFrame((ts) => guardTick(guard, ts));
+}
+
+function guardTick(guard, ts) {
+  if (!guard.running) return;
+  guard.raf = 0;
+  // A long gap means the tab was suspended/throttled, not that it is slow:
+  // restart the sample instead of blaming the renderer for it.
+  if (guard.prev && ts - guard.prev > 400) { guard.started = 0; guard.count = 0; }
+  guard.prev = ts;
+  if (!guard.started) guard.started = ts;
+  guard.count += 1;
+  if (guard.count >= guard.frames) {
+    const avg = (ts - guard.started) / Math.max(1, guard.frames - 1);
+    const cur = fxLevel();
+    let next = degradeFxLevel(cur, avg);
+    if (next === cur) next = recoverFxLevel(cur, avg, guard.ceiling);
+    guard.started = 0;
+    guard.count = 0;
+    if (next !== cur) {
+      applyFxLevel(next);
+      // A boost lasts only while the page can afford `full`: the first slow
+      // window ends it early so its countdown never fights the guard.
+      if (fxRt.boost && next !== 'full') finishBoost({ restore: false, fromGuard: true });
+      if (guard.onLevel) guard.onLevel(next, avg);
+    } else if (cur === guard.ceiling && !fxRt.boost) {
+      // Stable at the boot level and nothing boosted: nothing left to watch.
+      guardStop(guard);
+      return;
+    }
+  }
+  guard.raf = requestAnimationFrame((nextTs) => guardTick(guard, nextTs));
+}
+
+/**
  * Watches the frame budget in rolling windows and moves the effect level:
  * degrade when the page is clearly starving (mean rAF interval > 34ms), and
  * recover one step when it has been comfortably fast again (<= 21ms), never
@@ -50,44 +116,103 @@ export function applyFxLevel(level = fxLevel()) {
  * game loop and the miner timers own the main thread.
  *
  * The sampler stops for good once a page has stayed at its ceiling through one
- * clean window, so a healthy tab pays a single second of rAF sampling.
+ * clean window, so a healthy tab pays a single second of rAF sampling. A
+ * temporary `boostFx()` re-arms the sampler for as long as the boost lasts.
  */
 export function installFxGuard({ frames = 90, now = null } = {}) {
   if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') return () => {};
-  const onLevel = typeof now === 'function' ? now : null;
-  const ceiling = fxLevel();
-  let count = 0;
-  let started = 0;
-  let prev = 0;
-  let raf = 0;
-  const stop = () => { if (raf) cancelAnimationFrame(raf); raf = 0; };
-  const tick = (ts) => {
-    // A long gap means the tab was suspended/throttled, not that it is slow:
-    // restart the sample instead of blaming the renderer for it.
-    if (prev && ts - prev > 400) { started = 0; count = 0; }
-    prev = ts;
-    if (!started) started = ts;
-    count += 1;
-    if (count >= frames) {
-      const avg = (ts - started) / Math.max(1, frames - 1);
-      const cur = fxLevel();
-      let next = degradeFxLevel(cur, avg);
-      if (next === cur) next = recoverFxLevel(cur, avg, ceiling);
-      started = 0;
-      count = 0;
-      if (next !== cur) {
-        applyFxLevel(next);
-        if (onLevel) onLevel(next, avg);
-      } else if (cur === ceiling) {
-        // Stable at the boot level: nothing left to watch.
-        stop();
-        return;
-      }
-    }
-    raf = requestAnimationFrame(tick);
+  if (fxRt.guard) guardStop(fxRt.guard);
+  const guard = {
+    ceiling: fxLevel(),
+    frames,
+    onLevel: typeof now === 'function' ? now : null,
+    raf: 0,
+    running: false,
+    count: 0,
+    started: 0,
+    prev: 0,
   };
-  raf = requestAnimationFrame(tick);
-  return stop;
+  fxRt.guard = guard;
+  guardStart(guard);
+  return () => {
+    guardStop(guard);
+    if (fxRt.guard === guard) fxRt.guard = null;
+  };
+}
+
+function clearBoostTimers(boost) {
+  if (boost.timer) { clearTimeout(boost.timer); boost.timer = null; }
+  if (boost.tickTimer) { clearInterval(boost.tickTimer); boost.tickTimer = null; }
+}
+
+function finishBoost({ restore = true, fromGuard = false } = {}) {
+  const boost = fxRt.boost;
+  if (!boost) return null;
+  clearBoostTimers(boost);
+  fxRt.boost = null;
+  let level = fxLevel();
+  if (restore && level === 'full') {
+    applyFxLevel(boost.baseline);
+    level = boost.baseline;
+  }
+  if (typeof boost.onChange === 'function') boost.onChange(level, 0);
+  // In the guard-driven path the guard reports the degraded level itself.
+  if (!fromGuard && fxRt.guard && typeof fxRt.guard.onLevel === 'function') {
+    fxRt.guard.onLevel(level, 0);
+  }
+  return level;
+}
+
+/**
+ * Temporarily lifts the effect budget from `low` to `full` for `ms` (default
+ * 8s, clamped by `parseBoostMs`) and falls back to the `low` baseline on its
+ * own. Meant for the chain demo page, whose default is `low`: the frame guard
+ * keeps sampling during the boost and ends it on the first slow window, so the
+ * boost can never starve the miner timers for its whole duration. Clicking
+ * again restarts the countdown. Returns `{ baseline, until, duration }` or
+ * `null` when the page does not qualify (explicit `?fx=`, reduced motion, or a
+ * level other than `low`).
+ */
+export function boostFx({ ms = FX_BOOST_MS_DEFAULT, onTick = null, onChange = null } = {}) {
+  if (typeof window === 'undefined') return null;
+  const active = fxRt.boost;
+  const cur = fxLevel();
+  // While a boost is running fxLevel() is `full`; eligibility was already
+  // proven when that boost started, so re-clicks only re-check the baseline.
+  if (!active && (cur !== 'low' || !fxBoostConfig().allowed)) return null;
+  const baseline = active ? active.baseline : cur;
+  const duration = parseBoostMs('?fxboost=' + Math.round(Number(ms)), FX_BOOST_MS_DEFAULT);
+  if (active) clearBoostTimers(active);
+  const boost = active || { baseline, until: 0, timer: null, tickTimer: null, onTick: null, onChange: null };
+  boost.baseline = baseline;
+  boost.until = Date.now() + duration;
+  boost.onTick = typeof onTick === 'function' ? onTick : null;
+  boost.onChange = typeof onChange === 'function' ? onChange : null;
+  fxRt.boost = boost;
+  const was = cur;
+  applyFxLevel('full');
+  // Re-click while already boosted: aura is already animating at full, so only
+  // the UI callback runs to restart its countdown.
+  if (was !== 'full' && fxRt.guard && typeof fxRt.guard.onLevel === 'function') fxRt.guard.onLevel('full', 0);
+  if (typeof boost.onChange === 'function') boost.onChange('full', 0);
+  if (fxRt.guard) guardStart(fxRt.guard);
+  boost.tickTimer = setInterval(() => {
+    const remaining = Math.max(0, boost.until - Date.now());
+    if (boost.onTick) boost.onTick(remaining, duration);
+  }, 250);
+  boost.timer = setTimeout(() => { finishBoost({ restore: true }); }, duration);
+  if (boost.onTick) boost.onTick(duration, duration);
+  return { baseline, until: boost.until, duration };
+}
+
+/** True while a temporary boost is running. */
+export function fxBoostActive() {
+  return !!fxRt.boost;
+}
+
+/** Milliseconds left on the active boost, or 0 when idle. */
+export function fxBoostRemaining() {
+  return fxRt.boost ? Math.max(0, fxRt.boost.until - Date.now()) : 0;
 }
 
 /** True when the browser can and should animate (respects the FX budget). */

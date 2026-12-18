@@ -315,11 +315,13 @@ class App {
     const level = applyFxLevel();
     if (auraCanvas instanceof HTMLCanvasElement) startAura(auraCanvas, { level });
     installFxGuard({
+      // A temporary boost (chain page) can lift `low` → `full`: restart the
+      // backdrop on any level change so the shader actually animates again.
       now: (next) => {
-        if (next === 'full' || !(auraCanvas instanceof HTMLCanvasElement)) return;
-        startAura(auraCanvas, { level: next });
+        if (auraCanvas instanceof HTMLCanvasElement) startAura(auraCanvas, { level: next });
       },
     });
+    chainUi.installFxBoost();
     installRipple();
     installTilt(document.body);
     window.addEventListener('pagehide', () => {

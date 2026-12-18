@@ -173,3 +173,31 @@ export function recoverFxLevel(level, avgFrameMs, ceiling = 'full') {
   const next = FX_LEVELS[FX_LEVELS.indexOf(cur) + 1];
   return FX_LEVELS.indexOf(next) <= FX_LEVELS.indexOf(top) ? next : top;
 }
+
+/** Default duration of an on-demand FX boost on the chain demo page. */
+export const FX_BOOST_MS_DEFAULT = 8000;
+export const FX_BOOST_MS_MIN = 500;
+export const FX_BOOST_MS_MAX = 60000;
+
+/**
+ * Reads the optional `?fxboost=<ms>` duration override (used by tests and
+ * visual acceptance); clamps into [FX_BOOST_MS_MIN, FX_BOOST_MS_MAX].
+ */
+export function parseBoostMs(search, fallback = FX_BOOST_MS_DEFAULT) {
+  const m = /[?&]fxboost=(\d+)/i.exec(String(search || ''));
+  if (!m) return fallback;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(FX_BOOST_MS_MAX, Math.max(FX_BOOST_MS_MIN, Math.round(n)));
+}
+
+/**
+ * Whether the page may offer the temporary "boost" control. Only the implicit
+ * chain-page `low` budget qualifies: an explicit `?fx=` choice and reduced
+ * motion are user decisions the UI must not override.
+ */
+export function canBoostFx({ level = 'full', explicit = null, reducedMotion = false } = {}) {
+  if (explicit) return false;
+  if (reducedMotion) return false;
+  return level === 'low';
+}

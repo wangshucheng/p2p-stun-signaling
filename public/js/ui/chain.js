@@ -1,5 +1,45 @@
 import { h } from './dom.js';
-import { pulseOnce } from './motion.js';
+import { pulseOnce, boostFx, fxBoostConfig } from './motion.js';
+
+/**
+ * Floating "临时提档" chip, shown only where the FX budget is the implicit
+ * chain-page `low` (no explicit `?fx=`, no reduced motion). One click lends the
+ * page `full` effects for a few seconds (`?fxboost=<ms>` overrides the default
+ * 8s) and then falls back to `low` on its own; the frame guard keeps sampling
+ * during the boost and ends it early if frames slow down. Returns the button
+ * or null when the page does not qualify.
+ */
+export function installFxBoost() {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const existing = document.getElementById('fx-boost');
+  if (existing) return existing;
+  const cfg = fxBoostConfig();
+  if (!cfg.allowed) return null;
+  const secs = Math.max(1, Math.round(cfg.ms / 1000));
+  let active = false;
+  const paint = (remaining) => {
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.textContent = active ? `✨ 动效 ${Math.max(1, Math.ceil(remaining / 1000))}s` : '✨ 动效';
+  };
+  const btn = h('button', {
+    id: 'fx-boost', type: 'button', class: 'fx-boost', 'aria-pressed': 'false',
+    title: `链演示页默认冻结环境动画（low）。点击临时提档到完整动效 ${secs} 秒，到点自动回落；提档期间若帧间隔变慢会立即提前回落，再次点击可重新计时。`,
+    onclick: () => {
+      active = true;
+      const r = boostFx({
+        ms: cfg.ms,
+        onTick: (remaining) => { if (active) paint(remaining); },
+        onChange: (level) => { active = level === 'full'; paint(0); },
+      });
+      if (!r) { active = false; paint(0); return; }
+      paint(r.duration);
+    },
+  });
+  paint(0);
+  document.body.appendChild(btn);
+  return btn;
+}
 
 /** Placeholder rendered inside the lobby / party header; stays hidden unless `?chain=1`. */
 export function chainStatusEl() {
