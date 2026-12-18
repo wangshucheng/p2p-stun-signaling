@@ -169,6 +169,8 @@ P2P_LEDGER_HOST=127.0.0.1 P2P_LEDGER_PORT=8790 P2P_LEDGER_ADMIN_TOKEN=change-me 
 npm run chain:ledger
 ```
 
+`P2P_LEDGER_PORT=0` 时由内核分配临时端口，启动横幅里的 `port` 是**实际绑定**的端口（不是请求值）；单节点部署与测试都可用这种方式避免"先探测空闲端口、再让进程绑定"的竞态。多副本集群不适用——`P2P_RAFT_PEERS` 要求各节点的 URL 在启动前就互相已知。
+
 3 副本（每个节点分别设置 `P2P_RAFT_ID` 与 `P2P_LEDGER_PORT`；`P2P_RAFT_PEERS` 三节点相同；共享 `P2P_LEDGER_SEED` 与 `P2P_RAFT_CLUSTER_TOKEN`）：
 
 ```bash

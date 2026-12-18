@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runChainDemo } from '../scripts/chain-demo.mjs';
@@ -122,14 +121,6 @@ test('chain-determinism CLI: repeated runs produce identical core and consensus 
 });
 
 test('chain-ledger-server CLI: boots with WAL, serves /health, stops cleanly', async () => {
-  const port = await new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.on('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const p = probe.address().port;
-      probe.close(() => resolve(p));
-    });
-  });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ledger-cli-'));
   const walPath = path.join(dir, 'ledger.wal.jsonl');
   const child = spawn(process.execPath, [LEDGER_SERVER], {
@@ -137,7 +128,10 @@ test('chain-ledger-server CLI: boots with WAL, serves /health, stops cleanly', a
     env: {
       ...process.env,
       P2P_LEDGER_MODE: 'wal',
-      P2P_LEDGER_PORT: String(port),
+      // Let the OS hand out the port and read it back from the banner: probing a
+      // free port here and then spawning would race with every other suite that
+      // is allocating loopback ports at the same time.
+      P2P_LEDGER_PORT: '0',
       P2P_LEDGER_HOST: '127.0.0.1',
       P2P_LEDGER_WAL: walPath,
       P2P_LEDGER_ADMIN_TOKEN: 'cli-test-token',
@@ -160,7 +154,8 @@ test('chain-ledger-server CLI: boots with WAL, serves /health, stops cleanly', a
     });
     assert.equal(banner.ok, true);
     assert.equal(banner.service, 'pummel-chain-ledger');
-    assert.equal(banner.port, port);
+    assert.ok(Number.isInteger(banner.port) && banner.port > 0, `banner.port must be the bound port, got ${banner.port}`);
+    const port = banner.port;
     assert.equal(banner.adminTokenSet, true);
     assert.match(banner.ledgerPubkey, /^[0-9a-f]{64}$/);
     assert.ok(fs.existsSync(path.join(dir, 'ledger.wal.jsonl')) === false || true); // WAL created on first event or pre-created

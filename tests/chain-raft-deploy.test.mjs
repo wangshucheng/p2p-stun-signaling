@@ -45,6 +45,11 @@ const tlsServerOptions = (name, extra = {}) => ({
   requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3', ...extra,
 });
 
+// Only for cases that genuinely need a port number before the server exists:
+// multi-node clusters (every peer URL has to be known before the first process
+// boots) and "the target is not up yet" retry tests. Single-process fixtures pass
+// `P2P_LEDGER_PORT=0` and read the bound port back from the startup banner instead,
+// so they never race with another suite allocating loopback ports.
 function freePort() {
   return new Promise((resolve, reject) => {
     const probe = net.createServer();
@@ -821,8 +826,7 @@ test('default ledger server CLI runs Raft on file storage, auto-snapshots and re
   };
   const handles = [];
   try {
-    const port1 = await freePort();
-    const first = startLedger({ ...baseEnv, P2P_LEDGER_PORT: String(port1) });
+    const first = startLedger({ ...baseEnv, P2P_LEDGER_PORT: '0' });
     handles.push(first);
     const banner = await first.banner;
     assert.equal(banner.ok, true);
@@ -834,7 +838,8 @@ test('default ledger server CLI runs Raft on file storage, auto-snapshots and re
     assert.equal(banner.linearizableReads, true);
     assert.equal(banner.proxyToLeader, true);
     assert.equal(banner.snapshotIntervalMs, 120);
-    const url1 = `http://127.0.0.1:${port1}`;
+    assert.ok(Number.isInteger(banner.port) && banner.port > 0, 'banner must report the bound port');
+    const url1 = `http://127.0.0.1:${banner.port}`;
 
     const created = await fetch(`${url1}/accounts`, {
       method: 'POST',
@@ -853,13 +858,13 @@ test('default ledger server CLI runs Raft on file storage, auto-snapshots and re
     await stopLedger(first);
     handles.pop();
 
-    const port2 = await freePort();
-    const second = startLedger({ ...baseEnv, P2P_LEDGER_PORT: String(port2), P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0' });
+    const second = startLedger({ ...baseEnv, P2P_LEDGER_PORT: '0', P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0' });
     handles.push(second);
     const banner2 = await second.banner;
     assert.equal(banner2.mode, 'raft');
     assert.equal(banner2.role, 'leader');
-    const url2 = `http://127.0.0.1:${port2}`;
+    assert.ok(Number.isInteger(banner2.port) && banner2.port > 0, 'banner must report the bound port');
+    const url2 = `http://127.0.0.1:${banner2.port}`;
     const got = await fetch(`${url2}/accounts/${pub}`);
     assert.equal(got.status, 200);
     assert.equal((await got.json()).account.balance, '42');

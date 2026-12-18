@@ -155,6 +155,17 @@ function logBanner(payload) {
   console.log(JSON.stringify(payload));
 }
 
+/**
+ * The port actually bound, which differs from the requested one when the caller
+ * asked for `0` and let the OS pick. Callers that spawn this CLI have no race-free
+ * way to pick a free port themselves, so the banner is the source of truth.
+ */
+function boundPort(server, requestedPort) {
+  const addr = typeof server.address === 'function' ? server.address() : null;
+  if (addr && typeof addr === 'object' && Number.isInteger(addr.port)) return addr.port;
+  return requestedPort;
+}
+
 async function startWalMode({ port, host, adminToken, seedHex }) {
   const walPath = process.env.P2P_LEDGER_WAL || path.join(ROOT, 'data', 'ledger.wal.jsonl');
   const ledger = new LedgerService({ walPath, ledgerSeed: seedHex });
@@ -167,7 +178,7 @@ async function startWalMode({ port, host, adminToken, seedHex }) {
   });
   server.listen(port, host, () => {
     logBanner({
-      ok: true, service: 'pummel-chain-ledger', mode: 'wal', host, port,
+      ok: true, service: 'pummel-chain-ledger', mode: 'wal', host, port: boundPort(server, port),
       scheme: tlsConfig ? 'https' : 'http',
       tls: Boolean(tlsConfig),
       mtls: Boolean(tlsConfig && tlsConfig.serverTls.requestCert),
@@ -356,7 +367,7 @@ async function startRaftMode({ port, host, adminToken, seed }) {
       service: 'pummel-chain-ledger',
       mode: 'raft',
       host,
-      port,
+      port: boundPort(server, port),
       scheme: tlsConfig ? 'https' : 'http',
       tls: Boolean(tlsConfig),
       mtls: Boolean(tlsConfig && tlsConfig.serverTls.requestCert),

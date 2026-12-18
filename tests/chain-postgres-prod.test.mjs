@@ -224,14 +224,6 @@ async function waitFor(predicate, timeoutMs = 2000) {
   }
 }
 
-async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 // ---------------------------------------------------------------------------
 // 1. Transactions, rollback, queue isolation, validation
 // ---------------------------------------------------------------------------
@@ -872,14 +864,15 @@ test('PostgresRaftStorage migrates schema, loads in repeatable-read tx, compacts
 test('default ledger CLI runs in raft mode over pooled Postgres storage and reports schema/pool config', async () => {
   const pg = new SimplePgServer();
   const pgPort = await pg.listen();
-  const httpPort = await freePort();
   const child = spawn(process.execPath, ['scripts/chain-ledger-server.mjs'], {
     cwd: ROOT,
     env: {
       ...process.env,
       P2P_LEDGER_MODE: 'raft',
       P2P_LEDGER_HOST: '127.0.0.1',
-      P2P_LEDGER_PORT: String(httpPort),
+      // The CLI binds an ephemeral port and reports it in the banner; probing one
+      // here would race with the other suites allocating loopback ports.
+      P2P_LEDGER_PORT: '0',
       P2P_LEDGER_ADMIN_TOKEN: 'pg-admin',
       P2P_RAFT_ID: 'pg-0',
       P2P_RAFT_STORAGE: 'postgres',
@@ -917,6 +910,7 @@ test('default ledger CLI runs in raft mode over pooled Postgres storage and repo
     assert.ok(banner, `no server banner; exit=${child.exitCode} signal=${child.signalCode} stdout=${stdout} stderr=${stderr}`);
     assert.equal(banner.ok, true);
     assert.equal(banner.mode, 'raft');
+    assert.ok(Number.isInteger(banner.port) && banner.port > 0, 'banner must report the bound port');
     assert.equal(banner.storage, 'postgres');
     assert.equal(banner.raftId, 'pg-0');
     assert.equal(banner.pgPoolMax, 2);
