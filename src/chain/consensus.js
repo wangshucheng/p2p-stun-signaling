@@ -224,6 +224,16 @@ export class MinerNode {
     this.lastSeen = new Map();
     this._resetEpochState();
     this._resetEndBlockState();
+    // Verified player txs for the next epoch, keyed by epoch ([2] slots each).
+    // Promoted into earlyCommits/earlyReveals when the local epoch advances.
+    this._nextCommits = new Map();
+    this._nextReveals = new Map();
+    // FrozenAudit catch-up recovery: request SYNC from the peer that proved a newer
+    // quorum-signed tip; arm recovery accounting only when SYNC actually advances.
+    this.frozenRecoveryRequests = 0;
+    this.frozenRecoveries = 0;
+    this._frozenRecoveryArmed = false;
+    this._frozenRecoveryPendingPeer = null;
   }
 
   _emptySyncState() {
@@ -250,6 +260,8 @@ export class MinerNode {
       syncResponses: this.syncResponses,
       syncRetries: this.syncRetries,
       syncFailures: this.syncFailures,
+      frozenRecoveryRequests: this.frozenRecoveryRequests,
+      frozenRecoveries: this.frozenRecoveries,
     };
   }
 
@@ -400,6 +412,9 @@ export class MinerNode {
       syncPages: this.sync.pages,
       syncFailures: this.syncFailures,
       frozenReason: this.frozenReason,
+      frozenRecoveryRequests: this.frozenRecoveryRequests,
+      frozenRecoveries: this.frozenRecoveries,
+      frozenRecoveryPending: this._frozenRecoveryArmed || this._frozenRecoveryPendingPeer !== null,
       endBlock: this.endBlockFinal ? bytesToHex(this.endBlockFinal) : null,
     };
   }
@@ -409,13 +424,26 @@ export class MinerNode {
   // -------------------------------------------------------------------------
 
   _beginEpoch() {
-    const earlyCommits = this.phase === PHASE.Genesis ? this.earlyCommits : null;
+    const genesisEarly = this.phase === PHASE.Genesis;
+    const earlyCommits = genesisEarly ? this.earlyCommits : null;
+    const earlyReveals = genesisEarly ? this.earlyReveals : null;
+    const nextCommits = this._nextCommits.get(this.epoch) || null;
+    const nextReveals = this._nextReveals.get(this.epoch) || null;
+    for (const key of [...this._nextCommits.keys()]) if (key <= this.epoch) this._nextCommits.delete(key);
+    for (const key of [...this._nextReveals.keys()]) if (key <= this.epoch) this._nextReveals.delete(key);
     this._resetEpochState();
     this.view = 0;
     this.phase = PHASE.CommitWindow;
     this.phaseDeadline = this.now + this.wcMs;
-    if (earlyCommits) {
-      for (const bytes of earlyCommits) if (bytes) this._onCommit(bytes);
+    const bufferedCommits = earlyCommits || nextCommits;
+    if (bufferedCommits) {
+      for (const bytes of bufferedCommits) if (bytes) this._onCommit(bytes);
+    }
+    const bufferedReveals = earlyReveals || nextReveals;
+    if (bufferedReveals && this.params.commitReveal) {
+      for (let pid = 0; pid < 2; pid += 1) {
+        if (bufferedReveals[pid]) this.earlyReveals[pid] = bufferedReveals[pid];
+      }
     }
   }
 
@@ -593,6 +621,8 @@ export class MinerNode {
     if (this.phase === PHASE.FrozenAudit || this.phase === PHASE.Done || this.finished) return;
     this.phase = PHASE.FrozenAudit;
     this.frozenReason = reason;
+    this._nextCommits.clear();
+    this._nextReveals.clear();
     this._startEndBlock(END_RESULT.AUDIT_FREEZE);
   }
 
@@ -601,40 +631,44 @@ export class MinerNode {
   // -------------------------------------------------------------------------
 
   _onCommit(bytes) {
-    if (this.phase === PHASE.Genesis && this.params.commitReveal) {
-      this._bufferEarlyCommit(bytes);
-      return;
-    }
-    if (this.phase !== PHASE.CommitWindow || !this.params.commitReveal) {
+    if (!this.params.commitReveal || this.phase === PHASE.FrozenAudit || this.phase === PHASE.Done) {
       this.dropped.stale += 1;
       return;
     }
     let tx;
     try { tx = decodeTxCommit(bytes); } catch { this.dropped.invalid += 1; return; }
-    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId) || tx.epoch !== this.epoch) {
+    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId)) {
+      this.dropped.stale += 1;
+      return;
+    }
+    const isCurrent = tx.epoch === this.epoch;
+    const isNext = this.params.commitReveal && tx.epoch === this.epoch + 1;
+    if (!isCurrent && !isNext) {
       this.dropped.stale += 1;
       return;
     }
     if (tx.playerId > 1) { this.dropped.invalid += 1; return; }
-    if (this.commits[tx.playerId]) { this.dropped.duplicates += 1; return; }
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
+    if (isNext) {
+      const buffered = this._nextCommits.get(tx.epoch) || [null, null];
+      if (buffered[tx.playerId]) { this.dropped.duplicates += 1; return; }
+      buffered[tx.playerId] = bytes.slice();
+      this._nextCommits.set(tx.epoch, buffered);
+      return;
+    }
+    if (this.phase === PHASE.Genesis && this.params.commitReveal) {
+      if (this.earlyCommits[tx.playerId]) { this.dropped.duplicates += 1; return; }
+      this.earlyCommits[tx.playerId] = bytes.slice();
+      return;
+    }
+    if (this.phase !== PHASE.CommitWindow) {
+      this.dropped.stale += 1;
+      return;
+    }
+    if (this.commits[tx.playerId]) { this.dropped.duplicates += 1; return; }
     this.commits[tx.playerId] = { commit: tx.commit, raw: bytes.slice() };
     this._relayPlayerTx(bytes, tx.playerId);
-  }
-
-  _bufferEarlyCommit(bytes) {
-    let tx;
-    try { tx = decodeTxCommit(bytes); } catch { this.dropped.invalid += 1; return; }
-    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId) || tx.epoch !== this.epoch) {
-      this.dropped.stale += 1;
-      return;
-    }
-    if (tx.playerId > 1) { this.dropped.invalid += 1; return; }
-    if (this.earlyCommits[tx.playerId]) { this.dropped.duplicates += 1; return; }
-    const pub = this.playerPubKeys[tx.playerId];
-    if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
-    this.earlyCommits[tx.playerId] = bytes.slice();
   }
 
   /**
@@ -683,13 +717,27 @@ export class MinerNode {
   _onReveal(bytes) {
     let tx;
     try { tx = decodeTxReveal(bytes); } catch { this.dropped.invalid += 1; return; }
-    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId) || tx.epoch !== this.epoch) {
+    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId)) {
+      this.dropped.stale += 1;
+      return;
+    }
+    const isCurrent = tx.epoch === this.epoch;
+    const isNext = this.params.commitReveal && tx.epoch === this.epoch + 1
+      && this.phase !== PHASE.FrozenAudit && this.phase !== PHASE.Done;
+    if (!isCurrent && !isNext) {
       this.dropped.stale += 1;
       return;
     }
     if (tx.playerId > 1 || tx.payload.length > MAX_PAYLOAD_BYTES) { this.dropped.invalid += 1; return; }
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
+    if (isNext) {
+      const buffered = this._nextReveals.get(tx.epoch) || [null, null];
+      if (buffered[tx.playerId]) { this.dropped.duplicates += 1; return; }
+      buffered[tx.playerId] = bytes.slice();
+      this._nextReveals.set(tx.epoch, buffered);
+      return;
+    }
 
     if (!this.params.commitReveal) {
       // Turn-based direct input: accept only during the single input window.
@@ -729,9 +777,10 @@ export class MinerNode {
         this.dropped.duplicates += 1;
         return;
       }
-      if (this.phase === PHASE.RevealWindow) {
-        // A faster proposer may finish its (equal-length) reveal window and send
-        // the header while our own reveal window deadline is still a tick away.
+      if (this.phase === PHASE.RevealWindow || this.phase === PHASE.CommitWindow) {
+        // A faster proposer may finish its window and send the header while our
+        // own window (commit or reveal) is still open. Validate and hold it for
+        // _startProposal once our local commit/reveal roots are ready.
         let early;
         try { early = decodeBlockHeader(bytes); } catch { this.dropped.invalid += 1; return; }
         if (early.version !== PROTOCOL_VERSION || !bytesEqual(early.sessionId, this.sessionId) || early.epoch !== this.epoch) {
@@ -844,7 +893,10 @@ export class MinerNode {
 
   _onVote(bytes, early = false) {
     if (this.phase !== PHASE.VoteCollect || !this.pendingHeaderBytes) {
-      if (!early && (this.phase === PHASE.RevealWindow || this.phase === PHASE.AwaitHeader)) {
+      if (!early && (this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow || this.phase === PHASE.AwaitHeader)) {
+        // Buffer votes for the current epoch while we are still closing our
+        // commit/reveal window or waiting for the header; _drainEarlyVotes
+        // checks headerHash and signatures once the header is installed.
         let earlyVote;
         try { earlyVote = decodeVote(bytes); } catch { this.dropped.invalid += 1; return; }
         if (earlyVote.version !== PROTOCOL_VERSION || !bytesEqual(earlyVote.sessionId, this.sessionId) || earlyVote.epoch !== this.epoch) {
@@ -1035,6 +1087,25 @@ export class MinerNode {
       }
       return;
     }
+    if (this.phase === PHASE.FrozenAudit) {
+      // A peer may have finalized a chain tip that extends beyond our frozen chain.
+      // Our own frozen EndBlock base references the old tip, so comparing against it
+      // would record bogus divergences; instead, require quorum proof and ask that
+      // peer for blocks. Non-quorum or forged ahead EndBlocks are simply stale.
+      const last = this.chain[this.chain.length - 1] || null;
+      const localLastEpoch = last ? last.epoch : 0;
+      const localLastHash = last ? last.hash : this.genesisHash;
+      const ahead = this.chain.length === 0
+        ? (block.lastEpoch > 0 || !bytesEqual(block.lastBlockHash, localLastHash))
+        : block.lastEpoch > localLastEpoch;
+      if (ahead) {
+        this.dropped.stale += 1;
+        if (verifyEndBlock(block, this.minerPubKeys, this.verify, QUORUM).ok) {
+          this._requestFrozenRecovery(fromId);
+        }
+        return;
+      }
+    }
     if (this.phase === PHASE.EndSettlement || this.phase === PHASE.FrozenAudit) {
       if (!this.endBlockBase) {
         // Accept fields only if they refer to our known confirmed tip.
@@ -1110,7 +1181,33 @@ export class MinerNode {
     this._enterDone(bytes, decoded);
   }
 
+  _requestFrozenRecovery(peerId) {
+    if (this.phase !== PHASE.FrozenAudit || this.finished) return false;
+    if (!Number.isInteger(peerId) || peerId === this.id || !this.minerIds.includes(peerId)) return false;
+    if (this.sync.active && this.sync.awaiting) {
+      this._frozenRecoveryPendingPeer = peerId;
+      return false;
+    }
+    this.frozenRecoveryRequests += 1;
+    const req = this.requestSync(peerId, { fromEpoch: this.chain.length });
+    return Boolean(req);
+  }
+
+  _maybeContinueFrozenRecovery() {
+    if (this.phase !== PHASE.FrozenAudit || this.finished) return false;
+    if (this.sync.active && this.sync.awaiting) return false;
+    const peerId = this._frozenRecoveryPendingPeer;
+    if (!Number.isInteger(peerId)) return false;
+    this._frozenRecoveryPendingPeer = null;
+    return this._requestFrozenRecovery(peerId);
+  }
+
   _enterDone(endBlockBytes, decoded) {
+    if (this._frozenRecoveryArmed) {
+      this.frozenRecoveries += 1;
+      this._frozenRecoveryArmed = false;
+    }
+    this._frozenRecoveryPendingPeer = null;
     this.endBlockFinal = endBlockBytes;
     this.endBlockFinalDecoded = decoded;
     this.phase = PHASE.Done;
@@ -1291,6 +1388,7 @@ export class MinerNode {
       };
     }
     this._afterSyncSettled();
+    this._maybeContinueFrozenRecovery();
   }
 
   _afterSyncSettled() {
@@ -1429,6 +1527,7 @@ export class MinerNode {
     }
 
     const startLen = this.chain.length;
+    const startedFrozen = this.phase === PHASE.FrozenAudit;
     let blockError = null;
     for (const rec of blocks) {
       if (!rec || typeof rec !== 'object') { blockError = 'invalid_block_record'; break; }
@@ -1483,6 +1582,19 @@ export class MinerNode {
       this.dropped.invalid += 1;
       this._failSync(blockError);
       return;
+    }
+    if (startedFrozen && this.chain.length > startLen) {
+      this._frozenRecoveryArmed = true;
+      if (this.phase === PHASE.FrozenAudit) {
+        const last = this.chain[this.chain.length - 1];
+        if (this.endBlockBase && (this.endBlockBase.lastEpoch !== last.epoch
+          || !bytesEqual(this.endBlockBase.lastBlockHash, last.hash))) {
+          // The frozen EndBlock base refers to a tip we have now left behind; drop it so
+          // the synced tip's quorum finality (from this page or a later EndBlock) can install.
+          this.endBlockBase = null;
+          this.endBlockSigs = new Map();
+        }
+      }
     }
     if (more && this.chain.length <= startLen) {
       this.dropped.invalid += 1;
@@ -1560,6 +1672,7 @@ export class MinerNode {
       s.lastResponseAt = this.now;
     }
     this._afterSyncSettled();
+    this._maybeContinueFrozenRecovery();
   }
 
   // -------------------------------------------------------------------------

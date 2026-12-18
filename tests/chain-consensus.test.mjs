@@ -865,3 +865,332 @@ test('early header and votes received during RevealWindow are buffered and repla
     assert.equal(n.dropped.invalid, 0);
   }
 });
+
+test('early commits and reveals received during Genesis are preserved when CommitWindow opens', () => {
+  const params = baseParams({ k: 2, wcMs: 20, wrMs: 20, proposeTimeoutMs: 100, voteTimeoutMs: 100 });
+  const sim = makeSim({
+    params, startBarrier: true, barrierSettleMs: 20, barrierHeartbeatMs: 50, barrierTimeoutMs: 500,
+  });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'genesis-early'), nonceFor(0, 1, 'genesis-early')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonces[pid]);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonces[pid]);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.Genesis);
+    assert.ok(n.earlyCommits[0] && n.earlyCommits[1]);
+    assert.ok(n.earlyReveals[0] && n.earlyReveals[1]);
+    assert.equal(n.dropped.stale, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+  sim.advanceTo(20);
+  sim.advanceTo(40);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.ok(n.commits[0] && n.commits[1], 'Genesis early commits replayed at CommitWindow open');
+    assert.ok(n.earlyReveals[0] && n.earlyReveals[1], 'Genesis early reveals preserved across _beginEpoch');
+    assert.equal(n.dropped.stale, 0);
+  }
+  sim.advanceTo(61);
+  for (const n of sim.nodes) {
+    assert.equal(n.phase, PHASE.RevealWindow);
+    assert.deepEqual(n.revealProcessed, [true, true]);
+    assert.deepEqual(n.reveals.map((r) => bytesToHex(r.payload)), plan.payloads.map((p) => bytesToHex(p)));
+    assert.equal(n.violations.length, 0);
+  }
+});
+
+test('early next-epoch player commits/reveals are buffered across epoch transition and replayed', () => {
+  const params = baseParams({ k: 2, wcMs: 20, wrMs: 20, proposeTimeoutMs: 100, voteTimeoutMs: 100 });
+  const sim = makeSim({ params });
+  sim.start(0);
+  const plan0 = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const plan1 = planEpochPayloads(plan0.nextState, 2, sim.leafOpenings);
+  const n0 = [nonceFor(0, 0, 'next-epoch'), nonceFor(0, 1, 'next-epoch')];
+  const n1 = [nonceFor(1, 0, 'next-epoch'), nonceFor(1, 1, 'next-epoch')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan0.payloads[pid], n0[pid]);
+  const duplicatesBeforeNext = sim.nodes.map((n) => n.dropped.duplicates);
+  // Fast players broadcast epoch 1 commits and reveals while everyone is still in epoch 0 CommitWindow.
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(1, pid, plan1.payloads[pid], n1[pid]);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(1, pid, plan1.payloads[pid], n1[pid]);
+  for (const [idx, n] of sim.nodes.entries()) {
+    assert.equal(n.epoch, 0);
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.equal(n.dropped.stale, 0);
+    assert.equal(n.dropped.invalid, 0);
+    assert.equal(n.dropped.duplicates, duplicatesBeforeNext[idx], 'future txs are buffered without duplicate drops');
+    assert.ok(n.commits[0] && n.commits[1], 'epoch 0 commits accepted');
+    assert.ok(n._nextCommits.get(1) && n._nextCommits.get(1)[0] && n._nextCommits.get(1)[1], 'next-epoch commits buffered');
+    assert.ok(n._nextReveals.get(1) && n._nextReveals.get(1)[0] && n._nextReveals.get(1)[1], 'next-epoch reveals buffered');
+  }
+  // An epoch beyond next is still rejected as stale and never buffered.
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(2, pid, plan1.payloads[pid], n1[pid]);
+  for (const n of sim.nodes) {
+    assert.equal(n.dropped.stale, 2);
+    assert.equal(n._nextCommits.has(2), false);
+    assert.equal(n._nextReveals.has(2), false);
+  }
+
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan0.payloads[pid], n0[pid]);
+  sim.advanceTo(21);
+  for (const n of sim.nodes) {
+    assert.equal(n.epoch, 0);
+    assert.equal(n.phase, PHASE.RevealWindow);
+    assert.deepEqual(n.revealProcessed, [true, true]);
+  }
+  sim.advanceTo(42);
+  for (const n of sim.nodes) {
+    assert.equal(n.epoch, 1);
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.equal(n.chain.length, 1);
+    assert.ok(n.commits[0] && n.commits[1], 'promoted next-epoch commits accepted at epoch 1');
+    assert.ok(n.earlyReveals[0] && n.earlyReveals[1], 'promoted next-epoch reveals staged for RevealWindow');
+    assert.equal(n._nextCommits.has(1), false, 'promoted commit buffer pruned');
+    assert.equal(n._nextReveals.has(1), false, 'promoted reveal buffer pruned');
+    assert.equal(n.dropped.invalid, 0);
+  }
+  sim.advanceTo(63);
+  for (const n of sim.nodes) {
+    assert.equal(n.epoch, 1);
+    assert.equal(n.phase, PHASE.RevealWindow);
+    assert.deepEqual(n.revealProcessed, [true, true]);
+    assert.deepEqual(n.reveals.map((r) => bytesToHex(r.payload)), plan1.payloads.map((p) => bytesToHex(p)));
+  }
+  sim.advanceTo(84);
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 2, 'epoch 1 confirmed using promoted buffered txs');
+    assert.equal(n.epoch, 2);
+    assert.deepEqual(n.chain[1].payloads.map((p) => bytesToHex(p)), plan1.payloads.map((p) => bytesToHex(p)));
+    assert.equal(bytesToHex(n.tipStateRoot), bytesToHex(duelStateRoot(plan1.nextState)));
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.violations.length, 0);
+    assert.equal(n.divergences.length, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+});
+
+test('early header and votes received during CommitWindow are buffered and replayed without divergence', () => {
+  const params = baseParams({ k: 2, wcMs: 40, wrMs: 10, proposeTimeoutMs: 100, voteTimeoutMs: 100 });
+  const sim = makeSim({ params });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'early-commit-header'), nonceFor(0, 1, 'early-commit-header')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonces[pid]);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonces[pid]);
+
+  // Miner 0 alone ticks through the whole 40ms commit window and 10ms reveal window.
+  sim.net.now = 41;
+  sim.nodes[0].tick(41);
+  sim.net.now = 52;
+  sim.nodes[0].tick(52);
+  sim.net.deliverDue(52);
+  for (const n of sim.nodes.slice(1)) {
+    assert.equal(n.epoch, 0);
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.ok(n.earlyHeaderBytes, 'header buffered during CommitWindow');
+    assert.equal(n.earlyVotes.has(0), true, 'proposer vote buffered during CommitWindow');
+    assert.equal(n.dropped.stale, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+
+  sim.advanceTo(52);
+  for (const n of sim.nodes.slice(1)) assert.equal(n.phase, PHASE.RevealWindow);
+  sim.advanceTo(63);
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 1, 'all miners confirmed epoch 0 after replaying CommitWindow header/votes');
+    assert.equal(n.epoch, 1);
+    assert.equal(n.phase, PHASE.CommitWindow);
+    assert.deepEqual(n.chain[0].payloads.map((p) => bytesToHex(p)), plan.payloads.map((p) => bytesToHex(p)));
+    assert.equal(n.earlyHeaderBytes, null);
+    assert.equal(n.earlyVotes.size, 0);
+    assert.equal(n.faults.length, 0);
+    assert.equal(n.violations.length, 0);
+    assert.equal(n.divergences.length, 0);
+    assert.equal(n.dropped.invalid, 0);
+  }
+});
+
+test('FrozenAudit lagging miner recovers via paged SYNC from quorum EndBlock of Done peers', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 10, wrMs: 10, proposeTimeoutMs: 15, voteTimeoutMs: 15, maxView: 2 },
+    syncPageSize: 2,
+  });
+  const lagId = 3;
+  let partitioned = false;
+  sim.net.partitionFn = (from, to) => partitioned && (from === lagId || to === lagId);
+  sim.start(0);
+  let shadow = sim.initialState;
+  const plan0 = planEpochPayloads(shadow, 2, sim.leafOpenings);
+  submitEpochZeroLatency(sim, plan0.payloads, { epoch: 0 });
+  shadow = plan0.nextState;
+  sim.advanceTo(sim.net.now + 5);
+  for (const n of sim.nodes) {
+    assert.equal(n.epoch, 1);
+    assert.equal(n.chain.length, 1);
+    assert.equal(n.phase, PHASE.CommitWindow);
+  }
+
+  // Isolate miner 3 from epoch 1 onwards; the other three complete the duel.
+  partitioned = true;
+  const online = sim.nodes.filter((n) => n.id !== lagId);
+  let steps = 0;
+  while (!online.every((n) => n.finished) && steps < 800) {
+    if (online.some((n) => n.epoch !== online[0].epoch || n.phase !== PHASE.CommitWindow)) {
+      sim.advanceTo(sim.net.now + 1);
+      steps += 1;
+      continue;
+    }
+    const epoch = online[0].epoch;
+    const plan = planEpochPayloads(shadow, sim.params.k, sim.leafOpenings);
+    submitEpochZeroLatency(sim, plan.payloads, { epoch });
+    shadow = plan.nextState;
+    steps += 1;
+  }
+  let settle = 0;
+  while (!online.every((n) => n.finished) && settle < 100) {
+    sim.advanceTo(sim.net.now + 20);
+    settle += 1;
+  }
+  assert.ok(online.every((n) => n.finished));
+  const lag = sim.nodes[lagId];
+  let freezeWait = 0;
+  while (lag.phase !== PHASE.FrozenAudit && freezeWait < 100) {
+    sim.advanceTo(sim.net.now + 10);
+    freezeWait += 1;
+  }
+  assert.equal(lag.phase, PHASE.FrozenAudit);
+  assert.equal(lag.chain.length, 1);
+  assert.equal(lag.finished, false);
+  assert.equal(lag.frozenRecoveryRequests, 0);
+
+  const peer = online[0];
+  const dec = peer.endBlockFinalDecoded;
+  const baseFields = {
+    version: dec.version,
+    sessionId: dec.sessionId,
+    lastEpoch: dec.lastEpoch,
+    lastBlockHash: dec.lastBlockHash,
+    rewardsRoot: dec.rewardsRoot,
+    totalFee: dec.totalFee,
+    result: dec.result,
+  };
+  // A partial (1-signature) ahead EndBlock is stale but does not trigger SYNC or divergences.
+  const signerId = dec.minerSigs[0].minerId;
+  const partial = signEndBlock(baseFields, [{ id: signerId, sign: sim.miners[signerId].signer.sign }]);
+  const staleBefore = lag.dropped.stale;
+  lag.handleMessage(partial, 0);
+  assert.equal(lag.dropped.stale, staleBefore + 1);
+  assert.equal(lag.frozenRecoveryRequests, 0);
+  assert.equal(lag.sync.active, false);
+  assert.equal(lag.divergences.length, 0);
+  assert.equal(lag.finished, false);
+
+  partitioned = false;
+  const invalidBefore = lag.dropped.invalid;
+  const staleBeforeFinal = lag.dropped.stale;
+  const syncRequestsBefore = lag.syncRequests;
+  lag.handleMessage(peer.endBlockFinal, 0);
+  assert.equal(lag.dropped.stale, staleBeforeFinal + 1);
+  assert.equal(lag.divergences.length, 0, 'ahead quorum finality is not mislabeled as a divergence');
+  assert.equal(lag.frozenRecoveryRequests, 1);
+  assert.equal(lag.syncRequests, syncRequestsBefore + 1);
+  assert.equal(lag.sync.active, true);
+  assert.equal(lag.sync.peerId, 0);
+
+  sim.net.deliverDue(sim.net.now);
+  assert.equal(lag.finished, true);
+  assert.equal(lag.phase, PHASE.Done);
+  assert.equal(lag.chain.length, peer.chain.length);
+  assert.equal(bytesToHex(lag.tipHash), bytesToHex(peer.tipHash));
+  assert.equal(bytesToHex(lag.tipStateRoot), bytesToHex(peer.tipStateRoot));
+  assert.ok(lag.sync.pages >= 2, 'recovery used paged SYNC');
+  assert.equal(lag.frozenRecoveryRequests, 1);
+  assert.equal(lag.frozenRecoveries, 1);
+  assert.equal(lag.stats().frozenRecoveries, 1);
+  assert.equal(lag.syncState().frozenRecoveryRequests, 1);
+  assert.equal(lag.dropped.invalid, invalidBefore);
+  assert.equal(lag.divergences.length, 0);
+  const pubKeys = Object.fromEntries(sim.miners.map((m) => [m.id, m.publicKey]));
+  assert.equal(verifyEndBlock(lag.endBlockFinalDecoded, pubKeys, verifyBytes, QUORUM).ok, true);
+  assert.equal(lag.endBlockFinalDecoded.lastEpoch, peer.endBlockFinalDecoded.lastEpoch);
+  assert.equal(bytesToHex(lag.endBlockFinalDecoded.lastBlockHash), bytesToHex(peer.endBlockFinalDecoded.lastBlockHash));
+  assert.equal(bytesToHex(lag.endBlockFinalDecoded.rewardsRoot), bytesToHex(peer.endBlockFinalDecoded.rewardsRoot));
+  assert.equal(lag.endBlockFinalDecoded.result, peer.endBlockFinalDecoded.result);
+  assert.equal(sim.net.queueSize(), 0);
+});
+
+test('FrozenAudit recovery queues a peer request during an in-flight SYNC and continues after it fails', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 10, wrMs: 10, proposeTimeoutMs: 15, voteTimeoutMs: 15, maxView: 2 },
+    syncPageSize: 2, syncRetryMs: 10, syncMaxRetries: 1,
+  });
+  const lagId = 3;
+  let partitioned = false;
+  sim.net.partitionFn = (from, to) => partitioned && (from === lagId || to === lagId);
+  sim.start(0);
+  let shadow = sim.initialState;
+  const plan0 = planEpochPayloads(shadow, 2, sim.leafOpenings);
+  submitEpochZeroLatency(sim, plan0.payloads, { epoch: 0 });
+  shadow = plan0.nextState;
+  sim.advanceTo(sim.net.now + 5);
+  partitioned = true;
+  const online = sim.nodes.filter((n) => n.id !== lagId);
+  let steps = 0;
+  while (!online.every((n) => n.finished) && steps < 800) {
+    if (online.some((n) => n.epoch !== online[0].epoch || n.phase !== PHASE.CommitWindow)) {
+      sim.advanceTo(sim.net.now + 1);
+      steps += 1;
+      continue;
+    }
+    const epoch = online[0].epoch;
+    const plan = planEpochPayloads(shadow, sim.params.k, sim.leafOpenings);
+    submitEpochZeroLatency(sim, plan.payloads, { epoch });
+    shadow = plan.nextState;
+    steps += 1;
+  }
+  let settle = 0;
+  while (!online.every((n) => n.finished) && settle < 100) {
+    sim.advanceTo(sim.net.now + 20);
+    settle += 1;
+  }
+  assert.ok(online.every((n) => n.finished));
+  const lag = sim.nodes[lagId];
+  let freezeWait = 0;
+  while (lag.phase !== PHASE.FrozenAudit && freezeWait < 100) {
+    sim.advanceTo(sim.net.now + 10);
+    freezeWait += 1;
+  }
+  assert.equal(lag.phase, PHASE.FrozenAudit);
+  const peer = online[0];
+
+  partitioned = false;
+  // Drop SYNC responses from peers 1/2 and their finality; peer 0 stays reachable.
+  sim.net.dropFn = (from, to, buf) => to === lagId && from !== 0 && (buf[1] === MSG.SYNC || buf[1] === MSG.END_BLOCK);
+  assert.ok(lag.requestSync(2, { fromEpoch: lag.chain.length }));
+  assert.equal(lag.sync.active, true);
+  assert.equal(lag.sync.peerId, 2);
+  assert.equal(lag.frozenRecoveryRequests, 0);
+
+  const staleBefore = lag.dropped.stale;
+  lag.handleMessage(peer.endBlockFinal, 0);
+  assert.equal(lag.dropped.stale, staleBefore + 1);
+  assert.equal(lag.frozenRecoveryRequests, 0, 'no second SYNC while one is in flight');
+  assert.equal(lag._frozenRecoveryPendingPeer, 0);
+  assert.equal(lag.syncState().frozenRecoveryRequests, 0);
+  assert.equal(lag.divergences.length, 0);
+
+  let guard = 0;
+  while (!lag.finished && guard < 40) {
+    sim.advanceTo(sim.net.now + 10);
+    guard += 1;
+  }
+  assert.equal(lag.finished, true);
+  assert.equal(lag.phase, PHASE.Done);
+  assert.equal(lag.chain.length, peer.chain.length);
+  assert.equal(bytesToHex(lag.tipHash), bytesToHex(peer.tipHash));
+  assert.equal(lag.frozenRecoveryRequests, 1, 'queued peer 0 was retried after the in-flight SYNC failed');
+  assert.equal(lag.frozenRecoveries, 1);
+  assert.equal(lag.stats().frozenRecoveryPending, false);
+  assert.equal(lag.divergences.length, 0);
+  assert.equal(lag.dropped.invalid, 0);
+});
