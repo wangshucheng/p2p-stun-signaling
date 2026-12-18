@@ -419,7 +419,7 @@ export class DuelMatchBridge {
     crossPeerInput = false,
     sendInput = null,
     inputRetryMs = 60,
-    inputCommitReserveMs = 60,
+    inputCommitReserveMs = 500,
     maxInputsPerEpoch = MAX_INPUTS_PER_BUNDLE,
     inputMaxSends = 4,
   } = {}) {
@@ -479,6 +479,9 @@ export class DuelMatchBridge {
     this._lastCrossMode = null;
     this._crossLeftover = [];
     this._crossRecoveredEpochs = new Set();
+    this._prefetchedEpochs = new Set();
+    this._plannedCrossEpochs = new Set();
+    this._unusedPrefetchedSalvaged = false;
     const keyPair = descriptor.keyPairForPlayer(playerId);
     if (crossPeerInput) {
       const peerId = 1 - playerId;
@@ -660,6 +663,7 @@ export class DuelMatchBridge {
     if (!decided || decided.mode === 'pending') {
       throw new Error('cross-peer input mode is not decided for this epoch');
     }
+    this._plannedCrossEpochs.add(epoch);
     this._lastCrossMode = decided.mode;
     const ownRecords = (decided.bundles && decided.bundles[this.playerId])
       ? decided.bundles[this.playerId]
@@ -711,6 +715,7 @@ export class DuelMatchBridge {
   _ensureCrossPlan(epoch, now) {
     if (!this._crossInput) return true;
     this._prepareCrossEpoch(epoch, now);
+    this._prefetchedEpochs.add(epoch);
     const decided = this._decideCrossMode(epoch, now);
     if (decided.mode === 'pending') {
       this._crossInput.tick(now);
@@ -720,17 +725,45 @@ export class DuelMatchBridge {
     return true;
   }
 
+  _ensureCrossPrefetch(epoch, now) {
+    if (!this._crossInput) return;
+    if (epoch < 0 || epoch >= this.maxEpochs) return;
+    if (this._crossInput.localRecords(epoch) === null) this._prepareCrossEpoch(epoch, now);
+    if (this._crossInput.localRecords(epoch) !== null) this._prefetchedEpochs.add(epoch);
+    this._crossInput.tick(now);
+  }
+
+  _salvageUnusedPrefetched() {
+    if (!this._crossInput || this._unusedPrefetchedSalvaged) return;
+    this._unusedPrefetchedSalvaged = true;
+    for (const epoch of this._prefetchedEpochs) {
+      if (this._plannedCrossEpochs.has(epoch)) continue;
+      const records = this._crossInput.localRecords(epoch);
+      if (records && records.length > 0) this._crossLeftover.push(...records.map((r) => ({ ...r })));
+    }
+  }
+
   /** Advance the player bridge using the local node's current phase and confirmed chain. */
   tick(now = this.node.now) {
     try {
       this._syncBlocks();
       this._syncEndBlock();
-      if (this.finished) return this.stats();
+      if (this.finished) {
+        this._salvageUnusedPrefetched();
+        return this.stats();
+      }
       if (this.mismatches > 0) return this.stats();
       const phase = this.node.phase;
       const epoch = this.node.epoch;
       const commitReveal = !!(this.descriptor.params && this.descriptor.params.commitReveal);
       if (epoch >= this.maxEpochs) return this.stats();
+      if (this._crossInput && commitReveal) {
+        if (phase === PHASE.Genesis) {
+          this._ensureCrossPrefetch(epoch, now);
+        } else if (phase === PHASE.Propose || phase === PHASE.AwaitHeader || phase === PHASE.VoteCollect) {
+          this._ensureCrossPrefetch(epoch + 1, now);
+        }
+      }
 
       if (commitReveal) {
         if (phase === PHASE.CommitWindow) {
@@ -749,13 +782,14 @@ export class DuelMatchBridge {
               this._skippedRevealEpochs.add(epoch);
               this.revealsSkipped += 1;
             }
-            return this.stats();
+          } else {
+            if (!this._reveal || this._reveal.epoch !== epoch) {
+              const bytes = this.player.makeReveal(epoch);
+              this._reveal = { epoch, bytes, sends: 0, lastAt: null };
+            }
+            this._send('reveal', this._reveal, now);
           }
-          if (!this._reveal || this._reveal.epoch !== epoch) {
-            const bytes = this.player.makeReveal(epoch);
-            this._reveal = { epoch, bytes, sends: 0, lastAt: null };
-          }
-          this._send('reveal', this._reveal, now);
+          this._ensureCrossPrefetch(epoch + 1, now);
         }
       } else if (phase === PHASE.CommitWindow) {
         if (!this._ensureCrossPlan(epoch, now)) return this.stats();

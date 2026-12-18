@@ -35,6 +35,13 @@ export function renderChainStatus(app) {
   if (st.localPlayerId !== null && st.localPlayerId !== undefined) title += ` · 自动对局玩家 #${st.localPlayerId}`;
   if (st.match) {
     title += ` · 区块 ${st.match.blocksApplied}/${st.match.chainLen}`;
+    if (st.match.crossPeerInputEnabled) {
+      const modes = st.match.crossPeerModes || { joint: 0, empty: 0, safe: 0 };
+      title += ` · 跨端输入 联合${modes.joint}/空${modes.empty}/安全${modes.safe}`;
+      if (st.inputEnvelopes) {
+        title += ` · 输入信封 发${st.inputEnvelopes.sent}/收${st.inputEnvelopes.received}/错${st.inputEnvelopes.invalid}`;
+      }
+    }
     if (st.match.finished) title += ' · 对局已结束';
   }
   el.title = title;

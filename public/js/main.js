@@ -69,6 +69,13 @@ class App {
     let duelMode = chainMode && !!window.__P2P_DUEL_MODE__;
     try { duelMode = duelMode || (chainMode && new URLSearchParams(location.search).get('duel') === '1'); } catch { /* ignore */ }
     this.duelMode = duelMode;
+    // Explicit opt-in page demo: real local OnlineHost/GuestSession onInput records are
+    // exchanged with the opponent player peer over signed __chainInput envelopes and
+    // consumed by the shared duel planner. Off by default so existing ?duel=1 keeps
+    // its deterministic local safe-planner behavior.
+    let crossInputMode = duelMode && !!window.__P2P_CROSS_INPUT__;
+    try { crossInputMode = crossInputMode || (duelMode && new URLSearchParams(location.search).get('crossInput') === '1'); } catch { /* ignore */ }
+    this.crossInputMode = crossInputMode;
     this.chain = null;
     this.chainLoadError = null;
     this._chainToken = 0;
@@ -191,6 +198,7 @@ class App {
           tickIntervalMs: 100,
           reliable: true,
           autoMatch: this.duelMode,
+          runtimeOptions: { matchOptions: { crossPeerInput: this.crossInputMode } },
           onUpdate: () => this._renderChainStatus(),
         });
         this.chainLoadError = null;

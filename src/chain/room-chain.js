@@ -25,16 +25,17 @@ import { CROSS_PEER_INPUT_KEY } from './cross-peer-input.js';
 export const ROOM_CHAIN_MINERS = 4;
 export const ROOM_CHAIN_DOMAIN = 'pummel-chain.room.v1';
 /**
- * Room demo duel params: generous commit/reveal windows so 100ms browser ticks and
- * PartyMesh delivery/reconnect jitter still land player transactions inside the
- * active window. Used automatically by RoomChainSession when autoMatch=true and no
- * explicit params were supplied.
+ * Room demo duel params: wide commit/reveal windows (Wc=2400ms, Wr=1200ms) so
+ * 100ms browser ticks, real game UI setup/rendering stalls (~1s on the host),
+ * cross-peer input handshakes and PartyMesh direct/relay jitter still land
+ * player transactions inside the active window. Used automatically by
+ * RoomChainSession when autoMatch=true and no explicit params were supplied.
  */
 export const ROOM_DUEL_PARAMS = Object.freeze({
   ...DEFAULT_CHAIN_PARAMS,
   k: 4,
-  wcMs: 400,
-  wrMs: 400,
+  wcMs: 2400,
+  wrMs: 1200,
   proposeTimeoutMs: 600,
   voteTimeoutMs: 600,
   heartbeatTimeoutMs: 3000,
@@ -361,8 +362,18 @@ export class RoomChainSession {
       return;
     }
     this.inputEnvelopesReceived += 1;
-    if (!this._matchBridge.receiveInputEnvelope(payload.data, from)) {
+    const accepted = this._matchBridge.receiveInputEnvelope(payload.data, from);
+    if (!accepted) {
       this.inputEnvelopesInvalid += 1;
+      return;
+    }
+    if (this.runtime && this.runtime.node) {
+      try {
+        this._matchBridge.tick(this.runtime.node.now);
+      } catch (err) {
+        this.errors += 1;
+        this.lastError = err && err.message ? err.message : String(err);
+      }
     }
   }
 
@@ -662,17 +673,20 @@ export class RoomChainSession {
       const seat = localPlayerId >= 0 ? `矿工 #${this.localMinerId}/玩家 #${localPlayerId}` : `矿工 #${this.localMinerId}`;
       const match = this._matchBridge ? this._matchBridge.stats() : null;
       const chainLen = node.chainLen || 0;
+      const cross = match && match.crossPeerInputEnabled
+        ? ` · 跨端输入 联合${match.crossPeerModes.joint}/空${match.crossPeerModes.empty}/安全${match.crossPeerModes.safe}`
+        : '';
       if (match && match.finished) {
         const who = match.winner === 0 || match.winner === 1 ? `玩家 #${match.winner + 1} 获胜` : '平局/无胜者';
-        return `⛓ 链演示：${seat} · 对局结束（${who}） · 链高 ${chainLen}`;
+        return `⛓ 链演示：${seat} · 对局结束（${who}） · 链高 ${chainLen}${cross}`;
       }
       if (match && match.errors > 0) {
-        return `⛓ 链演示：${seat} · 对局异常：${match.lastError || '未知错误'} · 链高 ${chainLen}`;
+        return `⛓ 链演示：${seat} · 对局异常：${match.lastError || '未知错误'} · 链高 ${chainLen}${cross}`;
       }
       if (match && chainLen > 0) {
-        return `⛓ 链演示：${seat} · ${phase} · 对局中 · 链高 ${chainLen}`;
+        return `⛓ 链演示：${seat} · ${phase} · 对局中 · 链高 ${chainLen}${cross}`;
       }
-      return `⛓ 链演示：${seat} · ${phase} · 链高 ${chainLen}`;
+      return `⛓ 链演示：${seat} · ${phase} · 链高 ${chainLen}${cross}`;
     }
     return '⛓ 链演示：等待初始化';
   }

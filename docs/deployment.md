@@ -140,7 +140,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 261 项自动化测试（含链/账本/Raft 部署、Postgres 连接层与跨 peer 输入协议测试）
+npm test                      # 262 项自动化测试（含链/账本/Raft 部署、Postgres 连接层与跨 peer 输入协议测试）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ROOM_DUEL_PARAMS,
   RoomChainSession,
@@ -32,6 +35,8 @@ import {
 import { makeSim, nonceFor, submitEpochZeroLatency } from './chain-helpers.mjs';
 import { bytesEqual, bytesToHex, canonicalJson } from '../src/chain/bytes.js';
 import { BROWSER_CHAIN_FILES } from '../src/shared/browser-chain-files.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 class TestMesh {
   constructor(peerId) {
@@ -244,6 +249,9 @@ test('CrossPeerInputExchange performs bundle->plan->ack->go, dedupes, conflicts 
   assert.throws(() => new DuelMatchBridge({
     ...baseBridge, crossPeerInput: true, sendInput() {}, inputMaxSends: 1.5,
   }), /inputMaxSends/);
+  const defaultCrossBridge = new DuelMatchBridge({ ...baseBridge, crossPeerInput: true, sendInput() {} });
+  assert.equal(defaultCrossBridge.inputCommitReserveMs, 500);
+  assert.equal(defaultCrossBridge.inputRetryMs, 60);
   const pair = createExchangePair(d);
   const [ex0, ex1] = pair.exchanges;
   const records0 = normalized(SAMPLE_RECORDS);
@@ -562,10 +570,12 @@ test('four RoomChainSession peers exchange real inputs cross-peer and still reac
         assert.equal(m.player.inputUsage.consumed, m.partyInputConsumed);
         assert.equal(m.partyInputFrames, m.player.inputUsage.realFrames);
         assert.equal(m.partyInputFallbackFrames, m.player.inputUsage.fallbackFrames);
+        assert.match(sessions[i].summary(), /跨端输入 联合/);
       } else {
         assert.equal(sessions[i].stats().match, null);
         assert.equal(sessions[i].partyInputStats().consumed, 0);
         assert.equal(sessions[i].stats().inputEnvelopes.received, 0);
+        assert.doesNotMatch(sessions[i].summary(), /跨端输入/);
       }
     }
     const sp0 = sessions[0].settlementPayload();
@@ -576,4 +586,25 @@ test('four RoomChainSession peers exchange real inputs cross-peer and still reac
   } finally {
     for (const session of sessions) session.close();
   }
+});
+
+test('page opt-in wiring enables cross-peer input only on explicit crossInput flag and exposes status', () => {
+  const main = fs.readFileSync(path.join(ROOT, 'public/js/main.js'), 'utf8');
+  const chainUi = fs.readFileSync(path.join(ROOT, 'public/js/ui/chain.js'), 'utf8');
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(main, /let crossInputMode = duelMode && !!window\.__P2P_CROSS_INPUT__;/);
+  assert.match(main, /crossInputMode = crossInputMode \|\| \(duelMode && new URLSearchParams\(location\.search\)\.get\('crossInput'\) === '1'\)/);
+  assert.match(main, /this\.crossInputMode = crossInputMode;/);
+  assert.match(main, /runtimeOptions: \{ matchOptions: \{ crossPeerInput: this\.crossInputMode \} \}/);
+  assert.doesNotMatch(main, /crossPeerInput:\s*true/, 'page flag must not hard-code crossPeerInput on');
+  assert.match(chainUi, /st\.match\.crossPeerInputEnabled/);
+  assert.match(chainUi, /跨端输入 联合/);
+  assert.match(chainUi, /inputEnvelopes/);
+  assert.equal(ROOM_DUEL_PARAMS.wcMs, 2400);
+  assert.equal(ROOM_DUEL_PARAMS.wrMs, 1200);
+  const e2e = fs.readFileSync(path.join(ROOT, 'scripts/e2e-chain-duel.mjs'), 'utf8');
+  assert.match(e2e, /--cross-input/);
+  assert.match(e2e, /crossInput=1/);
+  assert.match(e2e, /all pages aligned early in a block CommitWindow/);
+  assert.equal(pkg.scripts['e2e:chain:cross-input'], 'node scripts/e2e-chain-duel.mjs --cross-input');
 });
