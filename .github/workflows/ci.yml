@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Daily 18:30 UTC = next day 02:30 Asia/Shanghai; only the postgres-e2e job runs on schedule.
+    - cron: '30 18 * * *'
   workflow_dispatch:
     inputs:
       run_postgres_e2e:
@@ -17,6 +20,7 @@ permissions:
 
 jobs:
   test:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -45,6 +49,7 @@ jobs:
 
   lockstep-chain-determinism:
     name: Lockstep chain determinism (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +66,7 @@ jobs:
 
   postgres-e2e:
     name: Real PostgreSQL 16 E2E (optional, Docker)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_postgres_e2e == true
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_postgres_e2e == true)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
