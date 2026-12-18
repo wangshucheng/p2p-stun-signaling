@@ -140,19 +140,20 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 306 项自动化测试（含链/账本/Raft 部署与 HTTPS/mTLS RPC/代理安全重试、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议/联合摘要、TLS 1.3 mTLS 矿工 mesh、FrozenAudit 追平恢复、相位错位/跨 epoch 输入缓冲、PartyMesh 自动重连与 reliable relay 回退测试）
+npm test                      # 308 项自动化测试（含链/账本/Raft 部署与 HTTPS/mTLS RPC/代理安全重试、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议/联合摘要、TLS 1.3 mTLS 矿工 mesh、FrozenAudit 追平恢复、相位错位/跨 epoch 输入缓冲、PartyMesh 自动重连与 reliable relay 回退测试）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
 npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；含房主离开→访客接管对局、房主刷新恢复、回放导入查看与非法回放拒绝）
 npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
+npm run e2e:motion            # 可选：FX 预算门禁（默认页 full 且有无限动画、?fx=off 归零且不启动 aura、?chain=1 默认 low、?fx=full 覆盖生效）
 npm run e2e:postgres          # 可选：真实 PostgreSQL 16 端到端验证（Docker 自动拉起临时 postgres:16-alpine + 测试证书 TLS，或设置 P2P_PG_E2E_HOST/PORT/USER/PASSWORD/DATABASE 指向外部实例并跳过 Docker TLS 段；无 Docker/外部配置时 SKIP；覆盖 SCRAM/事务/错误/重试/超时/真实 TLSv1.3/连接池/存储并发迁移 advisory lock/快照/3 进程集群/代理/线性一致读/停 follower 后 InstallSnapshot/重启/备份恢复）；CI 中由每日 18:30 UTC `schedule` 自动触发（定时事件仅运行 `postgres-e2e`）或 workflow_dispatch 勾选 run_postgres_e2e 触发可选 postgres-e2e job（Docker 模式）
 curl -s $BASE/api/health      # 观察 rooms/peers/players/spectators/activePolls/historyMessages/historyBytes/checkpoints/rateLimited
 ```
 
 可选类型检查（需本机有 `tsc`，如 `npm i -g typescript`）：`npm run typecheck`（`tsc -p jsconfig.json`，`checkJs` 严格度设为 `false`，用于 IDE 提示与接口契约校验，不阻塞 CI）。
 
-以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、`npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`（使用 runner 自带 Chrome 的无头 CDP）。另提供可选 `postgres-e2e` job：每天 `18:30 UTC`（北京时间次日 02:30）由 `schedule` 自动运行，或在手动 `workflow_dispatch` 勾选 `run_postgres_e2e` 时运行；`schedule` 事件下 `test` 与跨 OS 确定性矩阵通过 `if: github.event_name != 'schedule'` 跳过，仅执行该 job。该 job 于 `ubuntu-latest` 运行，先用 `docker pull postgres:16-alpine` 预拉镜像（确保 Docker 可用且脚本不会因缺 Docker 打印 `SKIP` 假绿），再执行 `npm run e2e:postgres`（`P2P_PG_E2E_IMAGE=postgres:16-alpine`、`P2P_PG_E2E_TIMEOUT_MS=90000`）；外部 PostgreSQL 模式仍只在本地/自有环境通过 `P2P_PG_E2E_*` 使用。
+以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、`npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`、`npm run e2e:motion`（使用 runner 自带 Chrome 的无头 CDP）。另提供可选 `postgres-e2e` job：每天 `18:30 UTC`（北京时间次日 02:30）由 `schedule` 自动运行，或在手动 `workflow_dispatch` 勾选 `run_postgres_e2e` 时运行；`schedule` 事件下 `test` 与跨 OS 确定性矩阵通过 `if: github.event_name != 'schedule'` 跳过，仅执行该 job。该 job 于 `ubuntu-latest` 运行，先用 `docker pull postgres:16-alpine` 预拉镜像（确保 Docker 可用且脚本不会因缺 Docker 打印 `SKIP` 假绿），再执行 `npm run e2e:postgres`（`P2P_PG_E2E_IMAGE=postgres:16-alpine`、`P2P_PG_E2E_TIMEOUT_MS=90000`）；外部 PostgreSQL 模式仍只在本地/自有环境通过 `P2P_PG_E2E_*` 使用。
 
 排障提示：若怀疑是网络/中继路径问题，可在客户端 URL 后加 `?relay=1` 强制该端跳过 DataChannel 全程走信令 relay，对比是否恢复即可区分 NAT/ICE 问题与业务逻辑问题；`window.__p2pApp.mesh.stats()` 可查看 `links/open/relayTx/relayRx`。
 

@@ -8,7 +8,7 @@
 import { h } from './dom.js';
 import {
   clamp01, easeOutCubic, staggerDelay, dicePips, diceFaceRotation,
-  parseFxLevel, resolveFxLevel, degradeFxLevel,
+  parseFxLevel, resolveFxLevel, degradeFxLevel, recoverFxLevel,
 } from '../game/fx-math.js';
 
 const CONFETTI_COLORS = ['#ff7a9c', '#4aa8ff', '#3ddc97', '#ffd166', '#c792ea', '#ffb454'];
@@ -43,13 +43,19 @@ export function applyFxLevel(level = fxLevel()) {
 }
 
 /**
- * Watches the frame budget and degrades the effect level once when the page is
- * clearly starving (mean rAF interval > 34ms). Effects are enrichment; the game
- * loop and the miner timers own the main thread.
+ * Watches the frame budget in rolling windows and moves the effect level:
+ * degrade when the page is clearly starving (mean rAF interval > 34ms), and
+ * recover one step when it has been comfortably fast again (<= 21ms), never
+ * above the level the page booted with (`ceiling`). Effects are enrichment; the
+ * game loop and the miner timers own the main thread.
+ *
+ * The sampler stops for good once a page has stayed at its ceiling through one
+ * clean window, so a healthy tab pays a single second of rAF sampling.
  */
 export function installFxGuard({ frames = 90, now = null } = {}) {
   if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') return () => {};
-  const onDegrade = typeof now === 'function' ? now : null;
+  const onLevel = typeof now === 'function' ? now : null;
+  const ceiling = fxLevel();
   let count = 0;
   let started = 0;
   let prev = 0;
@@ -64,13 +70,19 @@ export function installFxGuard({ frames = 90, now = null } = {}) {
     count += 1;
     if (count >= frames) {
       const avg = (ts - started) / Math.max(1, frames - 1);
-      const next = degradeFxLevel(fxLevel(), avg);
-      stop();
-      if (next !== fxLevel()) {
+      const cur = fxLevel();
+      let next = degradeFxLevel(cur, avg);
+      if (next === cur) next = recoverFxLevel(cur, avg, ceiling);
+      started = 0;
+      count = 0;
+      if (next !== cur) {
         applyFxLevel(next);
-        if (onDegrade) onDegrade(next, avg);
+        if (onLevel) onLevel(next, avg);
+      } else if (cur === ceiling) {
+        // Stable at the boot level: nothing left to watch.
+        stop();
+        return;
       }
-      return;
     }
     raf = requestAnimationFrame(tick);
   };

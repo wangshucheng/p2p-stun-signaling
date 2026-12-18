@@ -13,7 +13,9 @@ export function pushChat(app, msg) {
   if (app.chat.length > CHAT_MAX) app.chat.shift();
   if (app.screen === 'lobby' && app.lobbyEls && app.lobbyEls.chatLog) {
     const log = app.lobbyEls.chatLog;
-    log.appendChild(h('div', { class: 'chat-line' + (entry.from && app.lobby && entry.from === app.lobby.peerId ? ' self' : '') },
+    // `chat-new` is only set on live arrivals so a full log re-render never
+    // replays the entrance animation on every existing line.
+    log.appendChild(h('div', { class: 'chat-line chat-new' + (entry.from && app.lobby && entry.from === app.lobby.peerId ? ' self' : '') },
       h('span', { class: 'chat-name' }, entry.name),
       h('span', { class: 'chat-text' }, '：' + entry.text)
     ));

@@ -156,3 +156,20 @@ export function degradeFxLevel(level, avgFrameMs) {
   if (cur === 'low' && ms > 60) return 'off';
   return cur;
 }
+
+/**
+ * One-step recovery from a measured *good* frame budget, bounded by `ceiling`.
+ * A page that degraded under transient load should get its decoration back once
+ * the load is gone, but never above the level it booted with (`?chain=1` boots
+ * at `low` and must not climb to `full` on its own).
+ */
+export function recoverFxLevel(level, avgFrameMs, ceiling = 'full') {
+  const cur = FX_LEVELS.includes(level) ? level : 'full';
+  const top = FX_LEVELS.includes(ceiling) ? ceiling : 'full';
+  const ms = Number(avgFrameMs);
+  if (!Number.isFinite(ms) || ms <= 0) return cur;
+  if (FX_LEVELS.indexOf(cur) >= FX_LEVELS.indexOf(top)) return cur;
+  if (ms > 21) return cur;
+  const next = FX_LEVELS[FX_LEVELS.indexOf(cur) + 1];
+  return FX_LEVELS.indexOf(next) <= FX_LEVELS.indexOf(top) ? next : top;
+}

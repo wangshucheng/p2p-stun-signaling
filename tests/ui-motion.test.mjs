@@ -4,7 +4,7 @@ import {
   clamp01, lerp, easeOutCubic, easeInOutCubic, easeOutBack,
   moveSteps, hopOffset, staggerDelay,
   diceFaceRotation, diceFaceTransform, dicePips, landingPulse,
-  parseFxLevel, resolveFxLevel, degradeFxLevel,
+  parseFxLevel, resolveFxLevel, degradeFxLevel, recoverFxLevel,
 } from '../public/js/game/fx-math.js';
 
 test('clamp01 bounds and rejects non-finite input', () => {
@@ -153,4 +153,27 @@ test('degradeFxLevel only steps down, never up', () => {
   assert.equal(degradeFxLevel('full', Number.NaN), 'full');
   assert.equal(degradeFxLevel('low', 0), 'low');
   assert.equal(degradeFxLevel(undefined, 90), 'low');
+});
+
+test('recoverFxLevel climbs one step only when the frame budget is comfortable', () => {
+  assert.equal(recoverFxLevel('low', 16.7), 'full');
+  assert.equal(recoverFxLevel('off', 16.7), 'low');
+  assert.equal(recoverFxLevel('low', 21), 'full');
+  // 21..34ms is the dead band: no reason to move either way.
+  assert.equal(recoverFxLevel('low', 28), 'low');
+  assert.equal(recoverFxLevel('full', 16.7), 'full');
+  assert.equal(recoverFxLevel('low', Number.NaN), 'low');
+  assert.equal(recoverFxLevel('low', 0), 'low');
+});
+
+test('recoverFxLevel never exceeds the level the page booted with', () => {
+  // The chain demo boots at `low` on purpose: recovering to `full` there would
+  // hand the miner timers back to the decoration layer.
+  assert.equal(recoverFxLevel('low', 16.7, 'low'), 'low');
+  assert.equal(recoverFxLevel('off', 16.7, 'low'), 'low');
+  assert.equal(recoverFxLevel('off', 16.7, 'off'), 'off');
+  // The ceiling caps recovery only — it never pulls an already-higher level down
+  // (that is degradeFxLevel's job, and it needs a bad measurement to act).
+  assert.equal(recoverFxLevel('full', 16.7, 'low'), 'full');
+  assert.equal(recoverFxLevel('low', 16.7, 'bogus'), 'full');
 });

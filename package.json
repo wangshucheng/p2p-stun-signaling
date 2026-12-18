@@ -21,6 +21,7 @@
     "e2e:chain:cross-input": "node scripts/e2e-chain-duel.mjs --cross-input",
     "e2e:postgres": "node scripts/e2e-postgres.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",
+    "e2e:motion": "node scripts/e2e-motion.mjs",
     "test:chain": "node --test \"tests/chain-*.test.mjs\"",
     "chain:demo": "node scripts/chain-demo.mjs",
     "chain:determinism": "node scripts/chain-determinism.mjs",

@@ -46,6 +46,8 @@ jobs:
         run: npm run e2e:browser
       - name: 3-browser E2E (spectator + relay-only path over CDP)
         run: npm run e2e:multi
+      - name: FX budget E2E (ambient loops frozen on ?chain=1 / ?fx=off)
+        run: npm run e2e:motion
 
   lockstep-chain-determinism:
     name: Lockstep chain determinism (${{ matrix.os }})
