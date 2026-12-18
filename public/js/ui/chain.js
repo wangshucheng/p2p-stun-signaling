@@ -38,6 +38,10 @@ export function renderChainStatus(app) {
     if (st.match.crossPeerInputEnabled) {
       const modes = st.match.crossPeerModes || { joint: 0, empty: 0, safe: 0 };
       title += ` · 跨端输入 联合${modes.joint}/空${modes.empty}/安全${modes.safe}`;
+      const tr = st.match.crossPeerTranscript;
+      if (tr && tr.digest) title += ` · 联合摘要 ${tr.digest.slice(0, 8)}…`;
+      const iw = st.match.inputWindows;
+      if (iw) title += ` · 输入窗口 冻结${iw.frozenRecords}/消费${iw.jointConsumed}/结转${iw.leftoverMax}`;
       if (st.inputEnvelopes) {
         title += ` · 输入信封 发${st.inputEnvelopes.sent}/收${st.inputEnvelopes.received}/错${st.inputEnvelopes.invalid}`;
       }

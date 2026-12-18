@@ -242,6 +242,8 @@ async function readChain(pg) {
         crossPeerInput: m.crossPeerInput,
         crossPeerModes: m.crossPeerModes,
         crossPeerLastMode: m.crossPeerLastMode,
+        crossPeerTranscript: m.crossPeerTranscript,
+        inputWindows: m.inputWindows,
         crossInputLeftover: m.crossInputLeftover,
         player: m.player ? {
           confirmedEpoch: m.player.confirmedEpoch,
@@ -414,19 +416,24 @@ async function main() {
         return poses.every((p) => p.isCommit && p.epoch === poses[0].epoch && p.remain >= 1800) ? poses : null;
       }, { timeout: 40000, interval: 30, label: 'all pages aligned early in a block CommitWindow' });
       console.log('  info - starting real game inside aligned CommitWindow: ' + commitReady.map((p) => `#${p.chainLen}@${p.epoch}/${Math.round(p.remain)}ms`).join(' '));
-      // 3b. Start a real online party game on the page (4 human players) and let each
-      // page perform its first real turn via OnlineHost/GuestSession.act(), which calls
-      // the page onInput hook -> RoomChainSession.recordPartyInput -> cross-peer protocol.
+      // 3b. Start a real online party game on the page (4 human players) and drive
+      // two complete real rounds on all four pages, then real minigame input while the
+      // round-2 minigame runs. Each page action calls OnlineHost/GuestSession.onInput
+      // -> RoomChainSession.recordPartyInput -> signed cross-peer input protocol.
       // Patch Date.now/Math.random only around the synchronous host session construction
-      // so GameCore starts from a fixed seed whose first four dice avoid minigame tiles
-      // (this keeps the browser input-path E2E deterministic without touching chain logic).
+      // so GameCore starts from a fixed seed: with minigameEveryRounds=2 its first two
+      // rounds contain no skips/shop/minigame tiles, then the round-2 minigame (tug-war)
+      // starts after every seat has acted twice. This keeps the real input-path E2E
+      // deterministic without touching chain or game logic.
       await host.eval(`(() => {
+        const app = window.__p2pApp;
+        if (app && app.lobby && app.lobby.settings) app.lobby.settings.minigameEveryRounds = 2;
         const btn = [...document.querySelectorAll('button')].find((b) => b.textContent && b.textContent.includes('开始游戏'));
         if (!btn) throw new Error('start online game button not found');
         const realNow = Date.now;
         const realRandom = Math.random;
         Date.now = () => 0;
-        Math.random = () => 0.03;
+        Math.random = () => 0.001;
         try { btn.click(); } finally { Date.now = realNow; Math.random = realRandom; }
         return true;
       })()`);
@@ -436,32 +443,58 @@ async function main() {
         15000,
       )));
       const inputT0 = Date.now();
-      await waitFor(async () => {
+      const driveTurns = await waitFor(async () => {
         const results = await Promise.all(pages.map((pg) => pg.eval(`(() => {
           const app = window.__p2pApp;
           const s = app && app.session;
           const l = app && app.lobby;
           if (!s || !s.state || !l) return { wait: true, why: 'no-session' };
           const st = s.state;
-          if (st.phase !== 'playing' || !st.turn) return { wait: true, why: 'not-playing' };
-          const cur = st.players[st.currentSeat];
-          if (!cur || cur.id !== l.peerId) return { wait: true, why: 'not-turn' };
-          const phase = st.turn.phase;
-          if (phase !== 'roll' && phase !== 'shop') return { wait: true, why: 'phase-' + phase };
-          const key = st.currentSeat + ':' + phase + ':' + st.lastEventId;
-          if (window.__e2eDriveKey === key) return { wait: true, why: 'already-acted' };
-          window.__e2eDriveKey = key;
-          if (phase === 'roll') s.act('roll'); else s.act('shopBuy', { itemId: null });
-          return { acted: phase };
+          const chain = app.chain;
+          const pi = chain && typeof chain.partyInputStats === 'function' ? chain.partyInputStats() : null;
+          const inMinigame = !!(st.turn && st.turn.phase === 'minigame') || !!(s.mg && s.mg.id);
+          if (st.phase === 'playing' && !inMinigame) {
+            const cur = st.players[st.currentSeat];
+            if (cur && cur.id === l.peerId && (st.turn.phase === 'roll' || st.turn.phase === 'shop')) {
+              const key = st.round + ':' + st.currentSeat + ':' + st.turn.phase + ':' + st.lastEventId;
+              window.__e2eDriveKeys = window.__e2eDriveKeys || [];
+              if (!window.__e2eDriveKeys.includes(key)) {
+                window.__e2eDriveKeys.push(key);
+                if (window.__e2eDriveKeys.length > 128) window.__e2eDriveKeys.shift();
+                if (st.turn.phase === 'roll') s.act('roll'); else s.act('shopBuy', { itemId: null });
+                return { acted: st.turn.phase, round: st.round, inMinigame, turn: pi ? pi.bySource.turn : 0, render: pi ? pi.bySource.render : 0, mgInput: pi ? pi.byOp.mgInput : 0 };
+              }
+            }
+          }
+          return { wait: true, why: inMinigame ? 'in-minigame' : 'waiting-turn', inMinigame, turn: pi ? pi.bySource.turn : 0, render: pi ? pi.bySource.render : 0, mgInput: pi ? pi.byOp.mgInput : 0 };
         })()`)));
-        const inputs = await Promise.all(pages.map((pg) => pg.eval(`(() => {
+        const allTurns = results.every((r) => r && r.turn >= 2);
+        const allMinigame = results.every((r) => r && r.inMinigame === true);
+        return allTurns && allMinigame ? results : null;
+      }, { timeout: 25000, interval: 50, label: 'all four pages played two real rounds and entered the round-2 minigame' });
+      console.log(`  ok - four pages played two real rounds into minigame in ${((Date.now() - inputT0) / 1000).toFixed(2)}s: turns=${driveTurns.map((r) => r.turn).join('/')} mg=${driveTurns.map((r) => r.mgInput).join('/')}`);
+      // Drive real minigame input through the page InputManager/virtual controls on all
+      // four pages; host records via getInput(), guests via the party render loop's
+      // OnlineGuestSession.sendMgInput() -> _noteInput -> RoomChainSession feed.
+      const keyAll = (kind, code) => Promise.all(pages.map((pg) => pg.eval(`(() => { window.__p2pApp.input.${kind}(${JSON.stringify(code)}); return true; })()`)));
+      await keyAll('pressVirtual', 'Space');
+      await sleep(180);
+      await keyAll('pressVirtual', 'KeyD');
+      await sleep(180);
+      await keyAll('releaseVirtual', 'Space');
+      await sleep(180);
+      await keyAll('releaseVirtual', 'KeyD');
+      const mgStats = await waitFor(async () => {
+        const stats = await Promise.all(pages.map((pg) => pg.eval(`(() => {
           const app = window.__p2pApp;
           const chain = app && app.chain;
-          return chain && typeof chain.partyInputStats === 'function' ? chain.partyInputStats() : null;
+          const pi = chain && typeof chain.partyInputStats === 'function' ? chain.partyInputStats() : null;
+          if (!pi) return null;
+          return { recorded: pi.recorded, turn: pi.bySource.turn, render: pi.bySource.render, mgInput: pi.byOp.mgInput, queued: pi.queued };
         })()`)));
-        return results && inputs.every((st) => st && st.recorded >= 1 && st.bySource && st.bySource.turn >= 1) ? inputs : null;
-      }, { timeout: 20000, interval: 60, label: 'all four pages recorded real session turn input' });
-      console.log(`  ok - four real page turns recorded into partyInputFeed in ${((Date.now() - inputT0) / 1000).toFixed(2)}s`);
+        return stats.every((st) => st && st.turn >= 2 && st.render >= 1 && st.mgInput >= 1) ? stats : null;
+      }, { timeout: 8000, interval: 60, label: 'all four pages recorded two turn rounds and real minigame inputs' });
+      console.log(`  ok - real page inputs recorded in ${((Date.now() - inputT0) / 1000).toFixed(2)}s: turns=${mgStats.map((st) => st.turn).join('/')} render=${mgStats.map((st) => st.render).join('/')} mgInput=${mgStats.map((st) => st.mgInput).join('/')}`);
     }
 
     // 4. Wait for the deterministic auto duel to reach EndBlock on all four pages.
@@ -484,6 +517,12 @@ async function main() {
     console.log(`  ok - full auto duel finished on all pages in ${((Date.now() - duelT0) / 1000).toFixed(1)}s: ${progressLine(finished)}`);
     await sleep(400); // allow the final onUpdate render of the badge
     const finalSnaps = await Promise.all(pages.map(readChain));
+    const crossTranscripts = CROSS_INPUT
+      ? await Promise.all(pages.map((pg) => pg.eval(`(() => {
+        const chain = window.__p2pApp && window.__p2pApp.chain;
+        return chain && typeof chain.crossInputTranscript === 'function' ? chain.crossInputTranscript() : null;
+      })()`)))
+      : null;
 
     // 5. Per-page invariants + settlement payload extraction.
     const payloads = await Promise.all(pages.map((pg) => pg.eval(`(() => {
@@ -523,34 +562,46 @@ async function main() {
           `${names[i]} player verified EndBlock quorum signatures (${m.player ? m.player.endBlockValidSigs : 0} valid)`);
         assert(s.uiText.includes('对局结束'), `${names[i]} UI reports duel finished (${s.uiText.slice(0, 64)})`);
         if (CROSS_INPUT) {
-          assert(s.partyInput && s.partyInput.recorded >= 1 && s.partyInput.bySource.turn >= 1,
-            `${names[i]} page real session input reached chain feed (recorded=${s.partyInput ? s.partyInput.recorded : 0}, turn=${s.partyInput ? s.partyInput.bySource.turn : 0})`);
+          assert(s.partyInput && s.partyInput.recorded >= 3 && s.partyInput.bySource.turn >= 2
+            && s.partyInput.bySource.render >= 1 && s.partyInput.byOp.mgInput >= 1,
+            `${names[i]} page recorded two turn rounds and real minigame input into chain feed (turn=${s.partyInput ? s.partyInput.bySource.turn : 0}, render=${s.partyInput ? s.partyInput.bySource.render : 0}, mgInput=${s.partyInput ? s.partyInput.byOp.mgInput : 0})`);
           assert(m.crossPeerInputEnabled === true, `${names[i]} cross-peer input protocol was enabled on the page bridge`);
-          assert(m.crossPeerModes && m.crossPeerModes.joint >= 1,
-            `${names[i]} reached joint cross-peer epochs (joint=${m.crossPeerModes ? m.crossPeerModes.joint : 0}, empty=${m.crossPeerModes ? m.crossPeerModes.empty : 0}, safe=${m.crossPeerModes ? m.crossPeerModes.safe : 0})`);
-          assert(m.crossPeerInput && m.crossPeerInput.sent.bundle >= 1 && m.crossPeerInput.received.bundle >= 1,
-            `${names[i]} exchanged signed input bundles with the opponent player peer`);
+          assert(m.crossPeerModes && m.crossPeerModes.joint >= 2,
+            `${names[i]} reached multiple joint cross-peer epochs (joint=${m.crossPeerModes ? m.crossPeerModes.joint : 0}, empty=${m.crossPeerModes ? m.crossPeerModes.empty : 0}, safe=${m.crossPeerModes ? m.crossPeerModes.safe : 0})`);
+          assert(m.crossPeerInput && m.crossPeerInput.sent.bundle >= 2 && m.crossPeerInput.received.bundle >= 2,
+            `${names[i]} exchanged signed input bundles across epochs with the opponent player peer`);
           assert(m.crossPeerInput.invalid === 0 && m.crossPeerInput.rejected === 0,
             `${names[i]} cross-peer protocol had zero invalid/rejected envelopes`);
           if (m.playerId === 0) {
-            assert(m.crossPeerInput.sent.plan >= 1 && m.crossPeerInput.sent.go >= 1 && m.crossPeerInput.received.ack >= 1,
-              `${names[i]} player 0 coordinated plan/go and received ack`);
+            assert(m.crossPeerInput.sent.plan >= 2 && m.crossPeerInput.sent.go >= 2 && m.crossPeerInput.received.ack >= 2,
+              `${names[i]} player 0 coordinated multiple plan/go rounds and received ack`);
           } else {
-            assert(m.crossPeerInput.sent.ack >= 1 && m.crossPeerInput.received.plan >= 1 && m.crossPeerInput.received.go >= 1,
-              `${names[i]} player 1 received plan/go and sent ack`);
+            assert(m.crossPeerInput.sent.ack >= 2 && m.crossPeerInput.received.plan >= 2 && m.crossPeerInput.received.go >= 2,
+              `${names[i]} player 1 received multiple plan/go rounds and sent ack`);
           }
-          assert(s.inputEnvelopes && s.inputEnvelopes.sent >= 1 && s.inputEnvelopes.networkSends >= 1 && s.inputEnvelopes.received >= 1,
-            `${names[i]} RoomChainSession routed __chainInput envelopes (sent=${s.inputEnvelopes ? s.inputEnvelopes.sent : 0}, recv=${s.inputEnvelopes ? s.inputEnvelopes.received : 0})`);
+          assert(s.inputEnvelopes && s.inputEnvelopes.sent >= 2 && s.inputEnvelopes.networkSends >= 2 && s.inputEnvelopes.received >= 2,
+            `${names[i]} RoomChainSession routed __chainInput envelopes across epochs (sent=${s.inputEnvelopes ? s.inputEnvelopes.sent : 0}, recv=${s.inputEnvelopes ? s.inputEnvelopes.received : 0})`);
           assert(s.inputEnvelopes.invalid === 0 && s.inputEnvelopes.sendFailures === 0,
             `${names[i]} __chainInput routing had zero invalid/failed envelopes`);
-          assert(m.partyInputConsumed >= 1 && m.partyInputBySource.turn >= 1,
-            `${names[i]} joint planner consumed real page turn input (consumed=${m.partyInputConsumed}, turn=${m.partyInputBySource.turn})`);
+          assert(m.partyInputConsumed >= 2 && m.partyInputBySource.turn >= 2
+            && m.partyInputBySource.render >= 1 && m.partyInputByOp.mgInput >= 1,
+            `${names[i]} joint planner consumed multi-round turn and minigame inputs (consumed=${m.partyInputConsumed}, turn=${m.partyInputBySource.turn}, render=${m.partyInputBySource.render}, mgInput=${m.partyInputByOp.mgInput})`);
           assert(m.player && m.player.inputUsage && m.player.inputUsage.consumed === m.partyInputConsumed,
             `${names[i]} player inputUsage consumed matches bridge stats`);
+          assert(m.inputWindows && m.inputWindows.plannedEpochs >= 2 && m.inputWindows.frozenEpochs >= 2
+            && m.inputWindows.jointWithInput >= 2 && m.inputWindows.jointWithTurn >= 1 && m.inputWindows.jointWithRender >= 1,
+            `${names[i]} input windows advanced across epochs (frozen=${m.inputWindows ? m.inputWindows.frozenEpochs : 0}, planned=${m.inputWindows ? m.inputWindows.plannedEpochs : 0}, jointWithInput=${m.inputWindows ? m.inputWindows.jointWithInput : 0})`);
           assert(s.partyInput.consumed === m.partyInputConsumed + m.crossInputLeftover,
             `${names[i]} feed consumed equals planned inputs + carried leftover (${s.partyInput.consumed} = ${m.partyInputConsumed} + ${m.crossInputLeftover})`);
+          const tr = crossTranscripts && crossTranscripts[i];
+          assert(tr && tr.version === 1 && /^[0-9a-f]{64}$/.test(tr.digest || ''),
+            `${names[i]} exposes a versioned joint transcript digest (${tr && tr.digest ? tr.digest.slice(0, 12) : 'none'}…)`);
+          assert(m.crossPeerTranscript && m.crossPeerTranscript.digest === tr.digest && m.crossPeerTranscript.jointEpochs === tr.jointEpochs,
+            `${names[i]} bridge stats bind the same transcript digest/epoch count`);
           assert(s.uiText.includes('跨端输入 联合') && s.uiTitle.includes('跨端输入 联合'),
             `${names[i]} chain badge exposes cross-input joint/empty/safe status`);
+          assert(s.uiTitle.includes('联合摘要 ' + tr.digest.slice(0, 8)) && s.uiTitle.includes('输入窗口 冻结'),
+            `${names[i]} chain badge title exposes joint transcript digest and input window counters`);
         }
       } else {
         assert(s.match === null, `${names[i]} miner #${s.localMinerId} runs no player bridge`);
@@ -561,6 +612,50 @@ async function main() {
       }
     }
     assert(finalSnaps.every((s) => s.genesisHashHex === finalSnaps[0].genesisHashHex && s.roomId === finalSnaps[0].roomId), 'all four pages stayed on the same room/session');
+
+    let crossSyncInfo = '';
+    if (CROSS_INPUT) {
+      const i0 = finalSnaps.findIndex((s) => s.localPlayerId === 0);
+      const i1 = finalSnaps.findIndex((s) => s.localPlayerId === 1);
+      const t0 = crossTranscripts[i0];
+      const t1 = crossTranscripts[i1];
+      assert(!!t0 && !!t1, 'both player pages expose a cross-input transcript');
+      assert(t0.digest === t1.digest, `cross-end joint transcript digests match (${String(t0.digest).slice(0, 12)}… vs ${String(t1.digest).slice(0, 12)}…)`);
+      assert(JSON.stringify(t0.entries) === JSON.stringify(t1.entries),
+        'both player pages agree epoch-by-epoch on planId, payload digest, state roots and consumed input usage');
+      assert(t0.entries.length >= 2, `joint transcript covers multiple epochs (${t0.entries.length})`);
+      const totals = [{ turn: 0, render: 0 }, { turn: 0, render: 0 }];
+      let activeJointEpochs = 0;
+      let consumedSum = 0;
+      for (const entry of t0.entries) {
+        assert(Number.isInteger(entry.epoch) && entry.epoch >= 0 && /^[0-9a-f]{64}$/.test(entry.planId || '')
+          && /^[0-9a-f]{64}$/.test(entry.payloadDigest || '') && /^[0-9a-f]{64}$/.test(entry.stateRootBefore || '')
+          && /^[0-9a-f]{64}$/.test(entry.stateRootAfter || ''), `joint transcript entry epoch ${entry.epoch} is well-formed`);
+        const epochConsumed = entry.consumed[0] + entry.consumed[1];
+        assert(epochConsumed === (entry.bySource[0].turn + entry.bySource[0].render + entry.bySource[1].turn + entry.bySource[1].render)
+          && entry.bySource[0].render === entry.byOp[0].mgInput && entry.bySource[1].render === entry.byOp[1].mgInput,
+          `joint transcript epoch ${entry.epoch} source/op counters are consistent`);
+        consumedSum += epochConsumed;
+        if (epochConsumed > 0) activeJointEpochs += 1;
+        for (let pid = 0; pid < 2; pid += 1) {
+          totals[pid].turn += entry.bySource[pid].turn;
+          totals[pid].render += entry.bySource[pid].render;
+        }
+      }
+      assert(activeJointEpochs >= 2, `joint inputs were consumed in multiple epochs (${activeJointEpochs})`);
+      for (let pid = 0; pid < 2; pid += 1) {
+        assert(totals[pid].turn >= 2, `player ${pid} consumed both real round turns across joint epochs (${totals[pid].turn})`);
+        assert(totals[pid].render >= 1, `player ${pid} consumed real minigame input across joint epochs (${totals[pid].render})`);
+      }
+      assert(t0.inputWindows.jointWithInput >= 2 && t0.inputWindows.jointWithTurn >= 1 && t0.inputWindows.jointWithRender >= 1,
+        `both input windows advanced with turn and minigame inputs (jointWithInput=${t0.inputWindows.jointWithInput}, turn=${t0.inputWindows.jointWithTurn}, render=${t0.inputWindows.jointWithRender})`);
+      assert(t0.inputWindows.leftoverMax >= 1 && t0.inputWindows.leftoverCarried >= 1,
+        `input window carried leftover records across epochs (max=${t0.inputWindows.leftoverMax}, carried=${t0.inputWindows.leftoverCarried})`);
+      assert(t0.inputWindows.jointConsumed === consumedSum && t0.inputWindows.jointConsumedBySource.turn === totals[0].turn + totals[1].turn
+        && t0.inputWindows.jointConsumedBySource.render === totals[0].render + totals[1].render,
+        `input window totals match transcript consumption (${t0.inputWindows.jointConsumed})`);
+      crossSyncInfo = `, jointEpochs=${t0.entries.length}/active=${activeJointEpochs}, turn=${totals[0].turn}/${totals[1].turn}, mgInput=${totals[0].render}/${totals[1].render}, inputDigest=${t0.digest.slice(0, 8)}`;
+    }
 
     // 6. Verify browser payloads against the deterministic descriptor + Node ledger.
     const descriptor = buildRoomChainSession({
@@ -617,7 +712,7 @@ async function main() {
     }
 
     const crossInfo = CROSS_INPUT
-      ? `, crossInput=joint${finalSnaps.filter((s) => s.localPlayerId === 0 || s.localPlayerId === 1).map((s) => s.match.crossPeerModes.joint).join('/')}`
+      ? `, crossInput=joint${finalSnaps.filter((s) => s.localPlayerId === 0 || s.localPlayerId === 1).map((s) => s.match.crossPeerModes.joint).join('/')}${crossSyncInfo}`
       : '';
     console.log(`[e2e-chain] PASS (chainLen=${chainLen}, stateRoot=${stateRoot.slice(0, 12)}…, totalReward=${settled.settlement.totalReward}, endBlock=${sp0.endBlockHex === sp1.endBlockHex ? 'identical' : 'variant'}${crossInfo})`);
     return 'PASS';

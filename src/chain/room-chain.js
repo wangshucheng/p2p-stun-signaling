@@ -660,7 +660,7 @@ export class RoomChainSession {
       const n = this.runtime.node;
       const m = this._matchBridge ? this._matchBridge.stats() : null;
       const uiKey = `${n.epoch}:${n.phase}:${n.chain.length}:${n.finished ? 1 : 0}`
-        + `:${m ? `${m.finished ? 1 : 0}:${m.errors}:${m.lastError || ''}:${m.txConfirmed}` : ''}`;
+        + `:${m ? `${m.finished ? 1 : 0}:${m.errors}:${m.lastError || ''}:${m.txConfirmed}:${m.inputWindows ? m.inputWindows.plannedEpochs : 0}:${m.crossPeerTranscript ? m.crossPeerTranscript.digest || '' : ''}` : ''}`;
       if (uiKey !== this._lastTickUiKey) {
         this._lastTickUiKey = uiKey;
         mustNotify = true;
@@ -681,6 +681,12 @@ export class RoomChainSession {
 
   partyInputStats() {
     return this.partyInputFeed.stats();
+  }
+
+  /** Per-epoch joint input transcript + digest for cross-end consistency verification. */
+  crossInputTranscript() {
+    if (!this._matchBridge || typeof this._matchBridge.transcript !== 'function') return null;
+    return this._matchBridge.transcript();
   }
 
   _notify() {

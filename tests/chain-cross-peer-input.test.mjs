@@ -497,7 +497,7 @@ test('four RoomChainSession peers exchange real inputs cross-peer and still reac
     autoTick: false,
     reliable: true,
     autoMatch: true,
-    runtimeOptions: { matchOptions: { crossPeerInput: true } },
+    runtimeOptions: { matchOptions: { crossPeerInput: true, maxInputsPerEpoch: 12 } },
     clock: () => net.now,
   }));
   try {
@@ -578,6 +578,56 @@ test('four RoomChainSession peers exchange real inputs cross-peer and still reac
         assert.doesNotMatch(sessions[i].summary(), /跨端输入/);
       }
     }
+    const transcripts = [sessions[0].crossInputTranscript(), sessions[1].crossInputTranscript()];
+    for (const tr of transcripts) {
+      assert.ok(tr, 'player pages expose cross-input transcript');
+      assert.equal(tr.version, 1);
+      assert.match(tr.digest || '', /^[0-9a-f]{64}$/);
+      assert.ok(tr.entries.length >= 2, `multi-epoch joint transcript (${tr.entries.length})`);
+      assert.ok(tr.inputWindows.frozenEpochs >= 2, `input windows froze across epochs (${tr.inputWindows.frozenEpochs})`);
+      assert.ok(tr.inputWindows.plannedEpochs >= 2);
+      assert.ok(tr.inputWindows.jointWithInput >= 2, `inputs consumed across multiple joint epochs (${tr.inputWindows.jointWithInput})`);
+      assert.ok(tr.inputWindows.jointWithTurn >= 1 && tr.inputWindows.jointWithRender >= 1);
+      assert.ok(tr.inputWindows.leftoverMax > 0 && tr.inputWindows.leftoverCarried > 0,
+        `leftover records carried across input windows (max=${tr.inputWindows.leftoverMax}, carried=${tr.inputWindows.leftoverCarried})`);
+      assert.ok(tr.inputWindows.frozenBySource.turn > 0 && tr.inputWindows.frozenBySource.render > 0);
+      const totals = [{ turn: 0, render: 0 }, { turn: 0, render: 0 }];
+      let activeEpochs = 0;
+      let consumed = 0;
+      for (const entry of tr.entries) {
+        assert.match(entry.planId, /^[0-9a-f]{64}$/);
+        assert.match(entry.payloadDigest, /^[0-9a-f]{64}$/);
+        assert.match(entry.stateRootBefore, /^[0-9a-f]{64}$/);
+        assert.match(entry.stateRootAfter, /^[0-9a-f]{64}$/);
+        consumed += entry.consumed[0] + entry.consumed[1];
+        if (entry.consumed[0] + entry.consumed[1] > 0) activeEpochs += 1;
+        for (const pid of [0, 1]) {
+          totals[pid].turn += entry.bySource[pid].turn;
+          totals[pid].render += entry.bySource[pid].render;
+        }
+      }
+      assert.ok(activeEpochs >= 2, `input consumption advanced across ${activeEpochs} joint epochs`);
+      for (const pid of [0, 1]) {
+        assert.ok(totals[pid].turn >= 2, `player ${pid} consumed multi-round turn records (${totals[pid].turn})`);
+        assert.ok(totals[pid].render >= 1, `player ${pid} consumed minigame records (${totals[pid].render})`);
+      }
+      assert.equal(tr.inputWindows.jointConsumed, consumed);
+      assert.equal(tr.inputWindows.jointConsumedBySource.turn, totals[0].turn + totals[1].turn);
+      assert.equal(tr.inputWindows.jointConsumedBySource.render, totals[0].render + totals[1].render);
+      for (const pid of [0, 1]) {
+        const m = sessions[pid].stats().match;
+        assert.equal(m.crossPeerTranscript.digest, transcripts[pid].digest);
+        assert.equal(m.crossPeerTranscript.jointEpochs, transcripts[pid].entries.length);
+        assert.deepEqual(m.inputWindows, transcripts[pid].inputWindows);
+      }
+    }
+    assert.equal(transcripts[0].digest, transcripts[1].digest, 'both player pages derive the same joint transcript digest');
+    assert.deepEqual(transcripts[0].entries, transcripts[1].entries,
+      'both player pages agree epoch-by-epoch on planId, payload digest, state roots and input usage');
+    assert.equal(transcripts[0].inputWindows.jointConsumed, transcripts[1].inputWindows.jointConsumed);
+    assert.equal(transcripts[0].inputWindows.jointWithTurn, transcripts[1].inputWindows.jointWithTurn);
+    assert.equal(transcripts[0].inputWindows.jointWithRender, transcripts[1].inputWindows.jointWithRender);
+
     const sp0 = sessions[0].settlementPayload();
     const sp1 = sessions[1].settlementPayload();
     assert.ok(sp0 && sp1);
@@ -599,6 +649,8 @@ test('page opt-in wiring enables cross-peer input only on explicit crossInput fl
   assert.doesNotMatch(main, /crossPeerInput:\s*true/, 'page flag must not hard-code crossPeerInput on');
   assert.match(chainUi, /st\.match\.crossPeerInputEnabled/);
   assert.match(chainUi, /跨端输入 联合/);
+  assert.match(chainUi, /联合摘要/);
+  assert.match(chainUi, /输入窗口 冻结/);
   assert.match(chainUi, /inputEnvelopes/);
   assert.equal(ROOM_DUEL_PARAMS.wcMs, 2400);
   assert.equal(ROOM_DUEL_PARAMS.wrMs, 1200);

@@ -18,9 +18,9 @@
  * for the demo, not a trustless wagering client.
  */
 import { blake3 } from './blake3.js';
-import { bytesToHex, hexToBytes, utf8, bytesEqual } from './bytes.js';
+import { bytesToHex, hexToBytes, utf8, bytesEqual, canonicalJson, concatBytes, u32LE } from './bytes.js';
 import { signBytes as pureSignBytes, verifyBytes as pureVerifyBytes } from './keys-pure.js';
-import { createDeckOpenings, emptyPlayerPayload } from './core.js';
+import { createDeckOpenings, emptyPlayerPayload, duelStateRoot } from './core.js';
 import { merkleProofFromNodes } from './state.js';
 import { planEpochPayloads } from './planner.js';
 import {
@@ -42,6 +42,49 @@ import { ChainClient } from './client.js';
 import { aggregateRewards, PHASE, PHASE_NAME } from './consensus.js';
 
 export const SETTLEMENT_PAYLOAD_VERSION = 1;
+export const CROSS_INPUT_TRANSCRIPT_VERSION = 1;
+export const CROSS_INPUT_TRANSCRIPT_DOMAIN = 'pummel-cross-input-transcript:v1:';
+export const MAX_CROSS_TRANSCRIPT_ENTRIES = 128;
+const ZERO_TRANSCRIPT_DIGEST = '00'.repeat(32);
+
+function normalizeUsageForTranscript(usage) {
+  const u = usage || {};
+  const bySource = u.bySource || {};
+  const byOp = u.byOp || {};
+  return {
+    localFrames: u.localFrames || 0,
+    realFrames: u.realFrames || 0,
+    fallbackFrames: u.fallbackFrames || 0,
+    consumed: u.consumed || 0,
+    bySource: { turn: bySource.turn || 0, render: bySource.render || 0 },
+    byOp: {
+      roll: byOp.roll || 0,
+      useItem: byOp.useItem || 0,
+      shopBuy: byOp.shopBuy || 0,
+      mgInput: byOp.mgInput || 0,
+    },
+  };
+}
+
+/** Digest of both players' encoded K-frame payloads for one joint epoch. */
+export function digestJointPayloadPair(payloads) {
+  if (!Array.isArray(payloads) || payloads.length !== 2
+    || !(payloads[0] instanceof Uint8Array) || !(payloads[1] instanceof Uint8Array)) {
+    throw new TypeError('payloads must be two Uint8Array entries');
+  }
+  const bytes = concatBytes(
+    utf8(`${CROSS_INPUT_TRANSCRIPT_DOMAIN}payload:`),
+    u32LE(payloads[0].length), payloads[0],
+    u32LE(payloads[1].length), payloads[1],
+  );
+  return bytesToHex(blake3(bytes));
+}
+
+/** Chain a transcript entry into the rolling joint transcript digest. */
+export function updateJointTranscriptDigest(prevDigestHex, entry) {
+  const prev = isHex(prevDigestHex, 32) ? prevDigestHex : ZERO_TRANSCRIPT_DIGEST;
+  return bytesToHex(blake3(utf8(`${CROSS_INPUT_TRANSCRIPT_DOMAIN}${prev}:${canonicalJson(entry)}`)));
+}
 
 function seedFromKeyPair(keyPair) {
   if (!keyPair || typeof keyPair !== 'object') throw new TypeError('keyPair must be an object');
@@ -486,7 +529,25 @@ export class DuelMatchBridge {
     this._crossRecoveredEpochs = new Set();
     this._prefetchedEpochs = new Set();
     this._plannedCrossEpochs = new Set();
+    this._salvagedEpochs = new Set();
     this._unusedPrefetchedSalvaged = false;
+    this._jointTranscriptDigest = null;
+    this._jointTranscriptEntries = [];
+    this._transcriptEpochs = new Set();
+    this._inputWindows = {
+      frozenEpochs: 0,
+      frozenRecords: 0,
+      frozenBySource: { turn: 0, render: 0 },
+      frozenByOp: { roll: 0, useItem: 0, shopBuy: 0, mgInput: 0 },
+      plannedEpochs: 0,
+      jointWithInput: 0,
+      jointWithTurn: 0,
+      jointWithRender: 0,
+      jointConsumed: 0,
+      jointConsumedBySource: { turn: 0, render: 0 },
+      leftoverCarried: 0,
+      leftoverMax: 0,
+    };
     const keyPair = descriptor.keyPairForPlayer(playerId);
     if (crossPeerInput) {
       const peerId = 1 - playerId;
@@ -644,23 +705,62 @@ export class DuelMatchBridge {
     this._crossRecoveredEpochs.add(epoch);
     const local = this._crossInput.localRecords(epoch);
     if (!local || local.length === 0) return;
-    const merged = [...local, ...this._crossLeftover];
-    this._crossLeftover = merged.slice(0, this.maxInputsPerEpoch).map((rec) => ({ ...rec }));
+    // Preserve FIFO order and keep every unconsumed record; overflow stays queued for later windows.
+    this._crossLeftover = [...local.map((rec) => ({ ...rec })), ...this._crossLeftover];
     for (const key of Array.from(this._crossRecoveredEpochs)) {
       if (key < epoch - 8) this._crossRecoveredEpochs.delete(key);
+    }
+  }
+
+  _inputWindowStats() {
+    const w = this._inputWindows;
+    return {
+      frozenEpochs: w.frozenEpochs,
+      frozenRecords: w.frozenRecords,
+      frozenBySource: { ...w.frozenBySource },
+      frozenByOp: { ...w.frozenByOp },
+      plannedEpochs: w.plannedEpochs,
+      jointWithInput: w.jointWithInput,
+      jointWithTurn: w.jointWithTurn,
+      jointWithRender: w.jointWithRender,
+      jointConsumed: w.jointConsumed,
+      jointConsumedBySource: { ...w.jointConsumedBySource },
+      leftoverCarried: w.leftoverCarried,
+      leftoverMax: w.leftoverMax,
+    };
+  }
+
+  _countFrozenWindow(records) {
+    const w = this._inputWindows;
+    w.frozenEpochs += 1;
+    w.frozenRecords += records.length;
+    for (const rec of records) {
+      if (rec.source === 'turn' || rec.source === 'render') {
+        w.frozenBySource[rec.source] += 1;
+      }
+      if (rec.op && Object.prototype.hasOwnProperty.call(w.frozenByOp, rec.op)) {
+        w.frozenByOp[rec.op] += 1;
+      }
     }
   }
 
   _prepareCrossEpoch(epoch, now) {
     if (!this._crossInput) return;
     if (this._crossInput.localRecords(epoch) === null) {
-      let records = this._crossLeftover.slice(0, this.maxInputsPerEpoch);
-      this._crossLeftover = [];
+      const carried = this._crossLeftover.length;
+      if (carried > 0) {
+        this._inputWindows.leftoverCarried += carried;
+        if (carried > this._inputWindows.leftoverMax) this._inputWindows.leftoverMax = carried;
+      }
+      const fromLeftover = this._crossLeftover.slice(0, this.maxInputsPerEpoch);
+      this._crossLeftover = this._crossLeftover.slice(fromLeftover.length);
+      let records = fromLeftover;
       const need = this.maxInputsPerEpoch - records.length;
       if (need > 0 && this.partyInputFeed && typeof this.partyInputFeed.take === 'function') {
         records = records.concat(this.partyInputFeed.take(need));
       }
       this._crossInput.freezeLocal(epoch, records, now);
+      this._countFrozenWindow(records);
     }
     for (const key of Array.from(this._epochModes.keys())) {
       if (key < epoch - 8) this._epochModes.delete(key);
@@ -678,11 +778,51 @@ export class DuelMatchBridge {
     return res;
   }
 
+  _recordJointTranscript(epoch, state, plan, decided) {
+    if (this._transcriptEpochs.has(epoch)) return;
+    if (!decided || !isHex(decided.planId, 32)) {
+      throw new Error('joint epoch is missing its plan id');
+    }
+    const usages = plan.inputUsageByPlayer.map(normalizeUsageForTranscript);
+    const entry = {
+      epoch,
+      planId: decided.planId,
+      stateRootBefore: bytesToHex(duelStateRoot(state)),
+      stateRootAfter: bytesToHex(duelStateRoot(plan.nextState)),
+      payloadDigest: digestJointPayloadPair(plan.payloads),
+      consumed: [usages[0].consumed, usages[1].consumed],
+      bySource: [usages[0].bySource, usages[1].bySource],
+      byOp: [usages[0].byOp, usages[1].byOp],
+    };
+    this._transcriptEpochs.add(epoch);
+    this._jointTranscriptDigest = updateJointTranscriptDigest(
+      this._jointTranscriptDigest || ZERO_TRANSCRIPT_DIGEST,
+      entry,
+    );
+    this._jointTranscriptEntries.push(entry);
+    if (this._jointTranscriptEntries.length > MAX_CROSS_TRANSCRIPT_ENTRIES) {
+      this._jointTranscriptEntries.shift();
+    }
+    const w = this._inputWindows;
+    const turn = usages[0].bySource.turn + usages[1].bySource.turn;
+    const render = usages[0].bySource.render + usages[1].bySource.render;
+    const total = usages[0].consumed + usages[1].consumed;
+    w.jointConsumed += total;
+    w.jointConsumedBySource.turn += turn;
+    w.jointConsumedBySource.render += render;
+    if (total > 0) w.jointWithInput += 1;
+    if (turn > 0) w.jointWithTurn += 1;
+    if (render > 0) w.jointWithRender += 1;
+  }
+
   _planCrossEpoch(state, k, leafOpenings) {
     const epoch = this._crossPlanningEpoch;
     const decided = this._epochModes.get(epoch);
     if (!decided || decided.mode === 'pending') {
       throw new Error('cross-peer input mode is not decided for this epoch');
+    }
+    if (!this._plannedCrossEpochs.has(epoch)) {
+      this._inputWindows.plannedEpochs += 1;
     }
     this._plannedCrossEpochs.add(epoch);
     this._lastCrossMode = decided.mode;
@@ -697,6 +837,7 @@ export class DuelMatchBridge {
       accumulateInputUsage(this.player.inputUsage, usage);
       this._setCrossLeftover(ownRecords.slice(usage.consumed));
       this.crossJointEpochs += 1;
+      this._recordJointTranscript(epoch, state, plan, decided);
       return plan;
     }
     if (decided.mode === 'empty') {
@@ -759,8 +900,15 @@ export class DuelMatchBridge {
     this._unusedPrefetchedSalvaged = true;
     for (const epoch of this._prefetchedEpochs) {
       if (this._plannedCrossEpochs.has(epoch)) continue;
+      if (this._crossRecoveredEpochs.has(epoch) || this._salvagedEpochs.has(epoch)) continue;
+      this._salvagedEpochs.add(epoch);
       const records = this._crossInput.localRecords(epoch);
-      if (records && records.length > 0) this._crossLeftover.push(...records.map((r) => ({ ...r })));
+      if (records && records.length > 0) {
+        this._crossLeftover = [...this._crossLeftover, ...records.map((r) => ({ ...r }))];
+        if (this._crossLeftover.length > this._inputWindows.leftoverMax) {
+          this._inputWindows.leftoverMax = this._crossLeftover.length;
+        }
+      }
     }
   }
 
@@ -828,6 +976,26 @@ export class DuelMatchBridge {
     return this.stats();
   }
 
+  /** Snapshot of the joint-input transcript used to verify both players planned identical epochs. */
+  transcript() {
+    return {
+      version: CROSS_INPUT_TRANSCRIPT_VERSION,
+      digest: this._jointTranscriptDigest,
+      jointEpochs: this._jointTranscriptEntries.length,
+      entries: this._jointTranscriptEntries.map((e) => ({
+        epoch: e.epoch,
+        planId: e.planId,
+        stateRootBefore: e.stateRootBefore,
+        stateRootAfter: e.stateRootAfter,
+        payloadDigest: e.payloadDigest,
+        consumed: e.consumed.slice(),
+        bySource: e.bySource.map((s) => ({ ...s })),
+        byOp: e.byOp.map((o) => ({ ...o })),
+      })),
+      inputWindows: this._inputWindowStats(),
+    };
+  }
+
   settlementPayload() {
     return this.settlement;
   }
@@ -878,6 +1046,15 @@ export class DuelMatchBridge {
       },
       crossPeerLastMode: this._lastCrossMode,
       crossInputLeftover: this._crossLeftover.length,
+      crossPeerTranscript: {
+        version: CROSS_INPUT_TRANSCRIPT_VERSION,
+        digest: this._jointTranscriptDigest,
+        jointEpochs: this._jointTranscriptEntries.length,
+        lastEpoch: this._jointTranscriptEntries.length
+          ? this._jointTranscriptEntries[this._jointTranscriptEntries.length - 1].epoch
+          : null,
+      },
+      inputWindows: this._inputWindowStats(),
       player: m,
       node: nodeStats,
     };
