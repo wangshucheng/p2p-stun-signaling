@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_postgres_e2e:
+        description: Run optional real PostgreSQL 16 E2E job (Docker postgres:16-alpine)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -52,3 +58,21 @@ jobs:
           node-version: 22
       - name: 1000-game state_root determinism gate (cross-OS identical digest)
         run: node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
+
+  postgres-e2e:
+    name: Real PostgreSQL 16 E2E (optional, Docker)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_postgres_e2e == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pre-pull PostgreSQL 16 image
+        run: docker pull postgres:16-alpine
+      - name: Real PostgreSQL 16 E2E (Docker + fixtures TLS)
+        env:
+          P2P_PG_E2E_IMAGE: postgres:16-alpine
+          P2P_PG_E2E_TIMEOUT_MS: '90000'
+        run: npm run e2e:postgres
