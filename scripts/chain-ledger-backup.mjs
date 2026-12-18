@@ -8,10 +8,13 @@
  *   node scripts/chain-ledger-backup.mjs restore <backup.json> <wal.jsonl> [--force]
  *
  * Raft snapshot backup (triggers a snapshot on the leader and downloads a portable manifest):
- *   node scripts/chain-ledger-backup.mjs raft-backup <http://node> <backup.json> [--token=<admin>] [--peers=id=url,...] [--at=<iso>]
+ *   node scripts/chain-ledger-backup.mjs raft-backup <http://node|https://node> <backup.json> [--token=<admin>] [--peers=id=url,...] [--at=<iso>] [--tls-ca=<pem>] [--tls-cert=<pem>] [--tls-key=<pem>] [--tls-servername=<name>]
  *   node scripts/chain-ledger-backup.mjs verify <raft-backup.json> [--seed=<64hex>]
  *   node scripts/chain-ledger-backup.mjs restore <raft-backup.json> <wal.jsonl> [--force] [--seed=<64hex>]
  *
+ * TLS client options can also come from P2P_LEDGER_TLS_CA/CERT/KEY/SERVERNAME and
+ * P2P_LEDGER_TLS_REJECT_UNAUTHORIZED (default true); --tls-cert/--tls-key must be
+ * provided together and https URLs are required when TLS options are supplied.
  * `verify` and `restore` auto-detect WAL vs Raft snapshot backup format; `raft-verify` /
  * `raft-restore` are explicit aliases. `backup --raft=<url> <out>` also works.
  */
@@ -69,6 +72,39 @@ function parsePeerMapFlag() {
   return map;
 }
 
+function readTlsFile(filePath, label) {
+  try {
+    return fs.readFileSync(filePath);
+  } catch (err) {
+    throw badArgs(`--${label} cannot be read: ${err && err.message ? err.message : err}`);
+  }
+}
+
+function parseTlsFlags() {
+  const caPath = flagValue('tls-ca') || process.env.P2P_LEDGER_TLS_CA || null;
+  const certPath = flagValue('tls-cert') || process.env.P2P_LEDGER_TLS_CERT || null;
+  const keyPath = flagValue('tls-key') || process.env.P2P_LEDGER_TLS_KEY || null;
+  const servername = flagValue('tls-servername') || process.env.P2P_LEDGER_TLS_SERVERNAME || null;
+  const rejectRaw = flagValue('tls-reject-unauthorized') ?? process.env.P2P_LEDGER_TLS_REJECT_UNAUTHORIZED;
+  const anyTls = caPath || certPath || keyPath || servername || (rejectRaw !== null && rejectRaw !== undefined && rejectRaw !== '');
+  if (!anyTls) return null;
+  if (Boolean(certPath) !== Boolean(keyPath)) throw badArgs('--tls-cert and --tls-key must be provided together');
+  const tls = { rejectUnauthorized: true };
+  if (caPath) tls.ca = readTlsFile(caPath, 'tls-ca');
+  if (certPath) {
+    tls.cert = readTlsFile(certPath, 'tls-cert');
+    tls.key = readTlsFile(keyPath, 'tls-key');
+  }
+  if (servername) tls.servername = servername;
+  if (rejectRaw !== null && rejectRaw !== undefined && rejectRaw !== '') {
+    const v = String(rejectRaw).trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(v)) tls.rejectUnauthorized = true;
+    else if (['0', 'false', 'no', 'off'].includes(v)) tls.rejectUnauthorized = false;
+    else throw badArgs('--tls-reject-unauthorized must be boolean-like');
+  }
+  return tls;
+}
+
 function detectFormat(backupPath) {
   try {
     const obj = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
@@ -78,13 +114,16 @@ function detectFormat(backupPath) {
   }
 }
 
-async function runRaftBackup({ url, outPath, at, token, peers }) {
+async function runRaftBackup({ url, outPath, at, token, peers, tls }) {
   if (!url || !outPath) throw badArgs('raft backup requires <url> and <out>');
   const client = createLedgerHttpClient({
     baseUrl: url,
     peerUrls: peers,
     adminToken: token || process.env.P2P_LEDGER_ADMIN_TOKEN || '',
     maxRedirects: 3,
+    tls,
+    retries: 1,
+    retryDelayMs: 100,
   });
   const resp = await client.post('/raft/backup', { json: { createdAt: at || undefined } });
   if (resp.status !== 200 || !resp.json || !resp.json.ok || !resp.json.backup) {
@@ -111,6 +150,7 @@ async function runRaftBackup({ url, outPath, at, token, peers }) {
     logEntries: backup.logEntries,
     committedLogEntries: backup.committedLogEntries,
     redirects: resp.redirects,
+    attempts: resp.attempts,
     leaderId: resp.leaderId || null,
   };
 }
@@ -119,7 +159,7 @@ async function main() {
   if (cmd === 'backup' && flagValue('raft')) {
     const res = await runRaftBackup({
       url: flagValue('raft'), outPath: positional[0], at: flagValue('at'),
-      token: flagValue('token'), peers: parsePeerMapFlag(),
+      token: flagValue('token'), peers: parsePeerMapFlag(), tls: parseTlsFlags(),
     });
     console.log(JSON.stringify(res, null, 2));
   } else if (cmd === 'backup' && positional.length >= 2) {
@@ -131,7 +171,7 @@ async function main() {
     const url = hasUrlFlag || positional[0];
     const outPath = hasUrlFlag ? positional[0] : positional[1];
     const res = await runRaftBackup({
-      url, outPath, at: flagValue('at'), token: flagValue('token'), peers: parsePeerMapFlag(),
+      url, outPath, at: flagValue('at'), token: flagValue('token'), peers: parsePeerMapFlag(), tls: parseTlsFlags(),
     });
     console.log(JSON.stringify(res, null, 2));
   } else if ((cmd === 'verify' || cmd === 'raft-verify') && positional.length >= 1) {
@@ -159,7 +199,7 @@ async function main() {
       console.log(JSON.stringify(res, null, 2));
     }
   } else {
-    console.error('usage: node scripts/chain-ledger-backup.mjs backup <wal> <out> | backup --raft=<url> <out> | raft-backup <url> <out> [--token=] [--peers=] | verify <backup> | restore <backup> <wal> [--force] [--seed=]');
+    console.error('usage: node scripts/chain-ledger-backup.mjs backup <wal> <out> | backup --raft=<url> <out> | raft-backup <url> <out> [--token=] [--peers=] [--tls-ca=] [--tls-cert=] [--tls-key=] [--tls-servername=] | verify <backup> | restore <backup> <wal> [--force] [--seed=]');
     process.exit(2);
   }
 }

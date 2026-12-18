@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import tls from 'node:tls';
 import http from 'node:http';
+import https from 'node:https';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { FileRaftStorage } from '../src/chain/raft-file.js';
@@ -12,8 +14,11 @@ import { MemoryRaftStorage } from '../src/chain/raft.js';
 import { RaftError } from '../src/chain/raft.js';
 import { RaftLedgerReplica } from '../src/chain/raft-ledger.js';
 import { RaftHttpTransport, parseRaftPeerList } from '../src/chain/raft-http.js';
-import { LedgerHttpClient, createLedgerHttpClient } from '../src/chain/ledger-http-client.js';
+import {
+  LedgerHttpClient, createLedgerHttpClient, httpRequest, httpRequestWithRetry, normalizeTlsClientOptions,
+} from '../src/chain/ledger-http-client.js';
 import { createLedgerHttpServer } from '../src/chain/ledger-http.js';
+import { certificateFingerprint } from '../src/chain/tls-mesh.js';
 import {
   RAFT_BACKUP_FORMAT, createRaftSnapshotBackup, computeRaftBackupDigest,
   verifyRaftSnapshotBackup, restoreRaftSnapshotBackup,
@@ -24,6 +29,21 @@ import { bytesToHex } from '../src/chain/bytes.js';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LEDGER_SERVER = path.join(REPO_ROOT, 'scripts', 'chain-ledger-server.mjs');
 const BACKUP_CLI = path.join(REPO_ROOT, 'scripts', 'chain-ledger-backup.mjs');
+const TLS_DIR = path.join(REPO_ROOT, 'tests', 'fixtures', 'tls');
+const TLS_CA_PATH = path.join(TLS_DIR, 'ca.pem');
+const TLS_CA = fs.readFileSync(TLS_CA_PATH, 'utf8');
+const tlsCertPath = (name) => path.join(TLS_DIR, `${name}-cert.pem`);
+const tlsKeyPath = (name) => path.join(TLS_DIR, `${name}-key.pem`);
+const tlsCertPem = (name) => fs.readFileSync(tlsCertPath(name), 'utf8');
+const tlsKeyPem = (name) => fs.readFileSync(tlsKeyPath(name), 'utf8');
+const tlsFingerprint = (name) => certificateFingerprint(tlsCertPem(name));
+const tlsClientOptions = (name, extra = {}) => ({
+  ca: TLS_CA, cert: tlsCertPem(name), key: tlsKeyPem(name), minVersion: 'TLSv1.3', ...extra,
+});
+const tlsServerOptions = (name, extra = {}) => ({
+  key: tlsKeyPem(name), cert: tlsCertPem(name), ca: TLS_CA,
+  requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3', ...extra,
+});
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -36,18 +56,32 @@ function freePort() {
   });
 }
 
-function listenServer(server) {
+function listenServer(server, scheme = 'http') {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      resolve(`http://127.0.0.1:${port}`);
+      resolve(`${scheme}://127.0.0.1:${port}`);
     });
   });
 }
 
 function closeServer(server) {
   return new Promise((resolve) => server.close(() => resolve()));
+}
+
+async function requestJson(url, { method = 'GET', headers = {}, body = null, tls: tlsOptions = null } = {}) {
+  const res = await httpRequest(url, { method, headers, body, tls: tlsOptions, timeoutMs: 5000 });
+  const text = res.body.toString('utf8');
+  let json = null;
+  if (text) { try { json = JSON.parse(text); } catch { json = null; } }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+async function fetchHealthTls(url, certName = 'peer-d') {
+  const res = await requestJson(`${url}/health`, { tls: tlsClientOptions(certName) });
+  if (res.status !== 200) throw new Error(`health HTTP ${res.status}`);
+  return res.json;
 }
 
 function startLedger(env) {
@@ -336,6 +370,361 @@ test('LedgerHttpClient follows bounded 421 leader hints, 307 redirects and stops
   assert.throws(() => new LedgerHttpClient({ baseUrl: followerUrl, maxRedirects: -1 }), /maxRedirects/);
 });
 
+test('httpRequest and LedgerHttpClient enforce TLS/mTLS, safe retries and HTTPS downgrade refusal', async (t) => {
+  const tlsServer = createLedgerHttpServer({
+    ledger: { stats: () => ({ role: 'leader' }) },
+    adminToken: 'secret',
+    clusterToken: 'cluster-secret',
+    tls: tlsServerOptions('peer-a'),
+    allowedClientFingerprints: [tlsFingerprint('peer-a'), tlsFingerprint('peer-d')],
+  });
+  const tlsUrl = await listenServer(tlsServer, 'https');
+  const { port: tlsPort } = tlsServer.address();
+
+  let getHits = 0;
+  const flakyGetServer = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      getHits += 1;
+      if (getHits === 1) { req.socket.destroy(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, hits: getHits }));
+    });
+  });
+  const flakyGetUrl = await listenServer(flakyGetServer);
+
+  let postHits = 0;
+  const flakyPostServer = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      postHits += 1;
+      if (postHits === 1) { req.socket.destroy(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, hits: postHits }));
+    });
+  });
+  const flakyPostUrl = await listenServer(flakyPostServer);
+
+  let downgradeHits = 0;
+  const downgradeTarget = http.createServer((req, res) => {
+    downgradeHits += 1;
+    res.writeHead(200);
+    res.end('{}');
+  });
+  const downgradeTargetUrl = await listenServer(downgradeTarget);
+  const downgradeTlsServer = https.createServer(tlsServerOptions('peer-a'), (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/r307') {
+        res.writeHead(307, { location: `${downgradeTargetUrl}/stolen` });
+        res.end();
+        return;
+      }
+      res.writeHead(421, {
+        'content-type': 'application/json',
+        'x-raft-leader-url': downgradeTargetUrl,
+      });
+      res.end(JSON.stringify({ ok: false, error: { code: 'NOT_LEADER', leaderId: 'leader', leaderUrl: downgradeTargetUrl } }));
+    });
+  });
+  const downgradeTlsUrl = await listenServer(downgradeTlsServer, 'https');
+
+  const latePort = await freePort();
+  let lateServer = null;
+  let lateTimer = null;
+  t.after(async () => {
+    if (lateTimer) clearTimeout(lateTimer);
+    await Promise.all([
+      tlsServer, flakyGetServer, flakyPostServer, downgradeTarget, downgradeTlsServer,
+      ...(lateServer ? [lateServer] : []),
+    ].map(closeServer));
+  });
+
+  const protocol = await new Promise((resolve, reject) => {
+    const socket = tls.connect({ host: '127.0.0.1', port: tlsPort, ...tlsClientOptions('peer-a') }, () => {
+      const p = socket.getProtocol();
+      socket.end();
+      resolve(p);
+    });
+    socket.once('error', reject);
+  });
+  assert.equal(protocol, 'TLSv1.3');
+
+  const ok = await requestJson(`${tlsUrl}/health`, { tls: tlsClientOptions('peer-a') });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.ok, true);
+
+  await assert.rejects(
+    () => httpRequest(`${tlsUrl}/health`, { tls: { cert: tlsCertPem('peer-a'), key: tlsKeyPem('peer-a') } }),
+    (err) => /^(UNABLE_TO_|SELF_SIGNED_|DEPTH_ZERO_|ERR_TLS_)/.test(String(err.code || ''))
+      || /unable to verify|self-signed/i.test(err.message),
+  );
+  let tlsErrorAttempts = 0;
+  await assert.rejects(
+    () => httpRequestWithRetry(`${tlsUrl}/health`, {
+      tls: { cert: tlsCertPem('peer-a'), key: tlsKeyPem('peer-a'), minVersion: 'TLSv1.3' },
+    }, { retries: 3, retryDelayMs: 1, idempotent: true }),
+    (err) => { tlsErrorAttempts = err.attempts; return true; },
+  );
+  assert.equal(tlsErrorAttempts, 1);
+  await assert.rejects(
+    () => httpRequest(`${tlsUrl}/health`, { tls: tlsClientOptions('peer-a', { servername: 'wrong.example' }) }),
+    (err) => err.code === 'ERR_TLS_CERT_ALTNAME_INVALID',
+  );
+  const unlisted = await requestJson(`${tlsUrl}/health`, { tls: tlsClientOptions('peer-e') });
+  assert.equal(unlisted.status, 403);
+  assert.equal(unlisted.json.error.code, 'CLIENT_CERT_FORBIDDEN');
+  await assert.rejects(() => httpRequest(`${tlsUrl}/health`, { tls: { ca: TLS_CA, minVersion: 'TLSv1.3' } }));
+
+  assert.throws(() => normalizeTlsClientOptions({ minVersion: 'TLSv1.1' }), /minVersion/);
+  assert.throws(() => normalizeTlsClientOptions({ nope: true }), /unsupported/);
+  assert.throws(() => normalizeTlsClientOptions({ minVersion: 'TLSv1.3', maxVersion: 'TLSv1.2' }), /minVersion/);
+  assert.throws(() => new LedgerHttpClient({ baseUrl: 'http://127.0.0.1:1', tls: tlsClientOptions('peer-a') }), /https/);
+  assert.throws(() => new LedgerHttpClient({
+    baseUrl: tlsUrl, peerUrls: { other: 'http://127.0.0.1:1' }, tls: tlsClientOptions('peer-a'),
+  }), /https/);
+  assert.throws(() => new RaftHttpTransport({
+    selfId: 'a', peerUrls: { b: 'http://127.0.0.1:1' }, tls: tlsClientOptions('peer-a'),
+  }), /https/);
+  assert.throws(() => createLedgerHttpServer({
+    ledger: { stats: () => ({}) }, tls: tlsServerOptions('peer-a'), peerUrls: { other: 'http://127.0.0.1:1' },
+  }), /https/);
+  assert.throws(() => createLedgerHttpServer({
+    ledger: { stats: () => ({}) }, tls: tlsServerOptions('peer-a', { requestCert: false }),
+    allowedClientFingerprints: [tlsFingerprint('peer-a')],
+  }), /requestCert/);
+
+  const tlsClient = new LedgerHttpClient({ baseUrl: tlsUrl, tls: tlsClientOptions('peer-a') });
+  const tlsHealth = await tlsClient.get('/health');
+  assert.equal(tlsHealth.status, 200);
+  assert.equal(tlsHealth.attempts, 1);
+  assert.equal(tlsHealth.json.ok, true);
+  assert.deepEqual(tlsClient.stats(), { requests: 1, attempts: 1, retries: 0, failures: 0, redirects: 0, lastError: null });
+
+  const retryGetClient = new LedgerHttpClient({ baseUrl: flakyGetUrl, retries: 1, retryDelayMs: 5, maxRetryDelayMs: 10 });
+  const retriedGet = await retryGetClient.get('/flaky');
+  assert.equal(retriedGet.status, 200);
+  assert.equal(retriedGet.attempts, 2);
+  assert.equal(getHits, 2);
+  assert.deepEqual(retryGetClient.stats(), { requests: 1, attempts: 2, retries: 1, failures: 0, redirects: 0, lastError: null });
+
+  const retryPostClient = new LedgerHttpClient({ baseUrl: flakyPostUrl, retries: 2, retryDelayMs: 5 });
+  await assert.rejects(() => retryPostClient.post('/write', { json: { a: 1 } }));
+  assert.equal(postHits, 1);
+  assert.equal(retryPostClient.stats().attempts, 1);
+  assert.equal(retryPostClient.stats().retries, 0);
+  assert.equal(retryPostClient.stats().failures, 1);
+
+  const lateServerPromise = new Promise((resolve, reject) => {
+    lateTimer = setTimeout(() => {
+      lateServer = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true}');
+        });
+      });
+      lateServer.once('error', reject);
+      lateServer.listen(latePort, '127.0.0.1', resolve);
+    }, 30);
+  });
+  const retryConnectClient = new LedgerHttpClient({
+    baseUrl: `http://127.0.0.1:${latePort}`, retries: 2, retryDelayMs: 60, maxRetryDelayMs: 60,
+  });
+  const connectedLater = await retryConnectClient.post('/late', { json: { a: 1 } });
+  assert.equal(connectedLater.status, 200);
+  assert.equal(connectedLater.attempts, 2);
+  assert.equal(retryConnectClient.stats().retries, 1);
+  await lateServerPromise;
+
+  const downgradeClient = new LedgerHttpClient({ baseUrl: downgradeTlsUrl, tls: tlsClientOptions('peer-a'), maxRedirects: 3 });
+  const r307 = await downgradeClient.get('/r307');
+  assert.equal(r307.status, 307);
+  assert.equal(r307.redirects, 0);
+  const r421 = await downgradeClient.get('/r421');
+  assert.equal(r421.status, 421);
+  assert.equal(r421.redirects, 0);
+  await assert.rejects(
+    () => httpRequest(`${downgradeTargetUrl}/plain`, { tls: tlsClientOptions('peer-a') }),
+    (err) => err.code === 'TLS_REQUIRES_HTTPS',
+  );
+  assert.equal(downgradeHits, 0);
+});
+
+test('RaftHttpTransport and HTTPS follower proxy enforce mTLS, bounded retries and safe write retry policy', async (t) => {
+  const rpcMessages = [];
+  const leaderLedger = {
+    stats: () => ({ role: 'leader' }),
+    async createAccount(pubkey, opts) {
+      return { pubkey, balance: BigInt(opts.balance || 0), staked: 0n, reputation: 0 };
+    },
+    async handleMessage(from, message) {
+      rpcMessages.push({ from, message });
+    },
+  };
+  const followerLedger = {
+    stats: () => ({ role: 'follower' }),
+    async createAccount() { throw new RaftError('NOT_LEADER', 'not leader', { leaderId: 'leader' }); },
+    async getAccount() { throw new RaftError('NOT_LEADER', 'not leader', { leaderId: 'leader' }); },
+  };
+  const leaderServer = createLedgerHttpServer({
+    ledger: leaderLedger,
+    adminToken: 'secret',
+    clusterToken: 'ct',
+    tls: tlsServerOptions('peer-a'),
+    allowedClientFingerprints: [tlsFingerprint('peer-b'), tlsFingerprint('peer-d')],
+  });
+  const leaderUrl = await listenServer(leaderServer, 'https');
+  const followerServer = createLedgerHttpServer({
+    ledger: followerLedger,
+    adminToken: 'secret',
+    clusterToken: 'ct',
+    selfId: 'follower',
+    peerUrls: { leader: leaderUrl },
+    proxyToLeader: true,
+    tls: tlsServerOptions('peer-b'),
+    outboundTls: tlsClientOptions('peer-b'),
+    allowedClientFingerprints: [tlsFingerprint('peer-d')],
+    proxyRetries: 2,
+    proxyRetryDelayMs: 5,
+    proxyMaxRetryDelayMs: 10,
+  });
+  const followerUrl = await listenServer(followerServer, 'https');
+
+  let retryHits = 0;
+  const flakyRpcServer = https.createServer(tlsServerOptions('peer-a'), (req, res) => {
+    retryHits += 1;
+    req.resume();
+    req.on('end', () => {
+      if (retryHits === 1) { req.socket.destroy(); return; }
+      if (retryHits === 2) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end('{"ok":false}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  const flakyRpcUrl = await listenServer(flakyRpcServer, 'https');
+
+  let proxyPostHits = 0;
+  let proxyGetHits = 0;
+  const proxyLeaderServer = https.createServer(tlsServerOptions('peer-a', { requestCert: false }), (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.method === 'POST') {
+        proxyPostHits += 1;
+        req.socket.destroy();
+        return;
+      }
+      proxyGetHits += 1;
+      if (proxyGetHits === 1) { req.socket.destroy(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        account: { pubkey: 'aa'.repeat(32), balance: '1', staked: '0', reputation: 0 },
+      }));
+    });
+  });
+  const proxyLeaderUrl = await listenServer(proxyLeaderServer, 'https');
+  const retryFollowerServer = createLedgerHttpServer({
+    ledger: followerLedger,
+    adminToken: 'secret',
+    selfId: 'follower-retry',
+    peerUrls: { leader: proxyLeaderUrl },
+    proxyToLeader: true,
+    tls: tlsServerOptions('peer-b'),
+    outboundTls: tlsClientOptions('peer-b'),
+    allowedClientFingerprints: [tlsFingerprint('peer-d')],
+    proxyRetries: 2,
+    proxyRetryDelayMs: 5,
+    proxyMaxRetryDelayMs: 10,
+  });
+  const retryFollowerUrl = await listenServer(retryFollowerServer, 'https');
+  t.after(async () => {
+    await Promise.all([leaderServer, followerServer, flakyRpcServer, proxyLeaderServer, retryFollowerServer].map(closeServer));
+  });
+
+  const mtlsClient = new LedgerHttpClient({
+    baseUrl: followerUrl, tls: tlsClientOptions('peer-d'), adminToken: 'secret', retries: 1, retryDelayMs: 5,
+  });
+  const created = await mtlsClient.post('/accounts', { json: { pubkey: '11'.repeat(32), balance: '7' } });
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.headers['x-raft-proxied-by'], 'follower');
+  assert.equal(created.headers['x-raft-proxy-hop'], '1');
+  assert.equal(created.json.account.balance, '7');
+  assert.equal(created.attempts, 1);
+
+  const transport = new RaftHttpTransport({
+    selfId: 'follower', peerUrls: { leader: leaderUrl }, token: 'ct',
+    tls: tlsClientOptions('peer-b'), retries: 2, retryDelayMs: 5, maxRetryDelayMs: 10,
+  });
+  const sentStatus = await transport.send('leader', { type: 'heartbeat', term: 1 });
+  assert.equal(sentStatus, 200);
+  assert.deepEqual(rpcMessages, [{ from: 'follower', message: { type: 'heartbeat', term: 1 } }]);
+  assert.equal(transport.stats().tls, true);
+  assert.equal(transport.stats().attempts, 1);
+
+  const badToken = new RaftHttpTransport({
+    selfId: 'follower', peerUrls: { leader: leaderUrl }, token: 'wrong',
+    tls: tlsClientOptions('peer-b'), retries: 2, retryDelayMs: 5,
+  });
+  await assert.rejects(
+    () => badToken.send('leader', { type: 'heartbeat' }),
+    (err) => err.code === 'RAFT_RPC_HTTP_ERROR' && err.status === 403 && err.attempts === 1,
+  );
+  assert.equal(badToken.stats().attempts, 1);
+  assert.equal(badToken.stats().retries, 0);
+  assert.equal(badToken.stats().failures, 1);
+  assert.equal(badToken.stats().lastStatus, 403);
+
+  const unlisted = new RaftHttpTransport({
+    selfId: 'follower', peerUrls: { leader: leaderUrl }, token: 'ct',
+    tls: tlsClientOptions('peer-e'), retries: 2, retryDelayMs: 5,
+  });
+  await assert.rejects(
+    () => unlisted.send('leader', { type: 'heartbeat' }),
+    (err) => err.code === 'RAFT_RPC_HTTP_ERROR' && err.status === 403 && err.attempts === 1,
+  );
+
+  const untrusted = new RaftHttpTransport({
+    selfId: 'follower', peerUrls: { leader: leaderUrl }, token: 'ct',
+    tls: { cert: tlsCertPem('peer-b'), key: tlsKeyPem('peer-b'), minVersion: 'TLSv1.3' },
+    retries: 2, retryDelayMs: 5,
+  });
+  await assert.rejects(() => untrusted.send('leader', { type: 'heartbeat' }));
+  assert.equal(untrusted.stats().attempts, 1);
+  assert.equal(untrusted.stats().retries, 0);
+  assert.equal(untrusted.stats().failures, 1);
+
+  const flakyTransport = new RaftHttpTransport({
+    selfId: 'node', peerUrls: { leader: flakyRpcUrl }, token: 'ct',
+    tls: tlsClientOptions('peer-b'), retries: 2, retryDelayMs: 5, maxRetryDelayMs: 10,
+  });
+  const flakyStatus = await flakyTransport.send('leader', { type: 'request_vote', term: 2 });
+  assert.equal(flakyStatus, 200);
+  assert.equal(retryHits, 3);
+  const flakyStats = flakyTransport.stats();
+  assert.equal(flakyStats.sent, 1);
+  assert.equal(flakyStats.attempts, 3);
+  assert.equal(flakyStats.retries, 2);
+  assert.equal(flakyStats.failures, 0);
+
+  const retryClient = new LedgerHttpClient({
+    baseUrl: retryFollowerUrl, tls: tlsClientOptions('peer-d'), adminToken: 'secret',
+  });
+  const postFailed = await retryClient.post('/accounts', { json: { pubkey: '22'.repeat(32), balance: '3' } });
+  assert.equal(postFailed.status, 502);
+  assert.equal(postFailed.json.error.code, 'LEADER_PROXY_FAILED');
+  assert.equal(postFailed.json.error.attempts, 1);
+  assert.equal(proxyPostHits, 1);
+  const getOk = await retryClient.get(`/accounts/${'22'.repeat(32)}`);
+  assert.equal(getOk.status, 200, getOk.text);
+  assert.equal(getOk.json.account.balance, '1');
+  assert.equal(proxyGetHits, 2);
+});
+
 test('ledger HTTP server proxies follower writes to leader and exposes bounded 421 leader URLs', async (t) => {
   const alice = '11'.repeat(32);
   const leaderLedger = {
@@ -609,6 +998,188 @@ test('3-node Raft deployment over HTTP: transport, 421 auto redirect, backup CLI
       assert.equal(h.ledgerPubkey, bannerPubkey(elected.healths));
       assert.equal(h.raft.peers.length, 3);
     }
+  } finally {
+    for (const h of handles) await stopLedger(h);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and client-cert auth', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-raft-3node-tls-'));
+  const dataDir = path.join(dir, 'raft');
+  const seedHex = '66'.repeat(32);
+  const adminToken = 'tls-admin';
+  const clusterToken = 'tls-cluster';
+  const ids = ['raft-0', 'raft-1', 'raft-2'];
+  const certNames = { 'raft-0': 'peer-a', 'raft-1': 'peer-b', 'raft-2': 'peer-c' };
+  const ports = [await freePort(), await freePort(), await freePort()];
+  const urls = Object.fromEntries(ids.map((id, i) => [id, `https://127.0.0.1:${ports[i]}`]));
+  const peersSpec = ids.map((id) => `${id}=${urls[id]}`).join(',');
+  const allowlist = ['peer-a', 'peer-b', 'peer-c', 'peer-d'].map(tlsFingerprint).join(',');
+  const handles = [];
+  try {
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      const certName = certNames[id];
+      const handle = startLedger({
+        P2P_LEDGER_MODE: 'raft',
+        P2P_LEDGER_HOST: '127.0.0.1',
+        P2P_LEDGER_PORT: String(ports[i]),
+        P2P_LEDGER_ADMIN_TOKEN: adminToken,
+        P2P_LEDGER_SEED: seedHex,
+        P2P_RAFT_ID: id,
+        P2P_RAFT_PEERS: peersSpec,
+        P2P_RAFT_CLUSTER_TOKEN: clusterToken,
+        P2P_RAFT_STORAGE: 'file',
+        P2P_RAFT_DATA_DIR: dataDir,
+        P2P_RAFT_TICK_MS: '15',
+        P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
+        P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
+        P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
+        P2P_RAFT_PROXY_TO_LEADER: '1',
+        P2P_RAFT_RPC_TIMEOUT_MS: '1500',
+        P2P_RAFT_RPC_RETRIES: '2',
+        P2P_RAFT_RPC_RETRY_DELAY_MS: '10',
+        P2P_RAFT_RPC_MAX_RETRY_DELAY_MS: '50',
+        P2P_RAFT_PROXY_RETRIES: '2',
+        P2P_RAFT_PROXY_RETRY_DELAY_MS: '10',
+        P2P_RAFT_PROXY_MAX_RETRY_DELAY_MS: '50',
+        P2P_LEDGER_TLS_CERT: tlsCertPath(certName),
+        P2P_LEDGER_TLS_KEY: tlsKeyPath(certName),
+        P2P_LEDGER_TLS_CA: TLS_CA_PATH,
+        P2P_LEDGER_TLS_REQUEST_CERT: '1',
+        P2P_LEDGER_TLS_REJECT_UNAUTHORIZED: '1',
+        P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS: allowlist,
+      });
+      handles.push(handle);
+      const banner = await handle.banner;
+      assert.equal(banner.scheme, 'https');
+      assert.equal(banner.tls, true);
+      assert.equal(banner.mtls, true);
+      assert.equal(banner.tlsMinVersion, 'TLSv1.3');
+      assert.equal(banner.clientCertAllowlist, 4);
+      assert.equal(banner.rpcRetries, 2);
+      assert.equal(banner.proxyRetries, 2);
+      assert.ok(Object.values(banner.peerUrls).every((u) => u.startsWith('https://')));
+    }
+    const elected = await waitFor(async () => {
+      const healths = await Promise.all(ids.map(async (id) => ({ id, health: await fetchHealthTls(urls[id]) })));
+      const leader = healths.find((h) => h.health.role === 'leader');
+      if (!leader) return null;
+      const ready = healths.every((h) => h.health.leaderId === leader.id
+        && (h.id === leader.id ? h.health.role === 'leader' : h.health.role === 'follower'));
+      return ready ? { leader, healths } : null;
+    }, { label: '3-node TLS leader election', timeoutMs: 10000 });
+    const leaderId = elected.leader.id;
+    const followerId = ids.find((id) => id !== leaderId);
+    const leaderUrl = urls[leaderId];
+    const followerUrl = urls[followerId];
+    assert.notEqual(followerUrl, leaderUrl);
+
+    const pubA = '77'.repeat(32);
+    const pubB = '88'.repeat(32);
+    const client = new LedgerHttpClient({
+      baseUrl: followerUrl, adminToken, tls: tlsClientOptions('peer-d'), retries: 1, retryDelayMs: 20,
+    });
+    const createA = await client.post('/accounts', { json: { pubkey: pubA, balance: '90' } });
+    assert.equal(createA.status, 201, createA.text);
+    assert.equal(createA.headers['x-raft-proxied-by'], followerId);
+    assert.equal(createA.headers['x-raft-proxy-hop'], '1');
+    assert.equal(createA.json.account.balance, '90');
+    const getA = await client.get(`/accounts/${pubA}`);
+    assert.equal(getA.status, 200, getA.text);
+    assert.equal(getA.headers['x-raft-proxied-by'], followerId);
+    assert.equal(getA.json.account.balance, '90');
+    const createB = await client.post('/accounts', { json: { pubkey: pubB, balance: '10' } });
+    assert.equal(createB.status, 201, createB.text);
+
+    await assert.rejects(() => httpRequest(`${leaderUrl}/health`, { tls: { ca: TLS_CA, minVersion: 'TLSv1.3' } }));
+    const unlisted = await requestJson(`${leaderUrl}/health`, { tls: tlsClientOptions('peer-e') });
+    assert.equal(unlisted.status, 403);
+    assert.equal(unlisted.json.error.code, 'CLIENT_CERT_FORBIDDEN');
+
+    const badRpc = await requestJson(`${leaderUrl}/raft/message`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ from: followerId, message: { type: 'request_vote' } }),
+      tls: tlsClientOptions('peer-d'),
+    });
+    assert.equal(badRpc.status, 403);
+    const goodTokenBadBody = await requestJson(`${leaderUrl}/raft/message`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-raft-cluster-token': clusterToken },
+      body: '{}',
+      tls: tlsClientOptions('peer-d'),
+    });
+    assert.equal(goodTokenBadBody.status, 400);
+
+    const backupPath = path.join(dir, 'tls-raft-backup.json');
+    const backupRun = spawnSync(process.execPath, [
+      BACKUP_CLI, 'raft-backup', followerUrl, backupPath,
+      `--token=${adminToken}`, '--at=2026-06-07T08:09:10.000Z',
+      `--tls-ca=${TLS_CA_PATH}`, `--tls-cert=${tlsCertPath('peer-d')}`, `--tls-key=${tlsKeyPath('peer-d')}`,
+    ], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(backupRun.status, 0, backupRun.stderr || backupRun.stdout);
+    const backupOut = JSON.parse(backupRun.stdout);
+    assert.equal(backupOut.ok, true);
+    assert.equal(backupOut.format, RAFT_BACKUP_FORMAT);
+    assert.equal(backupOut.eventCount, 2);
+    assert.equal(backupOut.attempts, 1);
+    assert.ok(fs.existsSync(backupPath));
+
+    const verifyRun = spawnSync(process.execPath, [BACKUP_CLI, 'verify', backupPath], {
+      cwd: REPO_ROOT, encoding: 'utf8',
+    });
+    assert.equal(verifyRun.status, 0, verifyRun.stderr || verifyRun.stdout);
+    const verifyOut = JSON.parse(verifyRun.stdout);
+    assert.equal(verifyOut.ok, true);
+    assert.equal(verifyOut.createdAt, '2026-06-07T08:09:10.000Z');
+    assert.equal(verifyOut.stats.accounts, 2);
+
+    const walPath = path.join(dir, 'tls-restored.wal.jsonl');
+    const restoreRun = spawnSync(process.execPath, [
+      BACKUP_CLI, 'restore', backupPath, walPath, `--seed=${seedHex}`,
+    ], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(restoreRun.status, 0, restoreRun.stderr || restoreRun.stdout);
+    const restored = new LedgerService({ walPath, ledgerSeed: seedHex });
+    assert.equal(restored.getAccount(pubA).balance, 90n);
+    assert.equal(restored.getAccount(pubB).balance, 10n);
+
+    const tlsPort = await freePort();
+    const badPeerUrl = spawnSync(process.execPath, [LEDGER_SERVER], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        ...process.env,
+        P2P_LEDGER_MODE: 'raft',
+        P2P_LEDGER_PORT: String(tlsPort),
+        P2P_LEDGER_HOST: '127.0.0.1',
+        P2P_RAFT_ID: 'raft-0',
+        P2P_RAFT_STORAGE: 'file',
+        P2P_RAFT_DATA_DIR: path.join(dir, 'bad-tls'),
+        P2P_RAFT_PEERS: `raft-0=http://127.0.0.1:${tlsPort},raft-1=http://127.0.0.1:${await freePort()}`,
+        P2P_LEDGER_TLS_CERT: tlsCertPath('peer-a'),
+        P2P_LEDGER_TLS_KEY: tlsKeyPath('peer-a'),
+      },
+    });
+    assert.notEqual(badPeerUrl.status, 0, badPeerUrl.stdout);
+    assert.match(`${badPeerUrl.stderr} ${badPeerUrl.stdout}`, /requires https peer URL/);
+
+    const missingKey = spawnSync(process.execPath, [LEDGER_SERVER], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        ...process.env,
+        P2P_LEDGER_MODE: 'wal',
+        P2P_LEDGER_PORT: String(await freePort()),
+        P2P_LEDGER_WAL: path.join(dir, 'x.wal.jsonl'),
+        P2P_LEDGER_TLS_CERT: tlsCertPath('peer-a'),
+      },
+    });
+    assert.notEqual(missingKey.status, 0, missingKey.stdout);
+    assert.match(`${missingKey.stderr} ${missingKey.stdout}`, /P2P_LEDGER_TLS_CERT and P2P_LEDGER_TLS_KEY are required/);
   } finally {
     for (const h of handles) await stopLedger(h);
     fs.rmSync(dir, { recursive: true, force: true });

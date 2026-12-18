@@ -1,16 +1,28 @@
 /**
- * Cross-node HTTP transport for Raft RPC messages (Node-only).
+ * Cross-node HTTP(S) transport for Raft RPC messages (Node-only).
  *
  * Each replica exposes POST /raft/message on its ledger HTTP server. `RaftHttpTransport`
  * implements the `send(to, message)` callback expected by RaftNode by posting JSON
  * `{from, message}` to the target peer's base URL. Delivery is best-effort: Raft's own
- * retries (heartbeats/AppendEntries conflicts) recover lost messages. An optional shared
- * `token` is sent as `X-Raft-Cluster-Token` for simple peer authentication; this is not
- * TLS. Not part of the browser allowlist.
+ * retries (heartbeats/AppendEntries conflicts) recover lost messages. Optional `tls`
+ * client options enable HTTPS with CA/certificate verification (TLSv1.3 minimum by
+ * default), mutual TLS client certificates, and optional SNI override; when supplied,
+ * every peer URL must be `https://`. Optional shared `token` is sent as
+ * `X-Raft-Cluster-Token` and should be combined with TLS/mTLS in production. Transient
+ * network errors and HTTP 5xx responses are retried up to `retries` additional attempts
+ * with bounded exponential backoff (TLS certificate/auth failures are never retried);
+ * Raft RPC handlers are idempotent by term/log-index semantics. Not part of the
+ * browser allowlist.
  */
-import { httpRequest } from './ledger-http-client.js';
+import {
+  httpRequest, isRetryableHttpError, normalizeRetryOptions, normalizeTlsClientOptions,
+} from './ledger-http-client.js';
 
 const RAFT_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function normalizeRaftPeerUrl(value) {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError('peer URL must be a non-empty string');
@@ -73,6 +85,10 @@ export class RaftHttpTransport {
     token = '',
     timeoutMs = 2000,
     maxResponseBytes = 1024 * 1024,
+    tls = null,
+    retries = 0,
+    retryDelayMs = 50,
+    maxRetryDelayMs = 1000,
   } = {}) {
     if (typeof selfId !== 'string' || !RAFT_ID_RE.test(selfId)) {
       throw new TypeError('selfId must match [A-Za-z0-9_.:-]{1,64}');
@@ -86,15 +102,28 @@ export class RaftHttpTransport {
       if (typeof id !== 'string' || !RAFT_ID_RE.test(id)) throw new TypeError(`invalid peer id: ${id}`);
       this.peerUrls[id] = normalizeRaftPeerUrl(url);
     }
+    this.tls = normalizeTlsClientOptions(tls);
+    if (this.tls) {
+      for (const [id, url] of Object.entries(this.peerUrls)) {
+        if (!url.startsWith('https://')) throw new TypeError(`tls options require https peer URL (${id})`);
+      }
+    }
     if (typeof token !== 'string') throw new TypeError('token must be a string');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError('timeoutMs must be > 0');
     if (!Number.isInteger(maxResponseBytes) || maxResponseBytes < 1) throw new RangeError('maxResponseBytes must be an integer >= 1');
+    const retry = normalizeRetryOptions({ retries, retryDelayMs, maxRetryDelayMs });
     this.token = token;
     this.timeoutMs = timeoutMs;
     this.maxResponseBytes = maxResponseBytes;
+    this.retriesLimit = retry.retries;
+    this.retryDelayMs = retry.retryDelayMs;
+    this.maxRetryDelayMs = retry.maxRetryDelayMs;
     this.sent = 0;
+    this.attempts = 0;
+    this.retries = 0;
     this.failures = 0;
     this.lastError = null;
+    this.lastStatus = null;
     this.send = this.send.bind(this);
   }
 
@@ -116,19 +145,45 @@ export class RaftHttpTransport {
     }
     const headers = { 'Content-Type': 'application/json' };
     if (this.token) headers['X-Raft-Cluster-Token'] = this.token;
+    const payload = JSON.stringify({ from: this.selfId, message });
     this.sent += 1;
+    this.lastStatus = null;
+    let attempt = 0;
     try {
-      const res = await httpRequest(`${base}/raft/message`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ from: this.selfId, message }),
-        timeoutMs: this.timeoutMs,
-        maxResponseBytes: this.maxResponseBytes,
-      });
-      if (res.status < 200 || res.status >= 300) {
-        throw new Error(`raft RPC to ${to} failed with HTTP ${res.status}`);
+      for (;;) {
+        attempt += 1;
+        this.attempts += 1;
+        let retryable = false;
+        let failure = null;
+        try {
+          const res = await httpRequest(`${base}/raft/message`, {
+            method: 'POST',
+            headers,
+            body: payload,
+            timeoutMs: this.timeoutMs,
+            maxResponseBytes: this.maxResponseBytes,
+            tls: this.tls,
+          });
+          this.lastStatus = res.status;
+          if (res.status >= 200 && res.status < 300) return res.status;
+          failure = new Error(`raft RPC to ${to} failed with HTTP ${res.status}`);
+          failure.code = 'RAFT_RPC_HTTP_ERROR';
+          failure.status = res.status;
+          retryable = res.status >= 500 && res.status <= 599;
+        } catch (err) {
+          failure = err instanceof Error ? err : new Error(String(err));
+          retryable = isRetryableHttpError(failure, { idempotent: true });
+        }
+        if (!retryable || attempt > this.retriesLimit) {
+          if (failure && typeof failure === 'object') failure.attempts = attempt;
+          throw failure;
+        }
+        this.retries += 1;
+        if (this.retryDelayMs > 0) {
+          const delay = Math.min(this.maxRetryDelayMs, this.retryDelayMs * (2 ** (attempt - 1)));
+          await sleep(delay);
+        }
       }
-      return res.status;
     } catch (err) {
       this.failures += 1;
       this.lastError = String(err && err.message ? err.message : err);
@@ -140,8 +195,12 @@ export class RaftHttpTransport {
     return {
       selfId: this.selfId,
       peers: Object.keys(this.peerUrls),
+      tls: Boolean(this.tls),
       sent: this.sent,
+      attempts: this.attempts,
+      retries: this.retries,
       failures: this.failures,
+      lastStatus: this.lastStatus,
       lastError: this.lastError,
     };
   }

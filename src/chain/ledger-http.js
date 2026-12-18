@@ -3,15 +3,106 @@
  * JSON only. Admin endpoints require X-Ledger-Admin-Token.
  */
 import http from 'node:http';
+import https from 'node:https';
+import crypto from 'node:crypto';
 import { bytesToHex, hexToBytes } from './bytes.js';
 import { LedgerError } from './ledger.js';
 import { RaftError } from './raft.js';
-import { httpRequest, normalizeHttpBaseUrl } from './ledger-http-client.js';
+import {
+  httpRequestWithRetry, normalizeHttpBaseUrl, normalizeRetryOptions, normalizeTlsClientOptions,
+} from './ledger-http-client.js';
 import { createRaftSnapshotBackup } from './raft-backup.js';
 
 const MAX_BODY = 1024 * 1024;
 const DEFAULT_MAX_RAFT_BODY = 16 * 1024 * 1024;
 const DEFAULT_PROXY_REDIRECT_LIMIT = 2;
+const TLS_SERVER_KEYS = new Set(['key', 'cert', 'ca', 'requestCert', 'rejectUnauthorized', 'minVersion', 'maxVersion', 'passphrase']);
+const TLS_VERSION_ORDER = new Map([['TLSv1.2', 0], ['TLSv1.3', 1]]);
+const FINGERPRINT_RE = /^[0-9a-f]{64}$/;
+
+function isPemArg(value) {
+  if (typeof value === 'string') return value.length > 0;
+  if (Buffer.isBuffer(value)) return value.length > 0;
+  if (Array.isArray(value)) {
+    return value.length > 0 && value.every((item) => (typeof item === 'string' && item.length > 0) || (Buffer.isBuffer(item) && item.length > 0));
+  }
+  return false;
+}
+
+function normalizeServerTlsOptions(tls) {
+  if (tls === null || tls === undefined) return null;
+  if (typeof tls !== 'object' || Array.isArray(tls)) throw new TypeError('tls options must be an object');
+  for (const key of Object.keys(tls)) {
+    if (!TLS_SERVER_KEYS.has(key)) throw new TypeError(`unsupported server tls option: ${key}`);
+  }
+  if (!isPemArg(tls.key)) throw new TypeError('server tls.key is required');
+  if (!isPemArg(tls.cert)) throw new TypeError('server tls.cert is required');
+  const out = { key: tls.key, cert: tls.cert };
+  if (tls.ca !== undefined) {
+    if (!isPemArg(tls.ca)) throw new TypeError('server tls.ca must be a non-empty string, Buffer, or array');
+    out.ca = tls.ca;
+  }
+  if (tls.passphrase !== undefined) {
+    if (typeof tls.passphrase !== 'string') throw new TypeError('server tls.passphrase must be a string');
+    out.passphrase = tls.passphrase;
+  }
+  if (tls.requestCert !== undefined) {
+    if (typeof tls.requestCert !== 'boolean') throw new TypeError('server tls.requestCert must be boolean');
+    out.requestCert = tls.requestCert;
+  } else {
+    out.requestCert = false;
+  }
+  if (tls.rejectUnauthorized !== undefined) {
+    if (typeof tls.rejectUnauthorized !== 'boolean') throw new TypeError('server tls.rejectUnauthorized must be boolean');
+    out.rejectUnauthorized = tls.rejectUnauthorized;
+  } else {
+    out.rejectUnauthorized = true;
+  }
+  const minVersion = tls.minVersion === undefined ? 'TLSv1.3' : tls.minVersion;
+  if (!TLS_VERSION_ORDER.has(minVersion)) throw new TypeError('server tls.minVersion must be TLSv1.2 or TLSv1.3');
+  out.minVersion = minVersion;
+  if (tls.maxVersion !== undefined) {
+    if (!TLS_VERSION_ORDER.has(tls.maxVersion)) throw new TypeError('server tls.maxVersion must be TLSv1.2 or TLSv1.3');
+    if (TLS_VERSION_ORDER.get(minVersion) > TLS_VERSION_ORDER.get(tls.maxVersion)) {
+      throw new RangeError('server tls.minVersion must be <= tls.maxVersion');
+    }
+    out.maxVersion = tls.maxVersion;
+  }
+  return out;
+}
+
+function normalizeFingerprintSet(value) {
+  if (value === null || value === undefined) return null;
+  let entries;
+  if (Array.isArray(value)) entries = value;
+  else if (value instanceof Set) entries = [...value];
+  else throw new TypeError('allowedClientFingerprints must be an array or Set of SHA-256 fingerprints');
+  if (!entries.length) throw new RangeError('allowedClientFingerprints must not be empty');
+  const out = new Set();
+  for (const raw of entries) {
+    if (typeof raw !== 'string') throw new TypeError('client fingerprint must be a SHA-256 hex string');
+    const fp = raw.replace(/:/g, '').trim().toLowerCase();
+    if (!FINGERPRINT_RE.test(fp)) throw new TypeError(`invalid SHA-256 fingerprint: ${raw}`);
+    out.add(fp);
+  }
+  return out;
+}
+
+function peerCertificateFingerprint(req) {
+  const socket = req && req.socket;
+  if (!socket || typeof socket.getPeerCertificate !== 'function') return null;
+  let cert;
+  try { cert = socket.getPeerCertificate(); } catch { cert = null; }
+  if (!cert || !Buffer.isBuffer(cert.raw) || !cert.raw.length) return null;
+  return crypto.createHash('sha256').update(cert.raw).digest('hex');
+}
+
+function secureTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 function sendJson(res, status, body) {
   const data = JSON.stringify(body);
@@ -82,6 +173,7 @@ function feeRecordFromBody(body) {
 async function proxyToLeaderRequest({
   initialBaseUrl, method, pathWithQuery, rawBody, incomingHeaders,
   timeoutMs, hopsUsed, maxRedirects, peerUrls, maxResponseBytes,
+  tls, retries, retryDelayMs, maxRetryDelayMs,
 }) {
   let baseUrl = normalizeHttpBaseUrl(initialBaseUrl);
   let hop = hopsUsed;
@@ -95,13 +187,15 @@ async function proxyToLeaderRequest({
     const fwdHeaders = { 'X-Raft-Proxy-Hop': String(hop + 1) };
     if (incomingHeaders['content-type']) fwdHeaders['Content-Type'] = incomingHeaders['content-type'];
     if (incomingHeaders['x-ledger-admin-token']) fwdHeaders['X-Ledger-Admin-Token'] = incomingHeaders['x-ledger-admin-token'];
-    const res = await httpRequest(targetUrl, {
+    const out = await httpRequestWithRetry(targetUrl, {
       method,
       headers: fwdHeaders,
       body: rawBody && rawBody.length ? rawBody : null,
       timeoutMs,
       maxResponseBytes,
-    });
+      tls,
+    }, { retries, retryDelayMs, maxRetryDelayMs });
+    const res = out.res;
     if (res.status === 421) {
       const text = res.body.toString('utf8');
       let parsed = null;
@@ -112,14 +206,16 @@ async function proxyToLeaderRequest({
       if (hint && hop + 1 < maxRedirects) {
         let nextBase = null;
         try { nextBase = normalizeHttpBaseUrl(String(hint)); } catch { nextBase = null; }
-        if (nextBase && nextBase !== baseUrl) {
+        const downgrade = Boolean(nextBase) && !nextBase.startsWith('https://')
+          && (Boolean(tls) || baseUrl.startsWith('https://'));
+        if (nextBase && !downgrade && nextBase !== baseUrl) {
           baseUrl = nextBase;
           hop += 1;
           continue;
         }
       }
     }
-    return { status: res.status, headers: res.headers, body: res.body, hops: hop + 1 };
+    return { status: res.status, headers: res.headers, body: res.body, hops: hop + 1, attempts: out.attempts };
   }
 }
 
@@ -150,6 +246,12 @@ export function createLedgerHttpServer({
   proxyMaxRedirects = DEFAULT_PROXY_REDIRECT_LIMIT,
   clusterToken = '',
   maxRaftBodyBytes = DEFAULT_MAX_RAFT_BODY,
+  tls = null,
+  outboundTls = null,
+  allowedClientFingerprints = null,
+  proxyRetries = 0,
+  proxyRetryDelayMs = 50,
+  proxyMaxRetryDelayMs = 1000,
 } = {}) {
   if (!ledger) throw new Error('ledger required');
   if (typeof linearizableReads !== 'boolean') throw new TypeError('linearizableReads must be boolean');
@@ -160,15 +262,44 @@ export function createLedgerHttpServer({
   if (typeof clusterToken !== 'string') throw new TypeError('clusterToken must be a string');
   if (!Number.isInteger(maxRaftBodyBytes) || maxRaftBodyBytes < 1) throw new RangeError('maxRaftBodyBytes must be an integer >= 1');
   if (typeof adminToken !== 'string') throw new TypeError('adminToken must be a string');
+  const serverTls = normalizeServerTlsOptions(tls);
+  const allowedClientFingerprintSet = normalizeFingerprintSet(allowedClientFingerprints);
+  if (allowedClientFingerprintSet && (!serverTls || !serverTls.requestCert)) {
+    throw new TypeError('allowedClientFingerprints requires server tls with requestCert=true');
+  }
+  let clientTls = normalizeTlsClientOptions(outboundTls);
+  if (!clientTls && serverTls) {
+    const derived = {
+      key: serverTls.key, cert: serverTls.cert, minVersion: serverTls.minVersion, rejectUnauthorized: true,
+    };
+    if (serverTls.ca !== undefined) derived.ca = serverTls.ca;
+    if (serverTls.maxVersion !== undefined) derived.maxVersion = serverTls.maxVersion;
+    if (serverTls.passphrase !== undefined) derived.passphrase = serverTls.passphrase;
+    clientTls = normalizeTlsClientOptions(derived);
+  }
+  const proxyRetry = normalizeRetryOptions({
+    retries: proxyRetries, retryDelayMs: proxyRetryDelayMs, maxRetryDelayMs: proxyMaxRetryDelayMs,
+  });
   const normalizedPeerUrls = normalizePeerUrlMap(peerUrls);
+  if ((serverTls || clientTls) && Object.values(normalizedPeerUrls).some((url) => !url.startsWith('https://'))) {
+    throw new TypeError('tls requires https peerUrls');
+  }
   const useLinearizableReads = linearizableReads && typeof ledger.linearizableRead === 'function';
   const readLedger = (method, args) => {
     if (useLinearizableReads) return ledger.linearizableRead(method, args);
     return ledger[method](...args);
   };
-  return http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     let rawBody = null;
     try {
+      if (allowedClientFingerprintSet) {
+        const fp = peerCertificateFingerprint(req);
+        const authorized = Boolean(req.socket && /** @type {any} */ (req.socket).authorized === true);
+        if (!authorized || !fp || !allowedClientFingerprintSet.has(fp)) {
+          sendJson(res, 403, { ok: false, error: { code: 'CLIENT_CERT_FORBIDDEN', message: 'allowed client certificate required' } });
+          return;
+        }
+      }
       const url = new URL(req.url, 'http://localhost');
       const path = url.pathname;
       const method = req.method || 'GET';
@@ -179,7 +310,7 @@ export function createLedgerHttpServer({
       const readJson = () => parseJsonBody(rawBody || '');
 
       if (isRaftRpc) {
-        if (clusterToken && (req.headers['x-raft-cluster-token'] || '') !== clusterToken) {
+        if (clusterToken && !secureTokenEqual(String(req.headers['x-raft-cluster-token'] || ''), clusterToken)) {
           sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'cluster token required' } });
           return;
         }
@@ -205,7 +336,7 @@ export function createLedgerHttpServer({
       }
       const adminCheck = () => {
         if (!adminToken) return true;
-        return (req.headers['x-ledger-admin-token'] || '') === adminToken;
+        return secureTokenEqual(String(req.headers['x-ledger-admin-token'] || ''), adminToken);
       };
       if (method === 'POST' && (path === '/raft/snapshot' || path === '/raft/backup')) {
         if (!adminCheck()) { sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'admin token required' } }); return; }
@@ -385,6 +516,10 @@ export function createLedgerHttpServer({
               maxRedirects: proxyMaxRedirects,
               peerUrls: normalizedPeerUrls,
               maxResponseBytes: maxRaftBodyBytes,
+              tls: clientTls,
+              retries: proxyRetry.retries,
+              retryDelayMs: proxyRetry.retryDelayMs,
+              maxRetryDelayMs: proxyRetry.maxRetryDelayMs,
             });
             if (proxied) {
               relayProxyResponse(res, proxied, selfId);
@@ -393,7 +528,11 @@ export function createLedgerHttpServer({
           } catch (proxyErr) {
             sendJson(res, 502, {
               ok: false,
-              error: { code: 'LEADER_PROXY_FAILED', message: String(proxyErr && proxyErr.message ? proxyErr.message : proxyErr) },
+              error: {
+                code: 'LEADER_PROXY_FAILED',
+                message: String(proxyErr && proxyErr.message ? proxyErr.message : proxyErr),
+                attempts: Number(proxyErr && proxyErr.attempts) || 1,
+              },
             });
             return;
           }
@@ -422,7 +561,8 @@ export function createLedgerHttpServer({
       }
       sendJson(res, status, { ok: false, error: errorBody });
     }
-  });
+  };
+  return serverTls ? https.createServer(serverTls, handler) : http.createServer(handler);
 }
 
 export function normalizePubkeyHex(pubkey) {

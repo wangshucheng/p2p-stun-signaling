@@ -32,6 +32,20 @@
  *   P2P_RAFT_TICK_MS (default 25), P2P_RAFT_READ_TIMEOUT_MS (default 2000)
  *   P2P_RAFT_SNAPSHOT_INTERVAL_MS (default 60000; 0 disables periodic snapshots)
  *   P2P_RAFT_PROXY_TO_LEADER (default true), P2P_RAFT_PROXY_MAX_REDIRECTS (default 2)
+ *   P2P_RAFT_RPC_RETRIES (default 1), P2P_RAFT_RPC_RETRY_DELAY_MS (default 50),
+ *   P2P_RAFT_RPC_MAX_RETRY_DELAY_MS (default 1000; connection errors/HTTP 5xx only)
+ *   P2P_RAFT_PROXY_RETRIES (default 1), P2P_RAFT_PROXY_RETRY_DELAY_MS (default 50),
+ *   P2P_RAFT_PROXY_MAX_RETRY_DELAY_MS (default 1000; connect errors any method,
+ *     request/response errors GET/HEAD only to avoid duplicate writes)
+ *   P2P_LEDGER_TLS_CERT/P2P_LEDGER_TLS_KEY/P2P_LEDGER_TLS_CA (file paths; cert+key enable
+ *     HTTPS listener and outbound Raft/proxy TLS, CA verifies peers/admin clients)
+ *   P2P_LEDGER_TLS_REQUEST_CERT (default false; require client certs for mTLS)
+ *   P2P_LEDGER_TLS_REJECT_UNAUTHORIZED (default true; outbound server cert check and
+ *     server-side client cert rejection when REQUEST_CERT=true)
+ *   P2P_LEDGER_TLS_MIN_VERSION/P2P_LEDGER_TLS_MAX_VERSION (default TLSv1.3 min)
+ *   P2P_LEDGER_TLS_SERVERNAME (optional outbound SNI override)
+ *   P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS (optional comma-separated SHA-256 hex
+ *     allowlist for mTLS client certificates; requires REQUEST_CERT=true)
  *   P2P_LEDGER_LINEARIZABLE_READS (default true in raft mode)
  */
 import path from 'node:path';
@@ -102,6 +116,41 @@ function buildPgTlsOptions(ssl) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+function buildLedgerTlsConfig() {
+  const names = [
+    'P2P_LEDGER_TLS_CERT', 'P2P_LEDGER_TLS_KEY', 'P2P_LEDGER_TLS_CA',
+    'P2P_LEDGER_TLS_REQUEST_CERT', 'P2P_LEDGER_TLS_REJECT_UNAUTHORIZED',
+    'P2P_LEDGER_TLS_MIN_VERSION', 'P2P_LEDGER_TLS_MAX_VERSION',
+    'P2P_LEDGER_TLS_SERVERNAME', 'P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS',
+  ];
+  const anySet = names.some((name) => process.env[name] !== undefined && process.env[name] !== '');
+  if (!anySet) return null;
+  if (!process.env.P2P_LEDGER_TLS_CERT || !process.env.P2P_LEDGER_TLS_KEY) {
+    throw new Error('P2P_LEDGER_TLS_CERT and P2P_LEDGER_TLS_KEY are required to enable TLS');
+  }
+  const cert = readTlsFilePath('P2P_LEDGER_TLS_CERT');
+  const key = readTlsFilePath('P2P_LEDGER_TLS_KEY');
+  const ca = readTlsFilePath('P2P_LEDGER_TLS_CA');
+  const requestCert = readBool('P2P_LEDGER_TLS_REQUEST_CERT', false);
+  const rejectUnauthorized = readBool('P2P_LEDGER_TLS_REJECT_UNAUTHORIZED', true);
+  const minVersion = process.env.P2P_LEDGER_TLS_MIN_VERSION || 'TLSv1.3';
+  const maxVersion = process.env.P2P_LEDGER_TLS_MAX_VERSION || undefined;
+  const servername = process.env.P2P_LEDGER_TLS_SERVERNAME || undefined;
+  const serverTls = { key, cert, requestCert, rejectUnauthorized, minVersion };
+  const outboundTls = { key, cert, rejectUnauthorized, minVersion };
+  if (ca) { serverTls.ca = ca; outboundTls.ca = ca; }
+  if (maxVersion) { serverTls.maxVersion = maxVersion; outboundTls.maxVersion = maxVersion; }
+  if (servername) outboundTls.servername = servername;
+  let allowedClientFingerprints = null;
+  const rawFp = process.env.P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS || '';
+  if (rawFp.trim()) {
+    allowedClientFingerprints = rawFp.split(',').map((s) => s.trim()).filter(Boolean);
+    if (!allowedClientFingerprints.length) throw new Error('P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS is empty');
+    if (!requestCert) throw new Error('P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS requires P2P_LEDGER_TLS_REQUEST_CERT=true');
+  }
+  return { serverTls, outboundTls, allowedClientFingerprints };
+}
+
 function logBanner(payload) {
   console.log(JSON.stringify(payload));
 }
@@ -109,10 +158,19 @@ function logBanner(payload) {
 async function startWalMode({ port, host, adminToken, seedHex }) {
   const walPath = process.env.P2P_LEDGER_WAL || path.join(ROOT, 'data', 'ledger.wal.jsonl');
   const ledger = new LedgerService({ walPath, ledgerSeed: seedHex });
-  const server = createLedgerHttpServer({ ledger, adminToken });
+  const tlsConfig = buildLedgerTlsConfig();
+  const server = createLedgerHttpServer({
+    ledger,
+    adminToken,
+    tls: tlsConfig ? tlsConfig.serverTls : null,
+    allowedClientFingerprints: tlsConfig ? tlsConfig.allowedClientFingerprints : null,
+  });
   server.listen(port, host, () => {
     logBanner({
       ok: true, service: 'pummel-chain-ledger', mode: 'wal', host, port,
+      scheme: tlsConfig ? 'https' : 'http',
+      tls: Boolean(tlsConfig),
+      mtls: Boolean(tlsConfig && tlsConfig.serverTls.requestCert),
       walPath, adminTokenSet: !!process.env.P2P_LEDGER_ADMIN_TOKEN,
       ledgerPubkey: ledger.ledgerKey.publicKeyHex,
       events: ledger.events.length,
@@ -132,6 +190,15 @@ async function startRaftMode({ port, host, adminToken, seed }) {
   const { ids: peers, urls: peerUrls } = parseRaftPeerList(process.env.P2P_RAFT_PEERS || '', {
     selfId: id, selfUrl: advertiseUrl,
   });
+  const tlsConfig = buildLedgerTlsConfig();
+  if (tlsConfig) {
+    for (const [peerId, peerUrl] of Object.entries(peerUrls)) {
+      if (!peerUrl.startsWith('https://')) throw new Error(`P2P_LEDGER_TLS_CERT/KEY requires https peer URL for ${peerId}`);
+    }
+    if (advertiseUrl && !advertiseUrl.startsWith('https://')) {
+      throw new Error('P2P_LEDGER_TLS_CERT/KEY requires https P2P_LEDGER_ADVERTISE_URL');
+    }
+  }
   const clusterToken = process.env.P2P_RAFT_CLUSTER_TOKEN || '';
   const pgHost = process.env.P2P_RAFT_PG_HOST || '';
   const storageMode = (process.env.P2P_RAFT_STORAGE || (pgHost ? 'postgres' : 'file')).toLowerCase();
@@ -144,6 +211,14 @@ async function startRaftMode({ port, host, adminToken, seed }) {
   const proxyMaxRedirects = readInt('P2P_RAFT_PROXY_MAX_REDIRECTS', 2, { min: 0 });
   const proxyTimeoutMs = readInt('P2P_RAFT_PROXY_TIMEOUT_MS', 5000, { min: 1 });
   const raftRpcTimeoutMs = readInt('P2P_RAFT_RPC_TIMEOUT_MS', 2000, { min: 1 });
+  const rpcRetries = readInt('P2P_RAFT_RPC_RETRIES', 1, { min: 0 });
+  const rpcRetryDelayMs = readInt('P2P_RAFT_RPC_RETRY_DELAY_MS', 50, { min: 0 });
+  const rpcMaxRetryDelayMs = readInt('P2P_RAFT_RPC_MAX_RETRY_DELAY_MS', 1000, { min: 0 });
+  if (rpcMaxRetryDelayMs < rpcRetryDelayMs) throw new RangeError('P2P_RAFT_RPC_MAX_RETRY_DELAY_MS must be >= P2P_RAFT_RPC_RETRY_DELAY_MS');
+  const proxyRetries = readInt('P2P_RAFT_PROXY_RETRIES', 1, { min: 0 });
+  const proxyRetryDelayMs = readInt('P2P_RAFT_PROXY_RETRY_DELAY_MS', 50, { min: 0 });
+  const proxyMaxRetryDelayMs = readInt('P2P_RAFT_PROXY_MAX_RETRY_DELAY_MS', 1000, { min: 0 });
+  if (proxyMaxRetryDelayMs < proxyRetryDelayMs) throw new RangeError('P2P_RAFT_PROXY_MAX_RETRY_DELAY_MS must be >= P2P_RAFT_PROXY_RETRY_DELAY_MS');
   const maxRaftBodyBytes = readInt('P2P_RAFT_MAX_BODY_BYTES', 16 * 1024 * 1024, { min: 1024 });
   const linearizableReads = readBool('P2P_LEDGER_LINEARIZABLE_READS', true);
   const proxyToLeader = readBool('P2P_RAFT_PROXY_TO_LEADER', true);
@@ -199,7 +274,14 @@ async function startRaftMode({ port, host, adminToken, seed }) {
       if (peerId !== id && !peerUrls[peerId]) throw new Error(`missing peer URL for ${peerId}`);
     }
     transport = new RaftHttpTransport({
-      selfId: id, peerUrls, token: clusterToken, timeoutMs: raftRpcTimeoutMs,
+      selfId: id,
+      peerUrls,
+      token: clusterToken,
+      timeoutMs: raftRpcTimeoutMs,
+      tls: tlsConfig ? tlsConfig.outboundTls : null,
+      retries: rpcRetries,
+      retryDelayMs: rpcRetryDelayMs,
+      maxRetryDelayMs: rpcMaxRetryDelayMs,
     });
   }
 
@@ -233,6 +315,12 @@ async function startRaftMode({ port, host, adminToken, seed }) {
     proxyMaxRedirects,
     clusterToken,
     maxRaftBodyBytes,
+    tls: tlsConfig ? tlsConfig.serverTls : null,
+    outboundTls: tlsConfig ? tlsConfig.outboundTls : null,
+    allowedClientFingerprints: tlsConfig ? tlsConfig.allowedClientFingerprints : null,
+    proxyRetries,
+    proxyRetryDelayMs,
+    proxyMaxRetryDelayMs,
   });
 
   let ticking = false;
@@ -269,6 +357,13 @@ async function startRaftMode({ port, host, adminToken, seed }) {
       mode: 'raft',
       host,
       port,
+      scheme: tlsConfig ? 'https' : 'http',
+      tls: Boolean(tlsConfig),
+      mtls: Boolean(tlsConfig && tlsConfig.serverTls.requestCert),
+      tlsMinVersion: tlsConfig ? tlsConfig.serverTls.minVersion : null,
+      clientCertAllowlist: tlsConfig && tlsConfig.allowedClientFingerprints ? tlsConfig.allowedClientFingerprints.length : 0,
+      rpcRetries,
+      proxyRetries,
       adminTokenSet: !!process.env.P2P_LEDGER_ADMIN_TOKEN,
       raftId: id,
       peers,
