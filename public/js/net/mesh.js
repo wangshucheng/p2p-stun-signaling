@@ -2,6 +2,9 @@ import { ApiError } from './api.js';
 
 /** Default interval for ICE path re-probing when a peer falls back to relay/TURN. */
 export const DEFAULT_ICE_REPROBE_MS = 30000;
+export const DEFAULT_RECONNECT_MIN_MS = 250;
+export const DEFAULT_RECONNECT_MAX_MS = 5000;
+export const DEFAULT_RECONNECT_JITTER = 0.2;
 
 /**
  * Inspect an `RTCPeerConnection.getStats()` report and return true when the selected
@@ -71,7 +74,20 @@ export function planBroadcast(targets, isOpen, { forceRelay = false } = {}) {
  * - Handles join/leave/kick/host-change notifications from the poll stream.
  */
 export class PartyMesh {
-  constructor({ api, peerId, hostPeerId = null, peers = [], onEvent = (type = '', payload = null) => {}, forceRelay = false, iceReprobeMs = DEFAULT_ICE_REPROBE_MS }) {
+  constructor({
+    api,
+    peerId,
+    hostPeerId = null,
+    peers = [],
+    onEvent = (type = '', payload = null) => {},
+    forceRelay = false,
+    iceReprobeMs = DEFAULT_ICE_REPROBE_MS,
+    reconnect = true,
+    reconnectMinMs = DEFAULT_RECONNECT_MIN_MS,
+    reconnectMaxMs = DEFAULT_RECONNECT_MAX_MS,
+    reconnectJitter = DEFAULT_RECONNECT_JITTER,
+    random = Math.random,
+  }) {
     this.api = api;
     this.peerId = peerId;
     this.hostPeerId = hostPeerId || null;
@@ -85,6 +101,22 @@ export class PartyMesh {
     if (typeof probeMs !== 'number') throw new TypeError('iceReprobeMs must be a number or false');
     if (!Number.isFinite(probeMs) || probeMs < 0) throw new RangeError('iceReprobeMs must be finite and >= 0');
     this.iceReprobeMs = probeMs;
+    if (typeof reconnect !== 'boolean') throw new TypeError('reconnect must be a boolean');
+    if (typeof reconnectMinMs !== 'number' || !Number.isFinite(reconnectMinMs) || reconnectMinMs < 0) {
+      throw new RangeError('reconnectMinMs must be a finite number >= 0');
+    }
+    if (typeof reconnectMaxMs !== 'number' || !Number.isFinite(reconnectMaxMs) || reconnectMaxMs < reconnectMinMs) {
+      throw new RangeError('reconnectMaxMs must be finite and >= reconnectMinMs');
+    }
+    if (typeof reconnectJitter !== 'number' || !Number.isFinite(reconnectJitter) || reconnectJitter < 0 || reconnectJitter > 1) {
+      throw new RangeError('reconnectJitter must be a finite number in 0..1');
+    }
+    if (typeof random !== 'function') throw new TypeError('random must be a function');
+    this.reconnect = reconnect;
+    this.reconnectMinMs = reconnectMinMs;
+    this.reconnectMaxMs = reconnectMaxMs;
+    this.reconnectJitter = reconnectJitter;
+    this._random = random;
     this.relayTx = 0;
     this.relayRx = 0;
     this.iceReprobeTicks = 0;
@@ -92,6 +124,13 @@ export class PartyMesh {
     this.iceReprobeRestarts = 0;
     this.iceReprobeSkips = 0;
     this.iceReprobeErrors = 0;
+    this.reconnectScheduled = 0;
+    this.reconnectTicks = 0;
+    this.reconnectOffers = 0;
+    this.reconnectSuccesses = 0;
+    this.reconnectCancels = 0;
+    this.reconnectLastReason = null;
+    this.reconnectLastDelayMs = null;
     this.links = new Map();
     this.seq = 0;
     this.running = false;
@@ -102,6 +141,10 @@ export class PartyMesh {
     this._reprobeTimer = null;
     this._reprobeInFlight = false;
     this._renegotiating = new Set();
+    /** @type {any} */
+    this._reconnectTimer = null;
+    this._reconnectAttempts = 0;
+    this._reconnectPeerId = null;
   }
 
   setSeq(seq) { this.seq = Number(seq) || 0; }
@@ -143,11 +186,78 @@ export class PartyMesh {
   stop() {
     this.running = false;
     this._stopReprobeTimer();
+    this._clearReconnect({ countCancel: false, resetAttempts: true });
     this._reprobeInFlight = false;
     this._renegotiating.clear();
     if (this._abort) this._abort.abort();
     this._abort = null;
     for (const id of [...this.links.keys()]) this._dropLink(id);
+  }
+
+  /* ------------------------------ auto reconnect ------------------------------ */
+
+  _reconnectDelayMs(attemptIndex) {
+    const base = Math.min(this.reconnectMaxMs, this.reconnectMinMs * (2 ** Math.min(Math.max(0, attemptIndex), 30)));
+    const raw = Number(this._random());
+    const normalized = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+    const jitter = (normalized * 2 - 1) * this.reconnectJitter;
+    return Math.max(0, Math.min(this.reconnectMaxMs, Math.round(base * (1 + jitter))));
+  }
+
+  _clearReconnect({ countCancel = true, resetAttempts = false } = {}) {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+      if (countCancel) this.reconnectCancels += 1;
+    }
+    if (resetAttempts) {
+      this._reconnectAttempts = 0;
+      this._reconnectPeerId = null;
+    }
+  }
+
+  /** Arm one jittered exponential-backoff reconnect timer for the guest->host link. */
+  _scheduleReconnect(peerId, reason = 'link-failed') {
+    if (!this.reconnect || !this.running || this.forceRelay) return false;
+    if (!peerId || peerId === this.peerId || peerId !== this.hostPeerId) return false;
+    if (!this.peers.some((p) => p.peerId === peerId)) return false;
+    if (this._reconnectTimer) return false;
+    const delay = this._reconnectDelayMs(this._reconnectAttempts);
+    this._reconnectPeerId = peerId;
+    this.reconnectLastReason = reason;
+    this.reconnectLastDelayMs = delay;
+    this.reconnectScheduled += 1;
+    /** @type {any} */
+    const timer = setTimeout(() => this._onReconnectTick(), delay);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    this._reconnectTimer = timer;
+    return true;
+  }
+
+  _onReconnectTick() {
+    this._reconnectTimer = null;
+    if (!this.running || this.forceRelay) return;
+    const peerId = this._reconnectPeerId;
+    if (!peerId || peerId !== this.hostPeerId || peerId === this.peerId) return;
+    if (!this.peers.some((p) => p.peerId === peerId)) {
+      this._clearReconnect({ countCancel: false, resetAttempts: true });
+      return;
+    }
+    if (this.isOpen(peerId)) {
+      this._clearReconnect({ countCancel: false, resetAttempts: true });
+      return;
+    }
+    this._reconnectAttempts += 1;
+    this.reconnectTicks += 1;
+    this.reconnectOffers += 1;
+    const reason = this.reconnectLastReason || 'link-failed';
+    this._offerToHost({ reconnect: true }).then((offered) => {
+      if (!offered && this.running && this.hostPeerId === peerId && !this.isOpen(peerId)) {
+        this._scheduleReconnect(peerId, reason);
+      }
+    }).catch(() => {});
+    // Watchdog: if this attempt neither opens nor reports failure promptly, try again with backoff.
+    this._scheduleReconnect(peerId, reason);
   }
 
   /* ------------------------------ ICE re-probing ------------------------------ */
@@ -281,11 +391,14 @@ export class PartyMesh {
     this.peers = peers.map((p) => ({ ...p }));
     const hostChanged = hostPeerId !== this.hostPeerId;
     this.hostPeerId = hostPeerId;
+    if (hostChanged || !this.hostPeerId || this.hostPeerId === this.peerId) {
+      this._clearReconnect({ countCancel: hostChanged, resetAttempts: true });
+    }
     const ids = new Set(this.peers.map((p) => p.peerId));
     for (const id of [...this.links.keys()]) if (!ids.has(id)) this._dropLink(id);
     this._emit('peers', { peers: this.peers, hostPeerId: this.hostPeerId, hostChanged, prevHost });
     if (this.running && !this.forceRelay && this.hostPeerId && this.hostPeerId !== this.peerId) {
-      if (!this.links.has(this.hostPeerId)) this._offerToHost();
+      if (!this.links.has(this.hostPeerId) && !this._reconnectTimer) this._offerToHost();
     }
   }
 
@@ -294,14 +407,17 @@ export class PartyMesh {
     switch (type) {
       case 'peer-left':
         if (data && data.peerId) {
+          if (data.peerId === this.hostPeerId) this._clearReconnect({ resetAttempts: true });
           this._dropLink(data.peerId);
           this._emit('peer-left', { peerId: data.peerId });
         }
         break;
       case 'kicked':
         if (data && data.peerId === this.peerId) {
+          this._clearReconnect({ countCancel: false, resetAttempts: true });
           this._emit('kicked', data);
         } else if (data && data.peerId) {
+          if (data.peerId === this.hostPeerId) this._clearReconnect({ resetAttempts: true });
           this._dropLink(data.peerId);
           this._emit('peer-left', { peerId: data.peerId, reason: 'kicked' });
         }
@@ -311,6 +427,7 @@ export class PartyMesh {
       case 'candidate': this._onCandidate(from, data); break;
       case 'reset':
       case 'bye':
+        if (from === this.hostPeerId) this._clearReconnect({ resetAttempts: true });
         this._dropLink(from);
         this._emit(type, { peerId: from });
         // The host restarted (e.g. page reload): guests immediately offer a fresh connection.
@@ -337,8 +454,11 @@ export class PartyMesh {
       this.api.signal({ type: 'candidate', to: remoteId, data: cand }).catch(() => {});
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        if (this.links.get(remoteId) === link) this._dropLink(remoteId);
+      if ((pc.connectionState === 'failed' || pc.connectionState === 'closed')
+        && this.links.get(remoteId) === link) {
+        const state = pc.connectionState;
+        this._dropLink(remoteId);
+        this._scheduleReconnect(remoteId, `pc-${state}`);
       }
     };
     this.links.set(remoteId, link);
@@ -349,11 +469,23 @@ export class PartyMesh {
     link.dc = dc;
     dc.onopen = () => {
       link.open = true;
+      if (link.remoteId === this.hostPeerId) {
+        const recovered = this._reconnectAttempts > 0 || this._reconnectPeerId === link.remoteId;
+        this._clearReconnect({ countCancel: false, resetAttempts: true });
+        if (recovered) {
+          this.reconnectSuccesses += 1;
+          this._emit('reconnect', { peerId: link.remoteId });
+        }
+      }
       this._emit('link', { peerId: link.remoteId, open: true });
     };
     dc.onclose = () => {
       link.open = false;
       this._emit('link', { peerId: link.remoteId, open: false });
+      if (this.links.get(link.remoteId) === link) {
+        this._dropLink(link.remoteId);
+        this._scheduleReconnect(link.remoteId, 'dc-closed');
+      }
     };
     dc.onmessage = (e) => {
       let data;
@@ -384,23 +516,29 @@ export class PartyMesh {
     }
   }
 
-  async _offerToHost() {
+  async _offerToHost({ reconnect = false } = {}) {
     const hostId = this.hostPeerId;
-    if (!hostId || hostId === this.peerId) return;
-    if (this._offerInFlight.has(hostId)) return;
+    if (!hostId || hostId === this.peerId) return false;
+    if (this._offerInFlight.has(hostId)) return false;
     this._offerInFlight.add(hostId);
+    if (!reconnect && this._reconnectTimer) {
+      this._clearReconnect({ countCancel: true, resetAttempts: true });
+    }
     try {
       this._dropLink(hostId);
       const cfg = await this._rtcConfig();
-      if (!this.running || this.hostPeerId !== hostId) return;
+      if (!this.running || this.hostPeerId !== hostId) return false;
       const link = this._newLink(hostId, cfg);
       const dc = link.pc.createDataChannel('party', { ordered: true });
       this._bindDc(link, dc);
       const offer = await link.pc.createOffer();
       await link.pc.setLocalDescription(offer);
       await this.api.signal({ type: 'offer', to: hostId, data: { sdp: link.pc.localDescription } });
+      return true;
     } catch {
-      /* relay fallback still works */
+      /* relay fallback still works; retry the WebRTC path with backoff */
+      this._scheduleReconnect(hostId, 'offer-failed');
+      return false;
     } finally {
       this._offerInFlight.delete(hostId);
     }
@@ -524,6 +662,19 @@ export class PartyMesh {
       iceReprobeRestarts: this.iceReprobeRestarts,
       iceReprobeSkips: this.iceReprobeSkips,
       iceReprobeErrors: this.iceReprobeErrors,
+      reconnect: this.reconnect,
+      reconnectMinMs: this.reconnectMinMs,
+      reconnectMaxMs: this.reconnectMaxMs,
+      reconnectJitter: this.reconnectJitter,
+      reconnectScheduled: this.reconnectScheduled,
+      reconnectTicks: this.reconnectTicks,
+      reconnectOffers: this.reconnectOffers,
+      reconnectSuccesses: this.reconnectSuccesses,
+      reconnectCancels: this.reconnectCancels,
+      reconnectAttempts: this._reconnectAttempts,
+      reconnectPending: !!this._reconnectTimer,
+      reconnectLastReason: this.reconnectLastReason,
+      reconnectLastDelayMs: this.reconnectLastDelayMs,
       relayCandidateLinks,
     };
   }

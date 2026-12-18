@@ -17,6 +17,7 @@ export const DEFAULT_ACK_MAX_RETRIES = 3;
 export const DEFAULT_MAX_DELIVERED_IDS = 256;
 export const DEFAULT_RELIABLE_MAX_PENDING = 64;
 export const DEFAULT_DELIVERED_ID_TTL_MS = 30000;
+export const DEFAULT_RELAY_FALLBACK_ON_RETRY = true;
 
 function toUint8(bytes, label = 'bytes') {
   if (bytes instanceof Uint8Array) return bytes;
@@ -146,6 +147,7 @@ export class MeshChainTransport {
     maxDeliveredIds = DEFAULT_MAX_DELIVERED_IDS,
     reliableMaxPending = DEFAULT_RELIABLE_MAX_PENDING,
     deliveredIdTtlMs = DEFAULT_DELIVERED_ID_TTL_MS,
+    relayFallbackOnRetry = DEFAULT_RELAY_FALLBACK_ON_RETRY,
     now = () => Date.now(),
     useHostBroadcast = true,
     autoAttach = true,
@@ -178,6 +180,9 @@ export class MeshChainTransport {
     if (typeof deliveredIdTtlMs !== 'number' || !Number.isFinite(deliveredIdTtlMs) || deliveredIdTtlMs < 0) {
       throw new RangeError('deliveredIdTtlMs must be a finite number >= 0');
     }
+    if (typeof relayFallbackOnRetry !== 'boolean') {
+      throw new TypeError('relayFallbackOnRetry must be a boolean');
+    }
 
     const { byLogical, byPeer } = normalizePeerMap(peerIds);
     this.mesh = mesh;
@@ -194,6 +199,7 @@ export class MeshChainTransport {
     this.maxDeliveredIds = maxDeliveredIds;
     this.reliableMaxPending = reliableMaxPending;
     this.deliveredIdTtlMs = deliveredIdTtlMs;
+    this.relayFallbackOnRetry = relayFallbackOnRetry;
     this.useHostBroadcast = !!useHostBroadcast;
     this.selfPeerId = byLogical.get(localId) || localPeerId || mesh.peerId || null;
 
@@ -233,6 +239,7 @@ export class MeshChainTransport {
       reliableTimedOut: 0,
       reliableCancelled: 0,
       reliableRejected: 0,
+      reliableRelayFallbacks: 0,
       retransmitMessages: 0,
       retransmitFragments: 0,
       duplicateDelivered: 0,
@@ -386,13 +393,15 @@ export class MeshChainTransport {
     return tracked;
   }
 
-  _enqueuePeer(peerId, envelopes) {
+  _enqueuePeer(peerId, envelopes, sendOptions = null) {
     const prev = this._peerQueues.get(peerId) || Promise.resolve(true);
     const run = prev.then(async () => {
       let ok = true;
       for (const env of envelopes) {
         try {
-          const routedViaDc = await this.mesh.sendTo(peerId, env);
+          const routedViaDc = sendOptions
+            ? await this.mesh.sendTo(peerId, env, sendOptions)
+            : await this.mesh.sendTo(peerId, env);
           this._stats.chunksSent += 1;
           if (routedViaDc === true) this._stats.dcChunks += 1;
           else this._stats.relayChunks += 1;
@@ -637,7 +646,15 @@ export class MeshChainTransport {
       entry.nextRetryAt = nowMs + this.ackTimeoutMs;
       this._stats.retransmitMessages += 1;
       this._stats.retransmitFragments += entry.envelopes.length;
-      this._enqueuePeer(entry.meshPeerId, entry.envelopes);
+      if (this.relayFallbackOnRetry) {
+        // A DataChannel can look open locally while its peer never receives
+        // (half-open SCTP or a stalled page). Retries bypass that path through
+        // the mesh's relay route; duplicate suppression keeps delivery single.
+        this._stats.reliableRelayFallbacks += 1;
+        this._enqueuePeer(entry.meshPeerId, entry.envelopes, { forceRelay: true });
+      } else {
+        this._enqueuePeer(entry.meshPeerId, entry.envelopes);
+      }
     }
     return expired;
   }
@@ -700,6 +717,7 @@ export class MeshChainTransport {
       reliable: this.reliable,
       ackTimeoutMs: this.ackTimeoutMs,
       ackMaxRetries: this.ackMaxRetries,
+      relayFallbackOnRetry: this.relayFallbackOnRetry,
       inFlight: this._inbound.size,
       queuedPeers: this._peerQueues.size,
       pendingTasks: this._pendingTasks.size,

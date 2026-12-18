@@ -140,7 +140,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 269 项自动化测试（含链/账本/Raft 部署、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议与跨端联合摘要/输入窗口测试）
+npm test                      # 282 项自动化测试（含链/账本/Raft 部署、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议/联合摘要、TLS 1.3 mTLS 矿工 mesh、PartyMesh 自动重连与 reliable relay 回退测试）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
@@ -181,3 +181,4 @@ P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
 - 备份：`npm run chain:backup -- raft-backup http://<任意节点>:8790 backup.json --token=<admin>` 自动重定向到 leader，触发快照并下载带 BLAKE3 摘要与账本 Ed25519 签名的清单；`verify backup.json` 重放校验，`restore backup.json recovered.wal.jsonl --force [--seed=<64hex>]` 还原为单实例 WAL。定期备份可配 cron。
 - 旧单实例 WAL：显式设置 `P2P_LEDGER_MODE=wal P2P_LEDGER_WAL=data/ledger.wal.jsonl`，使用原 WAL 备份命令 `backup/verify/restore`。
 - 仍属零依赖参考实现：无动态成员/pre-vote/leadership transfer、无增量快照、Raft RPC/HTTP 代理默认无生产级 TLS/双向认证/重试封装（cluster token 为明文共享头）；Postgres 连接层已有连接池/事务/迁移/断连重试与可选 `tlsOptions`，但无真实 PostgreSQL 实例 E2E；生产使用请置于可信内网/反向代理 TLS 后并自行评估。
+- 矿工链传输：浏览器页面仍走 `PartyMesh` 的 WebRTC DataChannel + 信令 relay，`PartyMesh` guest→host 默认自动重连（有界指数退避 + 抖动，`reconnect:false`/`?relay=1` 禁用），`MeshChainTransport` reliable 重试默认 `{forceRelay:true}` 回退绕过半死 DataChannel；Node-only `src/chain/tls-mesh.js` 的 `TlsMesh` 提供 TLS 1.3 双向认证可靠流（需自备生产 CA/证书，`tests/fixtures/tls/` 仅测试用），但尚未接入默认页面部署/房间会话，浏览器仍无 QUIC/TLS 1.3；跨端真实输入握手仍走无独立可靠流的应用层信封并允许安全降级。

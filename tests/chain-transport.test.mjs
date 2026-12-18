@@ -25,8 +25,8 @@ class FakeMesh {
   _emit(type, payload) {
     for (const listener of [...this.listeners]) listener(type, payload);
   }
-  async sendTo(peerId, data) {
-    this.sent.push({ kind: 'to', to: peerId, data });
+  async sendTo(peerId, data, options = null) {
+    this.sent.push({ kind: 'to', to: peerId, data, options });
     return this.openLinks.has(peerId);
   }
   sendBroadcast(data) {
@@ -632,4 +632,92 @@ test('transport reliable mode retries until ACK, suppresses duplicates and cance
   assert.equal(await limited.send(new Uint8Array([1])), false);
   assert.equal(limited.stats().reliableRejected, 1);
   assert.equal(limited.stats().pendingReliable, 0);
+});
+
+test('transport reliable retries fall back to relay routing by default and can opt out', async () => {
+  const mapping = ['peer-a', 'peer-b'];
+  assert.throws(
+    () => new MeshChainTransport({ mesh: new FakeMesh('peer-a', 'peer-a'), localId: 0, peerIds: mapping, relayFallbackOnRetry: 'yes' }),
+    /relayFallbackOnRetry/,
+  );
+
+  // Default: first transmission is a normal mesh send; retries force relay to bypass a half-open DataChannel.
+  const meshA = new FakeMesh('peer-a', 'peer-a');
+  const meshB = new FakeMesh('peer-b', 'peer-a');
+  const receivedB = [];
+  let clock = 0;
+  const tA = new MeshChainTransport({
+    mesh: meshA,
+    localId: 0,
+    peerIds: mapping,
+    chunkBytes: 8,
+    maxMessageBytes: 32,
+    maxFragments: 4,
+    reliable: true,
+    ackTimeoutMs: 50,
+    ackMaxRetries: 2,
+    now: () => clock,
+  });
+  const tB = new MeshChainTransport({
+    mesh: meshB,
+    localId: 1,
+    peerIds: mapping,
+    chunkBytes: 8,
+    maxMessageBytes: 32,
+    maxFragments: 4,
+    now: () => clock,
+    onMessage: (bytes) => receivedB.push(bytes),
+  });
+  assert.equal(tA.stats().relayFallbackOnRetry, true);
+  assert.equal(tA.stats().reliableRelayFallbacks, 0);
+
+  assert.equal(await tA.send(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]), { to: 1 }), true);
+  await tA.flush();
+  const initial = meshA.sent.slice();
+  assert.equal(initial.length, 2);
+  assert.ok(initial.every((item) => item.options === null));
+
+  clock = 50;
+  tA.prune();
+  await tA.flush();
+  const retried = meshA.sent.slice(initial.length);
+  assert.equal(retried.length, 2);
+  assert.ok(retried.every((item) => item.to === 'peer-b'));
+  assert.ok(retried.every((item) => item.options && item.options.forceRelay === true));
+  assert.equal(tA.stats().reliableRelayFallbacks, 1);
+  assert.equal(tA.stats().retransmitMessages, 1);
+
+  // The relayed retry is delivered once and its ACK clears the pending entry.
+  assert.equal(tB.receive(retried[0].data, 'peer-a', 'relay'), 'fragment');
+  assert.equal(tB.receive(retried[1].data, 'peer-a', 'relay'), 'delivered');
+  assert.equal(receivedB.length, 1);
+  assert.deepEqual(receivedB[0], new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+  const ack = meshB.sent[meshB.sent.length - 1].data;
+  assert.equal(tA.receive(ack, 'peer-b', 'relay'), 'ack');
+  assert.equal(tA.stats().pendingReliable, 0);
+
+  // Opt out preserves the old behaviour: retries stay on the ordinary send path.
+  const optOutMesh = new FakeMesh('peer-a', 'peer-a');
+  const optOut = new MeshChainTransport({
+    mesh: optOutMesh,
+    localId: 0,
+    peerIds: mapping,
+    reliable: true,
+    ackTimeoutMs: 50,
+    ackMaxRetries: 1,
+    relayFallbackOnRetry: false,
+    now: () => clock,
+  });
+  assert.equal(optOut.stats().relayFallbackOnRetry, false);
+  assert.equal(await optOut.send(new Uint8Array([5]), { to: 1 }), true);
+  await optOut.flush();
+  const beforeRetry = optOutMesh.sent.length;
+  clock = 100;
+  optOut.prune();
+  await optOut.flush();
+  const retryItems = optOutMesh.sent.slice(beforeRetry);
+  assert.equal(retryItems.length, 1);
+  assert.equal(retryItems[0].options, null);
+  assert.equal(optOut.stats().reliableRelayFallbacks, 0);
+  assert.equal(optOut.stats().retransmitMessages, 1);
 });

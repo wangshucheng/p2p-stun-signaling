@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planBroadcast, PartyMesh, candidatePairIsRelay, DEFAULT_ICE_REPROBE_MS } from '../public/js/net/mesh.js';
+import {
+  planBroadcast,
+  PartyMesh,
+  candidatePairIsRelay,
+  DEFAULT_ICE_REPROBE_MS,
+  DEFAULT_RECONNECT_MIN_MS,
+  DEFAULT_RECONNECT_MAX_MS,
+  DEFAULT_RECONNECT_JITTER,
+} from '../public/js/net/mesh.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -378,4 +386,235 @@ test('PartyMesh ICE reprobe options validate, skip on host, and stay disabled fo
   assert.equal(zero.iceReprobeTicks, 0);
   assert.equal(zero.iceReprobeOffers, 0);
   assert.equal(zeroSignals.length, 1, 'no periodic re-offers when reprobing is disabled');
+});
+
+test('PartyMesh reconnect options validate and bounded backoff respects min/max/jitter', (t) => {
+  withFakeRtc(t);
+  assert.equal(DEFAULT_RECONNECT_MIN_MS, 250);
+  assert.equal(DEFAULT_RECONNECT_MAX_MS, 5000);
+  assert.equal(DEFAULT_RECONNECT_JITTER, 0.2);
+  const base = { api: makeApi([]), peerId: 'g1', hostPeerId: 'host', peers: [{ peerId: 'host' }], iceReprobeMs: false };
+  assert.throws(() => new PartyMesh({ ...base, reconnect: 'yes' }), /reconnect must be a boolean/);
+  assert.throws(() => new PartyMesh({ ...base, reconnectMinMs: -1 }), /reconnectMinMs/);
+  assert.throws(() => new PartyMesh({ ...base, reconnectMaxMs: 10, reconnectMinMs: 20 }), /reconnectMaxMs/);
+  assert.throws(() => new PartyMesh({ ...base, reconnectJitter: 1.5 }), /reconnectJitter/);
+  assert.throws(() => new PartyMesh({ ...base, random: 'nope' }), /random must be a function/);
+
+  const mesh = new PartyMesh({ ...base, reconnectMinMs: 25, reconnectMaxMs: 100, reconnectJitter: 0, random: () => 0.5 });
+  assert.deepEqual([0, 1, 2, 3, 10].map((i) => mesh._reconnectDelayMs(i)), [25, 50, 100, 100, 100]);
+  const jittered = new PartyMesh({ ...base, reconnectMinMs: 25, reconnectMaxMs: 100, reconnectJitter: 0.2, random: () => 1 });
+  assert.deepEqual([0, 1, 2, 3].map((i) => jittered._reconnectDelayMs(i)), [30, 60, 100, 100]);
+  const lowJittered = new PartyMesh({ ...base, reconnectMinMs: 25, reconnectMaxMs: 100, reconnectJitter: 0.2, random: () => 0 });
+  assert.deepEqual([0, 1, 2].map((i) => lowJittered._reconnectDelayMs(i)), [20, 40, 80]);
+  const fallbackRandom = new PartyMesh({ ...base, reconnectMinMs: 25, reconnectMaxMs: 100, reconnectJitter: 0, random: () => Number.NaN });
+  assert.equal(fallbackRandom._reconnectDelayMs(0), 25);
+  assert.equal(fallbackRandom.stats().reconnect, true);
+  assert.equal(fallbackRandom.stats().reconnectPending, false);
+});
+
+test('PartyMesh guest auto-reconnects after pc failure, dc close and pc closed with fresh offers', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const events = [];
+  const mesh = new PartyMesh({
+    api: makeApi(signals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }, { peerId: 'g1' }],
+    iceReprobeMs: false,
+    reconnectMinMs: 25,
+    reconnectMaxMs: 100,
+    reconnectJitter: 0,
+    random: () => 0.5,
+    onEvent: (type, payload) => events.push({ type, payload }),
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length === 1), 'initial offer');
+  const first = mesh.links.get('host');
+  first.dc.readyState = 'open';
+  first.dc.onopen();
+  assert.equal(mesh.stats().open, 1);
+  assert.equal(mesh.stats().reconnectSuccesses, 0, 'initial open is not a reconnect');
+
+  // 1) RTCPeerConnection transitions to failed -> link dropped, reconnect timer armed, fresh offer after backoff.
+  first.pc.connectionState = 'failed';
+  first.pc.onconnectionstatechange();
+  assert.equal(mesh.links.has('host'), false);
+  assert.equal(first.pc.closed, true);
+  assert.ok(events.some((e) => e.type === 'link' && e.payload.open === false));
+  assert.equal(mesh.stats().reconnectPending, true);
+  assert.equal(mesh.stats().reconnectLastReason, 'pc-failed');
+  assert.equal(mesh.stats().reconnectLastDelayMs, 25);
+  assert.equal(mesh.stats().reconnectScheduled, 1);
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length >= 2), 'fresh offer after pc-failed');
+  const second = mesh.links.get('host');
+  assert.notEqual(second, first);
+  assert.equal(signals[1].type, 'offer');
+  assert.equal(signals[1].to, 'host');
+  assert.equal(mesh.stats().reconnectTicks, 1);
+  assert.equal(mesh.stats().reconnectOffers, 1);
+  second.dc.readyState = 'open';
+  second.dc.onopen();
+  assert.equal(mesh.stats().reconnectSuccesses, 1);
+  assert.equal(mesh.stats().reconnectAttempts, 0);
+  assert.equal(mesh.stats().reconnectPending, false);
+  assert.ok(events.some((e) => e.type === 'reconnect' && e.payload.peerId === 'host'));
+
+  // 2) DataChannel closes unexpectedly -> link false, link dropped, reconnect succeeds.
+  const linkFalseBefore = events.filter((e) => e.type === 'link' && e.payload.open === false).length;
+  second.dc.readyState = 'closed';
+  second.dc.onclose();
+  assert.equal(mesh.links.has('host'), false);
+  assert.equal(events.filter((e) => e.type === 'link' && e.payload.open === false).length, linkFalseBefore + 1);
+  assert.equal(mesh.stats().reconnectLastReason, 'dc-closed');
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length >= 3), 'fresh offer after dc-closed');
+  const third = mesh.links.get('host');
+  third.dc.readyState = 'open';
+  third.dc.onopen();
+  assert.equal(mesh.stats().reconnectSuccesses, 2);
+  assert.equal(mesh.stats().reconnectTicks, 2);
+  assert.equal(mesh.stats().reconnectOffers, 2);
+
+  // 3) PeerConnection reports closed -> reconnect again.
+  third.pc.connectionState = 'closed';
+  third.pc.onconnectionstatechange();
+  assert.ok(events.some((e) => e.type === 'link' && e.payload.open === false));
+  assert.equal(mesh.stats().reconnectLastReason, 'pc-closed');
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length >= 4), 'fresh offer after pc-closed');
+  const fourth = mesh.links.get('host');
+  assert.notEqual(fourth, third);
+  assert.ok(fourth.pc);
+  const signalsAtStop = signals.length;
+  mesh.stop();
+  assert.equal(mesh._reconnectTimer, null);
+  assert.equal(mesh.stats().reconnectPending, false);
+  await sleep(50);
+  assert.equal(signals.length, signalsAtStop, 'no reconnect activity after stop()');
+});
+
+test('PartyMesh reconnect cancels on peer-left, resets on host reset and respects reconnect/forceRelay flags', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const mesh = new PartyMesh({
+    api: makeApi(signals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }, { peerId: 'g1' }],
+    iceReprobeMs: false,
+    reconnectMinMs: 40,
+    reconnectMaxMs: 80,
+    reconnectJitter: 0,
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length === 1), 'initial offer');
+  const first = mesh.links.get('host');
+  first.pc.connectionState = 'failed';
+  first.pc.onconnectionstatechange();
+  assert.equal(mesh.stats().reconnectPending, true);
+  const cancelsBefore = mesh.stats().reconnectCancels;
+  mesh._dispatch({ type: 'peer-left', data: { peerId: 'host' } });
+  assert.equal(mesh.stats().reconnectPending, false);
+  assert.equal(mesh.stats().reconnectCancels, cancelsBefore + 1);
+  await sleep(70);
+  assert.equal(signals.length, 1, 'peer-left cancels the pending reconnect timer');
+
+  // Host reset drops the link and immediately sends a fresh offer without waiting for backoff.
+  // Create a pending timer first via another failed link.
+  mesh._applyTopology([{ peerId: 'host' }, { peerId: 'g1' }], 'host');
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length === 2), 'topology re-offer');
+  const second = mesh.links.get('host');
+  second.pc.connectionState = 'failed';
+  second.pc.onconnectionstatechange();
+  assert.equal(mesh.stats().reconnectPending, true);
+  mesh._dispatch({ type: 'reset', from: 'host', data: {} });
+  assert.equal(mesh.stats().reconnectPending, false);
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length === 3), 'reset triggers immediate offer');
+  assert.equal(mesh.stats().reconnectTicks, 0, 'immediate reset offer does not count as a reconnect tick');
+  mesh.stop();
+
+  // reconnect:false disables automatic re-offers after failure.
+  const disabledSignals = [];
+  const disabled = new PartyMesh({
+    api: makeApi(disabledSignals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    iceReprobeMs: false,
+    reconnect: false,
+  });
+  t.after(() => disabled.stop());
+  disabled.start();
+  assert.ok(await waitFor(() => disabled.links.has('host') && disabledSignals.length === 1), 'initial offer');
+  const disabledLink = disabled.links.get('host');
+  disabledLink.pc.connectionState = 'failed';
+  disabledLink.pc.onconnectionstatechange();
+  assert.equal(disabled.stats().reconnectPending, false);
+  assert.equal(disabled.stats().reconnectScheduled, 0);
+  await sleep(30);
+  assert.equal(disabledSignals.length, 1);
+  disabled.stop();
+
+  // forceRelay never schedules reconnect attempts.
+  const relaySignals = [];
+  const relay = new PartyMesh({
+    api: makeApi(relaySignals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    forceRelay: true,
+    iceReprobeMs: false,
+    reconnectMinMs: 5,
+    reconnectMaxMs: 10,
+  });
+  t.after(() => relay.stop());
+  relay.start();
+  assert.equal(relay._scheduleReconnect('host', 'test'), false);
+  assert.equal(relay.stats().reconnectPending, false);
+  await sleep(20);
+  assert.equal(relaySignals.length, 0);
+  relay.stop();
+});
+
+test('PartyMesh reconnects after a signal failure during offer and resets attempts on open', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  let attempts = 0;
+  const api = {
+    ice: async () => ({ iceServers: [] }),
+    signal: async (payload) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('signal unavailable');
+      signals.push(payload);
+      return {};
+    },
+    poll: async () => new Promise(() => {}),
+  };
+  const mesh = new PartyMesh({
+    api,
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    iceReprobeMs: false,
+    reconnectMinMs: 15,
+    reconnectMaxMs: 30,
+    reconnectJitter: 0,
+    random: () => 0.5,
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => signals.length === 1 && mesh.links.has('host')), 'offer retried after signal failure');
+  assert.equal(attempts, 2);
+  assert.equal(mesh.stats().reconnectScheduled, 2, 'first timer plus the next watchdog armed on the tick');
+  assert.equal(mesh.stats().reconnectTicks, 1);
+  assert.equal(mesh.stats().reconnectOffers, 1);
+  assert.equal(mesh.stats().reconnectLastReason, 'offer-failed');
+  const link = mesh.links.get('host');
+  link.dc.readyState = 'open';
+  link.dc.onopen();
+  assert.equal(mesh.stats().reconnectSuccesses, 1);
+  assert.equal(mesh.stats().reconnectAttempts, 0);
+  mesh.stop();
+  assert.equal(mesh._reconnectTimer, null);
 });
