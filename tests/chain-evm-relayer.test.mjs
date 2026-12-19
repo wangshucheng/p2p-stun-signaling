@@ -1,0 +1,728 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  JsonRpcClient,
+  RpcError,
+  EvmRelayer,
+  toBigInt,
+  normalizeAddress,
+  normalizeHex,
+  extractArtifactBytecode,
+  descriptorToJson,
+  descriptorFromJson,
+  buildOpenParams,
+  openValue,
+  signSettlement,
+} from '../src/chain/evm-relayer.js';
+import {
+  SELECTORS,
+  encodeOpenCalldata,
+  encodeJoinCalldata,
+  encodeSettleCalldata,
+  encodeWithdrawCalldata,
+  encodeChallengeCalldata,
+  encodeResolveDisputeCalldata,
+  encodeResolveFrozenCalldata,
+  encodeSetValidatorsCalldata,
+  encodeSetTreasuryCalldata,
+  encodeSetArbiterCalldata,
+  encodeSettlementDeployData,
+  computeCreateAddress,
+} from '../src/chain/evm-tx.js';
+import {
+  EVM_FEE_CREATE,
+  EVM_FEE_JOIN,
+  buildEvmSettlement,
+  keccak256Hex,
+  settlementDigest,
+} from '../src/chain/evm-settlement.js';
+import { addressFromPrivateKey, verifyDigest } from '../src/chain/secp256k1.js';
+import { bytesToHex, hexToBytes, utf8, zeroBytes } from '../src/chain/bytes.js';
+import { encodeEndBlock, PROTOCOL_VERSION } from '../src/chain/protocol.js';
+import { buildRoomChainSession } from '../src/chain/room-chain.js';
+
+// Goldens (digest / sigs / selectors) were cross-checked against viem and PummelSettlement.sol
+// on a local EVM — see tests/chain-evm-tx.test.mjs and docs/evm-l2-settlement.md §17.
+const SID = '00112233445566778899aabbccddeeff';
+const CONTRACT = '0xabcdef0123456789abcdef0123456789abcdef01';
+const KEY1 = '0x' + '0'.repeat(63) + '1';
+const KEY2 = '0x' + '0'.repeat(63) + '2';
+const KEY11 = '0x' + '11'.repeat(32);
+const ADDR1 = '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf';
+const ADDR2 = '0x2b5ad5c4795c026514f8317c7a215e218dccd6cf';
+const ADDR11 = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+
+const sampleSettlement = () => ({
+  sessionId: SID,
+  lastEpoch: 7,
+  lastBlockHash: keccak256Hex(utf8('lb')),
+  stateRoot: keccak256Hex(utf8('sr')),
+  headerRoot: keccak256Hex(utf8('hr')),
+  rewards: [100n, 200n, 300n, 400n],
+  prize: 500n,
+  totalFee: 15n,
+  winner: 1,
+  result: 0,
+});
+
+// EndBlock payload fixtures (same shape as tests/chain-evm-settlement.test.mjs)
+const endBlockHex = ({
+  sessionId = SID, lastEpoch = 120, lastBlockHash = keccak256Hex(utf8('last-block')),
+  totalFee = 15n, result = 0, minerSigs = [],
+} = {}) => bytesToHex(encodeEndBlock({
+  version: PROTOCOL_VERSION,
+  sessionId: hexToBytes(sessionId),
+  lastEpoch,
+  lastBlockHash: hexToBytes(lastBlockHash),
+  rewardsRoot: zeroBytes(32),
+  totalFee,
+  result,
+  minerSigs,
+}));
+const fixtureDescriptor = () => ({
+  sessionIdHex: SID,
+  miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+  params: { rewardPerEpoch: 100 },
+});
+const fixturePayload = (overrides = {}) => ({
+  sessionIdHex: SID,
+  endBlockHex: endBlockHex(),
+  rewards: [
+    { minerId: 7, epochs: 2, amount: '250' },
+    { minerId: 2, epochs: 1, amount: '100' },
+    { minerId: 7, epochs: 1, amount: '50' },
+  ],
+  headersHex: [],
+  lastEpoch: 120,
+  result: 0,
+  winner: 1,
+  ...overrides,
+});
+
+// Mock EIP-1193-style JSON-RPC client (records every call; computes real tx hashes).
+class MockClient {
+  constructor({ receiptStatus = '0x1', neverMine = false, fees = 'full', contractAddress = null } = {}) {
+    this.calls = [];
+    this.receiptStatus = receiptStatus;
+    this.neverMine = neverMine;
+    this.fees = fees;
+    this.contractAddress = contractAddress;
+    this.onCallView = null;
+  }
+
+  async call(method, params = []) {
+    this.calls.push({ method, params });
+    switch (method) {
+      case 'eth_chainId': return '0x7a69'; // 31337
+      case 'eth_getTransactionCount': return '0x5';
+      case 'eth_estimateGas': return '0x186a0'; // 100000
+      case 'eth_getBlockByNumber':
+        return this.fees === 'legacyNoBaseFee' ? {} : { baseFeePerGas: '0x3b9aca00' }; // 1 gwei
+      case 'eth_maxPriorityFeePerGas':
+        if (this.fees === 'noTipRpc') throw new RpcError(method, { code: -32601, message: 'method not found' });
+        return '0x59682f00'; // 1.5 gwei
+      case 'eth_sendRawTransaction':
+        return '0x' + keccak256Hex(hexToBytes(params[0]));
+      case 'eth_getTransactionReceipt':
+        if (this.neverMine) return null;
+        return {
+          transactionHash: params[0],
+          blockNumber: '0x1',
+          status: this.receiptStatus,
+          ...(this.contractAddress ? { contractAddress: this.contractAddress } : {}),
+        };
+      case 'eth_call':
+        return this.onCallView ? this.onCallView(params[0].data) : '0x' + '0'.repeat(64);
+      default:
+        throw new Error(`unexpected RPC ${method}`);
+    }
+  }
+
+  methods() {
+    return this.calls.map((c) => c.method);
+  }
+}
+
+const word64 = (n) => n.toString(16).padStart(64, '0');
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+test('toBigInt / normalizeAddress / normalizeHex', () => {
+  assert.equal(toBigInt(5), 5n);
+  assert.equal(toBigInt('0x10'), 16n);
+  assert.equal(toBigInt('123456789012345678901234567890'), 123456789012345678901234567890n);
+  assert.equal(toBigInt(7n), 7n);
+  assert.throws(() => toBigInt(1.5), RangeError);
+  assert.throws(() => toBigInt('abc'), TypeError);
+  assert.throws(() => toBigInt(null), TypeError);
+
+  assert.equal(normalizeAddress('0x' + 'AB'.repeat(20)), '0x' + 'ab'.repeat(20));
+  assert.equal(normalizeAddress('0x' + 'cd'.repeat(20)), '0x' + 'cd'.repeat(20));
+  assert.throws(() => normalizeAddress('0x1234'), TypeError);
+
+  assert.equal(normalizeHex('0xABcd'), '0xabcd');
+  assert.equal(normalizeHex(new Uint8Array([0x0a, 0xff])), '0x0aff');
+  assert.throws(() => normalizeHex(123), TypeError);
+});
+
+// ---------------------------------------------------------------------------
+// JsonRpcClient
+// ---------------------------------------------------------------------------
+
+test('JsonRpcClient posts JSON-RPC 2.0 with incrementing ids and custom headers', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    seen.push({ url, init, body });
+    return {
+      ok: true,
+      json: async () => ({ jsonrpc: '2.0', id: body.id, result: body.method === 'eth_blockNumber' ? '0x2a' : '0x7a69' }),
+    };
+  };
+  const client = new JsonRpcClient('http://rpc.test', { fetchImpl, headers: { authorization: 'Bearer x' } });
+  assert.equal(await client.call('eth_blockNumber'), '0x2a');
+  assert.equal(await client.call('eth_chainId'), '0x7a69');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].url, 'http://rpc.test');
+  assert.equal(seen[0].init.method, 'POST');
+  assert.equal(seen[0].init.headers['content-type'], 'application/json');
+  assert.equal(seen[0].init.headers.authorization, 'Bearer x');
+  assert.deepEqual(seen[0].body, { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] });
+  assert.deepEqual(seen[1].body, { jsonrpc: '2.0', id: 2, method: 'eth_chainId', params: [] });
+});
+
+test('JsonRpcClient maps RPC errors, bad responses and network failures', async () => {
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === 'eth_call') {
+      return { ok: true, json: async () => ({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'revert', data: '0x1234' } }) };
+    }
+    if (body.method === 'eth_badId') {
+      return { ok: true, json: async () => ({ jsonrpc: '2.0', id: body.id + 1, result: '0x1' }) };
+    }
+    if (body.method === 'eth_http500') return { ok: false, status: 500 };
+    if (body.method === 'eth_badJson') return { ok: true, json: async () => { throw new SyntaxError('bad json'); } };
+    throw new Error('socket hang up');
+  };
+  const client = new JsonRpcClient('http://rpc.test', { fetchImpl });
+  await assert.rejects(() => client.call('eth_call', [{ to: CONTRACT, data: '0x' }]), (err) => {
+    assert.ok(err instanceof RpcError);
+    assert.equal(err.method, 'eth_call');
+    assert.equal(err.code, -32000);
+    assert.equal(err.data, '0x1234');
+    assert.match(err.message, /eth_call failed: revert/);
+    return true;
+  });
+  await assert.rejects(() => client.call('eth_badId'), /response id mismatch/);
+  await assert.rejects(() => client.call('eth_http500'), /HTTP 500/);
+  await assert.rejects(() => client.call('eth_badJson'), /invalid JSON response/);
+  await assert.rejects(() => client.call('eth_net'), /network error: socket hang up/);
+});
+
+// ---------------------------------------------------------------------------
+// descriptor JSON / open params
+// ---------------------------------------------------------------------------
+
+test('descriptorToJson / descriptorFromJson round-trip a real room-chain descriptor', () => {
+  const d = buildRoomChainSession({ roomId: 'evm-relayer-desc', peerIds: ['p0', 'p1', 'p2', 'p3'] });
+  assert.equal(d.ready, true);
+  const json = descriptorToJson(d);
+  assert.equal(json.sessionIdHex, d.sessionIdHex);
+  assert.equal(json.rulesHash, bytesToHex(d.rulesHash));
+  assert.equal(json.genesisHashHex, d.genesisHashHex);
+  assert.equal(json.rewardPerEpoch, d.params.rewardPerEpoch);
+  assert.equal(json.miners.length, 4);
+  assert.deepEqual(json.miners.map((m) => m.id), d.miners.map((m) => m.id));
+  assert.deepEqual(json.miners.map((m) => m.settleAddress), d.miners.map((m) => m.settleAddress));
+  assert.ok(json.miners.every((m) => /^0x[0-9a-f]{40}$/.test(m.settleAddress)));
+  assert.doesNotMatch(JSON.stringify(json), /function|publicKeyHex|privateKey/);
+
+  const round = descriptorFromJson(JSON.parse(JSON.stringify(json)));
+  assert.equal(round.sessionIdHex, d.sessionIdHex);
+  assert.deepEqual(round.rulesHash, d.rulesHash);
+  assert.equal(round.genesisHashHex, d.genesisHashHex);
+  assert.equal(round.params.rewardPerEpoch, d.params.rewardPerEpoch);
+  assert.deepEqual(round.miners.map((m) => m.settleAddress), json.miners.map((m) => m.settleAddress));
+
+  const p = buildOpenParams({ descriptor: round, player1: '0x' + 'ab'.repeat(20), ttlSecs: 60, nowSec: 100 });
+  assert.equal(p.sid, d.sessionIdHex);
+  assert.equal(p.rulesHash, bytesToHex(d.rulesHash));
+  assert.equal(p.genesisHash, d.genesisHashHex);
+
+  assert.throws(() => descriptorFromJson({ ...json, sessionIdHex: 'zz' }), RangeError);
+  assert.throws(() => descriptorFromJson({ ...json, genesisHashHex: '00' }), RangeError);
+  assert.throws(() => descriptorFromJson({ ...json, rulesHash: '00' }), RangeError);
+  assert.throws(() => descriptorToJson({ ...d, rulesHash: new Uint8Array(16) }), RangeError);
+  assert.throws(() => descriptorFromJson(null), TypeError);
+});
+
+test('room-chain settleAddress feeds validator slots and validators[].settleKeyForMiner signs a real settlement', () => {
+  const d = buildRoomChainSession({ roomId: 'evm-relayer-desc', peerIds: ['p0', 'p1', 'p2', 'p3'] });
+  assert.equal(d.ready, true);
+  d.miners.forEach((m, i) => {
+    assert.equal(m.settleAddress, d.settleAddressForMiner(i));
+    assert.equal(m.settleAddress, d.settleKeyForMiner(i).address);
+  });
+  const json = descriptorToJson(d);
+  assert.ok(!JSON.stringify(json).includes(d.settleKeyForMiner(0).privateKeyHex.slice(2)),
+    'settle private keys must never enter descriptor JSON');
+
+  const round = descriptorFromJson(JSON.parse(JSON.stringify(json)));
+  const settlement = buildEvmSettlement({
+    descriptor: round,
+    settlement: {
+      sessionIdHex: d.sessionIdHex,
+      endBlockHex: endBlockHex({ sessionId: d.sessionIdHex }),
+      rewards: [
+        { minerId: 0, epochs: 2, amount: '250' },
+        { minerId: 3, epochs: 1, amount: '100' },
+      ],
+      headersHex: [],
+      lastEpoch: 120, result: 0, winner: 0,
+    },
+    stateRoot: keccak256Hex(utf8('room-chain-state-root')),
+  });
+  // rewards land in slots sorted by miner id (0 and 3), and seats 0..2 form the 3-of-4 quorum
+  assert.deepEqual(settlement.rewards, [250n, 0n, 0n, 100n]);
+  const validatorKeys = [0, 1, 2].map((id) => d.settleKeyForMiner(id).privateKeyHex);
+  const signed = signSettlement({ chainId: 84532, contract: CONTRACT, settlement, validatorKeys });
+  assert.deepEqual(signed.signers, [0, 1, 2].map((id) => d.miners[id].settleAddress));
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(verifyDigest(signed.signers[i], signed.digest, signed.sigs[i]), true);
+  }
+});
+
+test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardScale', () => {
+  const descriptor = {
+    sessionIdHex: SID,
+    rulesHash: new Uint8Array(32).fill(0xaa),
+    genesisHashHex: 'bb'.repeat(32),
+    params: { rewardPerEpoch: 100 },
+    miners: [],
+  };
+  const p = buildOpenParams({ descriptor, player1: '0x' + 'AB'.repeat(20), ttlSecs: 3600, nowSec: 1000, rewardScale: 10n ** 12n });
+  assert.equal(p.sid, SID);
+  assert.equal(p.rulesHash, 'aa'.repeat(32));
+  assert.equal(p.genesisHash, 'bb'.repeat(32));
+  assert.equal(p.player1, '0x' + 'ab'.repeat(20));
+  assert.equal(p.deadline, 4600);
+  assert.equal(p.rewardBudget, 100n * 120n * 10n ** 12n);
+  assert.equal(p.prize, 0n);
+  assert.equal(p.feeCreate, EVM_FEE_CREATE);
+  assert.equal(p.feeJoin, EVM_FEE_JOIN);
+  assert.equal(p.rewardScale, 10n ** 12n);
+  assert.equal(openValue(p), 100n * 120n * 10n ** 12n + 10n);
+
+  // prize scales with rewardScale; an explicit rewardBudget is used verbatim
+  const q = buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), deadline: 5000, prize: 7n, rewardScale: 100n, rewardBudget: 12345n });
+  assert.equal(q.deadline, 5000);
+  assert.equal(q.prize, 700n);
+  assert.equal(q.rewardBudget, 12345n);
+  assert.equal(openValue(q), 12345n + 700n + 10n);
+  // fee overrides pass through; rewardScale 1 by default
+  const r = buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 1, nowSec: 0, feeCreate: 0n, feeJoin: 0n });
+  assert.equal(r.rewardBudget, 12000n);
+  assert.equal(r.feeCreate, 0n);
+  assert.equal(r.feeJoin, 0n);
+  assert.equal(openValue(r), 12000n);
+
+  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20) }), /deadline or ttlSecs/);
+  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 0 }), /deadline or ttlSecs/);
+  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 10, rewardScale: 0n }), RangeError);
+  assert.throws(() => buildOpenParams({ descriptor: { ...descriptor, rulesHash: null }, player1: '0x' + 'ab'.repeat(20), ttlSecs: 10 }), RangeError);
+  assert.throws(() => buildOpenParams({ descriptor, player1: 'nope', ttlSecs: 10 }), TypeError);
+});
+
+// ---------------------------------------------------------------------------
+// signSettlement
+// ---------------------------------------------------------------------------
+
+test('signSettlement golden digest + validator signatures (low-s 65B r||s||v)', () => {
+  const settlement = sampleSettlement();
+  const signed = signSettlement({ chainId: 8453, contract: CONTRACT, settlement, validatorKeys: [KEY1, KEY2, KEY11] });
+  assert.equal(signed.digest, '0x0edef7f05920796aca9462f4771831eb73f330b629d3d3e74cefc1e9862555d7');
+  assert.equal(signed.digestHex, '0edef7f05920796aca9462f4771831eb73f330b629d3d3e74cefc1e9862555d7');
+  assert.equal(signed.digest, '0x' + bytesToHex(settlementDigest({ chainId: 8453, contract: CONTRACT, settlement })));
+  assert.deepEqual(signed.signers, [ADDR1, ADDR2, ADDR11]);
+  assert.deepEqual(signed.sigs, [
+    '0xb2a25e80f05d2f72c6a4ba2ccba021e6e0f26e3c91edddd7fbcf199a10e55c9c43e3bbf2c478a0412fe610e3bac44eed64de6384030e7465bded9023247695cf1b',
+    '0x85219f8f6d11cffbdf7044cef35262787384b0344ad182a74e725fd43a9dee5f6b36ae29f41dd56c9db7b84f59b084b9fcf737d64d423f45190d142e573947a21c',
+    '0x1bf2833f59e0028e4c7df0f97606417c2c0a1cb65d46259dc32d464d582d53846f86a23b5e42a60bd316d8a849c70b3c45e5164cf0b37819ad6c3be521230ba81c',
+  ]);
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(verifyDigest(signed.signers[i], signed.digest, signed.sigs[i]), true);
+    assert.equal(signed.sigs[i].length, 132); // 0x + 65 bytes
+  }
+  // duplicate keys are rejected (would collapse quorum), empty key list rejected
+  assert.throws(() => signSettlement({ chainId: 8453, contract: CONTRACT, settlement, validatorKeys: [KEY1, KEY1, KEY2] }), /duplicate/);
+  assert.throws(() => signSettlement({ chainId: 8453, contract: CONTRACT, settlement, validatorKeys: [] }), TypeError);
+  // digest binds chainId & contract
+  const otherChain = signSettlement({ chainId: 84532, contract: CONTRACT, settlement, validatorKeys: [KEY1] });
+  assert.notEqual(otherChain.digest, signed.digest);
+});
+
+// ---------------------------------------------------------------------------
+// EvmRelayer with mock RPC
+// ---------------------------------------------------------------------------
+
+test('EvmRelayer.openSession: estimates gas, signs EIP-1559 locally, broadcasts, waits for receipt', async () => {
+  const client = new MockClient();
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1 });
+  assert.equal(relayer.address, ADDR1);
+  const params = {
+    sid: SID, rulesHash: 'aa'.repeat(32), genesisHash: 'bb'.repeat(32), player1: '0x' + '22'.repeat(20),
+    deadline: 2000000000, rewardBudget: 30000n, prize: 2000n, feeCreate: 10n, feeJoin: 5n,
+  };
+  const res = await relayer.openSession(params, { pollMs: 1 });
+  assert.deepEqual(client.methods(), [
+    'eth_chainId', 'eth_estimateGas', 'eth_getBlockByNumber', 'eth_maxPriorityFeePerGas',
+    'eth_getTransactionCount', 'eth_sendRawTransaction', 'eth_getTransactionReceipt',
+  ]);
+  const est = client.calls[1].params[0];
+  assert.equal(est.from, ADDR1);
+  assert.equal(est.to, CONTRACT);
+  assert.equal(est.value, '0x' + (32010n).toString(16)); // rewardBudget + prize + feeCreate
+  assert.equal(est.data, '0x' + bytesToHex(encodeOpenCalldata(params)));
+  assert.deepEqual(client.calls[4].params, [ADDR1, 'pending']);
+
+  assert.equal(res.value, 32010n);
+  assert.equal(res.chainId, '31337');
+  assert.equal(res.nonce, 5n);
+  assert.equal(res.gasLimit, 100000n * 125n / 100n + 5000n); // estimate + 25% + 5000
+  assert.equal(res.maxFeePerGas, 2n * 1000000000n + 1500000000n);
+  assert.equal(res.maxPriorityFeePerGas, 1500000000n);
+  assert.ok(res.raw.startsWith('0x02'));
+  assert.equal(client.calls[5].params[0], res.raw);
+  assert.equal(res.hash, '0x' + keccak256Hex(hexToBytes(res.raw)));
+  assert.equal(res.receipt.blockNumber, '0x1');
+});
+
+test('EvmRelayer domain calls: join / settle / challenge / expire / withdraw / setValidators', async () => {
+  const mk = (opts) => {
+    const client = new MockClient(opts);
+    return { client, relayer: new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 }) };
+  };
+
+  // join: value == feeJoin
+  {
+    const { client, relayer } = mk();
+    const res = await relayer.joinSession({ sid: SID, feeJoin: 5n }, { pollMs: 1 });
+    assert.equal(res.value, 5n);
+    assert.equal(res.data, '0x' + bytesToHex(encodeJoinCalldata({ sid: SID })));
+    assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x5');
+  }
+  // settle: value 0, calldata == encodeSettleCalldata with 3 sigs
+  {
+    const { client, relayer } = mk();
+    const settlement = sampleSettlement();
+    const sigs = [KEY1, KEY2, KEY11].map((k) => '0x' + 'ab'.repeat(65));
+    const res = await relayer.settleSession({ sid: SID, settlement, sigs }, { pollMs: 1 });
+    assert.equal(res.value, 0n);
+    assert.equal(res.data, '0x' + bytesToHex(encodeSettleCalldata({ sid: SID, settlement, sigs })));
+    assert.equal(res.data.slice(0, 10), SELECTORS.settle);
+    assert.equal(hexToBytes(res.data).length, 996);
+    assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x0');
+  }
+  // challenge: value == bond; data matches encoder
+  {
+    const { relayer } = mk();
+    const ev = '0x' + 'ee'.repeat(32);
+    const res = await relayer.challengeSession({ sid: SID, evidenceHash: ev, bond: 10n ** 16n }, { pollMs: 1 });
+    assert.equal(res.value, 10n ** 16n);
+    assert.equal(res.data, '0x' + bytesToHex(encodeChallengeCalldata({ sid: SID, evidenceHash: ev })));
+  }
+  // expire / withdraw / admin calls: value 0 and expected selectors
+  {
+    const { relayer } = mk();
+    const ex = await relayer.expireSession({ sid: SID }, { pollMs: 1 });
+    assert.equal(ex.data.slice(0, 10), SELECTORS.expire);
+    const wd = await relayer.withdraw({ pollMs: 1 });
+    assert.equal(wd.data, '0x' + bytesToHex(encodeWithdrawCalldata()));
+    assert.equal(wd.value, 0n);
+    const addrs = ['0x' + '01'.repeat(20), '0x' + '02'.repeat(20), '0x' + '03'.repeat(20), '0x' + '04'.repeat(20)];
+    const sv = await relayer.setValidators(addrs, { pollMs: 1 });
+    assert.equal(sv.data, '0x' + bytesToHex(encodeSetValidatorsCalldata(addrs)));
+    const cc = await relayer.setChallengeConfig({ window: 3600, bond: 10n ** 16n }, { pollMs: 1 });
+    assert.equal(cc.data.slice(0, 10), SELECTORS.setChallengeConfig);
+    const sg = await relayer.setSettleGrace({ grace: 60 }, { pollMs: 1 });
+    assert.equal(sg.data.slice(0, 10), SELECTORS.setSettleGrace);
+  }
+});
+
+test('EvmRelayer dryRun skips broadcast; revert receipts and timeouts raise clear errors', async () => {
+  {
+    const client = new MockClient();
+    const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    const res = await relayer.withdraw({ dryRun: true });
+    assert.equal(res.receipt, null);
+    assert.ok(res.raw.startsWith('0x02'));
+    assert.equal(client.methods().includes('eth_sendRawTransaction'), false);
+    assert.equal(client.methods().includes('eth_getTransactionReceipt'), false);
+  }
+  {
+    const client = new MockClient({ receiptStatus: '0x0' });
+    const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    await assert.rejects(() => relayer.withdraw({ pollMs: 1 }), (err) => {
+      assert.match(err.message, /transaction reverted/);
+      assert.equal(err.hash, '0x' + keccak256Hex(hexToBytes(client.calls.find((c) => c.method === 'eth_sendRawTransaction').params[0])));
+      assert.equal(err.receipt.status, '0x0');
+      return true;
+    });
+  }
+  {
+    const client = new MockClient({ neverMine: true });
+    const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    await assert.rejects(() => relayer.withdraw({ pollMs: 2, timeoutMs: 15 }), /timed out waiting for receipt/);
+  }
+});
+
+test('EvmRelayer fee fallbacks, gas overrides, wait:false and withKey', async () => {
+  // eth_maxPriorityFeePerGas unsupported → tip falls back to 1 gwei; maxFee = 2*baseFee + tip
+  {
+    const client = new MockClient({ fees: 'noTipRpc' });
+    const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    const res = await relayer.withdraw({ pollMs: 1, gasLimit: 50000 });
+    assert.equal(res.maxPriorityFeePerGas, 1_000_000_000n);
+    assert.equal(res.maxFeePerGas, 2n * 1_000_000_000n + 1_000_000_000n);
+    assert.equal(res.gasLimit, 50000n);
+    assert.equal(client.methods().includes('eth_estimateGas'), false);
+  }
+  // no baseFee on latest block → maxFee = 2 * tip
+  {
+    const client = new MockClient({ fees: 'legacyNoBaseFee' });
+    const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    const res = await relayer.withdraw({ pollMs: 1 });
+    assert.equal(res.maxFeePerGas, 3_000_000_000n); // 2 * 1.5 gwei
+  }
+  // explicit fee overrides skip fee discovery, nonce override honored, wait:false returns receipt null
+  {
+    const client = new MockClient();
+    const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    const res = await relayer.withdraw({ maxFeePerGas: 7n, maxPriorityFeePerGas: 3n, nonce: 42n, wait: false, gasLimit: 21000n });
+    assert.equal(res.maxFeePerGas, 7n);
+    assert.equal(res.maxPriorityFeePerGas, 3n);
+    assert.equal(res.nonce, 42n);
+    assert.equal(res.receipt, null);
+    assert.equal(client.methods().includes('eth_getBlockByNumber'), false);
+    assert.equal(client.methods().includes('eth_getTransactionCount'), false);
+    assert.ok(client.methods().includes('eth_sendRawTransaction'));
+  }
+  // withKey shares the client, switches sender, keeps chainId
+  {
+    const client = new MockClient();
+    const host = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+    const other = host.withKey(KEY2);
+    assert.equal(other.client, client);
+    assert.equal(other.address, ADDR2);
+    assert.equal(other.chainId, 31337n);
+    assert.equal(other.contract, CONTRACT);
+    assert.equal(addressFromPrivateKey(KEY2), ADDR2);
+  }
+});
+
+test('EvmRelayer read helpers decode eth_call results', async () => {
+  const client = new MockClient();
+  client.onCallView = (data) => {
+    const sel = data.slice(0, 10);
+    if (sel === SELECTORS.escrowOf) return '0x' + word64(12345n);
+    if (sel === SELECTORS.credit) return '0x' + word64(777n);
+    if (sel === SELECTORS.valEpoch) return '0x' + word64(3n);
+    if (sel === SELECTORS.validators) return '0x' + '00'.repeat(12) + 'ab'.repeat(20);
+    throw new Error('unexpected view ' + sel);
+  };
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  assert.equal(await relayer.getEscrow(SID), 12345n);
+  assert.equal(await relayer.getCredit(ADDR1), 777n);
+  assert.equal(await relayer.getValEpoch(), 3);
+  assert.equal(await relayer.getValidator(3, 2), '0x' + 'ab'.repeat(20));
+  const call = client.calls.find((c) => c.method === 'eth_call');
+  assert.equal(call.params[0].to, CONTRACT);
+  assert.equal(call.params[1], 'latest');
+  assert.equal(call.params[0].data.slice(0, 10), SELECTORS.escrowOf);
+});
+
+test('EvmRelayer.settleFromPayload: builds tuple, signs with 3 validators, sends settle', async () => {
+  const client = new MockClient();
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  const descriptor = fixtureDescriptor();
+  const payload = fixturePayload();
+  const stateRoot = '55'.repeat(32);
+  const scale = 10n ** 12n;
+  const res = await relayer.settleFromPayload({
+    descriptor, payload, stateRoot, rewardScale: scale, validatorKeys: [KEY1, KEY2, KEY11],
+  }, { pollMs: 1 });
+  // rewards[slot] for sorted miner ids [2,5,7,9]: miner 2 -> 100, miner 7 -> 300
+  assert.deepEqual(res.settlement.rewards, [100n * scale, 0n, 300n * scale, 0n]);
+  assert.equal(res.settlement.stateRoot, stateRoot);
+  assert.equal(res.settlement.prize, 0n);
+  assert.equal(res.settlement.totalFee, 15n);
+  assert.equal(res.settlement.lastEpoch, 120);
+  const expectedSettlement = buildEvmSettlement({ descriptor, settlement: payload, stateRoot, rewardScale: scale });
+  assert.deepEqual(res.settlement, expectedSettlement);
+  const expectedDigest = '0x' + bytesToHex(settlementDigest({ chainId: 31337, contract: CONTRACT, settlement: expectedSettlement }));
+  assert.equal(res.digest, expectedDigest);
+  assert.deepEqual(res.signers, [ADDR1, ADDR2, ADDR11]);
+  assert.equal(res.sigs.length, 3);
+  for (let i = 0; i < 3; i += 1) assert.equal(verifyDigest(res.signers[i], res.digest, res.sigs[i]), true);
+  assert.equal(res.settlement.sessionId, SID);
+  // tx data == settle calldata with those sigs; value 0; raw is a signed EIP-1559 tx
+  assert.equal(res.data, '0x' + bytesToHex(encodeSettleCalldata({ sid: SID, settlement: expectedSettlement, sigs: res.sigs })));
+  assert.equal(res.value, 0n);
+  assert.ok(res.raw.startsWith('0x02'));
+  assert.equal(res.receipt.status, '0x1');
+});
+
+test('EvmRelayer.settleFromPayload: out-of-band sigs path and missing-signature guard', async () => {
+  const client = new MockClient();
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  const descriptor = fixtureDescriptor();
+  const payload = fixturePayload();
+  const stateRoot = '66'.repeat(32);
+  const settlement = buildEvmSettlement({ descriptor, settlement: payload, stateRoot });
+  const signed = signSettlement({ chainId: 31337, contract: CONTRACT, settlement, validatorKeys: [KEY1, KEY2, KEY11] });
+  const res = await relayer.settleFromPayload({ descriptor, payload, stateRoot, sigs: signed.sigs }, { pollMs: 1 });
+  assert.equal(res.digest, null);
+  assert.equal(res.signers, null);
+  assert.deepEqual(res.sigs, signed.sigs);
+  assert.equal(res.data, '0x' + bytesToHex(encodeSettleCalldata({ sid: SID, settlement, sigs: signed.sigs })));
+  await assert.rejects(
+    () => relayer.settleFromPayload({ descriptor, payload, stateRoot }, { pollMs: 1 }),
+    /validatorKeys or sigs is required/,
+  );
+  // overdrawing payload is rejected before any tx is built
+  await assert.rejects(() => relayer.settleFromPayload({
+    descriptor,
+    payload: fixturePayload({ rewards: [{ minerId: 2, epochs: 121, amount: '12001' }] }),
+    stateRoot, validatorKeys: [KEY1, KEY2, KEY11],
+  }, { pollMs: 1 }), /rewardBudget/);
+});
+
+test('EvmRelayer arbiter + governance calls encode the new entry points', async () => {
+  const client = new MockClient();
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  const settlement = sampleSettlement();
+
+  const rdYes = await relayer.resolveDisputeSession({ sid: SID, uphold: true, settlement }, { pollMs: 1 });
+  assert.equal(rdYes.data, '0x' + bytesToHex(encodeResolveDisputeCalldata({ sid: SID, uphold: true, settlement })));
+  assert.equal(rdYes.data.slice(0, 10), SELECTORS.resolveDispute);
+  assert.equal(rdYes.value, 0n);
+  const rdNo = await relayer.resolveDisputeSession({ sid: SID, uphold: false, settlement }, { pollMs: 1 });
+  assert.equal(rdNo.data, '0x' + bytesToHex(encodeResolveDisputeCalldata({ sid: SID, uphold: false, settlement })));
+
+  const rf = await relayer.resolveFrozenSession({ sid: SID, rewards: [10n, 20n, 30n, 40n] }, { pollMs: 1 });
+  assert.equal(rf.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [10n, 20n, 30n, 40n] })));
+  assert.equal(rf.data.slice(0, 10), SELECTORS.resolveFrozen);
+  const rf2 = await relayer.resolveFrozenSession({ sid: SID, rewards: [1n, 2n, 3n, 4n], prize: 7n, winner: 1 }, { pollMs: 1 });
+  assert.equal(rf2.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [1n, 2n, 3n, 4n], prize: 7n, winner: 1 })));
+
+  const addr = '0x' + 'ab'.repeat(20);
+  const st = await relayer.setTreasury(addr, { pollMs: 1 });
+  assert.equal(st.data, '0x' + bytesToHex(encodeSetTreasuryCalldata(addr)));
+  assert.equal(st.value, 0n);
+  const sa = await relayer.setArbiter(addr, { pollMs: 1 });
+  assert.equal(sa.data, '0x' + bytesToHex(encodeSetArbiterCalldata(addr)));
+  assert.equal(sa.value, 0n);
+  const est = client.calls.filter((c) => c.method === 'eth_estimateGas');
+  assert.equal(est.length, 6);
+  assert.ok(est.every((c) => c.params[0].value === '0x0' && c.params[0].to === CONTRACT));
+});
+
+test('EvmRelayer governance views decode owner/arbiter/treasury/params', async () => {
+  const client = new MockClient();
+  const addrA = '0x' + '11'.repeat(20);
+  const addrB = '0x' + '22'.repeat(20);
+  const addrC = '0x' + '33'.repeat(20);
+  client.onCallView = (data) => {
+    const sel = data.slice(0, 10);
+    if (sel === SELECTORS.owner) return '0x' + '00'.repeat(12) + addrA.slice(2);
+    if (sel === SELECTORS.arbiter) return '0x' + '00'.repeat(12) + addrB.slice(2);
+    if (sel === SELECTORS.treasury) return '0x' + '00'.repeat(12) + addrC.slice(2);
+    if (sel === SELECTORS.challengeWindow) return '0x' + word64(3600n);
+    if (sel === SELECTORS.challengeBond) return '0x' + word64(10n ** 16n);
+    if (sel === SELECTORS.settleGrace) return '0x' + word64(86400n);
+    throw new Error('unexpected view ' + sel);
+  };
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  assert.equal(await relayer.getOwner(), addrA);
+  assert.equal(await relayer.getArbiter(), addrB);
+  assert.equal(await relayer.getTreasury(), addrC);
+  assert.equal(await relayer.getChallengeWindow(), 3600);
+  assert.equal(await relayer.getChallengeBond(), 10n ** 16n);
+  assert.equal(await relayer.getSettleGrace(), 86400);
+
+  // contract-less relayer: views refuse clearly
+  const deployer = new EvmRelayer({ client, privateKey: KEY1, chainId: 31337 });
+  assert.equal(deployer.contract, null);
+  await assert.rejects(() => deployer.callView('0x'), /contract address is required/);
+});
+
+test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard artifact shapes', () => {
+  const art = JSON.parse(fs.readFileSync(new URL('../contracts/PummelSettlement.artifact.json', import.meta.url), 'utf8'));
+  const code = extractArtifactBytecode(art);
+  assert.match(code, /^0x[0-9a-f]+$/);
+  assert.equal(code, art.bytecode);
+  assert.equal((code.length - 2) / 2, 11932);
+  assert.deepEqual(art.abi.find((x) => x.type === 'function' && x.name === 'resolveDispute').inputs.map((i) => i.type),
+    ['bytes16', 'bool', 'tuple']);
+  assert.equal(extractArtifactBytecode({ bytecode: { object: '0x60AB' } }), '0x60ab');
+  assert.equal(extractArtifactBytecode({ evm: { bytecode: { object: '60AB' } } }), '0x60ab');
+  assert.throws(() => extractArtifactBytecode(null), TypeError);
+  assert.throws(() => extractArtifactBytecode({}), TypeError);
+  assert.throws(() => extractArtifactBytecode({ bytecode: '0x600' }), RangeError);
+  assert.throws(() => extractArtifactBytecode({ bytecode: '0xzz' }), RangeError);
+  assert.throws(() => extractArtifactBytecode({ bytecode: '0x' }), RangeError);
+});
+
+test('EvmRelayer.deploySettlement sends a creation tx (no to) and reports the CREATE address', async () => {
+  const predicted = computeCreateAddress(ADDR11, 5); // MockClient eth_getTransactionCount → 5
+  const artifact = { bytecode: '0x6000600055' };
+  const owner = '0x' + 'aa'.repeat(20);
+  const arbiter = '0x' + 'bb'.repeat(20);
+  const treasury = '0x' + 'cc'.repeat(20);
+
+  {
+    const client = new MockClient({ contractAddress: predicted });
+    const deployer = new EvmRelayer({ client, privateKey: KEY11, chainId: 31337 });
+    assert.equal(deployer.contract, null);
+    assert.equal(deployer.address, ADDR11);
+    const res = await deployer.deploySettlement({ artifact, owner, arbiter, treasury }, { pollMs: 1 });
+    assert.equal(res.to, null);
+    assert.equal(res.value, 0n);
+    assert.equal(res.contract, predicted);
+    assert.equal(res.predictedContract, predicted);
+    assert.equal(res.owner, owner);
+    assert.equal(res.arbiter, arbiter);
+    assert.equal(res.treasury, treasury);
+    assert.equal(res.chainId, '31337');
+    assert.equal(res.nonce, 5n);
+    assert.equal(res.data, '0x' + bytesToHex(encodeSettlementDeployData({ bytecode: '0x6000600055', owner, arbiter, treasury })));
+    const est = client.calls.find((c) => c.method === 'eth_estimateGas').params[0];
+    assert.equal('to' in est, false);
+    assert.equal(est.from, ADDR11);
+    assert.equal(est.data, res.data);
+    assert.equal(est.value, '0x0');
+    assert.ok(res.raw.startsWith('0x02'));
+    assert.equal(res.receipt.contractAddress, predicted);
+    assert.equal(res.receipt.status, '0x1');
+  }
+  // dryRun: no broadcast; contract stays null but predictedContract is still computed
+  {
+    const client = new MockClient();
+    const deployer = new EvmRelayer({ client, privateKey: KEY11, chainId: 31337 });
+    const dry = await deployer.deploySettlement({ artifact, owner, arbiter, treasury }, { dryRun: true });
+    assert.equal(dry.receipt, null);
+    assert.equal(dry.contract, null);
+    assert.equal(dry.predictedContract, predicted);
+    assert.equal(client.methods().includes('eth_sendRawTransaction'), false);
+    assert.equal(client.methods().includes('eth_getTransactionReceipt'), false);
+  }
+  // a relayer already bound to a contract refuses to deploy
+  {
+    const client = new MockClient();
+    const bound = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY11, chainId: 31337 });
+    await assert.rejects(() => bound.deploySettlement({ artifact, owner, arbiter, treasury }), /without contract/);
+  }
+});

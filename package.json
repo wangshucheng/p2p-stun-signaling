@@ -19,6 +19,7 @@
     "e2e:browser": "node scripts/e2e-browser.mjs",
     "e2e:chain": "node scripts/e2e-chain-duel.mjs",
     "e2e:chain:cross-input": "node scripts/e2e-chain-duel.mjs --cross-input",
+    "e2e:chain:evm": "node scripts/e2e-chain-duel.mjs --evm",
     "e2e:postgres": "node scripts/e2e-postgres.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",
     "e2e:motion": "node scripts/e2e-motion.mjs",
@@ -30,6 +31,8 @@
     "chain:replay": "node scripts/chain-replay.mjs",
     "chain:backup": "node scripts/chain-ledger-backup.mjs",
     "chain:ledger": "node scripts/chain-ledger-server.mjs",
+    "evm:relayer": "node scripts/evm-relayer.mjs",
+    "evm:deploy": "node scripts/evm-deploy.mjs",
     "test": "node --test \"tests/*.test.mjs\""
   }
 }

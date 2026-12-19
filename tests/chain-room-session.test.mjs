@@ -7,7 +7,11 @@ import {
   ROOM_CHAIN_MINERS,
   RoomChainSession,
   buildRoomChainSession,
+  roomChainSettleKey,
+  roomChainSeed,
 } from '../src/chain/room-chain.js';
+import { addressFromPrivateKey } from '../src/chain/secp256k1.js';
+import { bytesToHex } from '../src/chain/bytes.js';
 import {
   verifyFeeRecord,
   verifyGenesis,
@@ -132,12 +136,39 @@ test('room chain descriptor is deterministic, sorted and verifies genesis + fee 
     assert.equal(kp.publicKeyHex, a.miners[id].publicKeyHex);
     assert.equal(kp.publicKeyHex, b.keyPairForMiner(id).publicKeyHex);
   }
+  // secp256k1 settlement seats (EVM validators[valEpoch][id]): deterministic, per-room, per-seat
+  const settleAddrs = [
+    '0xaf7e1f7ee10995723cd149454cdd2f60b84de6d4',
+    '0x8745d9778fecb7e92644d880b0ccd208284c9d0a',
+    '0xfd507ae40f8af26f3cedfe9a9fd289973431d3f3',
+    '0x2c76e8003487ae31ea86a3f844033490a9feb8fd',
+  ];
+  assert.deepEqual(a.miners.map((m) => m.settleAddress), settleAddrs);
+  assert.deepEqual(b.miners.map((m) => m.settleAddress), settleAddrs);
+  assert.equal(new Set(settleAddrs).size, 4);
+  for (let id = 0; id < ROOM_CHAIN_MINERS; id += 1) {
+    const sk = a.settleKeyForMiner(id);
+    assert.equal(sk.privateKey.length, 32);
+    assert.equal(sk.address, settleAddrs[id]);
+    assert.equal(a.settleAddressForMiner(id), settleAddrs[id]);
+    assert.equal(addressFromPrivateKey(sk.privateKeyHex), settleAddrs[id]);
+    assert.equal('0x' + bytesToHex(sk.privateKey), sk.privateKeyHex);
+    assert.equal(sk.privateKeyHex, roomChainSettleKey('room-1', id, `p${id}`));
+    // separate domain from the Ed25519 miner seed and its public key
+    assert.notEqual(sk.privateKeyHex, '0x' + bytesToHex(roomChainSeed('room-1', `miner:${id}:p${id}`)));
+    assert.notEqual(sk.address, a.miners[id].publicKeyHex.slice(0, 42));
+  }
+  assert.throws(() => a.settleKeyForMiner(4), /miner id must be an integer/);
+  assert.throws(() => a.settleAddressForMiner(-1), /miner id must be an integer/);
+  assert.throws(() => roomChainSettleKey('room-1', 4), /miner id must be an integer/);
   assert.throws(() => a.keyPairForMiner(4), /miner id must be an integer/);
   assert.throws(() => a.keyPairForMiner(-1), /miner id must be an integer/);
 
   const otherRoom = buildRoomChainSession({ roomId: 'room-2', peerIds: ['p0', 'p1', 'p2', 'p3'] });
   assert.notEqual(otherRoom.sessionIdHex, a.sessionIdHex);
   assert.notEqual(otherRoom.genesisHashHex, a.genesisHashHex);
+  assert.notEqual(otherRoom.miners[0].settleAddress, settleAddrs[0]);
+  assert.notEqual(otherRoom.settleKeyForMiner(0).privateKeyHex, a.settleKeyForMiner(0).privateKeyHex);
 
   const five = buildRoomChainSession({ roomId: 'room-3', peerIds: ['p4', 'p3', 'p2', 'p1', 'p0'] });
   assert.equal(five.ready, true);
@@ -153,6 +184,8 @@ test('room chain descriptor is deterministic, sorted and verifies genesis + fee 
   assert.deepEqual(waiting.playerPeers, []);
   assert.throws(() => waiting.keyPairForMiner(0), /not ready/);
   assert.throws(() => waiting.keyPairForPlayer(0), /not ready/);
+  assert.throws(() => waiting.settleKeyForMiner(0), /not ready/);
+  assert.throws(() => waiting.settleAddressForMiner(0), /not ready/);
   assert.throws(() => buildRoomChainSession({ roomId: '', peerIds: [] }), /roomId must be/);
   assert.throws(() => buildRoomChainSession({ roomId: 'r', peerIds: 'p0' }), /peerIds must be an array/);
   assert.throws(() => buildRoomChainSession({ roomId: 'r', peerIds: [123] }), /peerIds entries/);
@@ -192,6 +225,8 @@ test('RoomChainSession waits, activates, rebuilds on roster change, becomes obse
   assert.equal(st.miners.length, 4);
   assert.equal(st.miners[0].local, true);
   assert.equal(st.miners[1].local, false);
+  assert.match(st.miners[0].settleAddress, /^0x[0-9a-f]{40}$/);
+  assert.notEqual(st.miners[0].settleAddress, st.miners[1].settleAddress);
   assert.equal(updates.at(-1), 'active');
 
   // A 5th peer after the top-4 roster keeps the existing runtime alive.
@@ -468,6 +503,15 @@ test('page main flow and lobby/party UI wire the lazy RoomChainSession status', 
   assert.ok(BROWSER_CHAIN_FILES.includes('duel-match.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('player-envelope.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('cross-peer-input.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('secp256k1.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('evm-settlement.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('evm-tx.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('evm-relayer.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('evm-browser-settlement.js'));
+  for (const file of ['secp256k1.js', 'evm-settlement.js', 'evm-tx.js', 'evm-relayer.js', 'evm-browser-settlement.js']) {
+    const src = fs.readFileSync(path.join(ROOT, 'src', 'chain', file), 'utf8');
+    assert.doesNotMatch(src, /(?:from\s*|import\s*\(\s*)['"]node:/, `${file} must stay browser-safe (no node: imports)`);
+  }
   assert.ok(!BROWSER_CHAIN_FILES.includes('keys.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('ledger.js'));
   assert.ok(!BROWSER_CHAIN_FILES.includes('room-ledger.js'));

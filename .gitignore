@@ -5,3 +5,6 @@ config/local.json
 config/prod.json
 *.log
 .env
+# Foundry build artifacts
+contracts/out/
+contracts/cache/

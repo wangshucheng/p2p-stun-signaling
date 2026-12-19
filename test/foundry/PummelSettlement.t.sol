@@ -1,0 +1,1140 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "../../contracts/PummelSettlement.sol";
+
+/// @dev Minimal cheatcode interface so the tests do not depend on forge-std.
+interface Vm {
+    function prank(address msgSender) external;
+    function deal(address who, uint256 newBalance) external;
+    function expectRevert(bytes4 revertData) external;
+    function expectRevert(bytes calldata revertData) external;
+    function warp(uint256 newTimestamp) external;
+    function chainId(uint256 newChainId) external;
+    function addr(uint256 privateKey) external returns (address);
+    function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
+}
+
+contract RejectingReceiver {
+    receive() external payable {
+        revert("reject");
+    }
+
+    function callWithdraw(PummelSettlement target) external {
+        target.withdraw();
+    }
+}
+
+/// @notice Foundry tests for PummelSettlement (spec: docs/evm-l2-settlement.md).
+///         Run: forge test --match-path "test/foundry/*" -vvv
+contract PummelSettlementTest {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 internal constant SECP256K1N =
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+    address internal constant OWNER = address(0xA11CE);
+    address internal constant ARBITER = address(0xB0B);
+    address internal constant TREASURY = address(0x7EA5);
+    address internal constant HOST = address(0x1111);
+    address internal constant PLAYER1 = address(0x2222);
+    address internal constant CHALLENGER = address(0x3333);
+    address internal constant RELAYER = address(0x4444);
+
+    uint256 internal constant VK0 = 0xA001;
+    uint256 internal constant VK1 = 0xA002;
+    uint256 internal constant VK2 = 0xA003;
+    uint256 internal constant VK3 = 0xA004;
+
+    uint128 internal constant REWARD_BUDGET = 3e16; // 0.03 ether
+    uint128 internal constant PRIZE = 2e16; // 0.02 ether
+    uint128 internal constant FEE_CREATE = 10;
+    uint128 internal constant FEE_JOIN = 5;
+    uint256 internal constant BOND = 0.01 ether;
+    uint32 internal constant WINDOW = 3600;
+
+    bytes16 internal constant SID = bytes16(keccak256("session-1"));
+
+    error AssertFailed();
+
+    PummelSettlement internal app;
+    address[4] internal VAL;
+
+    function setUp() public {
+        VAL[0] = vm.addr(VK0);
+        VAL[1] = vm.addr(VK1);
+        VAL[2] = vm.addr(VK2);
+        VAL[3] = vm.addr(VK3);
+
+        vm.deal(HOST, 100 ether);
+        vm.deal(PLAYER1, 10 ether);
+        vm.deal(CHALLENGER, 10 ether);
+        vm.deal(RELAYER, 1 ether);
+
+        vm.warp(1_700_000_000);
+
+        app = new PummelSettlement(OWNER, ARBITER, TREASURY);
+        vm.prank(OWNER);
+        app.setValidators(VAL);
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    function _eq(uint256 a, uint256 b) internal pure {
+        if (a != b) revert AssertFailed();
+    }
+
+    function _ok(bool cond) internal pure {
+        if (!cond) revert AssertFailed();
+    }
+
+    function _state(bytes16 sid) internal view returns (uint8) {
+        return uint8(app.getSession(sid).state);
+    }
+
+    function _open(
+        bytes16 sid,
+        address p1,
+        uint32 deadline,
+        uint128 rb,
+        uint128 prize,
+        uint128 fc,
+        uint128 fj
+    ) internal {
+        vm.prank(HOST);
+        app.open{value: uint256(rb) + uint256(prize) + uint256(fc)}(
+            sid,
+            keccak256("rules"),
+            keccak256("genesis"),
+            p1,
+            deadline,
+            rb,
+            prize,
+            fc,
+            fj
+        );
+    }
+
+    function _openDefault() internal returns (bytes16 sid) {
+        sid = SID;
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+    }
+
+    function _joinDefault(bytes16 sid) internal {
+        vm.prank(PLAYER1);
+        app.join{value: FEE_JOIN}(sid);
+    }
+
+    function _defaultSettlement(bytes16 sid)
+        internal
+        pure
+        returns (PummelSettlement.Settlement memory s)
+    {
+        s.sessionId = sid;
+        s.lastEpoch = 120;
+        s.lastBlockHash = keccak256("last-block");
+        s.stateRoot = keccak256("state-root");
+        s.headerRoot = keccak256("header-root");
+        s.rewards[0] = 1e16;
+        s.rewards[1] = 1e16;
+        s.rewards[2] = 5e15;
+        s.rewards[3] = 0;
+        s.prize = PRIZE;
+        s.totalFee = uint64(uint256(FEE_CREATE) + uint256(FEE_JOIN));
+        s.winner = 1;
+        s.result = 0;
+    }
+
+    function _sign(uint256 pk, bytes32 digest) internal returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _sigs3(bytes32 digest) internal returns (bytes[] memory sigs) {
+        sigs = new bytes[](3);
+        sigs[0] = _sign(VK0, digest);
+        sigs[1] = _sign(VK1, digest);
+        sigs[2] = _sign(VK2, digest);
+    }
+
+    function _sigs4(bytes32 digest) internal returns (bytes[] memory sigs) {
+        sigs = new bytes[](4);
+        sigs[0] = _sign(VK0, digest);
+        sigs[1] = _sign(VK1, digest);
+        sigs[2] = _sign(VK2, digest);
+        sigs[3] = _sign(VK3, digest);
+    }
+
+    function _pendingSetup()
+        internal
+        returns (bytes16 sid, PummelSettlement.Settlement memory st)
+    {
+        vm.prank(OWNER);
+        app.setChallengeConfig(WINDOW, BOND);
+        sid = _openDefault();
+        _joinDefault(sid);
+        st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+    }
+
+    function _disputedSetup()
+        internal
+        returns (bytes16 sid, PummelSettlement.Settlement memory st)
+    {
+        (sid, st) = _pendingSetup();
+        vm.prank(CHALLENGER);
+        app.challenge{value: BOND}(sid, keccak256("evidence"));
+    }
+
+    // ------------------------------------------------------------------
+    // Happy path
+    // ------------------------------------------------------------------
+
+    function testHappyPathSettleAndWithdraw() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        _eq(
+            app.escrowOf(sid),
+            uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE) + uint256(FEE_JOIN)
+        );
+
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(VAL[0]), 1e16);
+        _eq(app.credit(VAL[1]), 1e16);
+        _eq(app.credit(VAL[2]), 5e15);
+        _eq(app.credit(VAL[3]), 0);
+        _eq(app.credit(TREASURY), 15);
+        _eq(app.credit(PLAYER1), PRIZE);
+        _eq(app.credit(HOST), 5e15);
+
+        uint256 p1Before = PLAYER1.balance;
+        vm.prank(PLAYER1);
+        app.withdraw();
+        _eq(PLAYER1.balance - p1Before, PRIZE);
+        _eq(app.credit(PLAYER1), 0);
+
+        vm.prank(PLAYER1);
+        vm.expectRevert(PummelSettlement.NoCredit.selector);
+        app.withdraw();
+    }
+
+    function testFourSignaturesAccepted() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs4(digest);
+
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(VAL[3]), 0);
+    }
+
+    function testOpenStoresSession() public {
+        bytes16 sid = _openDefault();
+        PummelSettlement.Session memory s = app.getSession(sid);
+        _eq(uint256(uint160(s.host)), uint256(uint160(HOST)));
+        _eq(uint256(uint160(s.player1)), uint256(uint160(PLAYER1)));
+        _eq(s.rewardBudget, REWARD_BUDGET);
+        _eq(s.prize, PRIZE);
+        _eq(s.feeCreate, FEE_CREATE);
+        _eq(s.feeJoin, FEE_JOIN);
+        _eq(s.deadline, uint32(1_700_000_000 + 1 hours));
+        _eq(s.valEpoch, 1);
+        _eq(uint8(s.state), uint8(PummelSettlement.State.Opened));
+        _ok(!s.joined);
+    }
+
+    function testOpenWithZeroJoinFeeGoesActive() public {
+        bytes16 sid = bytes16(keccak256("session-zero-join"));
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, 0);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Active));
+        _eq(app.escrowOf(sid), uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE));
+
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.totalFee = uint64(uint256(FEE_CREATE));
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(TREASURY), FEE_CREATE);
+    }
+
+    // ------------------------------------------------------------------
+    // open / join guards
+    // ------------------------------------------------------------------
+
+    function testOpenRevertsOnBadValue() public {
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.BadValue.selector);
+        app.open{value: 1}(
+            SID,
+            keccak256("rules"),
+            keccak256("genesis"),
+            PLAYER1,
+            uint32(block.timestamp + 100),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+    }
+
+    function testOpenRevertsOnDuplicateSession() public {
+        _openDefault();
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.SessionExists.selector);
+        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+            SID,
+            keccak256("rules"),
+            keccak256("genesis"),
+            PLAYER1,
+            uint32(block.timestamp + 100),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+    }
+
+    function testOpenRevertsOnBadPlayer() public {
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.BadPlayer.selector);
+        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+            SID,
+            keccak256("rules"),
+            keccak256("genesis"),
+            HOST,
+            uint32(block.timestamp + 100),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+    }
+
+    function testOpenRevertsOnExpiredDeadline() public {
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.BadDeadline.selector);
+        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+            SID,
+            keccak256("rules"),
+            keccak256("genesis"),
+            PLAYER1,
+            uint32(block.timestamp),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+    }
+
+    function testOpenRevertsOnZeroSessionId() public {
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.BadSessionId.selector);
+        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+            bytes16(0),
+            keccak256("rules"),
+            keccak256("genesis"),
+            PLAYER1,
+            uint32(block.timestamp + 100),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+    }
+
+    function testOpenRevertsWithoutValidators() public {
+        PummelSettlement fresh = new PummelSettlement(OWNER, ARBITER, TREASURY);
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NoValidators.selector);
+        fresh.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+            SID,
+            keccak256("rules"),
+            keccak256("genesis"),
+            PLAYER1,
+            uint32(block.timestamp + 100),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+    }
+
+    function testJoinRevertsForWrongCaller() public {
+        bytes16 sid = _openDefault();
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.BadPlayer.selector);
+        app.join{value: FEE_JOIN}(sid);
+    }
+
+    function testJoinRevertsOnBadValue() public {
+        bytes16 sid = _openDefault();
+        vm.prank(PLAYER1);
+        vm.expectRevert(PummelSettlement.BadValue.selector);
+        app.join{value: FEE_JOIN + 1}(sid);
+    }
+
+    function testJoinRevertsWhenAlreadyActive() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        vm.prank(PLAYER1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Active)
+            )
+        );
+        app.join{value: FEE_JOIN}(sid);
+    }
+
+    // ------------------------------------------------------------------
+    // Signature validation
+    // ------------------------------------------------------------------
+
+    function testQuorumTwoReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = new bytes[](2);
+        sigs[0] = _sign(VK0, digest);
+        sigs[1] = _sign(VK1, digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.QuorumNotMet.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testDuplicateSignerReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = new bytes[](3);
+        sigs[0] = _sign(VK0, digest);
+        sigs[1] = _sign(VK0, digest);
+        sigs[2] = _sign(VK1, digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.DuplicateSigner.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testNonValidatorSignerReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = new bytes[](3);
+        sigs[0] = _sign(0xBEEF, digest);
+        sigs[1] = _sign(VK1, digest);
+        sigs[2] = _sign(VK2, digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.InvalidSignature.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testHighSSignatureReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(VK0, digest);
+        bytes32 highS = bytes32(SECP256K1N - uint256(s));
+        uint8 flippedV = v == 27 ? 28 : 27;
+
+        bytes[] memory sigs = new bytes[](3);
+        sigs[0] = abi.encodePacked(r, highS, flippedV);
+        sigs[1] = _sign(VK1, digest);
+        sigs[2] = _sign(VK2, digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.SignatureMalleable.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testMalformedSignatureLengthReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = new bytes[](3);
+        sigs[0] = hex"deadbeef";
+        sigs[1] = _sign(VK1, digest);
+        sigs[2] = _sign(VK2, digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.BadSignatureLength.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testEmptyAndOverflowSigListsRevert() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.BadSignatureLength.selector);
+        app.settle(sid, st, new bytes[](0));
+
+        bytes[] memory tooMany = new bytes[](5);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.BadSignatureLength.selector);
+        app.settle(sid, st, tooMany);
+    }
+
+    // ------------------------------------------------------------------
+    // Settlement payload validation
+    // ------------------------------------------------------------------
+
+    function testPayloadSessionMismatchReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.sessionId = bytes16(keccak256("other-session"));
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PayloadSessionMismatch.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testOverdrawReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.rewards[0] = 5e16; // sum + prize + fee > escrow
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.Overdraw.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testBadFeeTotalReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.totalFee = 14;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.BadFeeTotal.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testPrizeWithoutWinnerReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.winner = 2;
+        st.prize = PRIZE;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PrizeWithoutWinner.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testBadResultReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.result = 3;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.BadResult.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testBadWinnerReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.winner = 3;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.BadWinner.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testSettleTwiceReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Settled)
+            )
+        );
+        app.settle(sid, st, sigs);
+    }
+
+    function testSettleAfterExpiryReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
+
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.Expired.selector);
+        app.settle(sid, st, sigs);
+    }
+
+    function testDrawSettlementRefundsHost() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.result = 2;
+        st.winner = 2;
+        st.prize = 0;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(PLAYER1), 0);
+        _eq(app.credit(HOST), 5e16 + 15 - 2.5e16 - 15);
+        _eq(app.credit(VAL[0]), 1e16);
+    }
+
+    // ------------------------------------------------------------------
+    // expire
+    // ------------------------------------------------------------------
+
+    function testExpireRefundsHostActive() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        uint256 esc = app.escrowOf(sid);
+
+        vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
+        vm.prank(RELAYER);
+        app.expire(sid);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Cancelled));
+        _eq(app.credit(HOST), esc);
+
+        vm.prank(HOST);
+        app.withdraw();
+        // escrow after join = open value (paid by host) + feeJoin (paid by player1);
+        // expire refunds the full escrow to host, so host ends +FEE_JOIN above its 100 ether float.
+        _eq(HOST.balance, 100 ether + uint256(FEE_JOIN));
+    }
+
+    function testExpireRefundsHostOpened() public {
+        bytes16 sid = _openDefault(); // no join
+        uint256 esc = app.escrowOf(sid);
+        _eq(esc, uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE));
+
+        vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
+        vm.prank(RELAYER);
+        app.expire(sid);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Cancelled));
+        _eq(app.credit(HOST), esc);
+    }
+
+    function testExpireBeforeDeadlineReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.NotExpired.selector);
+        app.expire(sid);
+    }
+
+    function testExpireRejectsSettledSession() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
+        vm.prank(RELAYER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Settled)
+            )
+        );
+        app.expire(sid);
+    }
+
+    // ------------------------------------------------------------------
+    // Challenge window / disputes
+    // ------------------------------------------------------------------
+
+    function testChallengeWindowTwoPhaseFlow() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _pendingSetup();
+        _eq(_state(sid), uint8(PummelSettlement.State.Pending));
+        _eq(app.credit(TREASURY), 0);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PendingNotMature.selector);
+        app.settle(sid, st, new bytes[](0));
+
+        vm.warp(uint256(block.timestamp) + WINDOW);
+        vm.prank(RELAYER);
+        app.settle(sid, st, new bytes[](0));
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(TREASURY), 15);
+        _eq(app.credit(PLAYER1), PRIZE);
+        _eq(app.credit(VAL[0]), 1e16);
+    }
+
+    function testPendingDigestMismatchReverts() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _pendingSetup();
+        st.rewards[0] += 1;
+        vm.warp(uint256(block.timestamp) + WINDOW);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PendingDigestMismatch.selector);
+        app.settle(sid, st, new bytes[](0));
+    }
+
+    function testChallengeUpheldCancelsAndRefunds() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _disputedSetup();
+        _eq(_state(sid), uint8(PummelSettlement.State.Disputed));
+
+        vm.prank(ARBITER);
+        app.resolveDispute(sid, true, st);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Cancelled));
+        _eq(
+            app.credit(HOST),
+            uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE) + uint256(FEE_JOIN)
+        );
+        _eq(app.credit(CHALLENGER), BOND);
+        _eq(app.credit(TREASURY), 0);
+        _eq(app.credit(PLAYER1), 0);
+    }
+
+    function testChallengeRejectedSettlesAndForfeitsBond() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _disputedSetup();
+
+        vm.prank(ARBITER);
+        app.resolveDispute(sid, false, st);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(HOST), 5e15 + BOND);
+        _eq(app.credit(CHALLENGER), 0);
+        _eq(app.credit(PLAYER1), PRIZE);
+        _eq(app.credit(TREASURY), 15);
+        _eq(app.credit(VAL[0]), 1e16);
+    }
+
+    function testChallengeRevertsAfterWindow() public {
+        (bytes16 sid, ) = _pendingSetup();
+        vm.warp(uint256(block.timestamp) + WINDOW);
+
+        vm.prank(CHALLENGER);
+        vm.expectRevert(PummelSettlement.ChallengeClosed.selector);
+        app.challenge{value: BOND}(sid, keccak256("evidence"));
+    }
+
+    function testChallengeRevertsOnWrongBond() public {
+        (bytes16 sid, ) = _pendingSetup();
+
+        vm.prank(CHALLENGER);
+        vm.expectRevert(PummelSettlement.BadBond.selector);
+        app.challenge{value: BOND - 1}(sid, keccak256("evidence"));
+    }
+
+    function testChallengeRevertsOnZeroEvidence() public {
+        (bytes16 sid, ) = _pendingSetup();
+
+        vm.prank(CHALLENGER);
+        vm.expectRevert(PummelSettlement.BadEvidenceHash.selector);
+        app.challenge{value: BOND}(sid, bytes32(0));
+    }
+
+    function testChallengeRevertsWhenNotPending() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+
+        vm.prank(CHALLENGER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Active)
+            )
+        );
+        app.challenge{value: BOND}(sid, keccak256("evidence"));
+    }
+
+    function testChallengeOnlyOnce() public {
+        (bytes16 sid, ) = _disputedSetup();
+
+        vm.prank(CHALLENGER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Disputed)
+            )
+        );
+        app.challenge{value: BOND}(sid, keccak256("evidence-2"));
+    }
+
+    function testResolveDisputeOnlyArbiter() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _disputedSetup();
+
+        vm.prank(OWNER); // owner is not arbiter
+        vm.expectRevert(PummelSettlement.NotArbiter.selector);
+        app.resolveDispute(sid, true, st);
+    }
+
+    function testResolveDisputeRejectsWrongState() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+
+        vm.prank(ARBITER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Active)
+            )
+        );
+        app.resolveDispute(sid, true, st);
+    }
+
+    function testResolveDisputeRejectsDigestMismatch() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _disputedSetup();
+        st.rewards[0] += 1;
+
+        vm.prank(ARBITER);
+        vm.expectRevert(PummelSettlement.PendingDigestMismatch.selector);
+        app.resolveDispute(sid, false, st);
+    }
+
+    // ------------------------------------------------------------------
+    // Frozen (AUDIT_FREEZE)
+    // ------------------------------------------------------------------
+
+    function testFrozenResultThenArbiterResolves() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.result = 1;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Frozen));
+        _eq(app.credit(TREASURY), 0);
+        _eq(app.credit(VAL[0]), 0);
+
+        uint128[4] memory rw = [uint128(1e16), uint128(1e16), uint128(5e15), uint128(0)];
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.NotArbiter.selector);
+        app.resolveFrozen(sid, rw, 0, 2);
+
+        vm.prank(ARBITER);
+        app.resolveFrozen(sid, rw, 0, 2);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(VAL[0]), 1e16);
+        _eq(app.credit(VAL[1]), 1e16);
+        _eq(app.credit(VAL[2]), 5e15);
+        _eq(app.credit(TREASURY), 15);
+        _eq(app.credit(HOST), 5e16 + 15 - 2.5e16 - 15);
+    }
+
+    function testResolveFrozenValidation() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.result = 1;
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        uint128[4] memory big = [uint128(5e16 + 1), uint128(0), uint128(0), uint128(0)];
+        vm.prank(ARBITER);
+        vm.expectRevert(PummelSettlement.Overdraw.selector);
+        app.resolveFrozen(sid, big, 0, 2);
+
+        uint128[4] memory ok = [uint128(0), uint128(0), uint128(0), uint128(0)];
+        vm.prank(ARBITER);
+        vm.expectRevert(PummelSettlement.PrizeWithoutWinner.selector);
+        app.resolveFrozen(sid, ok, 1, 2);
+
+        vm.prank(ARBITER);
+        vm.expectRevert(PummelSettlement.BadWinner.selector);
+        app.resolveFrozen(sid, ok, 0, 3);
+
+        // wrong state (already Settled / Active) revert
+        bytes16 sid2 = _openDefault2();
+        vm.prank(ARBITER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PummelSettlement.BadState.selector,
+                uint8(PummelSettlement.State.Opened)
+            )
+        );
+        app.resolveFrozen(sid2, ok, 0, 2);
+    }
+
+    function _openDefault2() internal returns (bytes16 sid) {
+        sid = bytes16(keccak256("session-open-default2"));
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+    }
+
+    // ------------------------------------------------------------------
+    // Validator rotation / governance
+    // ------------------------------------------------------------------
+
+    function testValidatorRotationUsesSnapshot() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+
+        address[4] memory next;
+        for (uint256 i; i < 4; ++i) next[i] = vm.addr(0xB000 + i);
+        vm.prank(OWNER);
+        app.setValidators(next);
+        _eq(app.valEpoch(), 2);
+
+        // Old session still settles against the epoch-1 snapshot.
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+
+        // New session rejects old validator keys.
+        bytes16 sid2 = bytes16(keccak256("session-2"));
+        _open(sid2, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        _joinDefault(sid2);
+        PummelSettlement.Settlement memory st2 = _defaultSettlement(sid2);
+        bytes32 d2 = app.settlementDigest(st2);
+        bytes[] memory oldSigs = _sigs3(d2);
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.InvalidSignature.selector);
+        app.settle(sid2, st2, oldSigs);
+
+        // New validator keys pass.
+        bytes[] memory newSigs = new bytes[](3);
+        newSigs[0] = _sign(0xB000, d2);
+        newSigs[1] = _sign(0xB001, d2);
+        newSigs[2] = _sign(0xB002, d2);
+        vm.prank(RELAYER);
+        app.settle(sid2, st2, newSigs);
+        _eq(_state(sid2), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(vm.addr(0xB000)), 1e16);
+    }
+
+    function testSetValidatorsAccessAndValidation() public {
+        address[4] memory v;
+        for (uint256 i; i < 4; ++i) v[i] = vm.addr(0xC000 + i);
+
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.setValidators(v);
+
+        address[4] memory zeroed;
+        zeroed[0] = address(0);
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.ZeroAddress.selector);
+        app.setValidators(zeroed);
+
+        address[4] memory dup;
+        dup[0] = v[0];
+        dup[1] = v[0];
+        dup[2] = v[2];
+        dup[3] = v[3];
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.BadValidators.selector);
+        app.setValidators(dup);
+
+        vm.prank(OWNER);
+        app.setValidators(v);
+        _eq(app.valEpoch(), 2);
+    }
+
+    function testGovernanceSetters() public {
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.setTreasury(HOST);
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.ZeroAddress.selector);
+        app.setTreasury(address(0));
+
+        vm.prank(OWNER);
+        app.setTreasury(HOST);
+        _eq(uint256(uint160(app.treasury())), uint256(uint160(HOST)));
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.ZeroAddress.selector);
+        app.setArbiter(address(0));
+
+        vm.prank(OWNER);
+        app.setArbiter(HOST);
+        _eq(uint256(uint160(app.arbiter())), uint256(uint160(HOST)));
+
+        vm.prank(OWNER);
+        app.setChallengeConfig(7200, 0.02 ether);
+        _eq(app.challengeWindow(), 7200);
+        _eq(app.challengeBond(), 0.02 ether);
+
+        vm.prank(OWNER);
+        app.setSettleGrace(30);
+        _eq(app.settleGrace(), 30);
+    }
+
+    // ------------------------------------------------------------------
+    // Digest binding
+    // ------------------------------------------------------------------
+
+    function testDigestBindsChainAndContract() public {
+        PummelSettlement.Settlement memory st = _defaultSettlement(SID);
+        bytes32 d1 = app.settlementDigest(st);
+
+        vm.chainId(1);
+        bytes32 d2 = app.settlementDigest(st);
+        _ok(d1 != d2);
+
+        PummelSettlement app2 = new PummelSettlement(OWNER, ARBITER, TREASURY);
+        bytes32 d3 = app2.settlementDigest(st);
+        _ok(d2 != d3);
+    }
+
+    // ------------------------------------------------------------------
+    // Withdraw robustness
+    // ------------------------------------------------------------------
+
+    function testWithdrawFailureKeepsCredit() public {
+        RejectingReceiver rr = new RejectingReceiver();
+        vm.deal(address(rr), 1 ether);
+
+        bytes16 sid = SID;
+        _open(
+            sid,
+            address(rr),
+            uint32(block.timestamp + 1 hours),
+            REWARD_BUDGET,
+            PRIZE,
+            FEE_CREATE,
+            FEE_JOIN
+        );
+        vm.prank(address(rr));
+        app.join{value: FEE_JOIN}(sid);
+
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+        _eq(app.credit(address(rr)), PRIZE);
+
+        vm.expectRevert(PummelSettlement.TransferFailed.selector);
+        rr.callWithdraw(app);
+        _eq(app.credit(address(rr)), PRIZE);
+    }
+
+    // ------------------------------------------------------------------
+    // Fuzz
+    // ------------------------------------------------------------------
+
+    function testFuzzSettleConservation(uint128 cut) public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+
+        uint256 esc = app.escrowOf(sid);
+        uint256 fee = uint256(st.totalFee);
+        uint256 pool = esc - fee - uint256(st.prize);
+
+        uint256 r0 = uint256(cut) % (pool + 1);
+        uint256 r1 = uint256(cut >> 64) % (pool - r0 + 1);
+        st.rewards[0] = uint128(r0);
+        st.rewards[1] = uint128(r1);
+        st.rewards[2] = 0;
+        st.rewards[3] = 0;
+
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+
+        uint256 credited = app.credit(VAL[0]) +
+            app.credit(VAL[1]) +
+            app.credit(TREASURY) +
+            app.credit(PLAYER1) +
+            app.credit(HOST);
+        _eq(credited, esc);
+        _eq(app.credit(HOST), pool - r0 - r1);
+    }
+
+    function testFuzzOverdrawReverts(uint128 extra) public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+
+        uint256 esc = app.escrowOf(sid);
+        uint256 fee = uint256(st.totalFee);
+        uint256 pool = esc - fee - uint256(st.prize);
+        uint256 bad = pool + 1 + (uint256(extra) % 1e30);
+        if (bad > type(uint128).max) bad = type(uint128).max;
+        st.rewards[0] = uint128(bad);
+
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.Overdraw.selector);
+        app.settle(sid, st, sigs);
+    }
+}

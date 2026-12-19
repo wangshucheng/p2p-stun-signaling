@@ -15,6 +15,7 @@ import {
 import { verifyBytes } from '../src/chain/keys.js';
 import { planEpochPayloads } from '../src/chain/planner.js';
 import { finalityStorageKey } from '../src/chain/finality-outbox.js';
+import { BROWSER_CHAIN_FILES } from '../src/shared/browser-chain-files.js';
 import { makeSim, baseParams, nonceFor } from './chain-helpers.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -664,13 +665,17 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     const stdout = execFileSync(process.execPath, [
       path.join(ROOT, 'scripts', 'build-site.mjs'), '--out', outDir,
     ], { cwd: ROOT, encoding: 'utf8' });
-    assert.match(stdout, /chain modules: 20 browser-safe files/);
+    assert.ok(stdout.includes(`chain modules: ${BROWSER_CHAIN_FILES.length} browser-safe files`),
+      `build-site copies all ${BROWSER_CHAIN_FILES.length} allowlisted chain modules`);
     const chainOut = path.join(outDir, 'chain');
     assert.ok(fs.existsSync(path.join(outDir, 'index.html')));
     assert.ok(fs.existsSync(path.join(chainOut, 'room-chain.js')));
     assert.ok(fs.existsSync(path.join(chainOut, 'duel-match.js')));
     assert.ok(fs.existsSync(path.join(chainOut, 'player-envelope.js')));
     assert.ok(fs.existsSync(path.join(chainOut, 'cross-peer-input.js')));
+    for (const file of ['secp256k1.js', 'evm-settlement.js', 'evm-tx.js']) {
+      assert.ok(fs.existsSync(path.join(chainOut, file)), `${file} browser-safe module ships in the static bundle`);
+    }
     for (const file of fs.readdirSync(chainOut)) {
       assert.match(file, /\.js$/);
       const src = fs.readFileSync(path.join(chainOut, file), 'utf8');
@@ -699,6 +704,8 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     const descriptor = builtRoom.buildRoomChainSession({ roomId: 'built-site', peerIds: ['p0', 'p1', 'p2', 'p3'] });
     assert.equal(descriptor.ready, true);
     assert.equal(descriptor.genesis.miners.length, 4);
+    assert.match(descriptor.miners[0].settleAddress, /^0x[0-9a-f]{40}$/);
+    assert.equal(descriptor.settleKeyForMiner(0).address, descriptor.miners[0].settleAddress);
     assert.equal(builtKeys.verifyBytes(descriptor.genesis.miners[0].pubkey, descriptor.genesis.preimage, descriptor.genesis.minerSigs[0].sig), true);
     const builtDuel = await import(`${pathToFileURL(path.join(chainOut, 'duel-match.js')).href}?t=${Date.now()}`);
     assert.equal(typeof builtDuel.DuelPlayer, 'function');

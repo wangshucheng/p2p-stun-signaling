@@ -1,6 +1,7 @@
 import { blake3 } from './blake3.js';
-import { bytesToHex, utf8 } from './bytes.js';
+import { bytesToHex, hexToBytes, utf8 } from './bytes.js';
 import { keyPairFromSeed, makeSigner, verifyBytes as pureVerifyBytes } from './keys-pure.js';
+import { addressFromPrivateKey, SECP256K1_N } from './secp256k1.js';
 import { DEFAULT_CHAIN_PARAMS, validateChainParams } from './params.js';
 import {
   createDeckOpenings,
@@ -70,6 +71,39 @@ export function roomChainSeed(roomId, label) {
   return blake3(utf8(`${ROOM_CHAIN_DOMAIN}:${roomId}:${label}`));
 }
 
+const SETTLE_KEY_CACHE = new Map();
+const SETTLE_KEY_CACHE_LIMIT = 512;
+
+/**
+ * Deterministic dev-only secp256k1 settlement private key for a miner seat
+ * (0x + 64 hex). Uses its own domain label so it never shares material with
+ * the Ed25519 miner/player keys. PoC only: every room peer can re-derive it.
+ */
+export function roomChainSettleKey(roomId, minerId, peerId = '', attempt = 0) {
+  if (typeof roomId !== 'string' || roomId.length < 1) throw new TypeError('roomId must be a non-empty string');
+  if (!Number.isInteger(minerId) || minerId < 0 || minerId >= ROOM_CHAIN_MINERS) {
+    throw new RangeError(`miner id must be an integer in 0..${ROOM_CHAIN_MINERS - 1}`);
+  }
+  for (let i = attempt; i < attempt + 8; i += 1) {
+    const digest = blake3(utf8(`${ROOM_CHAIN_DOMAIN}:${roomId}:settle:${minerId}:${peerId}:${i}`));
+    const scalar = BigInt('0x' + bytesToHex(digest)) % SECP256K1_N;
+    if (scalar !== 0n) return '0x' + scalar.toString(16).padStart(64, '0');
+  }
+  throw new Error('failed to derive settle key');
+}
+
+/** Cached derive: private key hex + EVM address for (roomId, minerId, peerId). */
+function deriveSettleKey(roomId, minerId, peerId) {
+  const cacheKey = `${roomId}\u0000${minerId}\u0000${peerId}`;
+  const cached = SETTLE_KEY_CACHE.get(cacheKey);
+  if (cached) return cached;
+  const privateKeyHex = roomChainSettleKey(roomId, minerId, peerId);
+  const entry = { privateKeyHex, address: addressFromPrivateKey(privateKeyHex) };
+  if (SETTLE_KEY_CACHE.size >= SETTLE_KEY_CACHE_LIMIT) SETTLE_KEY_CACHE.clear();
+  SETTLE_KEY_CACHE.set(cacheKey, entry);
+  return entry;
+}
+
 /**
  * Build a deterministic browser-safe demo chain session for a game room.
  *
@@ -126,8 +160,10 @@ export function buildRoomChainSession({
       escrowRef,
       minerForPeer: () => -1,
       playerForPeer: () => -1,
+      settleAddressForMiner: () => { throw new Error('room chain session is not ready'); },
       keyPairForMiner: () => { throw new Error('room chain session is not ready'); },
       keyPairForPlayer: () => { throw new Error('room chain session is not ready'); },
+      settleKeyForMiner: () => { throw new Error('room chain session is not ready'); },
     };
   }
 
@@ -137,6 +173,7 @@ export function buildRoomChainSession({
   const rulesHash = blake3(utf8('pummel-chain.rules.duel.v1'));
   const playerKeys = [0, 1].map((i) => keyPairFromSeed(roomChainSeed(roomId, `player:${i}`)));
   const minerKeys = minerPeers.map((peerId, i) => keyPairFromSeed(roomChainSeed(roomId, `miner:${i}:${peerId}`)));
+  const minerSettleKeys = minerPeers.map((peerId, i) => deriveSettleKey(roomId, i, peerId));
   const playerSigners = playerKeys.map((kp) => makeSigner(kp));
   const minerSigners = minerKeys.map((kp) => makeSigner(kp));
 
@@ -179,6 +216,8 @@ export function buildRoomChainSession({
     id,
     peerId,
     publicKeyHex: minerKeys[id].publicKeyHex,
+    // secp256k1 settlement address for PummelSettlement validators[valEpoch][id]
+    settleAddress: minerSettleKeys[id].address,
   }));
   // The two deterministic dev players are driven by the first two miner seats
   // (lexicographically smallest peerIds), so every room peer agrees on ownership.
@@ -212,6 +251,20 @@ export function buildRoomChainSession({
     },
     playerForPeer(peerId) {
       return playerPeers.indexOf(peerId);
+    },
+    settleAddressForMiner(id) {
+      if (!Number.isInteger(id) || id < 0 || id >= ROOM_CHAIN_MINERS) {
+        throw new RangeError(`miner id must be an integer in 0..${ROOM_CHAIN_MINERS - 1}`);
+      }
+      return minerSettleKeys[id].address;
+    },
+    /** Dev-only secp256k1 settlement key for a miner seat: { privateKey (32B), privateKeyHex, address }. */
+    settleKeyForMiner(id) {
+      if (!Number.isInteger(id) || id < 0 || id >= ROOM_CHAIN_MINERS) {
+        throw new RangeError(`miner id must be an integer in 0..${ROOM_CHAIN_MINERS - 1}`);
+      }
+      const entry = minerSettleKeys[id];
+      return { privateKey: hexToBytes(entry.privateKeyHex), privateKeyHex: entry.privateKeyHex, address: entry.address };
     },
     keyPairForPlayer(id) {
       if (!Number.isInteger(id) || id < 0 || id >= 2) {

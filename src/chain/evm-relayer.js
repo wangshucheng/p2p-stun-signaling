@@ -1,0 +1,694 @@
+/**
+ * EVM relayer core for PummelSettlement — zero-dependency (JSON-RPC over fetch + local EIP-1559 signing).
+ *
+ * Implements the relayer flow of docs/evm-l2-settlement.md §13.2:
+ *   pre-game : open(sid, rulesHash, genesisHash, player1, deadline, rewardBudget, prize, feeCreate, feeJoin)
+ *   join     : player1 joins with value == feeJoin → session becomes Active
+ *   post-game: build Settlement from the room-chain settlement payload → collect ≥3 validator
+ *              signatures over settlementDigest → settle(sid, s, sigs)
+ *   admin    : setValidators / setTreasury / setArbiter / setChallengeConfig / setSettleGrace /
+ *              challenge / expire / withdraw
+ *   arbiter  : resolveDispute (challenge upheld → cancel, or rejected → execute) /
+ *              resolveFrozen (AUDIT_FREEZE distribution)
+ *   deploy   : an EvmRelayer built WITHOUT `contract` can deploySettlement(artifact, owner, arbiter, treasury)
+ *
+ * One EvmRelayer instance == one sending key (msg.sender). Use `withKey()` to act as another
+ * account (host opens, player1 joins, owner registers validators, relayer submits settle).
+ * Works in browsers too (fetch + globalThis) as long as a `fetchImpl` / client is provided.
+ */
+import { bytesToHex, hexToBytes } from './bytes.js';
+import {
+  addressToBytes,
+  buildEvmSettlement,
+  settlementDigest,
+  EVM_FEE_CREATE,
+  EVM_FEE_JOIN,
+  EVM_REWARD_EPOCHS,
+} from './evm-settlement.js';
+import { addressFromPrivateKey, signDigestHex } from './secp256k1.js';
+import {
+  encodeOpenCalldata,
+  encodeJoinCalldata,
+  encodeSettleCalldata,
+  encodeChallengeCalldata,
+  encodeExpireCalldata,
+  encodeWithdrawCalldata,
+  encodeResolveDisputeCalldata,
+  encodeResolveFrozenCalldata,
+  encodeSetValidatorsCalldata,
+  encodeSetTreasuryCalldata,
+  encodeSetArbiterCalldata,
+  encodeSetChallengeConfigCalldata,
+  encodeSetSettleGraceCalldata,
+  encodeEscrowOfCalldata,
+  encodeCreditCalldata,
+  encodeValEpochCalldata,
+  encodeValidatorsCalldata,
+  encodeTreasuryCalldata,
+  encodeOwnerCalldata,
+  encodeArbiterCalldata,
+  encodeChallengeWindowCalldata,
+  encodeChallengeBondCalldata,
+  encodeSettleGraceCalldata,
+  encodeSettlementDeployData,
+  computeCreateAddress,
+  signEip1559Tx,
+} from './evm-tx.js';
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+/** Coerce bigint / safe integer / numeric or 0x-hex string to bigint. */
+export function toBigInt(value, name = 'value') {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new RangeError(`${name} must be a safe integer`);
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (/^(0x[0-9a-fA-F]+|\d+)$/.test(s)) return BigInt(s);
+  }
+  throw new TypeError(`${name} must be bigint, integer or numeric string`);
+}
+
+/** Normalize an address to lowercase 0x-hex, validating 20 bytes. */
+export function normalizeAddress(address) {
+  return '0x' + bytesToHex(addressToBytes(address));
+}
+
+/** Normalize bytes to lowercase 0x-hex. */
+export function normalizeHex(value) {
+  if (typeof value === 'string') return '0x' + bytesToHex(hexToBytes(value));
+  if (value instanceof Uint8Array) return '0x' + bytesToHex(value);
+  throw new TypeError('expected hex string or Uint8Array');
+}
+
+function normalizeSid(sid) {
+  let hex;
+  if (typeof sid === 'string') hex = sid.replace(/^0x/i, '');
+  else if (sid instanceof Uint8Array) hex = bytesToHex(sid);
+  else throw new TypeError('sid must be hex string or 16-byte Uint8Array');
+  if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError('sid must be 16 bytes hex');
+  return hex.toLowerCase();
+}
+
+/**
+ * Pull the creation bytecode out of an artifact JSON:
+ *   - contracts/PummelSettlement.artifact.json   { bytecode: "0x..." }
+ *   - Foundry out/*.json                          { bytecode: { object: "0x..." } }
+ *   - solc standard-json                          { evm: { bytecode: { object: "..." } } }
+ * @returns {string} lowercase 0x-hex bytecode
+ */
+export function extractArtifactBytecode(artifact) {
+  if (!artifact || typeof artifact !== 'object') throw new TypeError('artifact must be an object');
+  let raw = artifact.bytecode;
+  if (raw && typeof raw === 'object') raw = raw.object;
+  if (raw === undefined || raw === null) raw = artifact.evm && artifact.evm.bytecode ? artifact.evm.bytecode.object : undefined;
+  if (typeof raw !== 'string') {
+    throw new TypeError('artifact bytecode not found (expected bytecode / evm.bytecode.object)');
+  }
+  const clean = raw.replace(/^0x/i, '');
+  if (clean.length === 0) throw new RangeError('artifact bytecode is empty');
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) throw new RangeError('artifact bytecode is not valid hex');
+  return '0x' + clean.toLowerCase();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function decodeUintWord(hex) {
+  const clean = String(hex || '').replace(/^0x/, '');
+  if (!clean) return 0n;
+  return BigInt('0x' + clean.slice(0, 64));
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC client
+// ---------------------------------------------------------------------------
+
+export class RpcError extends Error {
+  constructor(method, error) {
+    const message = error && error.message ? error.message : JSON.stringify(error);
+    super(`${method} failed: ${message}`);
+    this.name = 'RpcError';
+    this.method = method;
+    this.code = error && error.code;
+    this.data = error && error.data;
+  }
+}
+
+export class JsonRpcClient {
+  constructor(url, { fetchImpl = globalThis.fetch, headers = {}, timeoutMs = 20000 } = {}) {
+    if (typeof fetchImpl !== 'function') throw new TypeError('fetch implementation is required');
+    this.url = url;
+    this.fetchImpl = fetchImpl;
+    this.headers = headers;
+    this.timeoutMs = timeoutMs;
+    this.nextId = 1;
+  }
+
+  async call(method, params = []) {
+    const id = this.nextId;
+    this.nextId += 1;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    let res;
+    try {
+      res = await this.fetchImpl(this.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...this.headers },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        signal: controller ? controller.signal : undefined,
+      });
+    } catch (err) {
+      throw new RpcError(method, { message: `network error: ${err && err.message ? err.message : err}` });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!res || !res.ok) throw new RpcError(method, { message: `HTTP ${res ? res.status : '?'}` });
+    let body;
+    try {
+      body = await res.json();
+    } catch {
+      throw new RpcError(method, { message: 'invalid JSON response' });
+    }
+    if (body.error) throw new RpcError(method, body.error);
+    if (body.id !== undefined && body.id !== id) throw new RpcError(method, { message: 'response id mismatch' });
+    return body.result;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor JSON (plain-data subset that survives localStorage / files)
+// ---------------------------------------------------------------------------
+
+/**
+ * Serialize a room-chain descriptor (buildRoomChainSession) to a plain JSON object
+ * carrying everything the EVM side needs. Function fields (keyPairFor* / settleKeyForMiner)
+ * are dropped — `miners[i].settleAddress` is kept (room-chain derives a dev-only
+ * secp256k1 address per miner seat), private keys never enter the JSON.
+ */
+export function descriptorToJson(descriptor) {
+  if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
+  const hexField = (value, length, name) => {
+    const bytes = value instanceof Uint8Array ? value : hexToBytes(value);
+    if (bytes.length !== length) throw new RangeError(`${name} must be ${length} bytes`);
+    return bytesToHex(bytes);
+  };
+  const rewardPerEpoch = descriptor.params && descriptor.params.rewardPerEpoch !== undefined
+    ? descriptor.params.rewardPerEpoch
+    : descriptor.rewardPerEpoch;
+  return {
+    version: 1,
+    sessionIdHex: hexField(descriptor.sessionIdHex, 16, 'sessionIdHex'),
+    rulesHash: hexField(descriptor.rulesHash, 32, 'rulesHash'),
+    genesisHashHex: hexField(descriptor.genesisHashHex, 32, 'genesisHashHex'),
+    rewardPerEpoch: rewardPerEpoch !== undefined && rewardPerEpoch !== null ? Number(rewardPerEpoch) : 0,
+    escrowRef: descriptor.escrowRef !== undefined ? descriptor.escrowRef : null,
+    players: (descriptor.players || []).map((p) => ({ id: Number(p.id), peerId: p.peerId ?? null })),
+    miners: (descriptor.miners || []).map((m) => ({
+      id: Number(m.id),
+      peerId: m.peerId ?? null,
+      settleAddress: m.settleAddress ?? null,
+    })),
+  };
+}
+
+/** Inverse of descriptorToJson(): shape accepted by buildEvmSettlement / buildOpenParams. */
+export function descriptorFromJson(json) {
+  if (!json || typeof json !== 'object') throw new TypeError('descriptor JSON must be an object');
+  const sessionIdHex = normalizeSid(json.sessionIdHex);
+  const genesisHashHex = String(json.genesisHashHex || '').replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(genesisHashHex)) throw new RangeError('descriptor.genesisHashHex must be 32 bytes hex');
+  const rulesHashIn = json.rulesHash ?? null;
+  const rulesHash = rulesHashIn
+    ? hexToBytes(String(rulesHashIn).replace(/^0x/i, ''))
+    : null;
+  if (rulesHash && rulesHash.length !== 32) throw new RangeError('descriptor.rulesHash must be 32 bytes hex');
+  const rewardPerEpoch = json.rewardPerEpoch ?? json.params?.rewardPerEpoch ?? 0;
+  if (!Number.isSafeInteger(Number(rewardPerEpoch)) || Number(rewardPerEpoch) < 0) {
+    throw new RangeError('descriptor.rewardPerEpoch must be a non-negative integer');
+  }
+  return {
+    sessionIdHex,
+    rulesHash,
+    genesisHashHex,
+    params: { rewardPerEpoch: Number(rewardPerEpoch) },
+    escrowRef: json.escrowRef ?? null,
+    players: Array.isArray(json.players) ? json.players : [],
+    miners: (Array.isArray(json.miners) ? json.miners : []).map((m) => ({
+      id: Number(m.id),
+      peerId: m.peerId ?? null,
+      settleAddress: m.settleAddress ?? null,
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Domain helpers: open params, signing
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the `open(...)` arguments from a descriptor + host config.
+ * rewardBudget defaults to rewardPerEpoch * 120 * rewardScale; prize is scaled too.
+ * Give `deadline` (unix seconds) or `ttlSecs` (+ optional `nowSec`).
+ */
+export function buildOpenParams({
+  descriptor,
+  player1,
+  deadline = null,
+  ttlSecs = 0,
+  nowSec = null,
+  rewardBudget = null,
+  prize = 0n,
+  feeCreate = EVM_FEE_CREATE,
+  feeJoin = EVM_FEE_JOIN,
+  rewardScale = 1n,
+  rewardEpochs = EVM_REWARD_EPOCHS,
+} = {}) {
+  if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
+  const sid = normalizeSid(descriptor.sessionIdHex);
+  let rulesHashHex;
+  if (descriptor.rulesHash instanceof Uint8Array) rulesHashHex = bytesToHex(descriptor.rulesHash);
+  else if (typeof descriptor.rulesHash === 'string') rulesHashHex = descriptor.rulesHash.replace(/^0x/i, '').toLowerCase();
+  else rulesHashHex = '';
+  if (!/^[0-9a-f]{64}$/.test(rulesHashHex)) throw new RangeError('descriptor.rulesHash (32 bytes) is required');
+  const genesisHashHex = String(descriptor.genesisHashHex || '').replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(genesisHashHex)) throw new RangeError('descriptor.genesisHashHex (32 bytes) is required');
+  const scale = toBigInt(rewardScale, 'rewardScale');
+  if (scale < 1n) throw new RangeError('rewardScale must be >= 1');
+  const rewardPerEpoch = descriptor.params && descriptor.params.rewardPerEpoch !== undefined
+    ? toBigInt(descriptor.params.rewardPerEpoch ?? 0, 'rewardPerEpoch')
+    : 0n;
+  const budget = rewardBudget !== null && rewardBudget !== undefined
+    ? toBigInt(rewardBudget, 'rewardBudget')
+    : rewardPerEpoch * toBigInt(rewardEpochs, 'rewardEpochs') * scale;
+  const prizeOut = toBigInt(prize, 'prize') * scale;
+
+  let deadlineOut;
+  if (deadline !== null && deadline !== undefined) deadlineOut = Number(toBigInt(deadline, 'deadline'));
+  else {
+    const ttl = Number(toBigInt(ttlSecs, 'ttlSecs'));
+    if (!(ttl > 0)) throw new RangeError('deadline or ttlSecs (> 0) is required');
+    const now = nowSec !== null && nowSec !== undefined
+      ? Number(toBigInt(nowSec, 'nowSec'))
+      : Math.floor(Date.now() / 1000);
+    deadlineOut = now + ttl;
+  }
+  return {
+    sid,
+    rulesHash: rulesHashHex,
+    genesisHash: genesisHashHex,
+    player1: normalizeAddress(player1),
+    deadline: deadlineOut,
+    rewardBudget: budget,
+    prize: prizeOut,
+    feeCreate: toBigInt(feeCreate, 'feeCreate'),
+    feeJoin: toBigInt(feeJoin, 'feeJoin'),
+    rewardScale: scale,
+  };
+}
+
+/** msg.value required by open(): rewardBudget + prize + feeCreate. */
+export function openValue(params) {
+  return toBigInt(params.rewardBudget, 'rewardBudget')
+    + toBigInt(params.prize ?? 0n, 'prize')
+    + toBigInt(params.feeCreate, 'feeCreate');
+}
+
+/**
+ * Sign a Settlement digest with validator secp256k1 keys → 65-byte r||s||v hex signatures
+ * (low-s, v ∈ {27,28} — what PummelSettlement._recover accepts).
+ * @returns {{ digest: string, digestHex: string, sigs: string[], signers: string[] }}
+ */
+export function signSettlement({ chainId, contract, settlement, validatorKeys }) {
+  if (!Array.isArray(validatorKeys) || validatorKeys.length === 0) {
+    throw new TypeError('validatorKeys must be a non-empty array');
+  }
+  const digestBytes = settlementDigest({ chainId, contract, settlement });
+  const seen = new Set();
+  const sigs = [];
+  const signers = [];
+  for (const key of validatorKeys) {
+    const signer = addressFromPrivateKey(key);
+    if (seen.has(signer)) throw new RangeError(`duplicate validator key for ${signer}`);
+    seen.add(signer);
+    sigs.push(signDigestHex(key, digestBytes));
+    signers.push(signer);
+  }
+  const digestHex = bytesToHex(digestBytes);
+  return { digest: '0x' + digestHex, digestHex, sigs, signers };
+}
+
+// ---------------------------------------------------------------------------
+// Relayer
+// ---------------------------------------------------------------------------
+
+export class EvmRelayer {
+  /**
+   * @param {object} config
+   * @param {JsonRpcClient} [config.client] pre-built RPC client (tests / custom transports)
+   * @param {string} [config.rpcUrl] JSON-RPC endpoint (used when `client` is absent)
+   * @param {Function} [config.fetchImpl] fetch implementation for the default client
+   * @param {string|null} [config.contract] PummelSettlement address; omit/null for a deployer-only instance
+   * @param {string|Uint8Array|bigint} config.privateKey sending key (msg.sender)
+   * @param {string|number|bigint} [config.chainId] pin chainId (otherwise eth_chainId)
+   */
+  constructor({ client = null, rpcUrl = null, fetchImpl, contract = null, privateKey, chainId = null } = {}) {
+    if (!client) {
+      if (!rpcUrl) throw new TypeError('rpcUrl or client is required');
+      client = new JsonRpcClient(rpcUrl, fetchImpl ? { fetchImpl } : undefined);
+    }
+    this.client = client;
+    this.contract = contract === null || contract === undefined ? null : normalizeAddress(contract);
+    if (!privateKey) throw new TypeError('privateKey is required');
+    this.privateKey = privateKey;
+    this.address = addressFromPrivateKey(privateKey);
+    this.chainId = chainId === null || chainId === undefined ? null : toBigInt(chainId, 'chainId');
+  }
+
+  /** New relayer bound to the same RPC/contract but a different sending key. */
+  withKey(privateKey, { chainId = undefined } = {}) {
+    return new EvmRelayer({
+      client: this.client,
+      contract: this.contract,
+      privateKey,
+      chainId: chainId !== undefined ? chainId : this.chainId,
+    });
+  }
+
+  async resolveChainId() {
+    if (this.chainId !== null) return this.chainId;
+    const id = await this.client.call('eth_chainId', []);
+    this.chainId = toBigInt(id, 'chainId');
+    return this.chainId;
+  }
+
+  async getNonce() {
+    return toBigInt(await this.client.call('eth_getTransactionCount', [this.address, 'pending']), 'nonce');
+  }
+
+  async estimateGas({ to = undefined, data, value = 0n, from = this.address } = {}) {
+    const target = to === undefined ? this.contract : to;
+    const tx = {
+      from,
+      ...(target !== null && target !== undefined ? { to: target } : {}),
+      data: normalizeHex(data),
+      value: '0x' + toBigInt(value, 'value').toString(16),
+    };
+    return toBigInt(await this.client.call('eth_estimateGas', [tx]), 'gas');
+  }
+
+  /** EIP-1559 fee params: explicit overrides > node suggestion > sane defaults. */
+  async resolveFees({ maxFeePerGas = undefined, maxPriorityFeePerGas = undefined } = {}) {
+    let tip = maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas !== null
+      ? toBigInt(maxPriorityFeePerGas, 'maxPriorityFeePerGas')
+      : null;
+    let maxFee = maxFeePerGas !== undefined && maxFeePerGas !== null
+      ? toBigInt(maxFeePerGas, 'maxFeePerGas')
+      : null;
+    if (maxFee !== null && tip !== null) return { maxFeePerGas: maxFee, maxPriorityFeePerGas: tip };
+    let baseFee = null;
+    try {
+      const block = await this.client.call('eth_getBlockByNumber', ['latest', false]);
+      if (block && block.baseFeePerGas) baseFee = toBigInt(block.baseFeePerGas, 'baseFeePerGas');
+    } catch {
+      baseFee = null;
+    }
+    if (tip === null) {
+      try {
+        tip = toBigInt(await this.client.call('eth_maxPriorityFeePerGas', []), 'maxPriorityFeePerGas');
+      } catch {
+        tip = 1_000_000_000n;
+      }
+    }
+    if (maxFee === null) maxFee = baseFee !== null ? baseFee * 2n + tip : (tip > 0n ? tip * 2n : 1_000_000_000n);
+    if (maxFee < tip) maxFee = tip;
+    return { maxFeePerGas: maxFee, maxPriorityFeePerGas: tip };
+  }
+
+  /**
+   * Estimate (unless given) → sign EIP-1559 tx locally → eth_sendRawTransaction → optionally wait.
+   * @returns {Promise<{from:string,to:string,chainId:string,nonce:bigint,value:bigint,gasLimit:bigint,
+   *   maxFeePerGas:bigint,maxPriorityFeePerGas:bigint,data:string,hash:string,raw:string,receipt:object|null}>}
+   */
+  async send({
+    data,
+    value = 0n,
+    to = undefined,
+    gasLimit = null,
+    maxFeePerGas = undefined,
+    maxPriorityFeePerGas = undefined,
+    nonce = null,
+    wait = true,
+    dryRun = false,
+    pollMs = 300,
+    timeoutMs = 60_000,
+  } = {}) {
+    const chainId = await this.resolveChainId();
+    const target = to === undefined ? this.contract : (to === null ? null : normalizeAddress(to));
+    const val = toBigInt(value, 'value');
+    const dataHex = normalizeHex(data);
+    let gas;
+    if (gasLimit !== null && gasLimit !== undefined) {
+      gas = toBigInt(gasLimit, 'gasLimit');
+    } else {
+      const estimate = await this.estimateGas({ to: target, data: dataHex, value: val });
+      gas = (estimate * 125n) / 100n + 5000n;
+    }
+    const fees = await this.resolveFees({ maxFeePerGas, maxPriorityFeePerGas });
+    const nonceOut = nonce !== null && nonce !== undefined ? toBigInt(nonce, 'nonce') : await this.getNonce();
+    const signed = signEip1559Tx({
+      chainId,
+      nonce: nonceOut,
+      maxFeePerGas: fees.maxFeePerGas,
+      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+      gasLimit: gas,
+      to: target,
+      value: val,
+      data: dataHex,
+      privateKey: this.privateKey,
+    });
+    const result = {
+      from: this.address,
+      to: target,
+      chainId: chainId.toString(),
+      nonce: nonceOut,
+      value: val,
+      gasLimit: gas,
+      maxFeePerGas: fees.maxFeePerGas,
+      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+      data: dataHex,
+      hash: signed.hash,
+      raw: signed.raw,
+      receipt: null,
+    };
+    if (dryRun) return result;
+    const submitted = await this.client.call('eth_sendRawTransaction', [signed.raw]);
+    if (typeof submitted === 'string' && submitted) result.hash = submitted.toLowerCase();
+    if (wait) result.receipt = await this.waitForReceipt(result.hash, { pollMs, timeoutMs });
+    return result;
+  }
+
+  async waitForReceipt(hash, { pollMs = 300, timeoutMs = 60_000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const receipt = await this.client.call('eth_getTransactionReceipt', [hash]);
+      if (receipt && receipt.blockNumber !== null && receipt.blockNumber !== undefined) {
+        if (receipt.status !== undefined && receipt.status !== null && toBigInt(receipt.status, 'status') !== 1n) {
+          const err = new Error(`transaction reverted: ${hash}`);
+          err.hash = hash;
+          err.receipt = receipt;
+          throw err;
+        }
+        return receipt;
+      }
+      if (Date.now() > deadline) {
+        const err = new Error(`timed out waiting for receipt: ${hash}`);
+        err.hash = hash;
+        throw err;
+      }
+      await sleep(pollMs);
+    }
+  }
+
+  // ---- contract calls -----------------------------------------------------
+
+  /**
+   * Deploy a new PummelSettlement with this relayer's key (requires a contract-less instance).
+   * `artifact` may be contracts/PummelSettlement.artifact.json, a Foundry artifact or solc output.
+   * Returns the tx plus `contract` (receipt.contractAddress, null on dryRun/wait:false) and
+   * `predictedContract` (CREATE address from sender + nonce).
+   */
+  async deploySettlement({ artifact, owner, arbiter, treasury } = {}, txOpts = {}) {
+    if (this.contract) throw new Error('deploySettlement requires a relayer without contract');
+    const bytecode = extractArtifactBytecode(artifact);
+    const data = encodeSettlementDeployData({ bytecode, owner, arbiter, treasury });
+    const tx = await this.send({ to: null, data, value: 0n, ...txOpts });
+    const deployed = tx.receipt && tx.receipt.contractAddress ? normalizeAddress(tx.receipt.contractAddress) : null;
+    return {
+      ...tx,
+      contract: deployed,
+      predictedContract: computeCreateAddress(this.address, tx.nonce),
+      owner: normalizeAddress(owner),
+      arbiter: normalizeAddress(arbiter),
+      treasury: normalizeAddress(treasury),
+    };
+  }
+
+  async openSession(params, opts = {}) {
+    const data = encodeOpenCalldata(params);
+    return this.send({ data, value: openValue(params), ...opts });
+  }
+
+  async joinSession({ sid, feeJoin = EVM_FEE_JOIN }, opts = {}) {
+    return this.send({ data: encodeJoinCalldata({ sid }), value: toBigInt(feeJoin, 'feeJoin'), ...opts });
+  }
+
+  async settleSession({ sid, settlement, sigs }, opts = {}) {
+    return this.send({ data: encodeSettleCalldata({ sid, settlement, sigs }), value: 0n, ...opts });
+  }
+
+  /**
+   * Post-game convenience: room-chain settlement payload → Settlement tuple → sign with
+   * validator keys → settle tx. Pass `sigs` instead of `validatorKeys` to submit signatures
+   * collected out-of-band; both may be given (sigs first, then locally signed ones appended).
+   */
+  async settleFromPayload({
+    descriptor,
+    payload,
+    stateRoot = null,
+    prize = 0n,
+    feeCreate = EVM_FEE_CREATE,
+    feeJoin = EVM_FEE_JOIN,
+    rewardBudget = null,
+    rewardScale = 1n,
+    validatorKeys = null,
+    sigs = null,
+    ...txOpts
+  }) {
+    const settlement = buildEvmSettlement({
+      descriptor,
+      settlement: payload,
+      stateRoot,
+      prize,
+      feeCreate,
+      feeJoin,
+      rewardBudget,
+      rewardScale,
+    });
+    const chainId = await this.resolveChainId();
+    let digest = null;
+    let signers = null;
+    let finalSigs = Array.isArray(sigs) ? sigs.slice() : null;
+    if (Array.isArray(validatorKeys) && validatorKeys.length > 0) {
+      const signed = signSettlement({ chainId, contract: this.contract, settlement, validatorKeys });
+      digest = signed.digest;
+      signers = signed.signers;
+      finalSigs = finalSigs ? finalSigs.concat(signed.sigs) : signed.sigs;
+    }
+    if (!finalSigs) throw new TypeError('validatorKeys or sigs is required');
+    const tx = await this.settleSession({ sid: settlement.sessionId, settlement, sigs: finalSigs }, txOpts);
+    return { settlement, digest, signers, sigs: finalSigs, ...tx };
+  }
+
+  async challengeSession({ sid, evidenceHash, bond }, opts = {}) {
+    return this.send({
+      data: encodeChallengeCalldata({ sid, evidenceHash }),
+      value: toBigInt(bond, 'bond'),
+      ...opts,
+    });
+  }
+
+  async expireSession({ sid }, opts = {}) {
+    return this.send({ data: encodeExpireCalldata({ sid }), value: 0n, ...opts });
+  }
+
+  /** Arbiter ruling on a challenged (Disputed) session: uphold=true cancels + refunds, false executes. */
+  async resolveDisputeSession({ sid, uphold, settlement }, opts = {}) {
+    return this.send({ data: encodeResolveDisputeCalldata({ sid, uphold, settlement }), value: 0n, ...opts });
+  }
+
+  /** Arbiter distribution for an AUDIT_FREEZE (Frozen) session. */
+  async resolveFrozenSession({ sid, rewards, prize = 0n, winner = 2 }, opts = {}) {
+    return this.send({ data: encodeResolveFrozenCalldata({ sid, rewards, prize, winner }), value: 0n, ...opts });
+  }
+
+  async withdraw(opts = {}) {
+    return this.send({ data: encodeWithdrawCalldata(), value: 0n, ...opts });
+  }
+
+  async setValidators(validators, opts = {}) {
+    return this.send({ data: encodeSetValidatorsCalldata(validators), value: 0n, ...opts });
+  }
+
+  async setTreasury(address, opts = {}) {
+    return this.send({ data: encodeSetTreasuryCalldata(address), value: 0n, ...opts });
+  }
+
+  async setArbiter(address, opts = {}) {
+    return this.send({ data: encodeSetArbiterCalldata(address), value: 0n, ...opts });
+  }
+
+  async setChallengeConfig({ window, bond }, opts = {}) {
+    return this.send({ data: encodeSetChallengeConfigCalldata(window, bond), value: 0n, ...opts });
+  }
+
+  async setSettleGrace({ grace }, opts = {}) {
+    return this.send({ data: encodeSetSettleGraceCalldata(grace), value: 0n, ...opts });
+  }
+
+  // ---- read-only helpers --------------------------------------------------
+
+  async callView(data) {
+    if (!this.contract) throw new TypeError('contract address is required for view calls');
+    return this.client.call('eth_call', [{ to: this.contract, data: normalizeHex(data) }, 'latest']);
+  }
+
+  async getEscrow(sid) {
+    return decodeUintWord(await this.callView(encodeEscrowOfCalldata({ sid })));
+  }
+
+  async getCredit(address) {
+    return decodeUintWord(await this.callView(encodeCreditCalldata(address)));
+  }
+
+  async getValEpoch() {
+    return Number(decodeUintWord(await this.callView(encodeValEpochCalldata())));
+  }
+
+  async getValidator(epoch, index = 0) {
+    const word = String(await this.callView(encodeValidatorsCalldata(epoch, index))).replace(/^0x/, '').padStart(64, '0');
+    return '0x' + word.slice(-40).toLowerCase();
+  }
+
+  async getTreasury() {
+    const word = String(await this.callView(encodeTreasuryCalldata())).replace(/^0x/, '').padStart(64, '0');
+    return '0x' + word.slice(-40).toLowerCase();
+  }
+
+  async getOwner() {
+    const word = String(await this.callView(encodeOwnerCalldata())).replace(/^0x/, '').padStart(64, '0');
+    return '0x' + word.slice(-40).toLowerCase();
+  }
+
+  async getArbiter() {
+    const word = String(await this.callView(encodeArbiterCalldata())).replace(/^0x/, '').padStart(64, '0');
+    return '0x' + word.slice(-40).toLowerCase();
+  }
+
+  async getChallengeWindow() {
+    return Number(decodeUintWord(await this.callView(encodeChallengeWindowCalldata())));
+  }
+
+  async getChallengeBond() {
+    return decodeUintWord(await this.callView(encodeChallengeBondCalldata()));
+  }
+
+  async getSettleGrace() {
+    return Number(decodeUintWord(await this.callView(encodeSettleGraceCalldata())));
+  }
+}

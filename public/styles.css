@@ -777,3 +777,40 @@ html[data-fx="off"] *::after {
   transition: none !important;
 }
 html[data-fx="off"] .aura-fallback { display: none; }
+
+/* ---------- EVM settlement signing panel (chain demo only, shown once a duel finished) ---------- */
+.evm-settlement {
+  position: fixed; right: 16px; bottom: 16px; z-index: 94;
+  width: min(380px, calc(100vw - 32px)); max-height: min(70vh, 640px); overflow: auto;
+  padding: 12px 14px; border-radius: 14px; display: flex; flex-direction: column; gap: 8px;
+  background: rgba(16, 20, 38, 0.96); border: 1px solid rgba(74, 168, 255, 0.35);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5); font-size: 12px;
+}
+.evm-settlement.hidden { display: none; }
+.evm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.evm-miner { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }
+.evm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
+.evm-field { display: flex; flex-direction: column; gap: 2px; color: var(--muted); font-size: 11px; }
+.evm-field-wide { grid-column: 1 / -1; }
+.evm-input {
+  width: 100%; box-sizing: border-box; padding: 4px 6px; border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.05);
+  color: inherit; font: inherit; font-size: 11px;
+}
+.evm-meta { color: var(--accent2); line-height: 1.4; word-break: break-all; }
+.evm-meta.error { color: var(--danger); }
+.evm-miners { display: flex; flex-wrap: wrap; gap: 4px; }
+.evm-miner-chip {
+  padding: 2px 6px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--muted); font-size: 10px;
+}
+.evm-miner-chip.local { color: var(--accent2); border-color: rgba(74, 168, 255, 0.5); }
+.evm-miner-chip.signed { color: var(--green); border-color: rgba(61, 220, 151, 0.5); }
+.evm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.evm-out {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 110px; padding: 6px;
+  border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(0, 0, 0, 0.3);
+  color: #cfd8ff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px; line-height: 1.35;
+}
+.evm-note { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.4; }

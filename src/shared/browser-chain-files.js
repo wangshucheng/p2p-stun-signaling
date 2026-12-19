@@ -26,4 +26,13 @@ export const BROWSER_CHAIN_FILES = [
   'planner.js',
   'player-envelope.js',
   'duel-match.js',
+  // EVM 结算编码 + 纯 JS secp256k1（room-chain 的 miners[].settleAddress 依赖它们，浏览器内也可直接签 settlement）
+  'secp256k1.js',
+  'evm-settlement.js',
+  'evm-tx.js',
+  // 浏览器端结算签名面板：descriptorToJson + 结算 bundle/digest/签名导出。
+  // evm-relayer.js 只用 fetch/AbortController/globalThis，无 Node 内建依赖；
+  // 浏览器里只把它当纯编码/JSON 工具用，绝不保存真实资产私钥（演示钥由 roomId 推导，dev-only）。
+  'evm-relayer.js',
+  'evm-browser-settlement.js',
 ];
