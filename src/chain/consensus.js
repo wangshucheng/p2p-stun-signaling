@@ -160,6 +160,13 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.syncFailures = 0;
     this._lastSyncReqMeta = null;
     this.sync = this._emptySyncState();
+    // Quorum-approved header that our local execution could not match (usually
+    // because we missed a player's commit/reveal). Never confirm it with a stale
+    // coreState: pull the canonical block from an approving peer instead.
+    this._quorumSyncEpoch = null;
+    this._quorumSyncPeers = [];
+    this._quorumSyncPeerIdx = 0;
+    this._quorumSyncNextAt = 0;
     this.started = false;
     this.finished = false;
     this.frozenReason = null;
@@ -186,6 +193,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.directReveals = [null, null];
     this.reveals = [null, null];
     this.revealProcessed = [false, false];
+    this._localMissingReveal = [false, false];
     this.effectiveCommits = [null, null];
     this.effectivePayloads = [null, null];
     this.effectiveNonces = [EMPTY_NONCE, EMPTY_NONCE];
@@ -195,16 +203,34 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
     this.pendingExecution = null;
+    this.pendingLocalOk = false;
     this.votes = new Map();
     this.observedHeader = null;
     this.gossipPending = new Map();
+    this._resetQuorumBlockSync();
     // Phase-skew buffers: real timers/clocks let a peer enter the next phase (or
     // Genesis release) a few milliseconds before us. Keep bounded pre-phase inputs
     // instead of dropping them as stale, then replay them when the phase opens.
     this.earlyCommits = [null, null];
     this.earlyReveals = [null, null];
     this.earlyHeaderBytes = null;
+    this.earlyHeaderView = -1;
     this.earlyVotes = new Map();
+  }
+
+  _resetQuorumBlockSync() {
+    this._quorumSyncEpoch = null;
+    this._quorumSyncPeers = [];
+    this._quorumSyncPeerIdx = 0;
+    this._quorumSyncNextAt = 0;
+  }
+
+  /** True when local commit/reveal inputs are incomplete and may explain a roots mismatch. */
+  _localInputsIncomplete() {
+    if (!this.params.commitReveal) {
+      return !this.directReveals[0] || !this.directReveals[1];
+    }
+    return !this.commits[0] || !this.commits[1] || !this.revealProcessed[0] || !this.revealProcessed[1];
   }
 
   _resetEndBlockState() {
@@ -244,6 +270,107 @@ export class MinerNode extends ConsensusFinalityMixin {
     return this.expectedProposerId(epoch, view) === this.id;
   }
 
+  /**
+   * Map a header's proposerId back to its deterministic view slot for the
+   * current epoch: proposer = (epoch + view) mod minerCount. Returns -1 for
+   * ids that are not seated miners.
+   */
+  _proposerView(proposerId) {
+    const idx = this.minerIds.indexOf(proposerId);
+    if (idx < 0) return -1;
+    const n = this.minerIds.length;
+    return ((idx - (this.epoch % n)) + n) % n;
+  }
+
+  /**
+   * A peer ahead by one or more epochs is not an error: our local clock may have
+   * confirmed the previous epoch after the rest of the quorum already moved on.
+   * Pull the missing blocks instead of spinning through views until FrozenAudit.
+   */
+  _requestCatchupSync(peerId) {
+    if (!this.started || this.finished) return false;
+    if (this.phase === PHASE.Genesis || this.phase === PHASE.EndSettlement || this.phase === PHASE.Done) return false;
+    if (this.sync && this.sync.active) return false;
+    if (!Number.isInteger(peerId) || peerId === this.id || !this.minerIds.includes(peerId)) return false;
+    this.requestSync(peerId, { fromEpoch: this.chain.length });
+    return true;
+  }
+
+  /** Detect a signed header from a future epoch and ask its sender for missing blocks. */
+  _noteAheadHeader(bytes, fromId = null) {
+    if (!this.started || this.finished) return false;
+    if (this.phase === PHASE.Genesis || this.phase === PHASE.EndSettlement || this.phase === PHASE.Done) return false;
+    if (this.sync && this.sync.active) return false;
+    let header;
+    try { header = decodeBlockHeader(bytes); } catch { return false; }
+    if (header.version !== PROTOCOL_VERSION || !bytesEqual(header.sessionId, this.sessionId)) return false;
+    if (header.epoch <= this.epoch) return false;
+    if (!this.minerIds.includes(header.proposerId)) return false;
+    if (!this.verify(this.minerPubKeys[header.proposerId], headerPreimageFromBytes(bytes), header.sig)) return false;
+    return this._requestCatchupSync(fromId);
+  }
+
+  /** Detect a signed vote from a future epoch and ask its sender for missing blocks. */
+  _noteAheadVote(vote, fromId = null) {
+    if (!this.started || this.finished) return false;
+    if (this.phase === PHASE.Genesis || this.phase === PHASE.EndSettlement || this.phase === PHASE.Done) return false;
+    if (this.sync && this.sync.active) return false;
+    if (vote.epoch <= this.epoch) return false;
+    if (!this.minerIds.includes(vote.voterId)) return false;
+    if (!this.verify(this.minerPubKeys[vote.voterId], vote.preimage, vote.sig)) return false;
+    return this._requestCatchupSync(fromId);
+  }
+
+  /**
+   * Validate an incoming same-epoch header and determine its deterministic
+   * view. View rotation is local-timeout driven and views are not carried in
+   * the wire format, so a peer that has already advanced to view v+1 is
+   * legitimate even if we are still in view v. Treat older views as stale and
+   * follow a valid signed future-view header instead of misclassifying it as
+   * a malicious wrong proposer.
+   */
+  _checkIncomingHeader(bytes, fromId = null) {
+    let header;
+    try { header = decodeBlockHeader(bytes); } catch { this.dropped.invalid += 1; return null; }
+    if (header.version !== PROTOCOL_VERSION || !bytesEqual(header.sessionId, this.sessionId)) {
+      this.dropped.stale += 1;
+      return null;
+    }
+    if (header.epoch !== this.epoch) {
+      if (header.epoch > this.epoch) this._noteAheadHeader(bytes, fromId);
+      this.dropped.stale += 1;
+      return null;
+    }
+    const candidateView = this._proposerView(header.proposerId);
+    if (candidateView < 0 || candidateView > this.params.maxView) {
+      this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'wrong_proposer' });
+      this.dropped.invalid += 1;
+      return null;
+    }
+    if (candidateView < this.view) {
+      this.dropped.stale += 1;
+      return null;
+    }
+    // Signature validity is returned rather than rejecting here: an invalid
+    // signature for the current view must still enter VoteCollect and get a
+    // REJECT vote (matching the malicious-proposer handling), while an invalid
+    // future-view header must never advance local view.
+    const sigOk = this.verify(this.minerPubKeys[header.proposerId], headerPreimageFromBytes(bytes), header.sig);
+    return { header, candidateView, sigOk };
+  }
+
+  /** Abandon local pending work in an older view and follow a valid higher view. */
+  _switchToView(view) {
+    if (view <= this.view) return false;
+    this.view = view;
+    this.votes = new Map();
+    this.pendingHeader = null;
+    this.pendingHeaderBytes = null;
+    this.pendingHeaderHash = null;
+    this.pendingExecution = null;
+    return true;
+  }
+
   /** Adaptive window: only Wc/Wr move with observed EWMA; K is fixed from genesis. */
   adaptWindows(ewmaOneWayMs) {
     const w = Math.max(20, Math.min(150, Math.round(ewmaOneWayMs * 1.5)));
@@ -257,19 +384,19 @@ export class MinerNode extends ConsensusFinalityMixin {
   }
 
   /** Record a player violation; 5 consecutive epochs with violations flags the player for audit. */
-  _noteViolation(playerId, kind, reason = null) {
+  _noteViolation(playerId, kind, reason = null, epoch = this.epoch) {
     if (playerId !== 0 && playerId !== 1) return;
-    if (this.lastViolationEpoch[playerId] === this.epoch) return; // one streak increment per epoch
-    if (this.lastViolationEpoch[playerId] === this.epoch - 1) this.playerStreaks[playerId] += 1;
+    if (this.lastViolationEpoch[playerId] === epoch) return; // one streak increment per epoch
+    if (this.lastViolationEpoch[playerId] === epoch - 1) this.playerStreaks[playerId] += 1;
     else this.playerStreaks[playerId] = 1;
-    this.lastViolationEpoch[playerId] = this.epoch;
-    const rec = { epoch: this.epoch, playerId, kind, reason };
+    this.lastViolationEpoch[playerId] = epoch;
+    const rec = { epoch, playerId, kind, reason };
     this.violations.push(rec);
     if (this.onViolation) {
       try { this.onViolation({ ...rec, minerId: this.id }); } catch { /* observer errors must not affect consensus */ }
     }
     if (this.playerStreaks[playerId] === 5) {
-      const audit = { minerId: this.id, epoch: this.epoch, playerId, kind: 'player_audit_triggered', streak: this.playerStreaks[playerId] };
+      const audit = { minerId: this.id, epoch, playerId, kind: 'player_audit_triggered', streak: this.playerStreaks[playerId] };
       this.faults.push(audit);
       if (this.onPlayerAudit) {
         try { this.onPlayerAudit(audit); } catch { /* observer errors must not affect consensus */ }
@@ -277,17 +404,33 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
   }
 
-  _collectExecutionViolations(exec) {
+  _reconcileLocalMissingReveals(payloads, epoch = this.epoch) {
+    const pending = this._localMissingReveal;
+    if (!pending) return;
+    this._localMissingReveal = [false, false];
+    for (let pid = 0; pid < 2; pid += 1) {
+      if (!pending[pid]) continue;
+      const payload = payloads && payloads[pid];
+      // Canonical non-empty payload proves the player did reveal; our local
+      // window simply missed it (network lag), so do not record a false violation.
+      if (payload && payload.length > 0) continue;
+      this._noteViolation(pid, 'missing_reveal', null, epoch);
+    }
+  }
+
+  _collectExecutionViolations(exec, { skipPlayers = null, skipMalformedPlayers = null, epoch = this.epoch } = {}) {
     if (!exec) return;
+    const skip = (pid) => Boolean(skipPlayers && skipPlayers[pid]);
+    const skipMalformed = (pid) => skip(pid) || Boolean(skipMalformedPlayers && skipMalformedPlayers[pid]);
     if (exec.inputErrors) {
       for (let pid = 0; pid < 2; pid += 1) {
-        if (exec.inputErrors[pid]) this._noteViolation(pid, 'malformed_payload', exec.inputErrors[pid]);
+        if (exec.inputErrors[pid] && !skipMalformed(pid)) this._noteViolation(pid, 'malformed_payload', exec.inputErrors[pid], epoch);
       }
     }
     if (Array.isArray(exec.results)) {
       for (const r of exec.results) {
-        if (r && r.applied === 'invalid' && (r.player === 0 || r.player === 1)) {
-          this._noteViolation(r.player, 'invalid_input', r.reason || 'invalid');
+        if (r && r.applied === 'invalid' && (r.player === 0 || r.player === 1) && !skip(r.player)) {
+          this._noteViolation(r.player, 'invalid_input', r.reason || 'invalid', epoch);
         }
       }
     }
@@ -398,6 +541,18 @@ export class MinerNode extends ConsensusFinalityMixin {
       this._maybeRetrySync();
       return;
     }
+    if (this._quorumSyncEpoch !== null) {
+      if (this.chain.length > this.epoch) {
+        this._resetQuorumBlockSync();
+        if (this.phase !== PHASE.Done && this.phase !== PHASE.EndSettlement && this.phase !== PHASE.FrozenAudit) {
+          this.epoch = this.chain.length;
+          this._beginEpoch();
+        }
+        return;
+      }
+      if (!this.sync.active && this.now >= this._quorumSyncNextAt) this._tryQuorumBlockSync();
+      return;
+    }
     if (this.now - this.lastHeartbeatAt >= Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3))) {
       this.lastHeartbeatAt = this.now;
       this._sendHeartbeat();
@@ -445,7 +600,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.gossipPending.clear();
     for (let pid = 0; pid < 2; pid += 1) {
       if (!this.revealProcessed[pid]) {
-        this._noteViolation(pid, 'missing_reveal');
+        this._localMissingReveal[pid] = true;
         this.reveals[pid] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
       } else if (!this.reveals[pid]) {
         this.reveals[pid] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
@@ -463,14 +618,16 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.pendingHeaderHash = null;
     this.pendingExecution = null;
     const earlyHeader = this.earlyHeaderBytes;
+    const earlyHeaderView = this.earlyHeaderView;
     this.earlyHeaderBytes = null;
+    this.earlyHeaderView = -1;
     if (this.isProposer()) {
       this.phase = PHASE.Propose;
       this._propose();
     } else {
       this.phase = PHASE.AwaitHeader;
       this.phaseDeadline = this.now + this.params.proposeTimeoutMs;
-      if (earlyHeader) this._onHeader(earlyHeader);
+      if (earlyHeader && (earlyHeaderView < 0 || earlyHeaderView === this.view)) this._onHeader(earlyHeader);
     }
   }
 
@@ -485,7 +642,10 @@ export class MinerNode extends ConsensusFinalityMixin {
       this.phaseDeadline = this.now + this.params.proposeTimeoutMs;
       return;
     }
-    this._collectExecutionViolations(exec);
+    this._collectExecutionViolations(exec, {
+      skipPlayers: this._localMissingReveal,
+      skipMalformedPlayers: [this.effectivePayloads[0].length === 0, this.effectivePayloads[1].length === 0],
+    });
     const fields = {
       version: PROTOCOL_VERSION,
       sessionId: this.sessionId,
@@ -503,6 +663,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.pendingHeaderBytes = headerBytes;
     this.pendingHeaderHash = hash;
     this.pendingExecution = exec;
+    this.pendingLocalOk = true;
     this.phase = PHASE.VoteCollect;
     this.phaseDeadline = this.now + this.params.voteTimeoutMs;
     this.send(headerBytes);
@@ -520,6 +681,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.votes = new Map();
     this.earlyVotes = new Map();
     this.earlyHeaderBytes = null;
+    this.earlyHeaderView = -1;
     this.pendingHeader = null;
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
@@ -546,59 +708,60 @@ export class MinerNode extends ConsensusFinalityMixin {
   // Header / votes
   // -------------------------------------------------------------------------
 
-  _onHeader(bytes) {
-    if (this.phase !== PHASE.AwaitHeader) {
-      if (this.pendingHeaderBytes && bytesEqual(this.pendingHeaderBytes, bytes)) {
+  _onHeader(bytes, fromId = null) {
+    const inWindow = this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow;
+    const canProcessNow = this.phase === PHASE.AwaitHeader
+      || this.phase === PHASE.Propose
+      || this.phase === PHASE.VoteCollect;
+    if (this.pendingHeaderBytes && bytesEqual(this.pendingHeaderBytes, bytes)) {
+      this.dropped.duplicates += 1;
+      return;
+    }
+    if (!inWindow && !canProcessNow) {
+      this._noteAheadHeader(bytes, fromId);
+      this.dropped.stale += 1;
+      return;
+    }
+    const inspected = this._checkIncomingHeader(bytes, fromId);
+    if (!inspected) return;
+    const { header, candidateView, sigOk } = inspected;
+    if (candidateView > this.view) {
+      if (!sigOk) {
+        this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'bad_proposer_sig', proposerId: header.proposerId });
+        this.dropped.invalid += 1;
+        return;
+      }
+      this._switchToView(candidateView);
+    }
+    if (inWindow) {
+      if (!sigOk) {
+        this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'bad_proposer_sig', proposerId: header.proposerId });
+        this.dropped.invalid += 1;
+        return;
+      }
+      // A faster proposer (possibly after an earlier view timeout) finished
+      // its window and sent a header while our own window is still open.
+      // Validate and hold it for _startProposal once local roots are ready.
+      if (this.earlyHeaderBytes && bytesEqual(this.earlyHeaderBytes, bytes)) {
         this.dropped.duplicates += 1;
         return;
       }
-      if (this.phase === PHASE.RevealWindow || this.phase === PHASE.CommitWindow) {
-        // A faster proposer may finish its window and send the header while our
-        // own window (commit or reveal) is still open. Validate and hold it for
-        // _startProposal once our local commit/reveal roots are ready.
-        let early;
-        try { early = decodeBlockHeader(bytes); } catch { this.dropped.invalid += 1; return; }
-        if (early.version !== PROTOCOL_VERSION || !bytesEqual(early.sessionId, this.sessionId) || early.epoch !== this.epoch) {
-          this.dropped.stale += 1;
-          return;
-        }
-        if (early.proposerId !== this.expectedProposerId()) {
-          this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'wrong_proposer' });
-          this.dropped.invalid += 1;
-          return;
-        }
-        if (!this.verify(this.minerPubKeys[early.proposerId], headerPreimageFromBytes(bytes), early.sig)) {
-          this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'bad_proposer_sig', proposerId: early.proposerId });
-          this.dropped.invalid += 1;
-          return;
-        }
-        if (this.earlyHeaderBytes && bytesEqual(this.earlyHeaderBytes, bytes)) {
-          this.dropped.duplicates += 1;
-          return;
-        }
-        this.earlyHeaderBytes = bytes.slice();
+      if (this.earlyHeaderBytes && this.earlyHeaderView > candidateView) {
+        this.dropped.stale += 1;
         return;
       }
-      this.dropped.stale += 1;
+      this.earlyHeaderBytes = bytes.slice();
+      this.earlyHeaderView = candidateView;
       return;
     }
-    let header;
-    try { header = decodeBlockHeader(bytes); } catch { this.dropped.invalid += 1; return; }
-    if (header.version !== PROTOCOL_VERSION || !bytesEqual(header.sessionId, this.sessionId) || header.epoch !== this.epoch) {
-      this.dropped.stale += 1;
-      return;
-    }
-    const expectedProposer = this.expectedProposerId();
-    if (header.proposerId !== expectedProposer) {
-      this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: 'wrong_proposer' });
-      this.dropped.invalid += 1;
-      return;
-    }
+    this._processHeader(bytes, header, sigOk);
+  }
+
+  _processHeader(bytes, header, sigOk = true) {
     this.pendingHeaderBytes = bytes.slice();
     this.pendingHeader = header;
     this.pendingHeaderHash = headerHash(bytes);
 
-    const sigOk = this.verify(this.minerPubKeys[header.proposerId], headerPreimageFromBytes(bytes), header.sig);
     const rootsMatch = bytesEqual(header.commitRoot, this.commitRoot) && bytesEqual(header.revealRoot, this.revealRoot);
     const prevOk = bytesEqual(header.prevStateRoot, this.tipStateRoot);
     let exec = null;
@@ -608,26 +771,40 @@ export class MinerNode extends ConsensusFinalityMixin {
     } catch (err) {
       execError = err;
     }
-    if (exec) this._collectExecutionViolations(exec);
+    if (exec) this._collectExecutionViolations(exec, {
+      skipPlayers: this._localMissingReveal,
+      skipMalformedPlayers: [this.effectivePayloads[0].length === 0, this.effectivePayloads[1].length === 0],
+    });
     this.pendingExecution = exec;
     const stateMatch = !!(exec && bytesEqual(exec.stateRoot, header.newStateRoot));
     const localOk = sigOk && rootsMatch && prevOk && !!exec && stateMatch;
+    this.pendingLocalOk = localOk;
 
     if (!localOk) {
+      const missingMessages = !rootsMatch && this._localInputsIncomplete();
       const kind = classifyDivergence({
-        missingMessages: false,
+        missingMessages,
         headerValidSignature: sigOk,
         headerRootsMatchLocal: rootsMatch,
         expectedStateRoot: header.newStateRoot,
         actualStateRoot: exec ? exec.stateRoot : null,
       });
       if (execError) this.faults.push({ minerId: this.id, epoch: this.epoch, view: this.view, kind: 'execution_error', message: String(execError.message || execError) });
-      if (!sigOk || !rootsMatch || !prevOk) {
-        this.divergences.push({ epoch: this.epoch, view: this.view, kind: 'cheat', reason: !sigOk ? 'bad_proposer_sig' : (!rootsMatch ? 'tx_roots_mismatch' : 'prev_root_mismatch'), proposerId: header.proposerId });
+      let divergence = null;
+      if (!sigOk || !prevOk) {
+        divergence = { epoch: this.epoch, view: this.view, kind: 'cheat', reason: !sigOk ? 'bad_proposer_sig' : 'prev_root_mismatch', proposerId: header.proposerId };
+      } else if (!rootsMatch) {
+        // Asynchronous player tx observation: we may be missing a reveal the
+        // proposer has, or hold a valid reveal the proposer/quorum missed. A
+        // validly signed header is not cheat evidence; reject locally and, if
+        // the quorum approves it, adopt the canonical block through SYNC below.
       } else if (kind) {
-        this.divergences.push({ epoch: this.epoch, view: this.view, kind, expected: bytesToHex(header.newStateRoot), actual: exec ? bytesToHex(exec.stateRoot) : null });
+        divergence = { epoch: this.epoch, view: this.view, kind, expected: bytesToHex(header.newStateRoot), actual: exec ? bytesToHex(exec.stateRoot) : null };
       }
-      if (this.onDivergence) this.onDivergence(this.divergences[this.divergences.length - 1]);
+      if (divergence) {
+        this.divergences.push(divergence);
+        if (this.onDivergence) this.onDivergence(divergence);
+      }
     }
 
     this.phase = PHASE.VoteCollect;
@@ -666,29 +843,46 @@ export class MinerNode extends ConsensusFinalityMixin {
     this._checkVoteOutcome(false);
   }
 
-  _onVote(bytes, early = false) {
+  _onVote(bytes, early = false, fromId = null) {
     if (this.phase !== PHASE.VoteCollect || !this.pendingHeaderBytes) {
-      if (!early && (this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow || this.phase === PHASE.AwaitHeader)) {
-        // Buffer votes for the current epoch while we are still closing our
-        // commit/reveal window or waiting for the header; _drainEarlyVotes
-        // checks headerHash and signatures once the header is installed.
-        let earlyVote;
-        try { earlyVote = decodeVote(bytes); } catch { this.dropped.invalid += 1; return; }
-        if (earlyVote.version !== PROTOCOL_VERSION || !bytesEqual(earlyVote.sessionId, this.sessionId) || earlyVote.epoch !== this.epoch) {
-          this.dropped.stale += 1;
-          return;
-        }
-        if (!this.minerIds.includes(earlyVote.voterId)) { this.dropped.invalid += 1; return; }
-        if (this.earlyVotes.has(earlyVote.voterId)) { this.dropped.duplicates += 1; return; }
-        this.earlyVotes.set(earlyVote.voterId, bytes.slice());
+      if (early) { this.dropped.stale += 1; return; }
+      // Voter signatures are checked only after a matching header is installed,
+      // except for clearly future-epoch votes which are proof that this node
+      // fell behind and should pull missing blocks (same-epoch early votes are
+      // buffered while we are still closing our commit/reveal window or waiting
+      // for the header; _drainEarlyVotes checks headerHash and signatures once
+      // the header is installed).
+      let earlyVote;
+      try { earlyVote = decodeVote(bytes); } catch { this.dropped.invalid += 1; return; }
+      if (earlyVote.version !== PROTOCOL_VERSION || !bytesEqual(earlyVote.sessionId, this.sessionId)) {
+        this.dropped.stale += 1;
         return;
       }
-      this.dropped.stale += 1;
+      if (earlyVote.epoch !== this.epoch) {
+        if (earlyVote.epoch > this.epoch) this._noteAheadVote(earlyVote, fromId);
+        this.dropped.stale += 1;
+        return;
+      }
+      if (this.phase !== PHASE.CommitWindow && this.phase !== PHASE.RevealWindow && this.phase !== PHASE.AwaitHeader) {
+        this.dropped.stale += 1;
+        return;
+      }
+      if (!this.minerIds.includes(earlyVote.voterId)) { this.dropped.invalid += 1; return; }
+      const previous = this.earlyVotes.get(earlyVote.voterId);
+      if (previous && bytesEqual(previous, bytes)) { this.dropped.duplicates += 1; return; }
+      // Keep the latest vote per voter: after a view switch an older-view
+      // vote must not permanently block that voter's new-view vote.
+      this.earlyVotes.set(earlyVote.voterId, bytes.slice());
       return;
     }
     let vote;
     try { vote = decodeVote(bytes); } catch { this.dropped.invalid += 1; return; }
-    if (vote.version !== PROTOCOL_VERSION || !bytesEqual(vote.sessionId, this.sessionId) || vote.epoch !== this.epoch) {
+    if (vote.version !== PROTOCOL_VERSION || !bytesEqual(vote.sessionId, this.sessionId)) {
+      this.dropped.stale += 1;
+      return;
+    }
+    if (vote.epoch !== this.epoch) {
+      if (vote.epoch > this.epoch) this._noteAheadVote(vote, fromId);
       this.dropped.stale += 1;
       return;
     }
@@ -697,8 +891,14 @@ export class MinerNode extends ConsensusFinalityMixin {
       return;
     }
     if (!bytesEqual(vote.headerHash, this.pendingHeaderHash)) {
-      if (early) this.dropped.stale += 1;
-      else this.dropped.invalid += 1;
+      if (early) { this.dropped.stale += 1; return; }
+      // A faster peer may already be voting on a higher view's header before
+      // that header reaches us. Hold the vote so a later view switch can drain
+      // it once the matching header is installed, instead of dropping it as
+      // invalid (which would starve quorum on lagging nodes).
+      const previous = this.earlyVotes.get(vote.voterId);
+      if (previous && bytesEqual(previous, bytes)) { this.dropped.duplicates += 1; return; }
+      this.earlyVotes.set(vote.voterId, bytes.slice());
       return;
     }
     if (this.votes.has(vote.voterId)) { this.dropped.duplicates += 1; return; }
@@ -725,6 +925,14 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (this.phase !== PHASE.VoteCollect || !this.pendingHeader) return;
     const { approve, reject, total } = this._countVotes();
     if (approve >= QUORUM) {
+      if (this._quorumSyncEpoch === this.epoch) return;
+      if (!this.pendingLocalOk) {
+        // The network reached quorum on a header we could not verify locally
+        // (typically missed player commits/reveals). Do not confirm with a
+        // stale coreState; fetch and apply the canonical block from an approver.
+        this._beginQuorumBlockSync();
+        return;
+      }
       this._confirmPendingBlock();
       return;
     }
@@ -736,6 +944,40 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (timedOut) {
       this._rotateView(approve < QUORUM ? 'vote_timeout' : 'unknown');
       return;
+    }
+  }
+
+  _beginQuorumBlockSync() {
+    if (this._quorumSyncEpoch === this.epoch) return;
+    const peers = [];
+    const addPeer = (pid) => {
+      if (pid === this.id || !this.minerIds.includes(pid) || peers.includes(pid)) return;
+      peers.push(pid);
+    };
+    if (this.pendingHeader) addPeer(this.pendingHeader.proposerId);
+    for (const [vid, v] of this.votes) {
+      if (v.voteType === VOTE.APPROVE) addPeer(vid);
+    }
+    for (const mid of this.minerIds) addPeer(mid);
+    if (!peers.length) return;
+    this._quorumSyncEpoch = this.epoch;
+    this._quorumSyncPeers = peers;
+    this._quorumSyncPeerIdx = 0;
+    this._quorumSyncNextAt = this.now;
+    this._tryQuorumBlockSync();
+  }
+
+  _tryQuorumBlockSync() {
+    if (this._quorumSyncEpoch === null || this.finished) return;
+    if (this.sync && this.sync.active) return;
+    const peers = this._quorumSyncPeers;
+    if (!peers || !peers.length) return;
+    const peerId = peers[this._quorumSyncPeerIdx % peers.length];
+    this._quorumSyncPeerIdx += 1;
+    try {
+      this.requestSync(peerId, { fromEpoch: this._quorumSyncEpoch });
+    } catch {
+      this._quorumSyncNextAt = this.now + Math.max(20, this.syncRetryMs || 100);
     }
   }
 
@@ -777,6 +1019,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.rewards.push({ minerId: header.proposerId, epoch: this.epoch, amount: BigInt(this.params.rewardPerEpoch) });
     const confirmedEpoch = this.epoch;
     void confirmedEpoch;
+    this._reconcileLocalMissingReveals(block.payloads, confirmedEpoch);
     if (this.onBlock) this.onBlock(block);
 
     this._resetEpochState();
@@ -801,7 +1044,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     // BLOCK_HEADER has no type byte (offset 0 is version); length + version identifies it.
     if (buf.length === BLOCK_HEADER_SIZE && buf[0] === PROTOCOL_VERSION) {
       if (this.finished) this.dropped.late += 1;
-      else this._onHeader(buf);
+      else this._onHeader(buf, fromId);
       return;
     }
     const type = buf[1];
@@ -841,7 +1084,7 @@ export class MinerNode extends ConsensusFinalityMixin {
           this._onReveal(buf);
           break;
         case MSG.VOTE:
-          this._onVote(buf);
+          this._onVote(buf, false, fromId);
           break;
         case MSG.SYNC: {
           const msg = decodeSync(buf);

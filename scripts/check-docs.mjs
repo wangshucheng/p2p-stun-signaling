@@ -59,7 +59,11 @@ async function countNodeTestsLive() {
     const d = e && e.data;
     if (!d || d.nesting !== 0) continue;
     if (e.type === 'test:pass') perFile.set(d.file, (perFile.get(d.file) || 0) + 1);
-    else if (e.type === 'test:fail') failed.push(`${path.basename(d.file || '?')} :: ${d.name}`);
+    else if (e.type === 'test:fail') {
+      const err = d.details && d.details.error;
+      const detail = err ? String(err.code || err.message || err).split('\n')[0] : '';
+      failed.push(`${path.basename(d.file || '?')} :: ${d.name}${detail ? ` [${detail}]` : ''}`);
+    }
   }
   let total = 0;
   let chain = 0;
@@ -135,7 +139,7 @@ check(ciYml.includes(`- name: Foundry test (${foundryUnit} test + ${foundryInvar
 
 // ---- 3. stale claims that must stay dead -----------------------------------
 const stalePatterns = [
-  /\b328\b/, /\b290 项/, /\b184 项/, /\b390 例/, /\b53\/53\b/, /\b185 文件\b/, /\b873 imports\b/,
+  /\b328\b/, /\b184 项/, /\b390 例/, /\b53\/53\b/, /\b185 文件\b/, /\b873 imports\b/,
   /41 个测试文件/, /24 个测试文件/, /136 个 JS/, /656 条导入/,
   /20 个文件/, /20 文件/, /20 个浏览器/, /25 个模块/, /共 25 个模块/,
   /浏览器安全链模块（20 /, /\b54\/54\b/, /Foundry 54\b/, /\b53 cases\b/,

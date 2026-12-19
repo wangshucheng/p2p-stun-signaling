@@ -1010,6 +1010,116 @@ test('early header and votes received during CommitWindow are buffered and repla
   }
 });
 
+test('lagging miner follows a valid higher-view header without wrong_proposer divergence and catches up', () => {
+  // Reproduces the 4-Chrome timing skew: nodes 1 and 3 time out to view 1;
+  // node 2 is still in view 0 AwaitHeader and node 0 is still inside its
+  // CommitWindow. Both must follow the legitimate view-1 proposal, not flag it
+  // as a malicious wrong proposer or drop it as stale.
+  const sim = makeSim({ params: { k: 2, wcMs: 100, wrMs: 100, proposeTimeoutMs: 60, voteTimeoutMs: 60, maxView: 2 } });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'view-skew'), nonceFor(0, 1, 'view-skew')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonces[pid]);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonces[pid]);
+  const tickOnly = (ids, t) => {
+    sim.net.now = Math.max(sim.net.now, t);
+    for (const id of ids) sim.nodes[id].tick(t);
+    sim.net.deliverDue(t);
+  };
+  tickOnly([1, 2, 3], 101);
+  tickOnly([1, 2, 3], 202);
+  tickOnly([1, 3], 263);
+  assert.equal(sim.nodes[1].chain.length, 1);
+  assert.equal(sim.nodes[1].chain[0].view, 1);
+  assert.equal(sim.nodes[2].chain.length, 1, 'lagging view-0 miner confirms the valid view-1 block');
+  assert.equal(sim.nodes[2].chain[0].view, 1);
+  assert.equal(sim.nodes[0].phase, PHASE.CommitWindow);
+  assert.equal(sim.nodes[0].view, 1, 'miner inside CommitWindow also follows the valid view-1 header');
+  assert.ok(sim.nodes[0].earlyHeaderBytes, 'view-1 header buffered until local roots are ready');
+  for (const n of sim.nodes) {
+    assert.equal(n.divergences.length, 0, `miner ${n.id} reported no wrong_proposer cheat`);
+    assert.equal(n.dropped.invalid, 0);
+  }
+  tickOnly([0], 303);
+  tickOnly([0], 404);
+  assert.equal(sim.nodes[0].chain.length, 1, 'lagging miner confirms epoch 0 after its local windows close');
+  assert.equal(sim.nodes[0].chain[0].view, 1);
+  assert.equal(sim.nodes[0].epoch, 1);
+  assert.equal(bytesToHex(sim.nodes[0].tipStateRoot), bytesToHex(sim.nodes[1].tipStateRoot));
+  assert.equal(sim.nodes[0].divergences.length, 0);
+});
+
+test('higher-view adoption still rejects out-of-range proposers and forged future-view signatures', () => {
+  const sim = makeSim({ params: { k: 2, wcMs: 100, wrMs: 100, proposeTimeoutMs: 60, voteTimeoutMs: 60, maxView: 2 } });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonceFor(0, pid, 'future-view'));
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonceFor(0, pid, 'future-view'));
+  sim.net.now = 101;
+  for (const id of [1, 2, 3]) sim.nodes[id].tick(101);
+  sim.net.now = 202;
+  for (const id of [1, 2, 3]) sim.nodes[id].tick(202);
+  sim.net.deliverDue(202);
+  const target = sim.nodes[2];
+  assert.equal(target.phase, PHASE.AwaitHeader);
+  const z = new Uint8Array(32);
+  const fields = {
+    version: PROTOCOL_VERSION, sessionId: target.sessionId, epoch: target.epoch,
+    prevStateRoot: target.tipStateRoot, commitRoot: z, revealRoot: z, newStateRoot: z,
+  };
+  // Miner 3 is the view-3 proposer for epoch 0, beyond maxView=2.
+  const outOfRange = signBlockHeader({ ...fields, proposerId: 3 }, sim.miners[3].signer.sign);
+  target.handleMessage(outOfRange, 3);
+  assert.equal(target.view, 0, 'out-of-range proposer cannot advance local view');
+  assert.equal(target.divergences.length, 1);
+  assert.equal(target.divergences[0].reason, 'wrong_proposer');
+  assert.equal(target.dropped.invalid, 1);
+  // Miner 1 is the legitimate view-1 proposer, but this header is signed by miner 2.
+  const forged = signBlockHeader({ ...fields, proposerId: 1 }, sim.miners[2].signer.sign);
+  target.handleMessage(forged, 1);
+  assert.equal(target.view, 0, 'invalid future-view signature cannot advance local view');
+  assert.equal(target.divergences.length, 2);
+  assert.equal(target.divergences[1].reason, 'bad_proposer_sig');
+  assert.equal(target.dropped.invalid, 2);
+});
+
+test('VoteCollect miner switches to a higher view, clears old pending votes, and preserves new-view votes', () => {
+  const sim = makeSim({ params: { k: 2, wcMs: 100, wrMs: 100, proposeTimeoutMs: 60, voteTimeoutMs: 60, maxView: 2 } });
+  sim.start(0);
+  const plan = planEpochPayloads(sim.initialState, 2, sim.leafOpenings);
+  const nonces = [nonceFor(0, 0, 'vote-collect-switch'), nonceFor(0, 1, 'vote-collect-switch')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan.payloads[pid], nonces[pid]);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan.payloads[pid], nonces[pid]);
+  sim.net.now = 101;
+  for (const id of [1, 2, 3]) sim.nodes[id].tick(101);
+  sim.net.now = 202;
+  for (const id of [1, 2, 3]) sim.nodes[id].tick(202);
+  // Miner 0 proposes view 0 without delivering to peers yet.
+  sim.nodes[0].tick(101);
+  sim.nodes[0].tick(202);
+  const pending0 = sim.net.queue.splice(0).filter((m) => m.from === 0 && m.to === 2);
+  const target = sim.nodes[2];
+  for (const m of pending0) target.handleMessage(m.bytes, m.from);
+  assert.equal(target.phase, PHASE.VoteCollect);
+  assert.equal(target.pendingHeader.proposerId, 0);
+  assert.equal(target.votes.size, 2);
+  sim.net.queue.length = 0;
+  // Miner 1 times out to view 1 and proposes; deliver only its header and self-vote to miner 2.
+  sim.nodes[1].tick(263);
+  const view1 = sim.net.queue.splice(0).filter((m) => m.from === 1 && m.to === 2);
+  assert.ok(view1.length >= 2, 'view-1 header and self-vote queued');
+  target.now = 263;
+  for (const m of view1) target.handleMessage(m.bytes, m.from);
+  assert.equal(target.view, 1);
+  assert.equal(target.pendingHeader.proposerId, 1);
+  assert.equal(target.pendingHeaderHash !== null, true);
+  assert.equal(target.earlyVotes.size, 0, 'buffered view-1 vote drained into active votes');
+  assert.equal(target.votes.size, 2, 'self vote plus view-1 proposer vote counted');
+  assert.equal(target.divergences.length, 0);
+  assert.equal(target.dropped.invalid, 0);
+  assert.equal(sim.nodes[1].faults.at(-1).kind, 'proposer_timeout');
+});
+
 test('FrozenAudit lagging miner recovers via paged SYNC from quorum EndBlock of Done peers', () => {
   const sim = makeSim({
     params: { k: 2, wcMs: 10, wrMs: 10, proposeTimeoutMs: 15, voteTimeoutMs: 15, maxView: 2 },
@@ -1193,4 +1303,101 @@ test('FrozenAudit recovery queues a peer request during an in-flight SYNC and co
   assert.equal(lag.stats().frozenRecoveryPending, false);
   assert.equal(lag.divergences.length, 0);
   assert.equal(lag.dropped.invalid, 0);
+});
+test('a miner behind by a full epoch proactively pulls SYNC from a future-epoch header instead of timing out to FrozenAudit', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 15, wrMs: 15, proposeTimeoutMs: 120, voteTimeoutMs: 120, maxView: 2 },
+    syncPageSize: 8, syncRetryMs: 20, syncMaxRetries: 2,
+  });
+  const lagId = 3;
+  let dropVotesToLag = true;
+  sim.net.dropFn = (from, to, buf) => dropVotesToLag && to === lagId && buf[1] === MSG.VOTE;
+  sim.start(0);
+  const lag = sim.nodes[lagId];
+  const online = sim.nodes.filter((n) => n.id !== lagId);
+
+  let shadow = sim.initialState;
+  let guard = 0;
+  while (lag.chain.length < 1 && guard < 200) {
+    if (online.every((n) => n.epoch === online[0].epoch && n.phase === PHASE.CommitWindow)) {
+      const epoch = online[0].epoch;
+      const plan = planEpochPayloads(shadow, sim.params.k, sim.leafOpenings);
+      submitEpochZeroLatency(sim, plan.payloads, { epoch });
+      shadow = plan.nextState;
+    }
+    sim.advanceTo(sim.net.now + 5);
+    if (lag.chain.length >= 1) dropVotesToLag = false;
+    guard += 1;
+  }
+  assert.ok(lag.syncRequests >= 1, 'lagging miner requested catch-up SYNC');
+  assert.ok(lag.chain.length >= 1, 'lagging miner applied the missing epoch block via SYNC');
+  assert.equal(lag.epoch, lag.chain.length);
+  assert.notEqual(lag.phase, PHASE.FrozenAudit);
+  assert.equal(lag.divergences.length, 0);
+  assert.equal(lag.faults.length, 0, 'no timeout/FrozenAudit cascade while catching up');
+  assert.equal(lag.frozenRecoveryRequests, 0);
+  assert.equal(bytesToHex(headerHash(lag.chain[0].headerBytes)), bytesToHex(headerHash(online[0].chain[0].headerBytes)));
+});
+
+test('quorum-approved header the local miner cannot execute is adopted via canonical SYNC, not a stale coreState', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 15, wrMs: 15, proposeTimeoutMs: 120, voteTimeoutMs: 120, maxView: 2 },
+    syncPageSize: 8, syncRetryMs: 20, syncMaxRetries: 2,
+  });
+  const lagId = 3;
+  let dropPlayerTxToLag = true;
+  sim.net.dropFn = (from, to, buf) => dropPlayerTxToLag && to === lagId
+    && (buf[1] === MSG.TX_COMMIT || buf[1] === MSG.TX_REVEAL);
+  sim.start(0);
+  const lag = sim.nodes[lagId];
+  const online = sim.nodes.filter((n) => n.id !== lagId);
+
+  // Epoch 0: only the lagging miner misses both players' commit/reveal txs.
+  const plan0 = planEpochPayloads(sim.initialState, sim.params.k, sim.leafOpenings);
+  const ns0 = [nonceFor(0, 0, 'q'), nonceFor(0, 1, 'q')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan0.payloads[pid], ns0[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wcMs + 1);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan0.payloads[pid], ns0[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wrMs + 1);
+  let settle = 0;
+  while ((lag.chain.length < 1 || online.some((n) => n.chain.length < 1)) && settle < 80) {
+    sim.advanceTo(sim.net.now + 5);
+    settle += 1;
+  }
+  assert.ok(online.every((n) => n.chain.length >= 1));
+  assert.equal(lag.chain.length, 1, 'lagging miner adopted the quorum block');
+  assert.equal(lag.epoch, 1);
+  assert.ok(lag.syncRequests >= 1, 'adopted via canonical block SYNC');
+  assert.equal(bytesToHex(lag.tipStateRoot), bytesToHex(online[0].tipStateRoot));
+  assert.equal(lag.phase, PHASE.CommitWindow);
+  assert.equal(lag.divergences.length, 0, 'missing local txs is network lag, not a cheat divergence');
+  assert.equal(lag.violations.length, 0, 'canonical non-empty payloads prove players revealed');
+  assert.equal(lag.faults.length, 0);
+  assert.equal(lag._quorumSyncEpoch, null);
+
+  // Epoch 1 with all txs delivered: the repaired coreState must produce the same roots as the quorum.
+  dropPlayerTxToLag = false;
+  settle = 0;
+  while (!sim.nodes.every((n) => n.epoch === 1 && n.phase === PHASE.CommitWindow) && settle < 80) {
+    sim.advanceTo(sim.net.now + 2);
+    settle += 1;
+  }
+  assert.ok(sim.nodes.every((n) => n.epoch === 1 && n.phase === PHASE.CommitWindow));
+  const plan1 = planEpochPayloads(plan0.nextState, sim.params.k, sim.leafOpenings);
+  const ns1 = [nonceFor(1, 0, 'q'), nonceFor(1, 1, 'q')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(1, pid, plan1.payloads[pid], ns1[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wcMs + 1);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(1, pid, plan1.payloads[pid], ns1[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wrMs + 1);
+  settle = 0;
+  while (!sim.nodes.every((n) => n.chain.length >= 2) && settle < 80) {
+    sim.advanceTo(sim.net.now + 5);
+    settle += 1;
+  }
+  assert.ok(sim.nodes.every((n) => n.chain.length >= 2));
+  for (const n of sim.nodes) {
+    assert.equal(bytesToHex(n.chain[1].stateRoot), bytesToHex(sim.nodes[0].chain[1].stateRoot));
+    assert.equal(n.violations.length, 0);
+    assert.equal(n.divergences.length, 0);
+  }
 });

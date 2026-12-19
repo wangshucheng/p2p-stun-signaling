@@ -120,6 +120,8 @@ async function pumpSessions(sessions, net, time) {
   await Promise.all(runtimes.map((rt) => rt.flush()));
 }
 
+const TEST_ROOM_DUEL_PARAMS = Object.freeze({ ...ROOM_DUEL_PARAMS, wcMs: 2400, wrMs: 1200 });
+
 test('room descriptor exposes deterministic player seats and player-envelope validates strictly', () => {
   const d = buildRoomChainSession({ roomId: 'duel-seat', peerIds: ['p3', 'p1', 'p2', 'p0'] });
   assert.deepEqual(d.playerPeers, ['p0', 'p1']);
@@ -354,8 +356,8 @@ test('RoomChainSession autoMatch isolates planner errors and bad match options',
   assert.equal(badPlanner.stats().localPlayerId, 0);
   badPlanner.start(0);
   // With the room-session genesis barrier, no planner runs until the node
-  // leaves Genesis and opens its first CommitWindow (timeout without peers).
-  badPlanner.tick(2000);
+  // leaves Genesis and opens its first CommitWindow (8s timeout without peers).
+  badPlanner.tick(9000);
   const st = badPlanner.stats();
   assert.equal(st.state, 'active');
   assert.equal(st.match.errors >= 1, true);
@@ -402,13 +404,14 @@ test('four RoomChainSession peers auto-play a full duel to EndBlock and settle t
     autoTick: false,
     reliable: true,
     autoMatch: true,
+    params: TEST_ROOM_DUEL_PARAMS,
     clock: () => net.now,
   }));
   try {
     const descriptor = sessions[0].descriptor;
     assert.equal(descriptor.ready, true);
     assert.equal(descriptor.params.k, ROOM_DUEL_PARAMS.k);
-    assert.equal(descriptor.params.wcMs, ROOM_DUEL_PARAMS.wcMs);
+    assert.equal(descriptor.params.wcMs, TEST_ROOM_DUEL_PARAMS.wcMs);
     assert.equal(descriptor.playerForPeer('peer-0'), 0);
     assert.equal(descriptor.playerForPeer('peer-1'), 1);
     assert.equal(sessions[0].stats().match.playerId, 0);
@@ -637,6 +640,7 @@ test('four RoomChainSession peers consume real party input feeds and still reach
     autoTick: false,
     reliable: true,
     autoMatch: true,
+    params: TEST_ROOM_DUEL_PARAMS,
     clock: () => net.now,
   }));
   try {

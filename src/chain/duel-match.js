@@ -818,6 +818,7 @@ export class DuelMatchBridge {
 
       if (commitReveal) {
         if (phase === PHASE.CommitWindow) {
+          if (now >= this.node.phaseDeadline) return this.stats();
           if (!this._ensureCrossPlan(epoch, now)) return this.stats();
           if (!this._commit || this._commit.epoch !== epoch) {
             this._crossPlanningEpoch = epoch;
@@ -827,7 +828,9 @@ export class DuelMatchBridge {
           }
           this._send('commit', this._commit, now);
         } else if (phase === PHASE.RevealWindow) {
-          if (!this._commit || this._commit.epoch !== epoch) {
+          const commitReady = !!(this._commit && this._commit.epoch === epoch
+            && (this._commit.sends > 0 || this._commit.confirmed));
+          if (!commitReady) {
             this._recoverCrossEpoch(epoch);
             if (!this._skippedRevealEpochs.has(epoch)) {
               this._skippedRevealEpochs.add(epoch);

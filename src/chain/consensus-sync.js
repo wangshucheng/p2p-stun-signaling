@@ -118,11 +118,19 @@ export class ConsensusSyncMixin {
   }
 
   _afterSyncSettled() {
+    if (this._quorumSyncEpoch !== null && this.chain.length > this.epoch) this._resetQuorumBlockSync();
     if (this.finished) return;
     if (this.phase === PHASE.Done || this.phase === PHASE.EndSettlement || this.phase === PHASE.FrozenAudit) return;
     if (this.chain.length > this.epoch) {
       this.epoch = this.chain.length;
       this._beginEpoch();
+      return;
+    }
+    if (this._quorumSyncEpoch !== null) {
+      // Block not available yet (peer has not confirmed it or the response was
+      // empty/failed): retry from the next approving peer after a short pause
+      // without letting vote timeouts rotate the view.
+      this._quorumSyncNextAt = this.now + Math.max(20, this.syncRetryMs || 100);
     }
   }
 
@@ -290,6 +298,21 @@ export class ConsensusSyncMixin {
         commitRoot: header.commitRoot.slice(), revealRoot: header.revealRoot.slice(),
         resultCode: exec.resultCode === null || exec.resultCode === undefined ? 0 : exec.resultCode, winner: exec.winner,
       };
+      const isCurrentEpoch = epoch === this.epoch;
+      const localMissing = isCurrentEpoch ? this._localMissingReveal.slice() : null;
+      if (isCurrentEpoch) this._reconcileLocalMissingReveals(payloads, epoch);
+      let skipPlayers = null;
+      if (localMissing) {
+        skipPlayers = [false, false];
+        for (let pid = 0; pid < 2; pid += 1) {
+          skipPlayers[pid] = localMissing[pid] && (!payloads[pid] || payloads[pid].length === 0);
+        }
+      }
+      this._collectExecutionViolations(exec, {
+        skipPlayers,
+        skipMalformedPlayers: [payloads[0].length === 0, payloads[1].length === 0],
+        epoch,
+      });
       this.chain.push(block);
       this.tipHash = block.hash.slice();
       this.tipStateRoot = block.stateRoot.slice();

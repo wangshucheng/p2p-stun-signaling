@@ -480,7 +480,11 @@ export class RoomChainSession extends RoomChainMessagingMixin {
           reliable: this.reliable,
           ...(this.runtimeOptions.transportOptions || {}),
         },
-        nodeOptions: { startBarrier: true, ...(this.runtimeOptions.nodeOptions || {}) },
+        // Wait long enough for the slowest of four browser pages (initial load /
+        // layout / GC stall) to emit its first barrier heartbeat; otherwise the
+        // other three release epoch 0 without it and its player misses the first
+        // commit/reveal window. All four online peers normally finish in <100ms.
+        nodeOptions: { startBarrier: true, barrierTimeoutMs: 8000, ...(this.runtimeOptions.nodeOptions || {}) },
         onEvent: (type, payload) => this._handleRuntimeEvent(type, payload),
         onTick: (t) => this._handleRuntimeTick(t),
       });

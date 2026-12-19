@@ -446,17 +446,16 @@ async function main() {
     }
 
     if (CROSS_INPUT) {
-      // Let epoch 0..1 finish before loading the real 4-player game UI on all pages.
-      // Then wait until all nodes are aligned early in a CommitWindow: building the real
-      // online session/UI on the host is a single synchronous ~1s main-thread task, so
-      // scheduling it right after the window opens keeps it inside Wc (1800ms) instead of
-      // straddling the commit/reveal boundary and desynchronizing consensus phases.
-      const warmed = await waitFor(async () => {
-        const snaps = await Promise.all(pages.map(readChain));
-        if (snaps.some((s) => s.hasChain && s.state === 'error')) throw new Error('chain session error before page input');
-        return snaps.every((s) => s.hasChain && s.node && s.node.chainLen >= 2 && !s.node.finished) ? snaps : null;
-      }, { timeout: 60000, interval: 150, label: 'chain warms up two blocks before real page input' });
-      console.log('  info - chain warmed before real page input: ' + warmed.map((s) => `#${s.node.chainLen}`).join(' '));
+      // Start the real 4-player game and its turn/minigame inputs at the first aligned
+      // CommitWindow (epoch 0 when caught, otherwise the next one) instead of waiting for
+      // two warm-up blocks. The seeded duel core can finish in as few as ~4 blocks, so
+      // pre-warming lets the heuristic consume HP before any real input is frozen, and a
+      // short game then ends before the two turn rounds + minigame render inputs can all
+      // be consumed by joint planners. Starting early keeps the same assertions while
+      // giving real inputs the whole duel horizon.
+      // Building the real online session/UI on the host is a single synchronous ~1s
+      // main-thread task, so scheduling it right after the window opens keeps it inside
+      // Wc (>=1800ms remaining).
       const commitReady = await waitFor(async () => {
         const poses = await Promise.all(pages.map((pg) => pg.eval(`(() => {
           const n = window.__p2pApp && window.__p2pApp.chain && window.__p2pApp.chain.runtime && window.__p2pApp.chain.runtime.node;
@@ -470,7 +469,7 @@ async function main() {
           };
         })()`)));
         if (!poses.every(Boolean)) return null;
-        if (!poses.every((p) => !p.finished && p.chainLen >= 2)) return null;
+        if (!poses.every((p) => !p.finished)) return null;
         return poses.every((p) => p.isCommit && p.epoch === poses[0].epoch && p.remain >= 1800) ? poses : null;
       }, { timeout: 40000, interval: 30, label: 'all pages aligned early in a block CommitWindow' });
       console.log('  info - starting real game inside aligned CommitWindow: ' + commitReady.map((p) => `#${p.chainLen}@${p.epoch}/${Math.round(p.remain)}ms`).join(' '));
@@ -598,7 +597,7 @@ async function main() {
       assert(s.node.finished === true && s.node.phaseName === 'Done' && s.node.chainLen === chainLen && s.node.stateRoot === stateRoot,
         `${names[i]} reached Done at chainLen=${s.node.chainLen} with shared stateRoot`);
       assert(s.node.faults === 0 && s.node.violations === 0 && s.node.divergences === 0 && s.node.dropped.invalid === 0,
-        `${names[i]} has zero faults/violations/divergences/invalid drops`);
+        `${names[i]} has zero faults/violations/divergences/invalid drops (faults=${s.node.faults}, violations=${s.node.violations}, divergences=${s.node.divergences}, invalidDrops=${s.node.dropped.invalid}, phase=${s.node.phaseName}, chainLen=${s.node.chainLen})`);
       assert(s.playerTx.received > 0 && s.playerTx.injected > 0 && s.playerTx.invalid === 0
         && s.playerTx.acksInvalid === 0 && s.playerTx.ackSendFailures === 0,
         `${names[i]} received/injected player TX envelopes without invalid ones (received=${s.playerTx.received}, injected=${s.playerTx.injected}, ackInvalid=${s.playerTx.acksInvalid})`);

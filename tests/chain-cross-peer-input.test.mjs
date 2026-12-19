@@ -497,6 +497,7 @@ test('four RoomChainSession peers exchange real inputs cross-peer and still reac
     autoTick: false,
     reliable: true,
     autoMatch: true,
+    params: { ...ROOM_DUEL_PARAMS, wcMs: 2400, wrMs: 1200 },
     runtimeOptions: { matchOptions: { crossPeerInput: true, maxInputsPerEpoch: 12 } },
     clock: () => net.now,
   }));
@@ -652,8 +653,8 @@ test('page opt-in wiring enables cross-peer input only on explicit crossInput fl
   assert.match(chainUi, /联合摘要/);
   assert.match(chainUi, /输入窗口 冻结/);
   assert.match(chainUi, /inputEnvelopes/);
-  assert.equal(ROOM_DUEL_PARAMS.wcMs, 2400);
-  assert.equal(ROOM_DUEL_PARAMS.wrMs, 1200);
+  assert.equal(ROOM_DUEL_PARAMS.wcMs, 3000);
+  assert.equal(ROOM_DUEL_PARAMS.wrMs, 3000);
   const e2e = fs.readFileSync(path.join(ROOT, 'scripts/e2e-chain-duel.mjs'), 'utf8');
   assert.match(e2e, /--cross-input/);
   assert.match(e2e, /crossInput=1/);

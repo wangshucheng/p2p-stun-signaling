@@ -10,19 +10,26 @@ import { DEFAULT_CHAIN_PARAMS } from './params.js';
 export const ROOM_CHAIN_MINERS = 4;
 export const ROOM_CHAIN_DOMAIN = 'pummel-chain.room.v1';
 /**
- * Room demo duel params: wide commit/reveal windows (Wc=2400ms, Wr=1200ms) so
+ * Room demo duel params: wide commit/reveal windows (Wc=3000ms, Wr=3000ms) so
  * 100ms browser ticks, real game UI setup/rendering stalls (~1s on the host),
  * cross-peer input handshakes and PartyMesh direct/relay jitter still land
- * player transactions inside the active window. Used automatically by
- * RoomChainSession when autoMatch=true and no explicit params were supplied.
+ * player transactions inside the active window. A lagging player-seat miner
+ * can enter epoch E up to about one vote timeout after the other three, so Wr
+ * must cover that skew or the quorum finalizes E without its reveal.
+ * Propose/vote deadlines are also widened (4000ms) to cover the reliable
+ * envelope's full retry + forced relay fallback budget (and occasional
+ * guest<->guest direct-link loss falling back to host relay) under 4-page
+ * headless browser CPU contention.
+ * Used automatically by RoomChainSession when autoMatch=true and no explicit
+ * params were supplied.
  */
 export const ROOM_DUEL_PARAMS = Object.freeze({
   ...DEFAULT_CHAIN_PARAMS,
   k: 4,
-  wcMs: 2400,
-  wrMs: 1200,
-  proposeTimeoutMs: 600,
-  voteTimeoutMs: 600,
+  wcMs: 3000,
+  wrMs: 3000,
+  proposeTimeoutMs: 4000,
+  voteTimeoutMs: 4000,
   heartbeatTimeoutMs: 3000,
   commitReveal: true,
   turnBased: false,
