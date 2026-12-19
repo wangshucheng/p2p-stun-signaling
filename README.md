@@ -3,6 +3,8 @@
 欢乐派对桌游 + 迷你小游戏，抢道具互相坑队友，主打“友尽”。
 支持 **本地同屏（1–4 人 + 机器人补位）** 与 **线上联机（最多 8 人）**。
 
+- **项目定位：派对链游戏**——派对游戏是可玩入口，锁步对战链 / 账本 / EVM 积分结算是可验证内核；两者是同一产品的两个硬验收维度，**必须同时满足**（不能退化为纯派对游戏或纯链研究会话），定位裁决与双硬标准见 [docs/positioning.md](docs/positioning.md)。
+
 - 零运行时依赖：Node.js ≥ 20 原生 ESM，无 npm 依赖（`npm install` 都不需要）。
 - 线上为 **星型 WebRTC P2P 拓扑**（房主为权威节点），信令走 HTTP 长轮询；当 DataChannel 未建立或直连失败时自动降级为信令中继。
 - 后端达到线上项目水平：**HMAC 鉴权令牌、每路由令牌桶限流、coturn 临时 TURN 凭证、外置配置、安全响应头、CORS 白名单、请求体/路径防护、优雅退出**。
@@ -262,7 +264,7 @@ npm run e2e:postgres           # 真实 PostgreSQL 16 E2E：默认 Docker 临时
 
 ## 文档索引
 
-- [项目定位声明（双轨定位 / 能做什么 / 不能做什么 / Phase 1 网络指标 / 红线）](docs/positioning.md)
+- [项目定位声明（派对链游戏定位：双硬标准 / 能做什么 / 不能做什么 / Phase 1 网络指标 / 红线）](docs/positioning.md)
 - [架构说明](docs/architecture.md)
 - [协议（HTTP API / 信令 / P2P 消息 / 小游戏快照）](docs/protocol.md)
 - [安全设计与检查清单](docs/security.md)
