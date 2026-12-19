@@ -300,7 +300,10 @@ export class ConsensusSyncMixin {
       };
       const isCurrentEpoch = epoch === this.epoch;
       const localMissing = isCurrentEpoch ? this._localMissingReveal.slice() : null;
-      if (isCurrentEpoch) this._reconcileLocalMissingReveals(payloads, epoch);
+      if (isCurrentEpoch) {
+        this._reconcileLocalMissingReveals(payloads, epoch);
+        this._reconcileUnverifiedReveals(commits, epoch);
+      }
       let skipPlayers = null;
       if (localMissing) {
         skipPlayers = [false, false];

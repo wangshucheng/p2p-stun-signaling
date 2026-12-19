@@ -194,6 +194,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.reveals = [null, null];
     this.revealProcessed = [false, false];
     this._localMissingReveal = [false, false];
+    this._unverifiedReveals = [null, null];
     this.effectiveCommits = [null, null];
     this.effectivePayloads = [null, null];
     this.effectiveNonces = [EMPTY_NONCE, EMPTY_NONCE];
@@ -416,6 +417,34 @@ export class MinerNode extends ConsensusFinalityMixin {
       if (payload && payload.length > 0) continue;
       this._noteViolation(pid, 'missing_reveal', null, epoch);
     }
+  }
+
+  /**
+   * A reveal that does not match our empty commit slot may simply mean our miner
+   * missed the player's commit during a lagging window. Defer the verdict until
+   * a canonical block proves whether the player actually committed that payload:
+   * matching canonical commit => network lag (no violation); otherwise invalid_reveal.
+   */
+  _reconcileUnverifiedReveals(commits, epoch = this.epoch) {
+    const pending = this._unverifiedReveals;
+    if (!pending || (!pending[0] && !pending[1])) return;
+    const remaining = [null, null];
+    for (let pid = 0; pid < 2; pid += 1) {
+      const item = pending[pid];
+      if (!item) continue;
+      if (item.epoch !== epoch) { remaining[pid] = item; continue; }
+      const canonicalCommit = commits && commits[pid];
+      if (canonicalCommit && bytesEqual(canonicalCommit, item.commit)) continue;
+      this._noteViolation(pid, 'invalid_reveal', null, epoch);
+    }
+    this._unverifiedReveals = remaining;
+  }
+
+  _localRevealSkips() {
+    return [
+      this._localMissingReveal[0] || !!this._unverifiedReveals[0],
+      this._localMissingReveal[1] || !!this._unverifiedReveals[1],
+    ];
   }
 
   _collectExecutionViolations(exec, { skipPlayers = null, skipMalformedPlayers = null, epoch = this.epoch } = {}) {
@@ -643,7 +672,7 @@ export class MinerNode extends ConsensusFinalityMixin {
       return;
     }
     this._collectExecutionViolations(exec, {
-      skipPlayers: this._localMissingReveal,
+      skipPlayers: this._localRevealSkips(),
       skipMalformedPlayers: [this.effectivePayloads[0].length === 0, this.effectivePayloads[1].length === 0],
     });
     const fields = {
@@ -772,7 +801,7 @@ export class MinerNode extends ConsensusFinalityMixin {
       execError = err;
     }
     if (exec) this._collectExecutionViolations(exec, {
-      skipPlayers: this._localMissingReveal,
+      skipPlayers: this._localRevealSkips(),
       skipMalformedPlayers: [this.effectivePayloads[0].length === 0, this.effectivePayloads[1].length === 0],
     });
     this.pendingExecution = exec;
@@ -1018,8 +1047,8 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (execState) this.coreState = execState;
     this.rewards.push({ minerId: header.proposerId, epoch: this.epoch, amount: BigInt(this.params.rewardPerEpoch) });
     const confirmedEpoch = this.epoch;
-    void confirmedEpoch;
     this._reconcileLocalMissingReveals(block.payloads, confirmedEpoch);
+    this._reconcileUnverifiedReveals(block.commits, confirmedEpoch);
     if (this.onBlock) this.onBlock(block);
 
     this._resetEpochState();

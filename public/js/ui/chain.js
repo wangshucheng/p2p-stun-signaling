@@ -273,6 +273,7 @@ export function chainSettlementEl(app) {
       if (!/^\d+$/.test(chainId) || BigInt(chainId) <= 0n) throw new Error('chainId 需为正整数（Base Sepolia = 84532）');
       if (!/^0x[0-9a-fA-F]{40}$/.test(contract)) throw new Error('请填写已部署的 PummelSettlement 合约地址（0x + 40 位十六进制）');
       if (!/^\d+$/.test(rewardScale) || BigInt(rewardScale) <= 0n) throw new Error('rewardScale 需为正整数');
+      // @ts-ignore -- `/chain/*` comes from the browser-safe src/chain allowlist at runtime (outside jsconfig's TS graph).
       const mod = await import('/chain/evm-browser-settlement.js');
       const bundle = mod.buildBrowserSettlementBundle({
         descriptor: app.chain.descriptor, payload, stateRoot, chainId, contract, rewardScale,
@@ -304,6 +305,7 @@ export function chainSettlementEl(app) {
       const id = readLocalMinerId();
       if (id === null) throw new Error('本机不是矿工席位，无法签名');
       const key = app.chain.descriptor.settleKeyForMiner(id);
+      // @ts-ignore -- `/chain/*` comes from the browser-safe src/chain allowlist at runtime (outside jsconfig's TS graph).
       const mod = state.mod || await import('/chain/evm-browser-settlement.js');
       state.mod = mod;
       const res = mod.signBrowserSettlement({ digest: state.bundle.digest, privateKey: key.privateKeyHex });

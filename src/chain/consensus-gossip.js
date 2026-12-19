@@ -146,9 +146,18 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
     if (this.phase !== PHASE.RevealWindow) { this.dropped.stale += 1; return; }
     if (this.revealProcessed[tx.playerId]) { this.dropped.duplicates += 1; return; }
     this.revealProcessed[tx.playerId] = true;
+    const hadCommit = !!this.commits[tx.playerId];
     const expectedCommit = this.effectiveCommits[tx.playerId];
     const actualCommit = computeCommitHash(this.sessionId, this.epoch, tx.playerId, tx.payload, tx.nonce);
-    if (!bytesEqual(actualCommit, expectedCommit)) {
+    if (!expectedCommit || !bytesEqual(actualCommit, expectedCommit)) {
+      if (!hadCommit) {
+        // We closed our commit window without this player's commit (network lag).
+        // Hold the reveal's computed commitment and let canonical confirmation decide:
+        // a matching canonical commit clears it; otherwise it is a real invalid_reveal.
+        this._unverifiedReveals[tx.playerId] = { epoch: this.epoch, commit: actualCommit.slice() };
+        this.reveals[tx.playerId] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
+        return;
+      }
       this._noteViolation(tx.playerId, 'invalid_reveal');
       this.reveals[tx.playerId] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
       return;

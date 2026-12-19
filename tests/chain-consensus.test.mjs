@@ -1401,3 +1401,71 @@ test('quorum-approved header the local miner cannot execute is adopted via canon
     assert.equal(n.divergences.length, 0);
   }
 });
+
+test('miner that missed commits but saw reveals does not record invalid_reveal after canonical SYNC', () => {
+  const sim = makeSim({
+    params: { k: 2, wcMs: 15, wrMs: 15, proposeTimeoutMs: 120, voteTimeoutMs: 120, maxView: 2 },
+    syncPageSize: 8, syncRetryMs: 20, syncMaxRetries: 2,
+  });
+  const lagId = 3;
+  const dropCommitsToLag = true;
+  sim.net.dropFn = (from, to, buf) => dropCommitsToLag && to === lagId && buf[1] === MSG.TX_COMMIT;
+  sim.start(0);
+  const lag = sim.nodes[lagId];
+  const online = sim.nodes.filter((n) => n.id !== lagId);
+
+  const plan0 = planEpochPayloads(sim.initialState, sim.params.k, sim.leafOpenings);
+  const ns0 = [nonceFor(0, 0, 'rv'), nonceFor(0, 1, 'rv')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan0.payloads[pid], ns0[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wcMs + 1);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan0.payloads[pid], ns0[pid]);
+
+  assert.equal(lag.revealProcessed[0], true);
+  assert.equal(lag.revealProcessed[1], true);
+  assert.ok(lag._unverifiedReveals[0], 'reveal stored for canonical verification');
+  assert.ok(lag._unverifiedReveals[1], 'reveal stored for canonical verification');
+  assert.equal(lag.violations.length, 0, 'unverified reveals are not flagged before canonical confirmation');
+
+  sim.advanceTo(sim.net.now + sim.params.wrMs + 1);
+  assert.equal(lag.violations.length, 0, 'no premature invalid_reveal at reveal-window close');
+
+  let settle = 0;
+  while ((lag.chain.length < 1 || online.some((n) => n.chain.length < 1)) && settle < 100) {
+    sim.advanceTo(sim.net.now + 5);
+    settle += 1;
+  }
+  assert.ok(online.every((n) => n.chain.length >= 1));
+  assert.equal(lag.chain.length, 1, 'lagging miner adopted the quorum block via SYNC');
+  assert.equal(lag.violations.length, 0, 'matching canonical commits clear the network-lag reveals');
+  assert.equal(lag.divergences.length, 0);
+  assert.equal(lag.faults.length, 0);
+  assert.equal(bytesToHex(lag.tipStateRoot), bytesToHex(online[0].tipStateRoot));
+  assert.equal(lag._quorumSyncEpoch, null);
+});
+
+test('deferred reveal verification still records invalid_reveal when canonical block has no matching commit', () => {
+  const sim = makeSim({ params: { k: 2, wcMs: 15, wrMs: 15, proposeTimeoutMs: 120, voteTimeoutMs: 120, maxView: 2 } });
+  sim.net.dropFn = (from, to, buf) => buf[1] === MSG.TX_COMMIT;
+  sim.start(0);
+
+  const plan0 = planEpochPayloads(sim.initialState, sim.params.k, sim.leafOpenings);
+  const ns0 = [nonceFor(0, 0, 'bad'), nonceFor(0, 1, 'bad')];
+  for (let pid = 0; pid < 2; pid += 1) sim.submitCommit(0, pid, plan0.payloads[pid], ns0[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wcMs + 1);
+  for (let pid = 0; pid < 2; pid += 1) sim.submitReveal(0, pid, plan0.payloads[pid], ns0[pid]);
+  sim.advanceTo(sim.net.now + sim.params.wrMs + 1);
+
+  let settle = 0;
+  while (!sim.nodes.every((n) => n.chain.length >= 1) && settle < 80) {
+    sim.advanceTo(sim.net.now + 5);
+    settle += 1;
+  }
+  for (const n of sim.nodes) {
+    assert.equal(n.chain.length, 1);
+    assert.equal(n.chain[0].payloads[0].length, 0);
+    assert.equal(n.chain[0].payloads[1].length, 0);
+    for (let pid = 0; pid < 2; pid += 1) {
+      assert.ok(n.violations.some((v) => v.kind === 'invalid_reveal' && v.playerId === pid && v.epoch === 0));
+    }
+  }
+});
