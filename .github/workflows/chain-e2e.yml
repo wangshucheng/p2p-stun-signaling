@@ -1,0 +1,61 @@
+name: Chain Browser E2E
+
+# Guards the two heaviest real-input paths (not run on every push by ci.yml):
+#   1. 4-browser headless chain duel (?chain=1&duel=1 -> EndBlock -> Node ledger settle/idempotency)
+#   2. 4-browser cross-peer real input (?chain=1&duel=1&crossInput=1 -> joint transcript digest match)
+# Triggered when a push / PR touches the chain or browser surface, nightly, and manually.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/chain/**'
+      - 'src/shared/**'
+      - 'src/server/**'
+      - 'public/**'
+      - 'server.js'
+      - 'package.json'
+      - 'scripts/e2e-chain-duel.mjs'
+      - 'scripts/lib/**'
+      - 'tests/chain-*.test.mjs'
+      - 'tests/chain-helpers.mjs'
+      - '.github/workflows/chain-e2e.yml'
+  pull_request:
+    paths:
+      - 'src/chain/**'
+      - 'src/shared/**'
+      - 'src/server/**'
+      - 'public/**'
+      - 'server.js'
+      - 'package.json'
+      - 'scripts/e2e-chain-duel.mjs'
+      - 'scripts/lib/**'
+      - 'tests/chain-*.test.mjs'
+      - 'tests/chain-helpers.mjs'
+      - '.github/workflows/chain-e2e.yml'
+  schedule:
+    # Nightly 19:00 UTC = 03:00 Asia/Shanghai (ci.yml postgres-e2e runs at 18:30 UTC).
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chain-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chain-browser-e2e:
+    name: 4-browser chain duel + cross-peer input E2E (CDP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 4-browser chain duel E2E (?chain=1&duel=1 -> EndBlock -> ledger)
+        run: npm run e2e:chain
+      - name: 4-browser cross-peer real input E2E (?chain=1&duel=1&crossInput=1)
+        run: npm run e2e:chain:cross-input

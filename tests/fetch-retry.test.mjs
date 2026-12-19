@@ -19,15 +19,19 @@ function close(server) {
 
 /** A loopback port with nothing listening, plus the real error fetch produces for it. */
 async function fetchClosedPort() {
-  for (let i = 0; i < 5; i += 1) {
+  for (let i = 0; i < 20; i += 1) {
     const probe = net.createServer();
     const port = await listen(probe);
     await close(probe);
     try {
       await fetch(`http://127.0.0.1:${port}/health`);
     } catch (err) {
-      return { port, err };
+      // Under heavy parallel test load the just-released ephemeral port can be
+      // re-bound by another suite (or the stack can surface a transient socket
+      // error); only accept a clean connect-refused probe and retry otherwise.
+      if (errorCodeChain(err).includes('ECONNREFUSED')) return { port, err };
     }
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error('could not observe a closed loopback port');
 }

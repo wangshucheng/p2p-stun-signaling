@@ -1,5 +1,7 @@
 # 部署记录约定
 
+> **红线**：未审计即不接真资产。在独立安全评审 + 外部审计完成、且 `deployments/base-sepolia.json` 落真实地址与 txHash 之前，本页的「预检 / 彩排 / 真实部署」只描述工具用法，任何文档不得称合约「已上线」或「已审计」。红线全文见 [docs/positioning.md](../docs/positioning.md) §5。
+
 每个已部署网络在仓库根 `deployments/<network>.json` 保存一份**机器可读的部署记录**，由
 `scripts/evm-deploy.mjs --record deployments/<network>.json` 原子写入（临时文件 + rename）。
 当前约定：
@@ -56,7 +58,7 @@
    ```bash
    npm run e2e:evm:admin-dispute     # 起本地 anvil：部署、治理、open/join/settle/challenge/仲裁、幂等续跑
    npm run e2e:chain:evm:local       # 起本地 anvil：部署 + 4 浏览器 --evm 结算与签名面板
-   forge test --match-path "test/foundry/*" -vv   # 54 项：单元/fuzz/状态机守恒 invariant
+   forge test --match-path "test/foundry/*" -vv   # 55 项：53 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数
    ```
 
 3. **真实部署（需有资金私钥；先备份 `deployments/base-sepolia.json` 不存在）**

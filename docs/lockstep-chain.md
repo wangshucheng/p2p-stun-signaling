@@ -439,7 +439,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken, linearizableReads=false
 ## 运行命令
 
 ```bash
-# 全量测试（包含原 106 项（含 PartyMesh ICE 重探测与 guest→host 自动重连）+ 链测试 249 项 = 393 项）
+# 全量测试（非链 150 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约 5 项）+ 链测试 249 项 = 399 项）
 npm test
 npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（249 项 / 30 个测试文件）
 
