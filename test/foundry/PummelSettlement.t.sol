@@ -1138,3 +1138,241 @@ contract PummelSettlementTest {
         app.settle(sid, st, sigs);
     }
 }
+
+/// @notice Randomized action handler for the stateful solvency/conservation invariant.
+contract SettlementInvariantHandler {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    address internal constant OWNER = address(0xA11CE);
+    address internal constant ARBITER = address(0xB0B);
+    address internal constant TREASURY = address(0x7EA5);
+    address internal constant HOST = address(0x1111);
+    address internal constant PLAYER1 = address(0x2222);
+    address internal constant CHALLENGER = address(0x3333);
+    address internal constant RELAYER = address(0x4444);
+    uint32 internal constant WINDOW = 3600;
+    uint256 internal constant BOND = 0.01 ether;
+
+    PummelSettlement public app;
+    address[4] public val;
+    uint256[4] internal vk;
+    address[] internal actors;
+    bytes16[] public sids;
+    mapping(bytes16 => PummelSettlement.Settlement) internal stored;
+
+    constructor() {
+        vk[0] = 0xA001;
+        vk[1] = 0xA002;
+        vk[2] = 0xA003;
+        vk[3] = 0xA004;
+        for (uint256 i; i < 4; ++i) {
+            val[i] = vm.addr(vk[i]);
+            actors.push(val[i]);
+        }
+        actors.push(HOST);
+        actors.push(PLAYER1);
+        actors.push(TREASURY);
+        actors.push(CHALLENGER);
+        vm.deal(HOST, 1000 ether);
+        vm.deal(PLAYER1, 1000 ether);
+        vm.deal(CHALLENGER, 1000 ether);
+        vm.deal(RELAYER, 100 ether);
+        app = new PummelSettlement(OWNER, ARBITER, TREASURY);
+        vm.prank(OWNER);
+        app.setValidators(val);
+        vm.prank(OWNER);
+        app.setChallengeConfig(WINDOW, BOND);
+    }
+
+    function sessionCount() external view returns (uint256) {
+        return sids.length;
+    }
+
+    function actorCount() external view returns (uint256) {
+        return actors.length;
+    }
+
+    function actorAt(uint256 i) external view returns (address) {
+        return actors[i];
+    }
+
+    function openNew(uint128 rb, uint128 prize, uint128 fc, uint128 fj) external {
+        if (sids.length >= 6) return;
+        uint128 a = uint128(uint256(rb) % 0.01 ether);
+        uint128 b = uint128(uint256(prize) % 0.01 ether);
+        uint128 c = uint128(uint256(fc) % 0.01 ether);
+        uint128 d = uint128(uint256(fj) % 0.01 ether);
+        bytes16 sid = bytes16(uint128(sids.length + 1));
+        vm.prank(HOST);
+        app.open{value: uint256(a) + uint256(b) + uint256(c)}(
+            sid, keccak256("rules"), keccak256("genesis"), PLAYER1, uint32(block.timestamp + 1 days), a, b, c, d
+        );
+        sids.push(sid);
+    }
+
+    function joinAt(uint256 idx) external {
+        if (idx >= sids.length) return;
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Opened) return;
+        vm.prank(PLAYER1);
+        app.join{value: s.feeJoin}(sid);
+    }
+
+    function expireAt(uint256 idx, uint32 dt) external {
+        if (idx >= sids.length) return;
+        if (dt > 2 days) return;
+        vm.warp(block.timestamp + dt);
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Opened && s.state != PummelSettlement.State.Active) return;
+        if (block.timestamp <= uint256(s.deadline) + uint256(app.settleGrace())) return;
+        app.expire(sid);
+    }
+
+    function settleAt(
+        uint256 idx,
+        uint128 r0,
+        uint128 r1,
+        uint128 prize,
+        uint8 winner,
+        uint8 result,
+        bool settleNow
+    ) external {
+        if (idx >= sids.length) return;
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory sess = app.getSession(sid);
+        if (sess.state != PummelSettlement.State.Active) return;
+        if (block.timestamp > uint256(sess.deadline) + uint256(app.settleGrace())) return;
+        uint256 esc = app.escrowOf(sid);
+        uint256 fee = uint256(sess.feeCreate) + uint256(sess.feeJoin);
+        if (esc < fee) return;
+        uint256 avail = esc - fee;
+
+        PummelSettlement.Settlement memory st;
+        st.sessionId = sid;
+        st.lastEpoch = uint32(block.number);
+        st.lastBlockHash = keccak256(abi.encodePacked(idx, block.timestamp));
+        st.stateRoot = keccak256("state");
+        st.headerRoot = keccak256("header");
+        st.rewards[0] = uint128(uint256(r0) % (avail / 4 + 1));
+        st.rewards[1] = uint128(uint256(r1) % (avail / 4 + 1));
+        st.prize = uint128(uint256(prize) % (avail / 4 + 1));
+        st.totalFee = uint64(uint256(sess.feeCreate) + uint256(sess.feeJoin));
+        st.winner = st.prize > 0 ? (winner % 2) : 0;
+        st.result = (result % 3 == 1) ? 1 : 0;
+        uint256 sum = uint256(st.rewards[0]) + uint256(st.rewards[1]) + uint256(st.prize);
+        if (sum > avail) return;
+
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = new bytes[](3);
+        for (uint256 i; i < 3; ++i) {
+            (uint8 v, bytes32 rr, bytes32 ss) = vm.sign(vk[i], digest);
+            sigs[i] = abi.encodePacked(rr, ss, v);
+        }
+        stored[sid] = st;
+        if (settleNow) vm.warp(uint256(sess.pendingAt) + uint256(WINDOW) + 1);
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+    }
+
+    function challengeAt(uint256 idx, bool doChallenge) external {
+        if (idx >= sids.length || !doChallenge) return;
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Pending) return;
+        if (block.timestamp >= uint256(s.pendingAt) + uint256(WINDOW)) return;
+        uint256 bond = app.challengeBond();
+        vm.prank(CHALLENGER);
+        app.challenge{value: bond}(sid, keccak256("evidence"));
+    }
+
+    function finalizeAt(uint256 idx) external {
+        if (idx >= sids.length) return;
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Pending) return;
+        if (block.timestamp < uint256(s.pendingAt) + uint256(WINDOW)) {
+            vm.warp(uint256(s.pendingAt) + uint256(WINDOW) + 1);
+        }
+        bytes[] memory empty = new bytes[](0);
+        app.settle(sid, stored[sid], empty);
+    }
+
+    function resolveDisputedAt(uint256 idx, bool uphold) external {
+        if (idx >= sids.length) return;
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Disputed) return;
+        vm.prank(ARBITER);
+        app.resolveDispute(sid, uphold, stored[sid]);
+    }
+
+    function resolveFrozenAt(uint256 idx) external {
+        if (idx >= sids.length) return;
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Frozen) return;
+        uint128[4] memory rw;
+        vm.prank(ARBITER);
+        app.resolveFrozen(sid, rw, 0, 0);
+    }
+
+    function withdrawAs(uint256 actorIdx) external {
+        if (actorIdx >= actors.length) return;
+        address who = actors[actorIdx];
+        if (app.credit(who) == 0) return;
+        vm.prank(who);
+        app.withdraw();
+    }
+}
+
+/// @notice Stateful invariant: contract ETH balance exactly backs all credits plus every locked escrow/bond.
+contract PummelSettlementInvariantTest {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    PummelSettlement internal app;
+    SettlementInvariantHandler internal handler;
+    address[] private _targets;
+
+    function setUp() public {
+        vm.warp(1_700_000_000);
+        handler = new SettlementInvariantHandler();
+        app = handler.app();
+        _targets.push(address(handler));
+    }
+
+    /// @dev Foundry invariant config hook: fuzz only the handler's bounded actions.
+    function targetContracts() public view returns (address[] memory) {
+        return _targets;
+    }
+
+    function _creditSum() internal view returns (uint256 total) {
+        uint256 n = handler.actorCount();
+        for (uint256 i; i < n; ++i) total += app.credit(handler.actorAt(i));
+    }
+
+    function _lockedSum() internal view returns (uint256 locked) {
+        uint256 n = handler.sessionCount();
+        for (uint256 i; i < n; ++i) {
+            bytes16 sid = handler.sids(i);
+            PummelSettlement.Session memory s = app.getSession(sid);
+            uint8 st = uint8(s.state);
+            if (st == uint8(PummelSettlement.State.Opened) || st == uint8(PummelSettlement.State.Active)
+                || st == uint8(PummelSettlement.State.Pending) || st == uint8(PummelSettlement.State.Frozen)) {
+                locked += app.escrowOf(sid);
+            } else if (st == uint8(PummelSettlement.State.Disputed)) {
+                locked += app.escrowOf(sid) + s.bond;
+            }
+        }
+    }
+
+    function invariant_BalanceBacksCreditsAndEscrow() public view {
+        uint256 rhs = _creditSum() + _lockedSum();
+        require(address(app).balance == rhs, "solvency invariant broken");
+    }
+
+    function invariant_NoOrphanValue() public view {
+        require(address(app).balance >= _creditSum(), "credits insolvent");
+    }
+}

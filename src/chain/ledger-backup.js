@@ -10,6 +10,7 @@ import os from 'node:os';
 import { blake3 } from './blake3.js';
 import { bytesToHex, utf8 } from './bytes.js';
 import { LedgerService } from './ledger.js';
+import { encryptBackupText, readBackupObject } from './backup-crypto.js';
 
 export const BACKUP_FORMAT = 'pummel-chain.ledger-backup';
 export const BACKUP_VERSION = 1;
@@ -66,7 +67,7 @@ export function inspectWalText(walText) {
 }
 
 /** Create a self-contained backup manifest from a WAL file. */
-export function createLedgerBackup({ walPath, outPath, createdAt = null } = {}) {
+export function createLedgerBackup({ walPath, outPath, createdAt = null, passphrase = null } = {}) {
   if (!walPath || !outPath) throw new LedgerBackupError('BAD_ARGS', 'walPath and outPath are required');
   let walText;
   try { walText = fs.readFileSync(walPath, 'utf8'); } catch (err) {
@@ -86,18 +87,26 @@ export function createLedgerBackup({ walPath, outPath, createdAt = null } = {}) 
     stats: meta.stats,
     walText,
   };
+  const plaintext = JSON.stringify(backup, null, 2);
+  let payload = plaintext;
+  let encrypted = false;
+  if (passphrase) {
+    payload = JSON.stringify(encryptBackupText(plaintext, passphrase, { createdAt: backup.createdAt }), null, 2) + '\n';
+    encrypted = true;
+  }
   fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-  fs.writeFileSync(outPath, JSON.stringify(backup, null, 2));
+  fs.writeFileSync(outPath, payload);
   return {
-    ok: true, outPath: path.resolve(outPath), walDigest: digest,
+    ok: true, outPath: path.resolve(outPath), walDigest: digest, encrypted,
     walBytes: backup.walBytes, eventCount: backup.eventCount, seq: backup.seq,
   };
 }
 
-/** Load and fully validate a backup manifest. */
-export function verifyLedgerBackup(backupPath) {
+/** Load and fully validate a backup manifest (transparently decrypting when requested). */
+export function verifyLedgerBackup(backupPath, { passphrase = null } = {}) {
   let backup;
-  try { backup = JSON.parse(fs.readFileSync(backupPath, 'utf8')); } catch (err) {
+  try { ({ obj: backup } = readBackupObject(backupPath, passphrase)); } catch (err) {
+    if (err && err.code) throw new LedgerBackupError(err.code, err.message);
     throw new LedgerBackupError('BACKUP_INVALID', `cannot read backup ${backupPath}: ${err.message}`);
   }
   if (!backup || backup.format !== BACKUP_FORMAT) throw new LedgerBackupError('BACKUP_INVALID', 'unknown backup format');
@@ -127,9 +136,9 @@ export function verifyLedgerBackup(backupPath) {
 }
 
 /** Verify a backup and restore its WAL text to `walPath` (refuses to overwrite unless forced). */
-export function restoreLedgerBackup({ backupPath, walPath, overwrite = false } = {}) {
+export function restoreLedgerBackup({ backupPath, walPath, overwrite = false, passphrase = null } = {}) {
   if (!backupPath || !walPath) throw new LedgerBackupError('BAD_ARGS', 'backupPath and walPath are required');
-  const verified = verifyLedgerBackup(backupPath);
+  const verified = verifyLedgerBackup(backupPath, { passphrase });
   if (fs.existsSync(walPath) && !overwrite) {
     throw new LedgerBackupError('WAL_EXISTS', `refusing to overwrite existing ${walPath} (pass --force)`);
   }

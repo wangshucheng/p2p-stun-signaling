@@ -1,6 +1,6 @@
 # EVM L2 最小结算契约设计（PummelSettlement v3）
 
-> 状态：设计稿 v3（2026-12-18）；合约、Foundry 测试（53/53 实跑通过）、JS 编码、零依赖 relayer/CLI、`--evm` E2E、浏览器端签名面板、Base Sepolia 部署预检与本地 EVM（ganache）争议/仲裁路径均已落地验证，见 §13；**仍未审计、未发真实交易**（真实部署需有资金的私钥）。
+> 状态：设计稿 v3（2026-12-19）；合约、Foundry 测试（54/54 实跑通过，含 fuzz 与状态机守恒 invariant）、JS 编码、零依赖 relayer/CLI、`--evm` E2E、浏览器端 dev-only 签名面板、Base Sepolia 部署预检、本地 anvil 全链路 E2E（浏览器结算 + 管理/争议/仲裁/幂等部署）均已落地验证，见 §13；**仍未审计、未发真实交易**（真实部署需有资金的私钥，彩排手册见 §13.6 与 `deployments/README.md`）。
 > 范围：只做「结算层」——把链下 4 矿工锁步链（Ed25519 / Blake3）产出的 EndBlock 变成 L2 上可验签、可托管、可派款的结算证书。
 > 不做：Pummel 棋盘/小游戏状态机上链、ZK 证明、验证者质押罚没、ERC20（见 §15 路线）。
 
@@ -500,12 +500,12 @@ error TransferFailed();
 
 ### 13.2 其他改动（状态）
 
-- `contracts/PummelSettlement.sol` + `test/foundry/PummelSettlement.t.sol`（自包含、不依赖 forge-std）；`foundry.toml` 指定 solc 0.8.24 / optimizer 200 / cancun。已在 Foundry `forge v1.11.0` 实跑 **53/53 通过**（`forge test --match-path "test/foundry/*" -vv`）；`forge build --sizes`：runtime 11,604 B / initcode 11,932 B，与 `contracts/PummelSettlement.artifact.json` 一致。实跑时修正 1 处测试断言：`testExpireRefundsHostActive` 在 host 已 `open` 而 player1 已 `join` 时 escrow 含 `FEE_JOIN`，按设计稿“超时全额退 host”期望应为 `100 ether + FEE_JOIN`（原断言漏加）。
+- `contracts/PummelSettlement.sol` + `test/foundry/PummelSettlement.t.sol`（自包含、不依赖 forge-std）；`foundry.toml` 指定 solc 0.8.24 / optimizer 200 / cancun。已在 Foundry `forge v1.11.0` 实跑 **54/54 通过**（含 fuzz + 状态机 invariant；`forge test --match-path "test/foundry/*" -vv`）；`forge build --sizes`：runtime 11,604 B / initcode 11,932 B，与 `contracts/PummelSettlement.artifact.json` 一致。实跑时修正 1 处测试断言：`testExpireRefundsHostActive` 在 host 已 `open` 而 player1 已 `join` 时 escrow 含 `FEE_JOIN`，按设计稿“超时全额退 host”期望应为 `100 ether + FEE_JOIN`（原断言漏加）。
 - **已完成**：`src/chain/evm-settlement.js`（§13.1）、`src/chain/secp256k1.js`、`src/chain/evm-tx.js`、`src/chain/evm-relayer.js`、`scripts/evm-relayer.mjs`（§13.3）。
 - **已完成**：`descriptor.miners[i].settleAddress`（`room-chain.js`）——每个矿工席一把 dev-only 确定性 secp256k1 结算钥（域标签 `pummel-chain.room.v1:<roomId>:settle:<id>:<peerId>`，与 Ed25519 矿工/玩家钥分离；`roomChainSettleKey(roomId, minerId, peerId)` 导出原始派生，`settleAddressForMiner(id)` / `settleKeyForMiner(id)` 返回地址 / `{ privateKey(32B), privateKeyHex, address }`）。`descriptorToJson()` 直接带出 4 个 `settleAddress`（私钥永不进 JSON），`set-validators --descriptor d.json` 可一键注册。**dev-only：同房间任何人都能重算私钥，生产验证者地址/私钥由外部配置。**
-- **已完成**：`src/shared/browser-chain-files.js` 白名单加入 `secp256k1.js` / `evm-settlement.js` / `evm-tx.js` / `evm-relayer.js` / `evm-browser-settlement.js`（共 25 个模块，全部无 `node:` 导入；`room-chain.js` 依赖 `secp256k1.js`，`/chain/` 路由与 `build-site` 同步带出）。`evm-relayer.js` 仅含纯 JS 的 `JsonRpcClient` + `EvmRelayer`（`fetch` 由浏览器提供），定位仍是 dev-only / 页面调试用，生产签名应在独立 relayer 或外部钱包。
-- **已完成**：浏览器端结算签名面板（§13.4）——`src/chain/evm-browser-settlement.js`（纯 JS：`buildBrowserSettlementBundle / signBrowserSettlement / settlementExportJson`）、`public/js/ui/chain.js` 的 `chainSettlementEl(app)` + `ensureChainSettlementEl(app)`（挂在 `<body>` 固定右下角，`#evm-settlement`，默认 chainId 84532 / rewardScale 1e12，生成 digest、用本机矿工 `settleKeyForMiner(id)` 签名、复制 JSON），对局结束且 `settlementPayload()` 就绪时自动显示；`renderChainStatus` 在 lobby/party 两种屏幕下都会驱动挂载，避免只在 party 屏幕出现。
-- **已完成**：`scripts/e2e-chain-duel.mjs --evm`（§13.4），`npm run e2e:chain:evm`。
+- **已完成**：`src/shared/browser-chain-files.js` 白名单共 29 个模块：`secp256k1.js` / `evm-settlement.js` / `evm-tx.js` / `evm-descriptor.js` / `evm-browser-settlement.js`，以及拆分模块 `consensus-config.js` / `consensus-sync.js` / `room-chain-config.js` / `room-chain-messaging.js`（全部无 `node:` 导入；`/chain/` 路由与 `build-site` 同步带出）。**`evm-relayer.js` 已移出白名单**（含 JSON-RPC 客户端，不下发浏览器）；descriptor 序列化/归一化抽到纯数据模块 `evm-descriptor.js`，`evm-relayer.js` 在 Node 侧 re-export 保持兼容。生产签名应在独立 relayer 或外部钱包。
+- **已完成**：浏览器端结算签名面板（§13.4，**dev-only + 显式门禁**）——`src/chain/evm-browser-settlement.js`（纯 JS：`buildBrowserSettlementBundle / signBrowserSettlement / settlementExportJson`，从 `evm-descriptor.js` 导入）、`public/js/ui/chain.js` 的 `chainSettlementEl(app)` + `ensureChainSettlementEl(app)`（挂在 `<body>` 固定右下角，`#evm-settlement`，默认 chainId 84532 / rewardScale 1e12）；**仅当页面 `?evmSign=1`（或 `window.__P2P_EVM_SIGN__=true`）时才创建/显示**，标题标明「⛓ EVM 结算签名（dev-only）」并提示签名钥由公开房间信息推导、切勿用于真实资金；`renderChainStatus` 在 lobby/party 两种屏幕下驱动挂载，默认关闭时完全不暴露面板。
+- **已完成**：`scripts/e2e-chain-duel.mjs --evm`（§13.4，EVM 阶段抽到 `scripts/lib/e2e-evm-stage.mjs`），`npm run e2e:chain:evm`；本地零依赖 anvil 版 `npm run e2e:chain:evm:local`（`scripts/e2e-chain-evm-local.mjs` + `scripts/lib/local-evm.mjs`）；管理/争议 159 断言 `npm run e2e:evm:admin-dispute`（`scripts/e2e-evm-admin-dispute.mjs`，含 S6 部署幂等续跑）；CI `evm-contract-and-e2e` job 自动跑 Foundry + 两个本地 E2E。
 - **已完成**：部署 + 争议/仲裁路径（§13.5）——`contracts/PummelSettlement.artifact.json`（solc 0.8.24 产物）、`scripts/evm-deploy.mjs`（`npm run evm:deploy`）、`evm-tx.js` / `evm-relayer.js` / `scripts/evm-relayer.mjs` 增 `resolveDispute / resolveFrozen / setTreasury / setArbiter / owner,arbiter,treasury,challengeWindow,challengeBond,settleGrace` 视图、`info` 命令与合约创建交易（`to = null`、`computeCreateAddress`、`encodeSettlementDeployData`、`extractArtifactBytecode`、`deploySettlement`）。
 - `src/chain/duel-match.js` 的 `buildSettlementPayload` 现有字段已够用，无需改动（`stateRoot` 由 `node.tipStateRoot` 传入 `buildEvmSettlement`）。
 - `room-ledger.js` / `ledger.js` 保留为链下账本与镜像；合约是其 1:1 真钱替身（`activateRoomLedgerSession` ↔ `open`+`join`，`settleRoomLedgerSession` ↔ `settle`）。
@@ -519,13 +519,13 @@ error TransferFailed();
 | `src/chain/evm-tx.js` | 函数 selector、四业务入口 + 管理/仲裁/只读视图的 calldata 编码（`settle` 的静态 tuple 内联在 head，`bytes[] sigs` 走动态尾；`resolveDispute` 同样内联 tuple；含 `setTreasury / setArbiter` 与 `owner / treasury / arbiter / challengeWindow / challengeBond / settleGrace` 视图；与 viem `encodeFunctionData` 逐字节一致）、RLP、EIP-1559 交易签名 `signEip1559Tx`（`to = null/undefined` → 合约创建交易）、`encodeSettlementDeployData`（bytecode ++ owner/arbiter/treasury）、`computeCreateAddress`（CREATE 地址） |
 | `src/chain/evm-relayer.js` | `JsonRpcClient`（基于 fetch，带超时 / 错误映射）；`EvmRelayer`：`openSession / joinSession / settleSession / settleFromPayload / challengeSession / expireSession / resolveDisputeSession / resolveFrozenSession / withdraw / setValidators / setTreasury / setArbiter / setChallengeConfig / setSettleGrace` 与只读 `getEscrow / getCredit / getValEpoch / getValidator / getOwner / getTreasury / getArbiter / getChallengeWindow / getChallengeBond / getSettleGrace`；`withKey()` 换发送方；**不传 `contract` 的实例**可 `deploySettlement({ artifact, owner, arbiter, treasury }, txOpts)`（创建交易，返回 `contract` / `predictedContract`）；`extractArtifactBytecode()` 兼容本仓库 artifact、Foundry（`bytecode.object`）与 solc standard-json（`evm.bytecode.object`）；`descriptorToJson / descriptorFromJson` 纯数据往返；`buildOpenParams / openValue`；`signSettlement`（按验证者钥对 digest 签名，拒绝重复钥） |
 | `scripts/evm-relayer.mjs` | CLI：`address / digest / sign / open / join / settle / challenge / expire / resolve-dispute / resolve-frozen / withdraw / set-validators / set-treasury / set-arbiter / set-challenge-config / set-settle-grace / info`；每条命令输出一个 JSON；`--dry-run` 只估气 + 本地签名不广播；`set-validators --descriptor d.json` 直接注册 `miners[].settleAddress`；`--network base-sepolia` 预设 RPC `https://sepolia.base.org` + chainId 84532（可替代 `--rpc/--chain-id`） |
-| `scripts/evm-deploy.mjs` + `contracts/PummelSettlement.artifact.json` | `npm run evm:deploy`：从 artifact 构造创建交易部署合约（`--owner` 必填，`--arbiter/--treasury` 默认同 owner），部署后可顺带执行 `--validators a,b,c,d \| --descriptor d.json`、`--challenge-window N --challenge-bond wei`、`--settle-grace N`（要求 `--key == owner`）；输出 `{ contract, predictedContract, deployer, chainId, owner, arbiter, treasury, validators, txs{deploy,setValidators,setChallengeConfig,setSettleGrace} }`。**新增只读预检**：`--network base-sepolia` / `--preflight --from 0x..`（§13.5），输出余额/预测地址/gas/L1 数据费/就绪状态，不签名不广播。artifact 为 solc 0.8.24 产物：`bytecode` 11,932 B / `deployedBytecode` 11,604 B / `abi` 77 项 / `sourceSha256`，与 ganache 上 `eth_getCode` 逐字节一致 |
+| `scripts/evm-deploy.mjs` + `contracts/PummelSettlement.artifact.json` | `npm run evm:deploy`：从 artifact 构造创建交易部署合约（`--owner` 必填，`--arbiter/--treasury` 默认同 owner），部署后可顺带执行 `--validators a,b,c,d \| --descriptor d.json`、`--challenge-window N --challenge-bond wei`、`--settle-grace N`（要求 `--key == owner`）；输出 `{ contract, predictedContract, deployer, chainId, owner, arbiter, treasury, validators, txs{deploy,setValidators,setChallengeConfig,setSettleGrace} }`。**新增只读预检**：`--network base-sepolia` / `--preflight --from 0x..`（§13.5），输出余额/预测地址/gas/L1 数据费/就绪状态，不签名不广播。`--record deployments/base-sepolia.json` 写入幂等部署记录（`--force-redeploy` 强制新部署），重跑自动校验 runtime bytecode 并只补治理差异；`deployments/README.md` 定义字段与 Base Sepolia 彩排清单；`npm run evm:preflight:base-sepolia` 为只读占位预检；详见 §13.6。artifact 为 solc 0.8.24 产物：`bytecode` 11,932 B / `deployedBytecode` 11,604 B / `abi` 77 项 / `sourceSha256`，与本地 anvil 部署后的 `eth_getCode` 逐字节一致 |
 | `src/chain/evm-browser-settlement.js` | 浏览器端结算助手（纯 JS）：`buildBrowserSettlementBundle` 把 `descriptorToJson + settlementPayload + stateRoot` 组成 `{ chainId, contract, descriptorJson, settlement, digest, stateRoot }`；`signBrowserSettlement` 用本地矿工 dev-only 结算钥签 digest；`settlementExportJson` 导出 bigint-safe JSON（供 relayer 收签）；`tests/chain-evm-browser-settlement.test.mjs` 5 例覆盖与 Node 侧 `buildEvmSettlement / settlementDigest / signDigestHex+verifyDigest` 一致性、JSON 往返、白名单与 UI 静态布线 |
 | `tests/chain-secp256k1.test.mjs` | 9 例：sha256 / hmac 与 node:crypto 对照、5 个已知地址、签名 golden、canonical（low-s / v）校验、recover 与 high-s 孪生对照、畸形签名拒绝 |
 | `tests/chain-evm-tx.test.mjs` | 15 例：selectors、open/join/settle/challenge/expire/withdraw/管理入口/仲裁入口/视图 calldata 逐字、RLP 向量、EIP-1559 golden raw tx（与 viem 逐字节一致）、字段敏感性、`resolveDispute`（uphold true/false）、`resolveFrozen`、`setTreasury/setArbiter`、新视图 selector、CREATE 地址 golden（viem `getContractAddress`）、`encodeSettlementDeployData`、`to = null` 创建交易 golden（viem `signTransaction` 逐字节一致） |
 | `tests/chain-evm-relayer.test.mjs` | 18 例：JsonRpcClient 正常/错误路径、真实 `buildRoomChainSession` 描述符 JSON 往返（含 4 个 `settleAddress`、私钥不入 JSON）、`room-chain` 结算钥对 `settleAddress` 槽位签名恢复、`buildOpenParams`、`signSettlement` golden、mock RPC 下 open/join/settle/challenge/expire/withdraw/admin、dryRun、revert/timeout、费率回退、view 解码、`settleFromPayload`（本地签名路径 + 链下收签路径 + 缺签/超发拒绝）、仲裁/治理新入口 calldata、治理视图、`extractArtifactBytecode`（repo artifact / Foundry / solc）、`deploySettlement`（无 `to` 创建交易、dryRun、`predictedContract`） |
 | `src/chain/room-chain.js`（增量） | `miners[i].settleAddress`、`settleAddressForMiner(id)`、`settleKeyForMiner(id)`、导出 `roomChainSettleKey()`；派生结果按 `(roomId, minerId, peerId)` 缓存；`RoomChainSession.stats().miners[]` 同步带出 `settleAddress` |
-| `src/shared/browser-chain-files.js`（增量） | 白名单追加 `secp256k1.js` / `evm-settlement.js` / `evm-tx.js` / `evm-relayer.js` / `evm-browser-settlement.js`（共 25 个模块） |
+| `src/shared/browser-chain-files.js`（增量） | 白名单共 29 个模块：`secp256k1.js` / `evm-settlement.js` / `evm-tx.js` / `evm-descriptor.js` / `evm-browser-settlement.js`（**不含 `evm-relayer.js`**）及 consensus/room-chain 拆分模块 |
 
 CLI 约定（`npm run evm:relayer -- <command> ...` 等价）：
 
@@ -554,9 +554,9 @@ node scripts/evm-relayer.mjs settle --rpc URL --contract 0x.. --key 0x<relayer> 
 
 - viem 对照：全部函数 calldata 与 `encodeFunctionData` 一致（含 `resolveDispute / resolveFrozen / setTreasury / setArbiter` 与 6 个新视图）；`signDigest` / `signSettlement` 与 viem `account.sign({ hash })` 逐字节一致；`signEip1559Tx` raw tx 与 viem `signTransaction` 逐字节一致（含 `to = null` 创建交易）；`encodeSettlementDeployData` 与 viem `encodeDeployData` 一致（12,028 B）；`computeCreateAddress` 与 viem `getContractAddress` 5 个 nonce golden 一致（RFC 6979 确定性同值）。
 - ganache HTTP（chainId 31337）端到端：真实四节点 headless 对局（`RoomChainSession` × 4，10 块，`winner=0`，奖励 `300/300/200/200`）→ `descriptorToJson` 往返 → `setValidators`（valEpoch=1）→ `open`（rewardScale 1e12 → budget 1.2e16 wei）→ `join` → `settleFromPayload`（3 份验签）→ 断言 4 个验证者槽位 credit、treasury=15、host 退款 = escrow − Σrewards − 15、player1=0、credit 守恒；二次 settle 被拒、2 签 quorum 被拒、跨合约地址签名被拒；host `withdraw()` 后余额 = credit − gas；同一流程再用 CLI（`set-validators / open / join / settle` 与 `--dry-run`）复跑通过。51 项断言全过。
-- 仓库：`node scripts/lint.mjs` 通过（185 文件，873 imports）；`npm test` 390 例全过（EVM 相关 61 例：secp 9 + tx 15 + relayer 18 + settlement 14 + browser-settlement 5）。
-- 浏览器包：`build-site` 产物带出 25 个浏览器安全模块（原 20 + secp256k1 / evm-settlement / evm-tx / evm-relayer / evm-browser-settlement），构建后的 `room-chain.js` 在 Node ESM 下可独立加载并派生 `settleAddress`。
-- Foundry：`forge test --match-path "test/foundry/*"` 53/53 通过；`forge build --sizes` 与 artifact 字节数一致。`forge` 装在临时目录 `%TEMP%\foundry-bin`，未进仓库依赖。
+- 仓库：`npm test` 393 例全过（47 个测试文件、30 个链测试文件 249 例）；`node scripts/lint.mjs` 通过；`npm run docs:check` 通过。
+- 浏览器包：`build-site` 产物带出 29 个浏览器安全模块（原 20 + consensus/room-chain 拆分 4 + secp256k1 / evm-settlement / evm-tx / evm-descriptor / evm-browser-settlement，**不含 `evm-relayer.js`**），构建后的 `room-chain.js` 在 Node ESM 下可独立加载并派生 `settleAddress`。
+- Foundry：`forge test --match-path "test/foundry/*"` 54/54 通过（含 fuzz 与状态机守恒 invariant）；`forge build --sizes` 与 artifact 字节数一致。`forge`/`anvil` 为本地工具（CI 通过 `foundry-toolchain` 安装），未进仓库 npm 依赖。
 
 ### 13.4 已落地：`scripts/e2e-chain-duel.mjs --evm`（`npm run e2e:chain:evm`）
 
@@ -568,13 +568,13 @@ node scripts/evm-relayer.mjs settle --rpc URL --contract 0x.. --key 0x<relayer> 
 | 赛后（步骤 6 ledger 之后） | 取玩家页 `settlementPayload()` + `node.stateRoot`（64 hex）→ `buildEvmSettlement` → 匹配链上验证者的签名钥（默认 = `descriptor.settleKeyForMiner(0..3)`，`--evm-validator-keys` 可覆盖）≥3 把 → `settleFromPayload`；断言 digest 与本地 `settlementDigest(chainId, contract)` 一致、4 份 canonical 65B 签名、receipt `status=1`、`SessionSettled` 事件；逐槽位断言 `credit[validators[ve][i]]` 增量 == `rewards[i]`、treasury 增量 == `totalFee`、host 增量 == `escrow − Σrewards − prize − fee`、player1 增量 == `prize`，且四者之和 == escrow；重复 `settle` 同一 sid 在 `eth_estimateGas` 被拒；host `withdraw()` 发出 `Withdrawn` 且 `credit[host] == 0` |
 | 浏览器签名面板（`settle`/`withdraw` 之后） | `checkBrowserSigningPanel`：找一个有 `#evm-settlement`、非 hidden 且 `localMinerId` 合法的页面，填入 chainId/合约地址 → 点 `#evm-generate`，断言面板生成的 digest == Node relayer 的 `evmResult.digest`；点 `#evm-sign`，断言 65B canonical 签名可用 Node `verifyDigest` 对 `settleAddressForMiner(id)` 验签；解析 `#evm-out` JSON，断言 digest / contract / 已收集签名齐全 |
 
-配置（命令行或环境变量二选一）：`--evm`（`E2E_CHAIN_EVM=1`）、`--evm-rpc`（`E2E_EVM_RPC`）、`--evm-contract`（`E2E_EVM_CONTRACT`）、`--evm-host-key`（`E2E_EVM_HOST_KEY`）、`--evm-player1-key`（`E2E_EVM_PLAYER1_KEY`）；可选 `--evm-owner-key`、`--evm-relayer-key`（默认同 host）、`--evm-validator-keys k0,k1,...`、`--evm-reward-scale`（默认 `1e12`）、`--evm-ttl-secs`（默认 3600）、`--evm-timeout-ms`（默认 90000）。缺参数或私钥格式错在启动浏览器前即失败。
+配置（命令行或环境变量二选一）：`--evm`（`E2E_CHAIN_EVM=1`）、`--evm-rpc`（`E2E_EVM_RPC`）、`--evm-contract`（`E2E_EVM_CONTRACT`）、`--evm-host-key`（`E2E_EVM_HOST_KEY`）、`--evm-player1-key`（`E2E_EVM_PLAYER1_KEY`）；可选 `--evm-owner-key`、`--evm-relayer-key`（默认同 host）、`--evm-validator-keys k0,k1,...`、`--evm-reward-scale`（默认 `1e12`）、`--evm-ttl-secs`（默认 3600）、`--evm-timeout-ms`（默认 90000）。`--evm` 模式自动给页面 URL 追加 `&evmSign=1` 以显示 dev-only 签名面板；缺参数或私钥格式错在启动浏览器前即失败。本地零依赖版 `npm run e2e:chain:evm:local` 自动起 anvil 并给 4 个确定性测试 key 充值，无需手工配置 RPC/私钥。
 
 验证记录（`%TEMP%\pummel-evm-verify\run_e2e_evm.mjs`：ganache HTTP chainId 31337 + viem 部署 `PummelSettlement`，owner/arbiter/treasury 同一测试 key，4 个 Chrome 实例）：
 
 - 对局 32.7s 结束（chainLen=9，`winner=0`，rewards 300/200/200/200 × `1e12`），`setValidators` 注册 4 个 `settleAddress`（valEpoch 0→1），`open` budget `1.2e16` wei，`join` 后 escrow `1.2e16+15`。
 - `settle` 用 4/4 验证者签名一次通过，gasUsed 225,847；`credit` 增量：validators `[3e14, 2e14, 2e14, 2e14]`、host `1.11e16`、treasury `15`、player1 `0`，守恒；重复 `settle` 估气 revert；host `withdraw()` 后 credit 归零。
-- **101 项断言全过**（原 95 项 + 浏览器签名面板 6 项）；仓库测试未依赖 ganache/viem（临时目录仅用于本次验证）。截图/失败诊断时页面处于 `lobby` 屏幕，因此签名面板挂在 `document.body`（`ensureChainSettlementEl`），由 lobby/party 共用的 `renderChainStatus` 驱动，不再依赖 party 屏幕。
+- **101 项断言全过**（原 95 项 + 浏览器签名面板 6 项；`npm run e2e:chain:evm:local` 在本地 anvil 自动化同套断言）；仓库测试不依赖 ganache/viem。截图/失败诊断时页面处于 `lobby` 屏幕，因此签名面板挂在 `document.body`（`ensureChainSettlementEl`），由 lobby/party 共用的 `renderChainStatus` 驱动，并受 `?evmSign=1` 显式门禁控制。
 
 ### 13.5 已落地：部署 + 争议/仲裁路径（`scripts/evm-deploy.mjs` / `resolveDispute` / `resolveFrozen`）
 
@@ -649,7 +649,18 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 | `settle(result=1)` → Frozen / `resolveFrozen` | 91,365 / 102,383 |
 | `expire` / `withdraw` | 43,420 / 30,045 |
 
-- 仓库回归：`npm test` 390 例全过（EVM 相关 61 例）；`node scripts/lint.mjs` OK（185 文件，873 imports）；Foundry `test/foundry/PummelSettlement.t.sol` 53/53 通过（`forge v1.11.0`，§17）。
+- 仓库回归：`npm test` 393 例全过；`node scripts/lint.mjs` OK；Foundry `test/foundry/PummelSettlement.t.sol` 54/54 通过（含状态不变量，`forge v1.11.0`，§17）；`npm run e2e:evm:admin-dispute` 在本地 anvil 上覆盖部署 CLI、治理、Pending/challenge/`resolveDispute`(true/false)/`resolveFrozen`/`expire`/`withdraw` 与 S6 幂等部署续跑（159 断言，零交易重发、记录偏差拒绝）。
+
+---
+
+### 13.6 运维化、安全加固与重构（2026-12-19）
+
+- **本地零依赖 EVM E2E 与 CI**：`scripts/lib/local-evm.mjs` 自动定位/拉起随机端口 `anvil`（`ANVIL_PATH`、PATH、`%TEMP%\foundry-bin`、`%LOCALAPPDATA%\foundry\bin`、`~/.foundry/bin`）；`npm run e2e:chain:evm:local` 部署默认 artifact 并跑 4 浏览器 `--evm`；`npm run e2e:evm:admin-dispute` 含 S6 部署幂等/记录校验。CI 增加 `evm-contract-and-e2e` job（Node 22 + Foundry v1.11.0 + `forge test` + 两个本地 E2E），`npm run docs:check` 校验文档口径。
+- **浏览器暴露面**：`evm-descriptor.js` 纯数据模块替代 `evm-relayer.js` 进入 `browser-chain-files.js`（共 29 个）；签名面板需 `?evmSign=1`。拆分 `consensus.js`（同步 mixin → `consensus-sync.js`，常量/纯函数 → `consensus-config.js`）、`room-chain.js`（常量/密钥 → `room-chain-config.js`，消息处理 mixin → `room-chain-messaging.js`）、`scripts/e2e-chain-duel.mjs`（EVM 阶段 → `scripts/lib/e2e-evm-stage.mjs`），旧导出/行为保持不变。
+- **合约测试**：Foundry 54 项；新增 `SettlementInvariantHandler` 状态机模糊执行器与 `PummelSettlementInvariantTest`，随机执行 open/join/expire/settle(立即/延迟 finalize)/challenge/resolveDispute/resolveFrozen/withdraw，逐序列断言 `address(contract).balance == Σcredit + Σ(active escrow) + Disputed bond` 且 `balance ≥ Σcredit`，运行期 0 revert。
+- **备份加密与密钥轮换**：`src/chain/backup-crypto.js`（Node-only，`node:crypto` AES-256-GCM + scrypt N=32768/r=8/p=1、每文件随机 16B salt 与 12B IV、header 作为 AAD；解密上限校验 KDF 参数防 DoS）；`chain-ledger-backup.mjs` 新增 `--encrypt`、`encrypt`、`decrypt`、`rekey`（旧/新口令经 `--old/--new-passphrase-file|env` 或 `P2P_BACKUP_PASSPHRASE(_OLD/_NEW)`，不接受 argv 明文口令）；`verify`/`restore` 透明解密，旧明文 v1 备份保持兼容；WAL 与 Raft 快照清单均可包裹。
+- **部署记录约定**：`deployments/README.md` + `deployments/base-sepolia.example.json`；真实记录路径 `deployments/<network>.json`，由 `evm-deploy.mjs --record` 原子写入，含 chainId/地址/角色/治理参数/txHash，永不含私钥。重跑校验 chainId、角色一致、链上 bytecode 与 artifact 一致后跳过部署，治理项逐项对账只补差异。
+- **Base Sepolia 彩排状态**：公共 RPC 只读预检通过（见 §13.5、`npm run evm:preflight:base-sepolia`）；本地 anvil 全链路（incl. 争议/仲裁/幂等记录）通过；**真实测试网部署仍受“无有资金私钥”阻塞，未广播任何真实交易**。
 
 ---
 
@@ -702,7 +713,7 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 
 ## 17. 测试矩阵（Foundry）
 
-已落地：`test/foundry/PummelSettlement.t.sol`（53 用例，不依赖 forge-std，内置最小 `Vm` cheatcode 接口与断言；`foundry.toml` 指定 `solc 0.8.24`、`src=contracts`、`test=test/foundry`、`code_size_limit=100000` 以容纳单个大测试合约）。运行：`forge test --match-path "test/foundry/*" -vvv`。**已在 `forge v1.11.0` 实跑：53/53 通过**（临时目录安装，不进仓库依赖）；`forge build --sizes` 产物 runtime 11,604 B / initcode 11,932 B，与 `contracts/PummelSettlement.artifact.json` 一致。实跑修正 1 处测试断言（`testExpireRefundsHostActive` 期望补上 `FEE_JOIN`，合约本身未改）。
+已落地：`test/foundry/PummelSettlement.t.sol`（54 用例 = 53 单元/fuzz + 1 状态机 invariant，不依赖 forge-std，内置最小 `Vm` cheatcode 接口与断言；`foundry.toml` 指定 `solc 0.8.24`、`src=contracts`、`test=test/foundry`、`code_size_limit=100000` 以容纳单个大测试合约）。运行：`forge test --match-path "test/foundry/*" -vvv`。**已在 `forge v1.11.0` 实跑：54/54 通过**（含 `SettlementInvariantHandler` 随机动作序列，所有 handler 运行期 0 revert，余额守恒 invariant 通过）；`forge build --sizes` 产物 runtime 11,604 B / initcode 11,932 B，与 `contracts/PummelSettlement.artifact.json` 一致。实跑修正 1 处测试断言（`testExpireRefundsHostActive` 期望补上 `FEE_JOIN`，合约本身未改）。
 
 | 类别 | 用例 |
 | --- | --- |
@@ -718,8 +729,8 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 | digest | 随 `chainId`、`address(this)` 变化（17 字编码域分离） |
 | `withdraw` | credit 清零；转账失败（`RejectingReceiver` 拒收）→ `TransferFailed` 且 credit 保留可重试 |
 | 模糊测试 | 随机 `r0 / r1 ≤ pool` 组合下：不变式 `Σcredit == escrow` 恒成立、host 余款 = pool − r0 − r1；随机超付额 → Overdraw 且状态不变 |
-| E2E（本地，已完成） | `npm run e2e:chain:evm`：本地 ganache + 4 个真实 Chrome 对局 → 组证书 → 3 台验证者签 → `settle` → 余额/事件核对（95 断言，§13.4）；临时 harness `verify_admin_dispute_e2e.mjs`：部署 CLI + 治理 + Pending/challenge/`resolveDispute`(true/false)/`resolveFrozen`/`expire`/`withdraw` 全路径（148 断言，未入仓库，§13.5） |
-| E2E（真实测试网，待做） | Base Sepolia：`evm-deploy.mjs --network base-sepolia --preflight` 已对公共 RPC 实跑预检通过（§13.5，只读）；真实部署/结算需用户提供有资金私钥后再执行。 |
+| E2E（本地，已完成） | `npm run e2e:chain:evm:local`（自动起 anvil + 部署默认 artifact + 4 个真实 Chrome 对局 `--evm`，101 断言，§13.4）；`npm run e2e:evm:admin-dispute`（本地 anvil 上部署 CLI + 治理 + Pending/challenge/`resolveDispute`(true/false)/`resolveFrozen`/`expire`/`withdraw` + S6 幂等部署续跑，159 断言，§13.5/§13.6）；CI `evm-contract-and-e2e` 自动运行。 |
+| E2E（真实测试网，待做） | Base Sepolia：`evm-deploy.mjs --network base-sepolia --preflight` 已对公共 RPC 实跑预检通过（§13.5，只读；`npm run evm:preflight:base-sepolia` 可快速冒烟）；真实部署/结算需用户提供有资金私钥后按 `deployments/README.md` 彩排手册执行。 |
 
 ---
 

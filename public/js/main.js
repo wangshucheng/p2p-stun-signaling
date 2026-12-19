@@ -78,6 +78,12 @@ class App {
     let crossInputMode = duelMode && !!window.__P2P_CROSS_INPUT__;
     try { crossInputMode = crossInputMode || (duelMode && new URLSearchParams(location.search).get('crossInput') === '1'); } catch { /* ignore */ }
     this.crossInputMode = crossInputMode;
+    // EVM settlement signing panel is explicitly opt-in because it signs with
+    // dev-only keys derived from public room info: ?chain=1&duel=1&evmSign=1
+    // or window.__P2P_EVM_SIGN__ = true. Never exposed by default.
+    let evmSignMode = chainMode && !!window.__P2P_EVM_SIGN__;
+    try { evmSignMode = evmSignMode || (chainMode && new URLSearchParams(location.search).get('evmSign') === '1'); } catch { /* ignore */ }
+    this.evmSignMode = evmSignMode;
     this.chain = null;
     this.chainLoadError = null;
     this._chainToken = 0;

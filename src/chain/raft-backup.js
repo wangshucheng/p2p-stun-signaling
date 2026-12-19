@@ -14,6 +14,7 @@ import { blake3 } from './blake3.js';
 import { bytesToHex, hexToBytes, utf8, canonicalJson } from './bytes.js';
 import { signBytes, verifyBytes } from './keys.js';
 import { LedgerService, LedgerError } from './ledger.js';
+import { readBackupObject } from './backup-crypto.js';
 import {
   RAFT_LEDGER_SNAPSHOT_FORMAT,
   RAFT_LEDGER_SNAPSHOT_VERSION,
@@ -291,24 +292,24 @@ function verifyRaftBackupObject(backup, { ledgerSeed = null } = {}) {
 }
 
 /** Load, digest-check and fully replay a Raft snapshot backup manifest. */
-export function verifyRaftSnapshotBackup(backupPath, { ledgerSeed = null } = {}) {
+export function verifyRaftSnapshotBackup(backupPath, { ledgerSeed = null, passphrase = null } = {}) {
   let backup;
   try {
-    backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+    ({ obj: backup } = readBackupObject(backupPath, passphrase));
   } catch (err) {
-    throw new RaftBackupError('RAFT_BACKUP_INVALID', `cannot read raft backup ${backupPath}: ${err.message}`);
+    throw new RaftBackupError(err.code || 'RAFT_BACKUP_INVALID', err.message || `cannot read raft backup ${backupPath}`);
   }
   return verifyRaftBackupObject(backup, { ledgerSeed }).summary;
 }
 
 /** Verify a Raft snapshot backup and write its reconstructed ledger events as a JSONL WAL. */
-export function restoreRaftSnapshotBackup({ backupPath, walPath, overwrite = false, ledgerSeed = null } = {}) {
+export function restoreRaftSnapshotBackup({ backupPath, walPath, overwrite = false, ledgerSeed = null, passphrase = null } = {}) {
   if (!backupPath || !walPath) throw new RaftBackupError('BAD_ARGS', 'backupPath and walPath are required');
   let backup;
   try {
-    backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+    ({ obj: backup } = readBackupObject(backupPath, passphrase));
   } catch (err) {
-    throw new RaftBackupError('RAFT_BACKUP_INVALID', `cannot read raft backup ${backupPath}: ${err.message}`);
+    throw new RaftBackupError(err.code || 'RAFT_BACKUP_INVALID', err.message || `cannot read raft backup ${backupPath}`);
   }
   const verified = verifyRaftBackupObject(backup, { ledgerSeed });
   if (fs.existsSync(walPath) && !overwrite) {

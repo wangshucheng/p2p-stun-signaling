@@ -15,10 +15,14 @@ export const BROWSER_CHAIN_FILES = [
   'protocol.js',
   'params.js',
   'finality-outbox.js',
+  'consensus-config.js',
+  'consensus-sync.js',
   'consensus.js',
   'transport.js',
   'keys-pure.js',
   'miner-runtime.js',
+  'room-chain-config.js',
+  'room-chain-messaging.js',
   'room-chain.js',
   'client.js',
   'party-input.js',
@@ -30,9 +34,8 @@ export const BROWSER_CHAIN_FILES = [
   'secp256k1.js',
   'evm-settlement.js',
   'evm-tx.js',
-  // 浏览器端结算签名面板：descriptorToJson + 结算 bundle/digest/签名导出。
-  // evm-relayer.js 只用 fetch/AbortController/globalThis，无 Node 内建依赖；
-  // 浏览器里只把它当纯编码/JSON 工具用，绝不保存真实资产私钥（演示钥由 roomId 推导，dev-only）。
-  'evm-relayer.js',
+  // 浏览器端结算签名面板：纯数据 descriptor 序列化 + 结算 bundle/digest/签名导出。
+  // 注意：evm-relayer.js（RPC 发送/交易签名/管理入口）**不**下发浏览器，只允许纯编码/签名原语。
+  'evm-descriptor.js',
   'evm-browser-settlement.js',
 ];

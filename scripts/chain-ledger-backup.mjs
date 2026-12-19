@@ -17,6 +17,16 @@
  * provided together and https URLs are required when TLS options are supplied.
  * `verify` and `restore` auto-detect WAL vs Raft snapshot backup format; `raft-verify` /
  * `raft-restore` are explicit aliases. `backup --raft=<url> <out>` also works.
+ *
+ * Encryption at rest (AES-256-GCM + scrypt, optional):
+ *   backup|raft-backup ... --encrypt            (passphrase via P2P_BACKUP_PASSPHRASE)
+ *   encrypt <backup.json> <encrypted.json>      (plaintext manifest -> envelope)
+ *   decrypt <encrypted.json> <backup.json>
+ *   rekey <encrypted.json> <new.enc.json>       (KEY ROTATION; needs OLD + NEW passphrases)
+ * Passphrases come from --passphrase-file=, --passphrase-env=<VAR> (default
+ * P2P_BACKUP_PASSPHRASE; rekey uses --old-passphrase-* / --new-passphrase-* and env
+ * P2P_BACKUP_PASSPHRASE_OLD / P2P_BACKUP_PASSPHRASE_NEW). Never pass secrets on argv.
+ * `verify` / `restore` transparently decrypt envelopes; plaintext v1 backups still work.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +38,10 @@ import {
 } from '../src/chain/raft-backup.js';
 import { createLedgerHttpClient, normalizeHttpBaseUrl } from '../src/chain/ledger-http-client.js';
 import { hexToBytes } from '../src/chain/bytes.js';
+import {
+  encryptBackupText, encryptBackupFile, decryptBackupFile, rekeyBackupFile,
+  readBackupObject, detectEncryptedBackupFile,
+} from '../src/chain/backup-crypto.js';
 
 function fail(err, exitCode = 1) {
   const out = { ok: false, error: err && err.code ? err.code : 'ERROR', message: String(err && err.message ? err.message : err) };
@@ -105,16 +119,48 @@ function parseTlsFlags() {
   return tls;
 }
 
-function detectFormat(backupPath) {
+function passphraseFromFlags(prefix, defaultEnv) {
+  const fileFlag = prefix ? `${prefix}-passphrase-file` : 'passphrase-file';
+  const envFlag = prefix ? `${prefix}-passphrase-env` : 'passphrase-env';
+  const filePath = flagValue(fileFlag);
+  if (filePath) {
+    try {
+      return fs.readFileSync(filePath, 'utf8').replace(/\r?\n$/, '');
+    } catch (err) {
+      throw badArgs(`--${fileFlag} cannot be read: ${err && err.message ? err.message : err}`);
+    }
+  }
+  const envName = flagValue(envFlag) || defaultEnv;
+  if (envName) {
+    const v = process.env[envName];
+    if (v !== undefined && v !== '') return v;
+  }
+  return null;
+}
+
+function requirePassphrase(prefix, defaultEnv, label = 'passphrase') {
+  const p = passphraseFromFlags(prefix, defaultEnv);
+  if (!p) {
+    throw badArgs(`${label} required: supply --${prefix ? prefix + '-' : ''}passphrase-file=... or set environment variable ${defaultEnv}`);
+  }
+  return p;
+}
+
+function detectFormat(backupPath, passphrase = null) {
   try {
+    if (detectEncryptedBackupFile(backupPath)) {
+      const { obj } = readBackupObject(backupPath, passphrase);
+      return obj && obj.format === RAFT_BACKUP_FORMAT ? 'raft' : 'wal';
+    }
     const obj = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
     return obj && obj.format === RAFT_BACKUP_FORMAT ? 'raft' : 'wal';
-  } catch {
+  } catch (err) {
+    if (err && err.code === 'PASSPHRASE_REQUIRED') throw err;
     return 'wal';
   }
 }
 
-async function runRaftBackup({ url, outPath, at, token, peers, tls }) {
+async function runRaftBackup({ url, outPath, at, token, peers, tls, passphrase = null }) {
   if (!url || !outPath) throw badArgs('raft backup requires <url> and <out>');
   const client = createLedgerHttpClient({
     baseUrl: url,
@@ -136,11 +182,16 @@ async function runRaftBackup({ url, outPath, at, token, peers, tls }) {
   const backup = resp.json.backup;
   const resolvedOut = path.resolve(outPath);
   fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-  fs.writeFileSync(resolvedOut, JSON.stringify(backup, null, 2));
+  const plaintext = JSON.stringify(backup, null, 2);
+  const payload = passphrase
+    ? JSON.stringify(encryptBackupText(plaintext, passphrase, { createdAt: backup.createdAt || null }), null, 2) + '\n'
+    : plaintext;
+  fs.writeFileSync(resolvedOut, payload);
   return {
     ok: true,
     outPath: resolvedOut,
     format: backup.format,
+    encrypted: Boolean(passphrase),
     replicaId: backup.replicaId,
     digest: backup.digest,
     lastIncludedIndex: backup.lastIncludedIndex,
@@ -156,50 +207,70 @@ async function runRaftBackup({ url, outPath, at, token, peers, tls }) {
 }
 
 async function main() {
-  if (cmd === 'backup' && flagValue('raft')) {
+  const wantsEncrypt = flags.includes('--encrypt');
+  const encryptPassphrase = wantsEncrypt
+    ? requirePassphrase('', 'P2P_BACKUP_PASSPHRASE', 'encryption passphrase') : null;
+  if ((cmd === 'backup' && flagValue('raft')) || cmd === 'raft-backup') {
+    const isShortcut = cmd === 'backup';
+    const hasUrlFlag = flagValue('url');
+    const url = isShortcut ? flagValue('raft') : (hasUrlFlag || positional[0]);
+    const outPath = isShortcut ? positional[0] : (hasUrlFlag ? positional[0] : positional[1]);
     const res = await runRaftBackup({
-      url: flagValue('raft'), outPath: positional[0], at: flagValue('at'),
-      token: flagValue('token'), peers: parsePeerMapFlag(), tls: parseTlsFlags(),
+      url, outPath, at: flagValue('at'), token: flagValue('token'), peers: parsePeerMapFlag(),
+      tls: parseTlsFlags(), passphrase: encryptPassphrase,
     });
     console.log(JSON.stringify(res, null, 2));
   } else if (cmd === 'backup' && positional.length >= 2) {
     const outPath = positional[1];
-    const res = createLedgerBackup({ walPath: positional[0], outPath, createdAt: flagValue('at') });
-    console.log(JSON.stringify(res, null, 2));
-  } else if (cmd === 'raft-backup') {
-    const hasUrlFlag = flagValue('url');
-    const url = hasUrlFlag || positional[0];
-    const outPath = hasUrlFlag ? positional[0] : positional[1];
-    const res = await runRaftBackup({
-      url, outPath, at: flagValue('at'), token: flagValue('token'), peers: parsePeerMapFlag(), tls: parseTlsFlags(),
+    const res = createLedgerBackup({
+      walPath: positional[0], outPath, createdAt: flagValue('at'), passphrase: encryptPassphrase,
     });
+    console.log(JSON.stringify(res, null, 2));
+  } else if (cmd === 'encrypt' && positional.length >= 2) {
+    const passphrase = requirePassphrase('', 'P2P_BACKUP_PASSPHRASE', 'encryption passphrase');
+    console.log(JSON.stringify(encryptBackupFile({ inPath: positional[0], outPath: positional[1], passphrase }), null, 2));
+  } else if (cmd === 'decrypt' && positional.length >= 2) {
+    const passphrase = requirePassphrase('', 'P2P_BACKUP_PASSPHRASE', 'decryption passphrase');
+    console.log(JSON.stringify(decryptBackupFile({ inPath: positional[0], outPath: positional[1], passphrase }), null, 2));
+  } else if ((cmd === 'rekey' || cmd === 'rotate-key') && positional.length >= 2) {
+    const oldPassphrase = passphraseFromFlags('old', 'P2P_BACKUP_PASSPHRASE_OLD')
+      || passphraseFromFlags('', 'P2P_BACKUP_PASSPHRASE');
+    if (!oldPassphrase) throw badArgs('old passphrase required: --old-passphrase-file=... or P2P_BACKUP_PASSPHRASE_OLD');
+    const newPassphrase = requirePassphrase('new', 'P2P_BACKUP_PASSPHRASE_NEW', 'new passphrase');
+    const res = rekeyBackupFile({ inPath: positional[0], outPath: positional[1], oldPassphrase, newPassphrase });
     console.log(JSON.stringify(res, null, 2));
   } else if ((cmd === 'verify' || cmd === 'raft-verify') && positional.length >= 1) {
     const backupPath = positional[0];
-    if (detectFormat(backupPath) === 'raft') {
-      const summary = verifyRaftSnapshotBackup(backupPath, { ledgerSeed: parseSeedFlag() });
+    const passphrase = detectEncryptedBackupFile(backupPath)
+      ? requirePassphrase('', 'P2P_BACKUP_PASSPHRASE', 'decryption passphrase') : null;
+    const fmt = detectFormat(backupPath, passphrase);
+    if (fmt === 'raft') {
+      const summary = verifyRaftSnapshotBackup(backupPath, { ledgerSeed: parseSeedFlag(), passphrase });
       console.log(JSON.stringify(summary, null, 2));
     } else {
       if (cmd === 'raft-verify') throw badArgs('backup is not a Raft snapshot backup');
-      const { walText, ...summary } = verifyLedgerBackup(backupPath);
+      const { walText, ...summary } = verifyLedgerBackup(backupPath, { passphrase });
       void walText;
       console.log(JSON.stringify(summary, null, 2));
     }
   } else if ((cmd === 'restore' || cmd === 'raft-restore') && positional.length >= 2) {
     const [backupPath, walPath] = positional;
     const overwrite = flags.includes('--force');
-    if (detectFormat(backupPath) === 'raft') {
+    const passphrase = detectEncryptedBackupFile(backupPath)
+      ? requirePassphrase('', 'P2P_BACKUP_PASSPHRASE', 'decryption passphrase') : null;
+    const fmt = detectFormat(backupPath, passphrase);
+    if (fmt === 'raft') {
       const res = restoreRaftSnapshotBackup({
-        backupPath, walPath, overwrite, ledgerSeed: parseSeedFlag(),
+        backupPath, walPath, overwrite, ledgerSeed: parseSeedFlag(), passphrase,
       });
       console.log(JSON.stringify(res, null, 2));
     } else {
       if (cmd === 'raft-restore') throw badArgs('backup is not a Raft snapshot backup');
-      const res = restoreLedgerBackup({ backupPath, walPath, overwrite });
+      const res = restoreLedgerBackup({ backupPath, walPath, overwrite, passphrase });
       console.log(JSON.stringify(res, null, 2));
     }
   } else {
-    console.error('usage: node scripts/chain-ledger-backup.mjs backup <wal> <out> | backup --raft=<url> <out> | raft-backup <url> <out> [--token=] [--peers=] [--tls-ca=] [--tls-cert=] [--tls-key=] [--tls-servername=] | verify <backup> | restore <backup> <wal> [--force] [--seed=]');
+    console.error('usage: node scripts/chain-ledger-backup.mjs backup <wal> <out> [--encrypt] | backup --raft=<url> <out> [--encrypt] | raft-backup <url> <out> [--token=] [--peers=] [--tls-ca=] [--tls-cert=] [--tls-key=] [--tls-servername=] [--encrypt] | encrypt <backup.json> <out.enc.json> | decrypt <out.enc.json> <out.json> | rekey <backup.enc.json> <out.enc.json> | verify <backup> [--seed=] | restore <backup> <wal> [--force] [--seed=] ; passphrase via --passphrase-file= / --passphrase-env= / P2P_BACKUP_PASSPHRASE (rekey: --old-passphrase-* + --new-passphrase-*)');
     process.exit(2);
   }
 }

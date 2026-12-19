@@ -30,6 +30,12 @@
 //
 // tx opts: --chain-id N  --gas-limit N  --max-fee wei  --priority-fee wei  --nonce N
 //          --dry-run  --no-wait  --timeout-ms N
+//          --record path/to/deployment.json  --force-redeploy
+//
+// --record writes an idempotent deployment record (atomic rename). Re-running with the
+// same --record on the same chain/owner set skips deployment after verifying runtime
+// bytecode, then reconciles governance by comparing current on-chain values and only
+// sending transactions that differ. Use --force-redeploy to ignore the record.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,6 +85,8 @@ const OPTIONS = {
   'dry-run': { type: 'boolean' },
   'no-wait': { type: 'boolean' },
   'timeout-ms': { type: 'string' },
+  record: { type: 'string' },
+  'force-redeploy': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 };
 
@@ -372,10 +380,52 @@ async function main() {
     privateKey: key,
     chainId: pinnedChainId,
   });
-  const deployed = await deployer.deploySettlement({ artifact, owner, arbiter, treasury }, txOpts(values));
+  const recordPath = values.record !== undefined ? path.resolve(values.record) : null;
+  const resolvedChainId = await deployer.resolveChainId();
+  let prior = null;
+  if (recordPath && !values['force-redeploy'] && !values['dry-run'] && fs.existsSync(recordPath)) {
+    try { prior = JSON.parse(fs.readFileSync(recordPath, 'utf8')); } catch (err) {
+      fail(`cannot read --record ${recordPath}: ${err.message}`);
+    }
+    if (String(prior.chainId) !== String(resolvedChainId)) {
+      fail(`--record chainId ${prior.chainId} != rpc chainId ${resolvedChainId}`);
+    }
+    for (const [k, v] of [['owner', owner], ['arbiter', arbiter], ['treasury', treasury]]) {
+      if (prior[k] && normalizeAddress(prior[k]) !== v) {
+        fail(`--record ${k} ${prior[k]} != requested ${v} (use --force-redeploy for a fresh deployment)`);
+      }
+    }
+    if (!/^0x[0-9a-fA-F]{40}$/.test(String(prior.contract || ''))) fail('--record has invalid contract address');
+    const code = await deployer.client.call('eth_getCode', [prior.contract, 'latest']);
+    if (!code || code === '0x' || code === '0x0') {
+      fail(`--record contract ${prior.contract} has no code on chain ${resolvedChainId} (stale record? use --force-redeploy)`);
+    }
+    if (artifact.deployedBytecode && String(code).toLowerCase() !== String(artifact.deployedBytecode).toLowerCase()) {
+      fail('--record on-chain runtime bytecode differs from artifact.deployedBytecode');
+    }
+  }
+
+  let deployed;
+  let resumed = false;
+  if (prior) {
+    resumed = true;
+    deployed = {
+      contract: normalizeAddress(prior.contract),
+      predictedContract: prior.predictedContract || normalizeAddress(prior.contract),
+      deployer: deployer.address,
+      chainId: resolvedChainId,
+      skipped: true,
+      hash: prior.txHash || null,
+      receipt: null,
+    };
+  } else {
+    deployed = await deployer.deploySettlement({ artifact, owner, arbiter, treasury }, txOpts(values));
+  }
 
   const txs = {
-    deploy: txSummary(deployed),
+    deploy: prior
+      ? { skipped: true, resumed: true, hash: prior.txHash || null, to: null, contract: deployed.contract }
+      : txSummary(deployed),
     setValidators: null,
     setChallengeConfig: null,
     setSettleGrace: null,
@@ -392,14 +442,57 @@ async function main() {
     });
     const govOpts = txOpts(values, { includeNonce: false });
     if (validators) {
-      txs.setValidators = txSummary(await relayer.setValidators(validators, govOpts));
+      const ve = await relayer.getValEpoch();
+      const current = [];
+      for (let i = 0; i < 4; i += 1) current.push(await relayer.getValidator(ve, i));
+      const same = current.length === validators.length && current.every((a, i) => a === validators[i]);
+      txs.setValidators = same
+        ? { skipped: true, reason: 'already-set', valEpoch: ve, validators: current }
+        : txSummary(await relayer.setValidators(validators, govOpts));
     }
     if (challengeConfig) {
-      txs.setChallengeConfig = txSummary(await relayer.setChallengeConfig(challengeConfig, govOpts));
+      const curWindow = await relayer.getChallengeWindow();
+      const curBond = await relayer.getChallengeBond();
+      const same = BigInt(curWindow) === challengeConfig.window && curBond === challengeConfig.bond;
+      txs.setChallengeConfig = same
+        ? { skipped: true, reason: 'already-set', challengeWindow: curWindow, challengeBond: curBond }
+        : txSummary(await relayer.setChallengeConfig(challengeConfig, govOpts));
     }
     if (settleGrace !== null) {
-      txs.setSettleGrace = txSummary(await relayer.setSettleGrace({ grace: settleGrace }, govOpts));
+      const curGrace = await relayer.getSettleGrace();
+      const same = BigInt(curGrace) === settleGrace;
+      txs.setSettleGrace = same
+        ? { skipped: true, reason: 'already-set', settleGrace: curGrace }
+        : txSummary(await relayer.setSettleGrace({ grace: settleGrace }, govOpts));
     }
+  }
+
+  let recordWritten = null;
+  if (recordPath && !values['dry-run']) {
+    const recordObj = {
+      version: 1,
+      network: networkName || 'custom',
+      chainId: String(deployed.chainId),
+      contract: deployed.contract,
+      predictedContract: deployed.predictedContract,
+      deployer: deployer.address,
+      owner,
+      arbiter,
+      treasury,
+      validators: validators || (prior && prior.validators) || null,
+      challengeWindow: challengeConfig ? String(challengeConfig.window) : (prior && prior.challengeWindow) || null,
+      challengeBond: challengeConfig ? String(challengeConfig.bond) : (prior && prior.challengeBond) || null,
+      settleGrace: settleGrace !== null ? String(settleGrace) : (prior && prior.settleGrace) || null,
+      txHash: deployed.hash || (prior && prior.txHash) || null,
+      deployedAt: (prior && prior.deployedAt) || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      resumed,
+    };
+    fs.mkdirSync(path.dirname(recordPath), { recursive: true });
+    const tmp = `${recordPath}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(recordObj, null, 2) + '\n');
+    fs.renameSync(tmp, recordPath);
+    recordWritten = recordPath;
   }
 
   jsonOut({
@@ -415,6 +508,8 @@ async function main() {
     challengeBond: challengeConfig ? challengeConfig.bond : null,
     settleGrace,
     dryRun: Boolean(values['dry-run']),
+    resumed,
+    record: recordWritten,
     txs,
   });
 }

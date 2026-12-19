@@ -150,15 +150,23 @@ test('settlementExportJson is bigint-safe and carries descriptor, digest and col
 });
 
 test('browser allowlist + UI wiring expose the settlement signing panel safely', () => {
-  for (const file of ['evm-relayer.js', 'evm-browser-settlement.js']) {
+  assert.ok(!BROWSER_CHAIN_FILES.includes('evm-relayer.js'), 'evm-relayer.js must NOT be browser-served');
+  for (const file of ['evm-descriptor.js', 'evm-browser-settlement.js']) {
     assert.ok(BROWSER_CHAIN_FILES.includes(file), `${file} must be in the browser chain allowlist`);
     const src = fs.readFileSync(path.join(ROOT, 'src', 'chain', file), 'utf8');
     assert.doesNotMatch(src, /(?:from\s*|import\s*\(\s*)['"]node:/, `${file} must not import node: modules`);
   }
+  const browserMod = fs.readFileSync(path.join(ROOT, 'src', 'chain', 'evm-browser-settlement.js'), 'utf8');
+  assert.doesNotMatch(browserMod, /evm-relayer\.js/);
+  const mainJs = fs.readFileSync(path.join(ROOT, 'public/js/main.js'), 'utf8');
+  assert.match(mainJs, /evmSignMode/);
+  assert.match(mainJs, /get\('evmSign'\) === '1'/);
   const chainUi = fs.readFileSync(path.join(ROOT, 'public/js/ui/chain.js'), 'utf8');
   assert.match(chainUi, /export function chainSettlementEl\(app\)/);
   assert.match(chainUi, /import\('\/chain\/evm-browser-settlement\.js'\)/);
   assert.match(chainUi, /export function ensureChainSettlementEl\(app\)/);
+  assert.match(chainUi, /!app\.evmSignMode/);
+  assert.match(chainUi, /dev-only/);
   assert.match(chainUi, /document\.body\.appendChild\(panel\)/);
   assert.match(chainUi, /pummel\.evmSettlement\.v1/);
   assert.match(chainUi, /settleKeyForMiner\(/);

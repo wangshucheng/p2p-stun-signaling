@@ -182,70 +182,10 @@ export class JsonRpcClient {
 }
 
 // ---------------------------------------------------------------------------
-// Descriptor JSON (plain-data subset that survives localStorage / files)
+// Descriptor JSON (moved to browser-safe evm-descriptor.js; re-exported here)
 // ---------------------------------------------------------------------------
 
-/**
- * Serialize a room-chain descriptor (buildRoomChainSession) to a plain JSON object
- * carrying everything the EVM side needs. Function fields (keyPairFor* / settleKeyForMiner)
- * are dropped — `miners[i].settleAddress` is kept (room-chain derives a dev-only
- * secp256k1 address per miner seat), private keys never enter the JSON.
- */
-export function descriptorToJson(descriptor) {
-  if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
-  const hexField = (value, length, name) => {
-    const bytes = value instanceof Uint8Array ? value : hexToBytes(value);
-    if (bytes.length !== length) throw new RangeError(`${name} must be ${length} bytes`);
-    return bytesToHex(bytes);
-  };
-  const rewardPerEpoch = descriptor.params && descriptor.params.rewardPerEpoch !== undefined
-    ? descriptor.params.rewardPerEpoch
-    : descriptor.rewardPerEpoch;
-  return {
-    version: 1,
-    sessionIdHex: hexField(descriptor.sessionIdHex, 16, 'sessionIdHex'),
-    rulesHash: hexField(descriptor.rulesHash, 32, 'rulesHash'),
-    genesisHashHex: hexField(descriptor.genesisHashHex, 32, 'genesisHashHex'),
-    rewardPerEpoch: rewardPerEpoch !== undefined && rewardPerEpoch !== null ? Number(rewardPerEpoch) : 0,
-    escrowRef: descriptor.escrowRef !== undefined ? descriptor.escrowRef : null,
-    players: (descriptor.players || []).map((p) => ({ id: Number(p.id), peerId: p.peerId ?? null })),
-    miners: (descriptor.miners || []).map((m) => ({
-      id: Number(m.id),
-      peerId: m.peerId ?? null,
-      settleAddress: m.settleAddress ?? null,
-    })),
-  };
-}
-
-/** Inverse of descriptorToJson(): shape accepted by buildEvmSettlement / buildOpenParams. */
-export function descriptorFromJson(json) {
-  if (!json || typeof json !== 'object') throw new TypeError('descriptor JSON must be an object');
-  const sessionIdHex = normalizeSid(json.sessionIdHex);
-  const genesisHashHex = String(json.genesisHashHex || '').replace(/^0x/i, '').toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(genesisHashHex)) throw new RangeError('descriptor.genesisHashHex must be 32 bytes hex');
-  const rulesHashIn = json.rulesHash ?? null;
-  const rulesHash = rulesHashIn
-    ? hexToBytes(String(rulesHashIn).replace(/^0x/i, ''))
-    : null;
-  if (rulesHash && rulesHash.length !== 32) throw new RangeError('descriptor.rulesHash must be 32 bytes hex');
-  const rewardPerEpoch = json.rewardPerEpoch ?? json.params?.rewardPerEpoch ?? 0;
-  if (!Number.isSafeInteger(Number(rewardPerEpoch)) || Number(rewardPerEpoch) < 0) {
-    throw new RangeError('descriptor.rewardPerEpoch must be a non-negative integer');
-  }
-  return {
-    sessionIdHex,
-    rulesHash,
-    genesisHashHex,
-    params: { rewardPerEpoch: Number(rewardPerEpoch) },
-    escrowRef: json.escrowRef ?? null,
-    players: Array.isArray(json.players) ? json.players : [],
-    miners: (Array.isArray(json.miners) ? json.miners : []).map((m) => ({
-      id: Number(m.id),
-      peerId: m.peerId ?? null,
-      settleAddress: m.settleAddress ?? null,
-    })),
-  };
-}
+export { descriptorToJson, descriptorFromJson } from './evm-descriptor.js';
 
 // ---------------------------------------------------------------------------
 // Domain helpers: open params, signing

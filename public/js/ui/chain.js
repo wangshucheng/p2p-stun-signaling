@@ -56,6 +56,12 @@ export function renderChainStatus(app) {
     if (panel) panel.classList.add('hidden');
     return;
   }
+  // Signing panel is opt-in (`?chain=1&duel=1&evmSign=1` or window.__P2P_EVM_SIGN__):
+  // it signs with dev-only room-derived keys, so never expose it by default.
+  if (!app.evmSignMode) {
+    const panel = document.getElementById('evm-settlement');
+    if (panel) panel.classList.add('hidden');
+  }
   // The signing panel lives on <body> (lobby and party screens both drive the chain demo).
   ensureChainSettlementEl(app);
   const chain = app.chain;
@@ -105,13 +111,17 @@ export function renderChainStatus(app) {
   }
   el.title = title;
 
-  // EVM settlement-signing panel: appears once the duel has a finished settlement payload.
-  const panel = document.getElementById('evm-settlement');
-  if (panel) {
-    const ready = !!(st.match && st.match.finished
-      && typeof chain.settlementPayload === 'function' && chain.settlementPayload());
-    panel.classList.toggle('hidden', !ready);
-    if (ready && typeof app._paintEvmPanel === 'function') app._paintEvmPanel();
+  // EVM settlement-signing panel: appears once the duel has a finished settlement payload
+  // (and only when explicitly enabled via ?evmSign=1 / __P2P_EVM_SIGN__).
+  if (app.evmSignMode) {
+    ensureChainSettlementEl(app);
+    const panel = document.getElementById('evm-settlement');
+    if (panel) {
+      const ready = !!(st.match && st.match.finished
+        && typeof chain.settlementPayload === 'function' && chain.settlementPayload());
+      panel.classList.toggle('hidden', !ready);
+      if (ready && typeof app._paintEvmPanel === 'function') app._paintEvmPanel();
+    }
   }
 }
 
@@ -147,9 +157,14 @@ function shortAddr(value) {
   return s.length > 12 ? `${s.slice(0, 6)}…${s.slice(-4)}` : (s || '—');
 }
 
-/** Mount the signing panel on <body> once (hidden until the duel finishes). */
+/** Mount the signing panel on <body> once (hidden until the duel finishes). Only when ?evmSign=1. */
 export function ensureChainSettlementEl(app) {
   if (typeof document === 'undefined' || !document.body || !app) return null;
+  if (!app.evmSignMode) {
+    const existing = document.getElementById('evm-settlement');
+    if (existing) existing.classList.add('hidden');
+    return null;
+  }
   let panel = document.getElementById('evm-settlement');
   if (!panel) {
     panel = chainSettlementEl(app);
@@ -318,9 +333,10 @@ export function chainSettlementEl(app) {
 
   return h('section', { id: 'evm-settlement', class: 'evm-settlement hidden', 'aria-label': 'EVM 结算签名' },
     h('div', { class: 'evm-head' },
-      h('strong', {}, '⛓ EVM 结算签名'),
+      h('strong', {}, '⛓ EVM 结算签名（dev-only）'),
       minerEl
     ),
+    h('div', { class: 'evm-note' }, '演示用途：签名钥由公开房间信息确定性推导，任何人可重算，切勿用于真实资金。'),
     h('div', { class: 'evm-grid' },
       h('label', { class: 'evm-field' }, h('span', {}, 'chainId'), chainInput),
       h('label', { class: 'evm-field' }, h('span', {}, 'rewardScale'), scaleInput),

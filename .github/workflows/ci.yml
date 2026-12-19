@@ -30,6 +30,8 @@ jobs:
           node-version: 22
       - name: Lint (syntax, imports, DOM sinks)
         run: npm run lint
+      - name: Docs consistency (README/doc stats, index, deployment record conventions)
+        run: npm run docs:check
       - name: Unit & integration tests (node:test)
         run: npm test
       - name: Chain determinism gate (1000 games, core + consensus sample)
@@ -65,6 +67,26 @@ jobs:
           node-version: 22
       - name: 1000-game state_root determinism gate (cross-OS identical digest)
         run: node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
+
+  evm-contract-and-e2e:
+    name: EVM contract + local anvil E2E (Foundry, zero npm deps)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.11.0
+      - name: Foundry test (53 cases)
+        run: forge test --match-path "test/foundry/*" -vv
+      - name: Deploy/governance/dispute/arbitration E2E (anvil, 148 assertions)
+        run: npm run e2e:evm:admin-dispute
+      - name: 4-browser duel + browser signing panel + on-chain settle (anvil)
+        run: npm run e2e:chain:evm:local
 
   postgres-e2e:
     name: Real PostgreSQL 16 E2E (optional, Docker)

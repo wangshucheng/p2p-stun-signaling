@@ -506,9 +506,10 @@ test('page main flow and lobby/party UI wire the lazy RoomChainSession status', 
   assert.ok(BROWSER_CHAIN_FILES.includes('secp256k1.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('evm-settlement.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('evm-tx.js'));
-  assert.ok(BROWSER_CHAIN_FILES.includes('evm-relayer.js'));
+  assert.ok(!BROWSER_CHAIN_FILES.includes('evm-relayer.js'));
+  assert.ok(BROWSER_CHAIN_FILES.includes('evm-descriptor.js'));
   assert.ok(BROWSER_CHAIN_FILES.includes('evm-browser-settlement.js'));
-  for (const file of ['secp256k1.js', 'evm-settlement.js', 'evm-tx.js', 'evm-relayer.js', 'evm-browser-settlement.js']) {
+  for (const file of ['secp256k1.js', 'evm-settlement.js', 'evm-tx.js', 'evm-descriptor.js', 'evm-browser-settlement.js']) {
     const src = fs.readFileSync(path.join(ROOT, 'src', 'chain', file), 'utf8');
     assert.doesNotMatch(src, /(?:from\s*|import\s*\(\s*)['"]node:/, `${file} must stay browser-safe (no node: imports)`);
   }

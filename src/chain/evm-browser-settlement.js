@@ -12,7 +12,7 @@
  * recompute them. Never reuse this flow for real funds.
  */
 import { settlementDigestHex, buildEvmSettlement, addressToBytes } from './evm-settlement.js';
-import { descriptorToJson } from './evm-relayer.js';
+import { descriptorToJson } from './evm-descriptor.js';
 import { addressFromPrivateKey, signDigestHex } from './secp256k1.js';
 
 export const EVM_UI_DEFAULT_CHAIN_ID = 84532; // Base Sepolia
