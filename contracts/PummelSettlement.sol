@@ -46,7 +46,9 @@ contract PummelSettlement {
         Cancelled
     }
 
-    /// @notice Settlement certificate (calldata only; only its digest is stored).
+    /// @notice Settlement certificate (calldata only; its digest is stored, and the full
+    ///         certificate is emitted in SettlementProposed / SessionFrozen / SessionSettled
+    ///         events so indexers can rebuild every settlement without off-chain data).
     struct Settlement {
         bytes16 sessionId;
         uint32 lastEpoch;
@@ -55,7 +57,7 @@ contract PummelSettlement {
         bytes32 headerRoot;
         uint128[4] rewards;
         uint128 prize;
-        uint64 totalFee;
+        uint128 totalFee; // wide enough for feeCreate + feeJoin (both uint128)
         uint8 winner; // 0 | 1 | 2 (none / draw / freeze)
         uint8 result; // 0 normal | 1 audit-freeze | 2 draw
     }
@@ -70,6 +72,8 @@ contract PummelSettlement {
         bytes32 rulesHash;
         bytes32 genesisHash;
         uint32 deadline;
+        uint32 challengeWindowSnap; // challengeWindow snapshot at open
+        uint32 settleGraceSnap; // settleGrace snapshot at open
         uint16 valEpoch;
         State state;
         bool joined;
@@ -78,6 +82,7 @@ contract PummelSettlement {
         uint8 pendingValidSigs;
         address challenger;
         uint256 bond;
+        uint256 challengeBondSnap; // challengeBond snapshot at open
         bytes32 evidenceHash;
     }
 
@@ -107,7 +112,7 @@ contract PummelSettlement {
 
     uint16 public valEpoch; // 0 = no validators registered yet
     mapping(uint16 => address[4]) public validators;
-    // Private: an auto-generated public getter for the 18-field Session struct
+    // Private: an auto-generated public getter for the Session struct
     // triggers "stack too deep" under legacy codegen. Use getSession(sid) instead.
     mapping(bytes16 => Session) private sessions;
     /// @notice Claimable points (settlement payouts, refunds, bonds) moved to `points` by withdraw().
@@ -135,7 +140,9 @@ contract PummelSettlement {
         uint16 valEpoch
     );
     event SessionJoined(bytes16 indexed sid, address indexed player1, uint128 feeJoin);
-    event SettlementProposed(bytes16 indexed sid, bytes32 digest, uint32 pendingAt);
+    /// @dev Full certificate is emitted at proposal time so anyone can finalize later without
+    ///      relying on the proposer to republish calldata.
+    event SettlementProposed(bytes16 indexed sid, bytes32 digest, uint32 pendingAt, Settlement s);
     event SessionSettled(
         bytes16 indexed sid,
         bytes32 digest,
@@ -147,10 +154,12 @@ contract PummelSettlement {
         bytes32 headerRoot,
         uint128 prize,
         uint128[4] rewards,
-        uint64 totalFee,
+        uint128 totalFee,
         uint8 validSigs
     );
-    event SessionFrozen(bytes16 indexed sid, bytes32 digest);
+    /// @dev Frozen path: the certificate is emitted here because resolveFrozen only receives the
+    ///      arbiter's payout split, not the original Settlement calldata.
+    event SessionFrozen(bytes16 indexed sid, bytes32 digest, Settlement s);
     event SessionChallenged(
         bytes16 indexed sid,
         address indexed challenger,
@@ -160,11 +169,14 @@ contract PummelSettlement {
     event DisputeResolved(bytes16 indexed sid, bool upheld);
     event FrozenResolved(
         bytes16 indexed sid,
+        bytes32 digest,
         uint128[4] rewards,
         uint128 prize,
         uint8 winner
     );
-    event SessionCancelled(bytes16 indexed sid, address indexed to, uint128 refund);
+    /// @dev Emitted once per refund recipient; on expiry of an Active session the player1
+    ///      join fee is refunded to player1 (matches the off-chain ledger cancel semantics).
+    event SessionCancelled(bytes16 indexed sid, address indexed to, uint256 refund);
     event Withdrawn(address indexed to, uint256 amount);
     event PointsMinted(address indexed to, uint256 amount);
     event ValidatorsChanged(uint16 indexed valEpoch, address[4] validators);
@@ -201,6 +213,7 @@ contract PummelSettlement {
     error BadWinner();
     error PrizeWithoutWinner();
     error BadFeeTotal();
+    error RewardsExceedBudget();
     error Overdraw();
     error PendingNotMature();
     error ChallengeClosed();
@@ -311,6 +324,11 @@ contract PummelSettlement {
         sess.rulesHash = rulesHash;
         sess.genesisHash = genesisHash;
         sess.deadline = deadline;
+        // Snapshot governance parameters for this session so later parameter changes never
+        // retroactively alter in-flight challenge windows, grace periods or challenge bonds.
+        sess.challengeWindowSnap = challengeWindow;
+        sess.settleGraceSnap = settleGrace;
+        sess.challengeBondSnap = challengeBond;
         sess.valEpoch = valEpoch;
         sess.state = joined_ ? State.Active : State.Opened;
         sess.joined = joined_;
@@ -374,19 +392,20 @@ contract PummelSettlement {
         bytes32 digest = _digest(s);
 
         if (st == State.Active) {
-            if (block.timestamp > uint256(sess.deadline) + uint256(settleGrace)) revert Expired();
+            if (block.timestamp > uint256(sess.deadline) + uint256(sess.settleGraceSnap)) revert Expired();
             _checkSettlement(sess, s);
             uint8 valid = _verifySigners(sess.valEpoch, digest, sigs);
 
             if (s.result == 1) {
-                // Audit freeze: no payout, arbiter resolves via resolveFrozen.
+                // Audit freeze: no payout, arbiter resolves via resolveFrozen. Emit the full
+                // certificate so the frozen session's settlement data stays recoverable on-chain.
                 sess.state = State.Frozen;
                 sess.pendingDigest = digest;
-                emit SessionFrozen(sid, digest);
+                emit SessionFrozen(sid, digest, s);
                 return;
             }
 
-            if (challengeWindow == 0) {
+            if (sess.challengeWindowSnap == 0) {
                 _execute(sid, sess, s, digest, valid);
             } else {
                 uint32 now32 = uint32(block.timestamp);
@@ -394,14 +413,14 @@ contract PummelSettlement {
                 sess.pendingAt = now32;
                 sess.pendingDigest = digest;
                 sess.pendingValidSigs = valid;
-                emit SettlementProposed(sid, digest, now32);
+                emit SettlementProposed(sid, digest, now32, s);
             }
             return;
         }
 
         // Pending -> Settled: digest already bound and signatures verified at proposal time.
         if (digest != sess.pendingDigest) revert PendingDigestMismatch();
-        if (block.timestamp < uint256(sess.pendingAt) + uint256(challengeWindow)) {
+        if (block.timestamp < uint256(sess.pendingAt) + uint256(sess.challengeWindowSnap)) {
             revert PendingNotMature();
         }
         _execute(sid, sess, s, digest, sess.pendingValidSigs);
@@ -410,11 +429,11 @@ contract PummelSettlement {
     function challenge(bytes16 sid, bytes32 evidenceHash) external {
         Session storage sess = sessions[sid];
         if (sess.state != State.Pending) revert BadState(uint8(sess.state));
-        if (block.timestamp >= uint256(sess.pendingAt) + uint256(challengeWindow)) {
+        if (block.timestamp >= uint256(sess.pendingAt) + uint256(sess.challengeWindowSnap)) {
             revert ChallengeClosed();
         }
         if (evidenceHash == bytes32(0)) revert BadEvidenceHash();
-        uint256 bond = challengeBond;
+        uint256 bond = sess.challengeBondSnap;
         if (points[msg.sender] < bond) revert InsufficientPoints();
         points[msg.sender] -= bond;
 
@@ -435,12 +454,25 @@ contract PummelSettlement {
         if (sess.state != State.Opened && sess.state != State.Active) {
             revert BadState(uint8(sess.state));
         }
-        if (block.timestamp <= uint256(sess.deadline) + uint256(settleGrace)) revert NotExpired();
+        if (block.timestamp <= uint256(sess.deadline) + uint256(sess.settleGraceSnap)) revert NotExpired();
 
-        uint256 esc = _escrowOf(sess);
         sess.state = State.Cancelled;
-        if (esc > 0) credit[sess.host] += esc;
-        emit SessionCancelled(sid, sess.host, uint128(esc));
+        _refundEscrow(sid, sess);
+    }
+
+    /// @dev Refunds a cancelled session's escrow. An Active session paid feeJoin, which goes
+    ///      back to player1 (matching LedgerService.cancelSession); the rest refunds to host.
+    ///      Emits one SessionCancelled per recipient with a full uint256 amount.
+    function _refundEscrow(bytes16 sid, Session storage sess) internal {
+        uint256 esc = _escrowOf(sess);
+        uint256 p1Refund = sess.joined ? uint256(sess.feeJoin) : 0;
+        uint256 hostRefund = esc - p1Refund;
+        if (hostRefund > 0) credit[sess.host] += hostRefund;
+        emit SessionCancelled(sid, sess.host, hostRefund);
+        if (p1Refund > 0) {
+            credit[sess.player1] += p1Refund;
+            emit SessionCancelled(sid, sess.player1, p1Refund);
+        }
     }
 
     /// @notice Claims credited points into the spendable point balance (credit -> points).
@@ -461,14 +493,12 @@ contract PummelSettlement {
         if (sess.state != State.Disputed) revert BadState(uint8(sess.state));
 
         if (uphold) {
-            uint256 esc = _escrowOf(sess);
             uint256 heldBond = sess.bond;
             sess.bond = 0;
             sess.state = State.Cancelled;
-            if (esc > 0) credit[sess.host] += esc;
-            if (heldBond > 0) credit[sess.challenger] += heldBond;
             emit DisputeResolved(sid, true);
-            emit SessionCancelled(sid, sess.host, uint128(esc));
+            _refundEscrow(sid, sess);
+            if (heldBond > 0) credit[sess.challenger] += heldBond;
             return;
         }
 
@@ -498,7 +528,7 @@ contract PummelSettlement {
         uint256 fee = uint256(sess.feeCreate) + uint256(sess.feeJoin);
         _payout(sess, rw, uint256(prize), fee, winner);
         sess.state = State.Settled;
-        emit FrozenResolved(sid, rw, prize, winner);
+        emit FrozenResolved(sid, sess.pendingDigest, rw, prize, winner);
     }
 
     // ------------------------------------------------------------------
@@ -537,7 +567,8 @@ contract PummelSettlement {
     function _checkSettlement(Session storage sess, Settlement calldata s) internal view {
         if (s.result > 2) revert BadResult();
         if (s.winner > 2) revert BadWinner();
-        if (s.prize > 0 && s.winner >= 2) revert PrizeWithoutWinner();
+        // A prize only makes sense for a normal result with an actual winner (0 = host, 1 = player1).
+        if (s.prize > 0 && (s.winner >= 2 || s.result != 0)) revert PrizeWithoutWinner();
         if (uint256(s.totalFee) != uint256(sess.feeCreate) + uint256(sess.feeJoin)) {
             revert BadFeeTotal();
         }
@@ -617,6 +648,9 @@ contract PummelSettlement {
     ) internal {
         uint256 sum;
         for (uint256 i; i < 4; ++i) sum += uint256(rw[i]);
+        // Rewards are paid out of the host's rewardBudget only; prize, fees and the unused
+        // budget can never be redirected to validators.
+        if (sum > uint256(sess.rewardBudget)) revert RewardsExceedBudget();
         uint256 total = sum + prize + fee;
         uint256 esc = _escrowOf(sess);
         if (total > esc) revert Overdraw();

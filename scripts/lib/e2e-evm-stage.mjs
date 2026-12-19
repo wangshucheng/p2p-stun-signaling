@@ -39,7 +39,7 @@ function assert(cond, msg) {
 const TOPIC = {
   SessionOpened: '0x' + keccak256Hex(utf8('SessionOpened(bytes16,address,address,bytes32,bytes32,uint128,uint128,uint128,uint128,uint32,uint16)')),
   SessionJoined: '0x' + keccak256Hex(utf8('SessionJoined(bytes16,address,uint128)')),
-  SessionSettled: '0x' + keccak256Hex(utf8('SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint64,uint8)')),
+  SessionSettled: '0x' + keccak256Hex(utf8('SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint128,uint8)')),
   Withdrawn: '0x' + keccak256Hex(utf8('Withdrawn(address,uint256)')),
   ValidatorsChanged: '0x' + keccak256Hex(utf8('ValidatorsChanged(uint16,address[4])')),
 };

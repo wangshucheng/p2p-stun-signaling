@@ -7,13 +7,13 @@
 **派对链游戏**：用 Pummel Party 风格的联机 / 本地同屏派对桌游做入口，用锁步对战链 + 账本 + EVM 积分结算做**可验证、可复现、可结算**的内核；两者共享同一局对局生命周期，缺任何一侧都不成立。
 
 - **派对游戏维度（必须满足）**：真的能玩——在线 8 人 / 本地同屏 1–4 人 + 机器人、观战与回放、刷新恢复与房主接管、移动端触控、音效与动效预算；由浏览器 E2E 与节点测试双重门禁证明。
-- **链研究会话维度（必须满足）**：真的可验证——2 玩家 + 4 矿工 PoA+BFT 锁步链（3-of-4）、确定性决斗内核与状态根、Raft + PostgreSQL 账本、最小 EVM 结算合约 `PummelSettlement`（**积分托管版**：只托管内部不可转让积分，不持有 ETH/ERC-20，owner 演示水龙头 `mintPoints`；Base Sepolia 只读预检就绪，未审计、未上真网）；由跨 OS 1000 局确定性门禁、4 浏览器真实对局链 E2E、Foundry + anvil E2E 证明。
+- **链研究会话维度（必须满足）**：真的可验证——2 玩家 + 4 矿工 PoA+BFT 锁步链（3-of-4）、确定性决斗内核与状态根、Raft + PostgreSQL 账本、最小 EVM 结算合约 `PummelSettlement`（**积分托管版**：只托管内部不可转让积分，不持有 ETH/ERC-20，owner 演示水龙头 `mintPoints`；Base Sepolia 完成测试网彩排部署与治理交易（仅测试角色、无经济价值积分，`deployments/base-sepolia.json`），未审计、未上主网）；由跨 OS 1000 局确定性门禁、4 浏览器真实对局链 E2E、Foundry + anvil E2E 证明。
 
 **判定规则**：
 
 1. **一票否决**：两个维度是「与」关系——派对侧不可玩 / 不可用，或链侧不可验证 / 不可复现，都视为整体未完成，不能用「反正是研究项目」或「反正是派对游戏」为另一侧缺失开脱。
 2. **不拆线**：对外统一称「派对链游戏」，不再使用「双轨仓库」「A 线 / B 线二选一」的表述；仓库内保留 A/B 两个证据栈的说法时，它们只是同一产品的两个验收面，不是两条独立产品线，不得互相降级为可选项。
-3. **链侧诚实限定**：链维度当前是参考实现 + 演示级密码学 + 积分托管合约（未审计、未在真实测试网完成交易验证）。「已上线主网 / 已审计 / 可接真资产 / 免信任」这类主张在满足 §5 前置条件前不适用于链侧；派对侧的工程完成度与可部署性按 §2 证据陈述。
+3. **链侧诚实限定**：链维度当前是参考实现 + 演示级密码学 + 积分托管合约（未审计；Base Sepolia 已完成测试网彩排部署、治理、Safe 2-of-3 治理彩排与两局对局结算彩排（含 challenge/resolveDispute/withdraw），但真实测试网未等待 3600s 挑战窗口走无争议 finalize，该路径由本地 anvil 覆盖，且未上主网）。「已上线主网 / 已审计 / 可接真资产 / 免信任」这类主张在满足 §5 前置条件前不适用于链侧；派对侧的工程完成度与可部署性按 §2 证据陈述。
 
 ## 2. 双硬标准与能做什么（均有测试或门禁佐证）
 
@@ -35,7 +35,7 @@
 - **浏览器链模式密钥是公开推导的**：创世与玩家密钥由 `roomId` + 矿工名单确定性派生，仅 dev 演示，不可用于真实资金或免信任场景。
 - **浏览器不托管账本**：账本只在 Node 侧（`?chain=1` 页面只做矿工/玩家演示与结算载荷生成）。
 - **自研密码学与协议仅参考用途**：纯 JS Ed25519 / secp256k1（BigInt，非恒定时间）、Blake3/ChaCha20、KCP（无拥塞控制）、PostgreSQL wire（仅 Simple Query）；`tests/fixtures/tls` 证书仅测试用。
-- **EVM 合约未审计、未在真实测试网完成交易验证**；`deployments/` 只有示例模板，没有真实部署记录。
+- **EVM 合约未审计、未在主网完成交易验证**；Base Sepolia 已有真实测试网部署、治理、Safe 2-of-3 治理彩排与两局对局结算彩排证据（`deployments/base-sepolia.json` 与 `deployments/base-sepolia-rehearsal.json`，测试角色、仅无经济价值积分；真实测试网未等待 3600s 挑战窗口走无争议 finalize，该路径由本地 anvil 覆盖），但仍无外部审计、独立安全评审与生产独立密钥管理；`deployments/mainnet-attestation.json` 与 `deployments/base-mainnet.json` 不存在。
 - **房间状态是单实例内存态**：重启即清空，无横向扩展；无 ZK、无动态 Raft 成员 / pre-vote、无 QUIC / 浏览器 TLS 1.3、跨端输入握手无传输层 ACK（可安全降级）。
 
 ## 4. Phase 1 网络指标（待联调；当前均为建议值，需实测校准）
@@ -55,7 +55,7 @@
 ## 5. 红线（钱相关，任何时候不得绕过）
 
 1. **未审计即不接真资产**：不充值、不对内/对外托管、不以任何演示密钥签名。文档里的「预检就绪」只表示只读预检脚本（`--preflight`）可跑通，不等于可上线。
-2. **真实部署的前置条件**：独立安全评审 + 外部审计完成 + 独立密钥管理；且 `deployments/base-sepolia.json` 已写入真实 `contract` / `txHash` / `chainId`。在此之前，README 与文档不得出现「已上线 / 已审计 / 主网就绪」措辞，EVM 文档标题里的「Base Sepolia 预检就绪」不得升级为「已部署」。
+2. **真实部署的前置条件**：独立安全评审 + 外部审计完成 + 独立密钥管理；且 `deployments/base-sepolia.json` 已写入真实 `contract` / `txHash` / `chainId`。Base Sepolia 测试网彩排记录已于 2026-12-19 落盘（测试角色/EOA owner，仅测试网用途），但独立评审、外部审计与独立密钥管理尚未完成，因此 README 与文档不得出现「已上线 / 已审计 / 主网就绪」措辞，EVM 文档按「Base Sepolia 测试网彩排完成、未审计/未上主网」口径描述。主网广播（含 Base 8453）另有代码级硬门禁：`EvmRelayer` 默认 `allowMainnet=false`；部署 CLI 还要求 `--mainnet-ack` + `--record` + readiness attestation（绑定外部审计/独立评审/独立密钥管理与当前 artifact `sourceSha256`）+ Base Sepolia 真实部署记录文件 sha256（模板见 `deployments/mainnet-attestation.example.json`，流程见 `docs/mainnet-readiness.md`）。门禁只校验格式与哈希绑定，不等于审计通过；不得伪造外部审计报告、评审报告或测试网部署记录。
 3. **禁止把仓库内的 dev 密钥或 fixture 证书当生产凭据**：由 `roomId` 推导的创世/玩家密钥、`tests/fixtures/tls/*` 证书仅用于演示与测试。
 4. **改动即门禁**：任何 EVM / 合约 / relayer 相关改动必须通过 CI `evm-contract-and-e2e`（Foundry + 本地 anvil E2E）与 `npm run docs:check`；任何 `src/chain/**` 改动必须通过 `chain-e2e.yml` 的 4 浏览器 `e2e:chain` 与 `e2e:chain:cross-input`。
 5. **定位不降级**：任何对外描述必须同时覆盖「可玩的派对游戏」与「可验证的链上会话」两层，不得以单侧成绩宣称整体达标；也不得以「只是派对游戏」或「只是研究演示」为由绕过另一侧的门禁或红线。

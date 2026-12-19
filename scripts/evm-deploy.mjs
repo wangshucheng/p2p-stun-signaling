@@ -18,15 +18,33 @@
 //   Base Sepolia deploy:
 //   node scripts/evm-deploy.mjs --network base-sepolia --key 0x<funded> --owner 0x.. [...]
 //
+//   Base mainnet preflight (read-only, mainnet gate does not apply to preflight):
+//   node scripts/evm-deploy.mjs --network base-mainnet --preflight --from 0x.. --owner 0x..
+//
+//   Base mainnet deploy (gated, see docs/mainnet-readiness.md):
+//   node scripts/evm-deploy.mjs --network base-mainnet --key-env DEPLOYER_KEY --mainnet-ack \
+//        --owner <owner> --attestation deployments/mainnet-attestation.json \
+//        --record deployments/base-mainnet.json [...]
+//
 // --arbiter / --treasury default to --owner. Optional governance txs execute right after the
 // deploy tx is mined and require --key to be the owner address. Prints one JSON object.
 // --artifact accepts contracts/PummelSettlement.artifact.json, a Foundry artifact
 // (bytecode.object) or solc standard-json contract output (evm.bytecode.object).
-// --network presets: base-sepolia (chainId 84532, https://sepolia.base.org).
+// --network presets: base-sepolia (chainId 84532, https://sepolia.base.org),
+//   base-mainnet (chainId 8453, https://mainnet.base.org).
+// --key-env VAR / --key-file PATH read the private key without putting it in argv (recommended
+//   for mainnet); give at most one of --key / --key-env / --key-file.
 // --preflight never signs or broadcasts: it reports chainId, nonce, predicted CREATE address,
 //   eth_estimateGas, EIP-1559 fee floor, OP-Stack L1 data fee (GasPriceOracle when present),
 //   balance sufficiency and governance key checks. Exit code 0 = ready, 2 = preflight ran but
 //   found blocking issues (see `issues`).
+// Mainnet broadcast gate (any known mainnet chain id, incl. base-mainnet 8453): before any
+//   broadcast (not --dry-run) the CLI requires --mainnet-ack, --record <path>, and a valid
+//   readiness attestation (--attestation, default deployments/mainnet-attestation.json) that
+//   binds the current artifact sourceSha256, the external audit + independent review reports,
+//   independent key custody and the sha256 of a real Base Sepolia deployment record
+//   (--testnet-record, default deployments/base-sepolia.json). Any missing/false item refuses
+//   the broadcast before the first transaction is signed (see src/chain/evm-mainnet-gate.js).
 //
 // tx opts: --chain-id N  --gas-limit N  --max-fee wei  --priority-fee wei  --nonce N
 //          --dry-run  --no-wait  --timeout-ms N
@@ -53,11 +71,19 @@ import {
 } from '../src/chain/evm-relayer.js';
 import { computeCreateAddress, encodeSettlementDeployData } from '../src/chain/evm-tx.js';
 import { addressFromPrivateKey } from '../src/chain/secp256k1.js';
+import {
+  DEFAULT_ATTESTATION_PATH,
+  DEFAULT_TESTNET_RECORD_PATH,
+  checkMainnetGate,
+  isMainnetChainId,
+  sha256Hex,
+} from '../src/chain/evm-mainnet-gate.js';
 
 const DEFAULT_ARTIFACT = fileURLToPath(new URL('../contracts/PummelSettlement.artifact.json', import.meta.url));
 
 const NETWORKS = {
   'base-sepolia': { chainId: 84532n, rpc: 'https://sepolia.base.org', explorer: 'https://sepolia.basescan.org' },
+  'base-mainnet': { chainId: 8453n, rpc: 'https://mainnet.base.org', explorer: 'https://basescan.org' },
 };
 const GAS_PRICE_ORACLE = '0x420000000000000000000000000000000000000F';
 const GET_L1_FEE_SELECTOR = '0x49948e0e'; // keccak256('getL1Fee(bytes)')[:4]
@@ -65,6 +91,11 @@ const GET_L1_FEE_SELECTOR = '0x49948e0e'; // keccak256('getL1Fee(bytes)')[:4]
 const OPTIONS = {
   rpc: { type: 'string' },
   key: { type: 'string' },
+  'key-env': { type: 'string' },
+  'key-file': { type: 'string' },
+  'mainnet-ack': { type: 'boolean', default: false },
+  attestation: { type: 'string' },
+  'testnet-record': { type: 'string' },
   owner: { type: 'string' },
   arbiter: { type: 'string' },
   treasury: { type: 'string' },
@@ -97,9 +128,15 @@ const USAGE = `PummelSettlement deployment CLI (zero-dependency)
        [--challenge-window secs --challenge-bond points] [--settle-grace secs] [tx opts]
 
   --network base-sepolia   preset RPC https://sepolia.base.org + chainId 84532
-  --preflight              read-only dry run (no signing/broadcast): needs --from 0x.. or --key 0x..
+  --network base-mainnet   preset RPC https://mainnet.base.org + chainId 8453 (gated, see below)
+  --key 0x.. | --key-env VAR | --key-file PATH   private key (argv / env var / file; pick one)
+  --preflight              read-only dry run (no signing/broadcast): needs --from 0x.. or a key
                            reports predictedContract, gas estimate, L2+L1 fee, balance check
   --from 0x..              watch-only sender address for --preflight (or assert --key address)
+  --mainnet-ack            required (with --record + readiness attestation) to broadcast on a
+                           known mainnet chain id; missing items refuse before any broadcast
+  --attestation FILE       readiness attestation (default deployments/mainnet-attestation.json)
+  --testnet-record FILE    Base Sepolia deployment record (default deployments/base-sepolia.json)
 
   --arbiter / --treasury default to --owner. Governance flags run as the owner right after deploy.
   tx opts: --chain-id N  --gas-limit N  --max-fee wei  --priority-fee wei  --nonce N
@@ -115,6 +152,34 @@ function requireOpt(values, name) {
   const v = values[name];
   if (v === undefined || v === null || v === '') fail(`missing required option --${name}`);
   return v;
+}
+
+/** Resolve the signing key from --key, --key-env or --key-file (at most one). Returns null when absent. */
+function resolveKey(values) {
+  const sources = [];
+  if (values.key !== undefined) sources.push('--key');
+  if (values['key-env'] !== undefined) sources.push('--key-env');
+  if (values['key-file'] !== undefined) sources.push('--key-file');
+  if (sources.length > 1) fail(`use only one of --key / --key-env / --key-file (got ${sources.join(', ')})`);
+  if (sources.length === 0) return null;
+  let raw;
+  if (values['key-env'] !== undefined) {
+    const name = values['key-env'];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) fail(`invalid --key-env variable name '${name}'`);
+    raw = process.env[name];
+    if (raw === undefined || raw === '') fail(`--key-env ${name} is unset or empty`);
+  } else if (values['key-file'] !== undefined) {
+    try {
+      raw = fs.readFileSync(path.resolve(values['key-file']), 'utf8');
+    } catch (err) {
+      fail(`cannot read --key-file ${values['key-file']}: ${err.message}`);
+    }
+  } else {
+    raw = values.key;
+  }
+  const key = String(raw).trim();
+  if (!/^0x[0-9a-fA-F]{64}$/.test(key)) fail('private key must be 0x-prefixed 32-byte hex');
+  return key;
 }
 
 function readJson(file, label) {
@@ -188,12 +253,12 @@ async function estimateL1Fee(client, dataHex) {
 
 /** Read-only deployment rehearsal: never signs or broadcasts. */
 async function runPreflight({
-  values, rpc, preset, networkName, chainId: pinnedChainId, owner, arbiter, treasury,
+  values, key, rpc, preset, networkName, chainId: pinnedChainId, owner, arbiter, treasury,
   artifact, validators, challengeConfig, settleGrace, wantsGovernance,
 }) {
   let from;
-  if (values.key !== undefined) {
-    from = normalizeAddress(addressFromPrivateKey(values.key));
+  if (key !== null) {
+    from = normalizeAddress(addressFromPrivateKey(key));
     if (values.from !== undefined && normalizeAddress(values.from) !== from) {
       fail('--from does not match the address derived from --key');
     }
@@ -278,7 +343,7 @@ async function runPreflight({
   }
 
   if (wantsGovernance) {
-    if (values.key !== undefined) {
+    if (key !== null) {
       addCheck('governanceKeyOwner', from === owner, `sender=${from} owner=${owner}`);
     } else {
       addCheck('governanceKeyOwner', false, '只读 --from 无法验证治理权限：实际部署需 --key == --owner');
@@ -349,8 +414,10 @@ async function main() {
     pinnedChainId = preset.chainId;
   }
   const owner = normalizeAddress(requireOpt(values, 'owner'));
-  const arbiter = normalizeAddress(values.arbiter !== undefined ? values.arbiter : owner);
-  const treasury = normalizeAddress(values.treasury !== undefined ? values.treasury : owner);
+  let arbiter = normalizeAddress(values.arbiter !== undefined ? values.arbiter : owner);
+  let treasury = normalizeAddress(values.treasury !== undefined ? values.treasury : owner);
+  const explicitArbiter = values.arbiter !== undefined;
+  const explicitTreasury = values.treasury !== undefined;
   const artifact = readJson(values.artifact !== undefined ? values.artifact : DEFAULT_ARTIFACT, 'artifact');
 
   const validators = loadValidators(values);
@@ -363,25 +430,85 @@ async function main() {
   const settleGrace = values['settle-grace'] !== undefined ? toBigInt(values['settle-grace'], '--settle-grace') : null;
   const wantsGovernance = Boolean(validators || challengeConfig || settleGrace !== null);
 
+  const key = resolveKey(values);
   if (values.preflight) {
     if (values['dry-run']) fail('--preflight cannot be combined with --dry-run');
     await runPreflight({
-      values, rpc, preset, networkName, chainId: pinnedChainId, owner, arbiter, treasury,
+      values, key, rpc, preset, networkName, chainId: pinnedChainId, owner, arbiter, treasury,
       artifact, validators, challengeConfig, settleGrace, wantsGovernance,
     });
     return;
   }
 
-  const key = requireOpt(values, 'key');
+  if (!key) fail('missing required option --key (or --key-env / --key-file)');
   if (wantsGovernance && values['dry-run']) fail('governance flags cannot be combined with --dry-run');
 
   const deployer = new EvmRelayer({
     rpcUrl: rpc,
     privateKey: key,
     chainId: pinnedChainId,
+    allowMainnet: Boolean(values['mainnet-ack']),
   });
   const recordPath = values.record !== undefined ? path.resolve(values.record) : null;
   const resolvedChainId = await deployer.resolveChainId();
+  let mainnetGate = null;
+  if (isMainnetChainId(resolvedChainId) && !values['dry-run']) {
+    // Red line gate (docs/mainnet-readiness.md): explicit ack + durable record + readiness
+    // attestation bound to this artifact + a real Base Sepolia deployment record.
+    const attestationPath = values.attestation !== undefined
+      ? path.resolve(values.attestation)
+      : path.resolve(DEFAULT_ATTESTATION_PATH);
+    const testnetRecordPath = values['testnet-record'] !== undefined
+      ? path.resolve(values['testnet-record'])
+      : path.resolve(DEFAULT_TESTNET_RECORD_PATH);
+    let attestation = null;
+    let attestationSha256 = null;
+    if (fs.existsSync(attestationPath)) {
+      const raw = fs.readFileSync(attestationPath);
+      attestationSha256 = sha256Hex(raw);
+      try {
+        attestation = JSON.parse(raw.toString('utf8'));
+      } catch (err) {
+        fail(`cannot parse --attestation ${attestationPath}: ${err.message}`);
+      }
+    }
+    let testnetRecord = null;
+    let testnetRecordFileSha256 = null;
+    if (fs.existsSync(testnetRecordPath)) {
+      const raw = fs.readFileSync(testnetRecordPath);
+      testnetRecordFileSha256 = sha256Hex(raw);
+      try {
+        testnetRecord = JSON.parse(raw.toString('utf8'));
+      } catch (err) {
+        fail(`cannot parse --testnet-record ${testnetRecordPath}: ${err.message}`);
+      }
+    }
+    const gate = checkMainnetGate({
+      chainId: resolvedChainId,
+      artifact,
+      attestation,
+      testnetRecord,
+      testnetRecordFileSha256,
+      ack: Boolean(values['mainnet-ack']),
+      recordPath,
+      attestationPath: values.attestation !== undefined ? values.attestation : DEFAULT_ATTESTATION_PATH,
+    });
+    if (!gate.ok) {
+      fail(`mainnet broadcast refused (chainId ${resolvedChainId}):\n  - ${gate.issues.join('\n  - ')}`);
+    }
+    mainnetGate = {
+      attestationPath: values.attestation !== undefined ? values.attestation : DEFAULT_ATTESTATION_PATH,
+      attestationSha256,
+      testnetRecordPath: values['testnet-record'] !== undefined ? values['testnet-record'] : DEFAULT_TESTNET_RECORD_PATH,
+      testnetRecordSha256: testnetRecordFileSha256,
+    };
+  }
+  // Fail before broadcasting anything: post-deploy governance (validators / challenge config /
+  // settle grace) can only be sent by the owner, so a non-owner --key with governance flags
+  // would otherwise deploy a contract and then exit without writing the record.
+  if (wantsGovernance && deployer.address !== owner) {
+    fail('post-deploy governance requires --key to be the owner address (checked before deploying)');
+  }
   let prior = null;
   if (recordPath && !values['force-redeploy'] && !values['dry-run'] && fs.existsSync(recordPath)) {
     try { prior = JSON.parse(fs.readFileSync(recordPath, 'utf8')); } catch (err) {
@@ -390,11 +517,22 @@ async function main() {
     if (String(prior.chainId) !== String(resolvedChainId)) {
       fail(`--record chainId ${prior.chainId} != rpc chainId ${resolvedChainId}`);
     }
-    for (const [k, v] of [['owner', owner], ['arbiter', arbiter], ['treasury', treasury]]) {
-      if (prior[k] && normalizeAddress(prior[k]) !== v) {
-        fail(`--record ${k} ${prior[k]} != requested ${v} (use --force-redeploy for a fresh deployment)`);
-      }
+    // The owner is the deployment authority: it must always match the record. Arbiter and
+    // treasury may legitimately have been rotated by later governance (setArbiter / setTreasury),
+    // so a conflict with the record is only fatal when the operator re-asserts the role
+    // explicitly on the command line; otherwise the recorded role is carried forward and any
+    // on-chain drift is reported (roleDrift) instead of silently ignored.
+    if (prior.owner && normalizeAddress(prior.owner) !== owner) {
+      fail(`--record owner ${prior.owner} != requested ${owner} (use --force-redeploy for a fresh deployment)`);
     }
+    if (explicitArbiter && prior.arbiter && normalizeAddress(prior.arbiter) !== arbiter) {
+      fail(`--record arbiter ${prior.arbiter} != requested ${arbiter} (use --force-redeploy for a fresh deployment)`);
+    }
+    if (explicitTreasury && prior.treasury && normalizeAddress(prior.treasury) !== treasury) {
+      fail(`--record treasury ${prior.treasury} != requested ${treasury} (use --force-redeploy for a fresh deployment)`);
+    }
+    if (!explicitArbiter && prior.arbiter) arbiter = normalizeAddress(prior.arbiter);
+    if (!explicitTreasury && prior.treasury) treasury = normalizeAddress(prior.treasury);
     if (!/^0x[0-9a-fA-F]{40}$/.test(String(prior.contract || ''))) fail('--record has invalid contract address');
     const code = await deployer.client.call('eth_getCode', [prior.contract, 'latest']);
     if (!code || code === '0x' || code === '0x0') {
@@ -407,6 +545,8 @@ async function main() {
 
   let deployed;
   let resumed = false;
+  let onchainRoles = null;
+  const roleDrift = [];
   if (prior) {
     resumed = true;
     deployed = {
@@ -418,6 +558,31 @@ async function main() {
       hash: prior.txHash || null,
       receipt: null,
     };
+    // A record only proves what was requested at deploy time; verify the contract's live
+    // roles so a resumed run cannot silently report drift as success. Owner drift is always
+    // fatal; arbiter/treasury drift is fatal only when re-asserted explicitly on the CLI.
+    const roleReader = new EvmRelayer({
+      client: deployer.client,
+      contract: deployed.contract,
+      privateKey: key,
+      chainId: deployed.chainId,
+      allowMainnet: Boolean(values['mainnet-ack']),
+    });
+    onchainRoles = {
+      owner: await roleReader.getOwner(),
+      arbiter: await roleReader.getArbiter(),
+      treasury: await roleReader.getTreasury(),
+    };
+    if (onchainRoles.owner !== owner) {
+      fail(`--record on-chain owner ${onchainRoles.owner} != requested ${owner} (role drifted on chain; use --force-redeploy or reconcile governance)`);
+    }
+    for (const [k, expected, explicit] of [['arbiter', arbiter, explicitArbiter], ['treasury', treasury, explicitTreasury]]) {
+      if (onchainRoles[k] === expected) continue;
+      if (explicit) {
+        fail(`--record on-chain ${k} ${onchainRoles[k]} != requested ${expected} (role drifted on chain; use --force-redeploy or reconcile governance)`);
+      }
+      roleDrift.push({ role: k, record: expected, onchain: onchainRoles[k], note: 'rotated by governance after deployment' });
+    }
   } else {
     deployed = await deployer.deploySettlement({ artifact, owner, arbiter, treasury }, txOpts(values));
   }
@@ -439,6 +604,7 @@ async function main() {
       contract: deployed.contract,
       privateKey: key,
       chainId: deployed.chainId,
+      allowMainnet: Boolean(values['mainnet-ack']),
     });
     const govOpts = txOpts(values, { includeNonce: false });
     if (validators) {
@@ -487,6 +653,7 @@ async function main() {
       deployedAt: (prior && prior.deployedAt) || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       resumed,
+      ...(mainnetGate ? { mainnetGate } : {}),
     };
     fs.mkdirSync(path.dirname(recordPath), { recursive: true });
     const tmp = `${recordPath}.tmp-${process.pid}`;
@@ -509,6 +676,9 @@ async function main() {
     settleGrace,
     dryRun: Boolean(values['dry-run']),
     resumed,
+    roleDrift,
+    onchainRoles,
+    mainnetGate,
     record: recordWritten,
     txs,
   });

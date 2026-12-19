@@ -30,7 +30,7 @@ export const SETTLEMENT_VERSION = 3;
 export const SETTLEMENT_WORD_COUNT = 17;
 export const SETTLEMENT_TUPLE_WORDS = 13;
 export const SETTLEMENT_TUPLE_TYPE =
-  '(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8)';
+  '(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8)';
 export const SETTLE_SIGNATURE = `settle(bytes16,${SETTLEMENT_TUPLE_TYPE},bytes[])`;
 
 /** Room dev-chain escrow conventions (mirror src/chain/room-ledger.js). */
@@ -250,7 +250,7 @@ export function encodeSettlement(settlement) {
     uintToWord(toBigIntUint(rewards[2], 128, 'rewards[2]')),
     uintToWord(toBigIntUint(rewards[3], 128, 'rewards[3]')),
     uintToWord(toBigIntUint(settlement.prize, 128, 'prize')),
-    uintToWord(toBigIntUint(settlement.totalFee, 64, 'totalFee')),
+    uintToWord(toBigIntUint(settlement.totalFee, 128, 'totalFee')),
     uintToWord(toBigIntUint(settlement.winner, 8, 'winner')),
     uintToWord(toBigIntUint(settlement.result, 8, 'result')),
   );

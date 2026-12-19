@@ -1,8 +1,8 @@
 # EVM L2 最小结算契约设计（PummelSettlement v3）
 
-> **红线（先读）**：未审计即不接真资产。本合约目前只托管**内部不可转让积分**（不持有 ETH、无 ERC-20、积分无经济价值且不可转让/提现为资产），且未第三方审计、未在真实测试网完成交易验证——不得充值、不得对外托管真资产、不得用演示密钥签名。「Base Sepolia 预检就绪」只表示只读预检脚本可跑通；只有在独立安全评审 + 外部审计完成、且 `deployments/base-sepolia.json` 落真实地址与 txHash 之后，才允许把措辞升级为「已部署」。红线全文见 [项目定位声明](positioning.md) §5。
+> **红线（先读）**：未审计即不接真资产。本合约目前只托管**内部不可转让积分**（不持有 ETH、无 ERC-20、积分无经济价值且不可转让/提现为资产），且未第三方审计——不得充值、不得对外托管真资产、不得用演示密钥签名。Base Sepolia 测试网已完成彩排部署、治理、Safe 2-of-3 治理彩排与对局结算彩排（`deployments/base-sepolia.json`、`deployments/base-sepolia-rehearsal.json`，测试角色、仅无经济价值积分），但独立安全评审、外部审计与独立密钥管理仍未完成，距离主网广播仍被门禁阻塞。红线全文见 [项目定位声明](positioning.md) §5。**主网（含 Base 主网 8453）广播另有代码级硬门禁**：`EvmRelayer` 默认拒绝主网链广播，deploy CLI 还需 `--mainnet-ack + --record + readiness attestation + Base Sepolia 真实部署记录 sha256 绑定`，任何缺失在广播前被拒（§13.8、`docs/mainnet-readiness.md`）。
 
-> 状态：设计稿 v3 · **积分托管版**（2026-12-19 由原生 ETH 托管改造为链上内部积分托管；digest/VERSION/selector 全部不变）；合约、Foundry 测试（55 项 = 53 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数，CI 门禁实跑）、JS 编码、零依赖 relayer/CLI、`--evm` E2E、浏览器端 dev-only 签名面板、Base Sepolia 部署预检、本地 anvil 全链路 E2E（浏览器结算 + 管理/争议/仲裁/幂等部署）均已落地验证，见 §13；**仍未审计、未发真实交易**（真实部署需有资金的私钥，彩排手册见 §13.6 与 `deployments/README.md`）。
+> 状态：设计稿 v3 · **积分托管版 + P0/P1 加固 + P2 运维化 + 主网广播门禁**（2026-12-19：先由原生 ETH 托管改造为链上内部积分托管，再按评审优先级完成参数快照 / 证书事件 / 退费拆分 / 预算上限 / 账本对齐 / 队列守护 / 事件索引 / 积分桥；随后补齐主网门禁、`--key-env/--key-file`、Safe 多签 `governance-calldata`、Base 主网只读预检与本地 8453 门禁演练；并于 2026-12-19 完成 Base Sepolia 测试网彩排部署与治理，记录见 `deployments/base-sepolia.json`）；合约、Foundry 测试（64 项 = 62 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数，CI 门禁实跑）、JS 编码、零依赖 relayer/CLI、`--evm` E2E、浏览器端 dev-only 签名面板、Base Sepolia / Base 主网部署预检、本地 anvil 全链路 E2E（浏览器结算 + 管理/争议/仲裁/幂等部署）均已落地验证，见 §13；**仍未审计、未上主网**（Base Sepolia 真实部署/治理、Safe 2-of-3 治理彩排与两局结算/争议/提现彩排已完成，证据见 `deployments/base-sepolia.json` 与 `deployments/base-sepolia-rehearsal.json`；真实测试网未等待 3600s 挑战窗口走无争议 finalize 路径，该路径由本地 anvil 覆盖；主网部署需外部审计/独立评审/独立密钥管理与有资金主网私钥；彩排手册见 §13.6、§13.8 与 `deployments/README.md`、`docs/mainnet-readiness.md`）。
 > 范围：只做「结算层」——把链下 4 矿工锁步链（Ed25519 / Blake3）产出的 EndBlock 变成 L2 上可验签、可**积分托管**、可派款的结算证书。
 > 不做：Pummel 棋盘/小游戏状态机上链、ZK 证明、验证者质押罚没、ETH/ERC-20 真资产托管（见 §15 路线）。
 
@@ -29,11 +29,11 @@
 | --- | --- | --- |
 | `LedgerService.requestSession` + `activateSession`（`room-ledger.js: activateRoomLedgerSession`） | `open` (+ `join`) | 链上积分托管 `rewardBudget / prize / feeCreate / feeJoin`（从付款方 `points[]` 扣减）；玩家身份由 Ed25519 pubkey 改为钱包地址 |
 | `LedgerService.bindGenesis` | `open` 一次带入 `genesisHash` | 不再单独一步 |
-| `LedgerService.settleSession`（`decodeSettlementPayload`） | `settle` | EndBlock → `Settlement` 证书；补 `stateRoot / headerRoot / prize`；签名从 Ed25519 改为 secp256k1 |
-| `LedgerService.cancelSession` / `expireSessions` | `expire` | 超时全额退 host |
-| `arbitration_open / _propose / _finalize` | `challenge` / `resolveDispute` / `resolveFrozen` | P1 先用 arbiter 多签占位 |
+| `LedgerService.settleSession`（`decodeSettlementPayload`） | `settle` | EndBlock → `Settlement` 证书；补 `stateRoot / headerRoot / prize`；签名从 Ed25519 改为 secp256k1。余款 `escrow − Σrewards − prize − totalFee` 在链上退 `credit[host]`，与账本 `settle` 退 host（`hostRefund`、`escrowRemaining = 0`）一致；`audit-freeze`（`result == 1`）不退款、escrow 保留给仲裁（账本同样保留） |
+| `LedgerService.cancelSession` / `expireSessions` | `expire` | 超时退款拆分与账本 `cancelSession` 对齐：Active 会话 `feeJoin` 退 player1、其余退 host；Opened（未 join）全退 host；按收款人各 emit 一条 `SessionCancelled`（金额为完整 `uint256`） |
+| `arbitration_open / _propose / _finalize` | `challenge` / `resolveDispute` / `resolveFrozen` | arbiter 裁决（v1 占位）；`resolveDispute(uphold=true)` 走与 `expire` 相同的拆分退款 + 退挑战者 bond |
 | `LedgerService.markPlayerViolation` | 不上链 | 仅作链下审计/仲裁材料 |
-| Ledger 账户余额 | 合约内部积分账本 `points[addr]` / `credit[addr]` + `withdraw()` | 仅内部积分记账：`open/join/challenge` 从 `points[]` 扣款，派款/退款记入 `credit[]`，`withdraw()` 把 `credit[]` 转回 `points[]`（无外部转账）；无真钱、无 ERC-20；积分不可转让、无经济价值，只能由 owner 演示水龙头 `mintPoints` 增发 |
+| Ledger 账户余额 | 合约内部积分账本 `points[addr]` / `credit[addr]` + `withdraw()` | 仅内部积分记账：`open/join/challenge` 从 `points[]` 扣款，派款/退款记入 `credit[]`，`withdraw()` 把 `credit[]` 转回 `points[]`（无外部转账）；无真钱、无 ERC-20；积分不可转让、无经济价值，只能由 owner 演示水龙头 `mintPoints` 增发。两套积分由 `scripts/evm-points-bridge.mjs` 按账面余额 1:1 补差对齐（§13.7）：差额为正则 `mintPoints`，为负只报告（合约无 burn） |
 
 > 注意：现有账本金额就是「积分」（`ROOM_FEE_CREATE = 10n`、`ROOM_FEE_JOIN = 5n`、`rewardBudget = rewardPerEpoch × 120`）。积分版合约直接沿用同一积分单位：`rewardScale` 默认 `1n`（1 积分 = 1 链上积分），不再有 `1e12 → wei` 的默认换算；`rewardScale` 参数仅作可选倍率保留（`buildEvmSettlement / buildOpenParams`），进入合约后只认绝对 uint128 数值。
 >
@@ -57,9 +57,12 @@
 
 ```
 escrow   = rewardBudget + prize + feeCreate + (joined ? feeJoin : 0)   // 仅未终态会话仍在托管
-Σ rewards[i] + prize + totalFee ≤ escrow
+Σ rewards[i] ≤ rewardBudget                  // 奖励只能出自 host 的 rewardBudget（否则 RewardsExceedBudget）
+Σ rewards[i] + prize + totalFee ≤ escrow     // 否则 Overdraw
+prize > 0 ⇒ result == 0 且 winner < 2        // 否则 PrizeWithoutWinner（draw / audit-freeze 不得带 prize）
 所有派款先记 credit[]：validators[i] += rewards[i]；players[winner] += prize；
                        treasury += totalFee；host += escrow − Σrewards − prize − totalFee
+取消/超时退款：Active 会话 feeJoin 退 player1、escrow − feeJoin 退 host；Opened 会话全退 host
 totalMinted == Σ_所有地址(points + credit) + Σ_未终态会话(escrow) + Σ_Disputed(bond)
 address(contract).balance == 0        // 合约不持有 ETH，且没有任何 payable 函数 / receive / fallback
 ```
@@ -71,30 +74,32 @@ address(contract).balance == 0        // 合约不持有 ETH，且没有任何 p
 ## 3. 状态机
 
 ```
-None ─open→ Opened ─join→ Active ─settle(挑战期=0, result∈{0,2})→ Settled
+None ─open→ Opened ─join→ Active ─settle(挑战期快照=0, result∈{0,2})→ Settled
                             │
-                            ├ settle(挑战期=0, result=1)→ Frozen ─resolveFrozen→ Settled
-                            ├ settle(挑战期>0, result∈{0,2})→ Pending ─(窗口满，再调同一 settle)→ Settled
-                            │                          └ settle(挑战期>0, result=1)→ Frozen
+                            ├ settle(挑战期快照=0, result=1)→ Frozen ─resolveFrozen→ Settled
+                            ├ settle(挑战期快照>0, result∈{0,2})→ Pending ─(窗口满，再调同一 settle)→ Settled
+                            │                          └ settle(挑战期快照>0, result=1)→ Frozen
                             │                          └ challenge → Disputed ─resolveDispute→ Settled / Cancelled
-                            ├ 超时 expire → Cancelled（全额退 host）
+                            ├ 超时 expire → Cancelled（host 退 escrow − feeJoin，player1 退 feeJoin）
                             └（feeJoin == 0 时 open 直接 Active）
 ```
 
+> 治理参数快照：`open` 时把当时的 `challengeWindow` / `settleGrace` / `challengeBond` 写入 `Session` 的 `challengeWindowSnap` / `settleGraceSnap` / `challengeBondSnap`；之后的 `settle`（Expired 判定、Pending 成熟、ChallengeClosed）、`challenge`（bond 扣减）与 `expire`（过期判定）**只读快照**，owner 事后改参数不影响在途会话（`valEpoch` 同理）。
+
 | 转移 | 触发 | 守卫 | 结果 / 事件 |
 | --- | --- | --- | --- |
-| None → Opened | `open` | `points[msg.sender] ≥ rewardBudget + prize + feeCreate`（扣款；不足 `InsufficientPoints`）；`sid` 未占用；`player1 != host/0`；`deadline > now` | 记 `valEpoch` 快照；`SessionOpened` |
-| None → Active | `open`（`feeJoin == 0`） | 同上 | 同上 |
+| None → Opened | `open` | `points[msg.sender] ≥ rewardBudget + prize + feeCreate`（扣款；不足 `InsufficientPoints`）；`sid` 未占用；`player1 != host/0`；`deadline > now` | 记 `valEpoch / challengeWindowSnap / settleGraceSnap / challengeBondSnap` 快照；`SessionOpened` |
+| None → Active | `open`（`feeJoin == 0`） | 同上 | 同上（`joined = true`） |
 | Opened → Active | `join` | `msg.sender == player1`；`points[msg.sender] ≥ feeJoin`（扣 `feeJoin`） | `SessionJoined` |
-| Active → Pending | `settle`（`challengeWindow > 0`、`result != 1`） | 见 §7.3 | 记 `pendingDigest / pendingAt`；`SettlementProposed` |
-| Active → Settled | `settle`（`challengeWindow == 0`） | 见 §7.3 | 积分派款入 `credit[]`；`SessionSettled` |
-| Active → Frozen | `settle`（`result == 1`） | 见 §7.3 | 不派款；`SessionFrozen` |
-| Pending → Settled | 再次 `settle`（同 digest） | `now ≥ pendingAt + challengeWindow` | 积分派款入 `credit[]`；`SessionSettled` |
-| Pending → Disputed | `challenge` | 窗口内；`points[msg.sender] ≥ challengeBond`（扣 bond） | `SessionChallenged` |
-| Disputed → Settled | `resolveDispute(sid, false, s)` | arbiter；`digest(s) == pendingDigest` | 执行派款；bond 归 host；`SessionSettled` |
-| Disputed → Cancelled | `resolveDispute(sid, true, s)` | arbiter | 退 host 全额 escrow + 退挑战者 bond；`SessionCancelled` |
-| Frozen → Settled | `resolveFrozen(sid, rewards, prize, winner)` | arbiter；守恒 | 派款；`FrozenResolved` |
-| Active → Cancelled | `expire` | `now > deadline + settleGrace` | 全额退 host；`SessionCancelled` |
+| Active → Pending | `settle`（`challengeWindowSnap > 0`、`result != 1`） | §7.3（含 `Σrewards ≤ rewardBudget`） | 记 `pendingDigest / pendingAt / pendingValidSigs`；`SettlementProposed(sid, digest, pendingAt, s)`（含完整证书） |
+| Active → Settled | `settle`（`challengeWindowSnap == 0`、`result != 1`） | §7.3 | 积分派款入 `credit[]`；`SessionSettled` |
+| Active → Frozen | `settle`（`result == 1`，不受窗口影响） | §7.3（`prize` 必须为 0、`winner == 2`） | 不派款；记 `pendingDigest`；`SessionFrozen(sid, digest, s)`（含完整证书） |
+| Pending → Settled | 再次 `settle`（同 digest，`sigs` 可空） | `now ≥ pendingAt + challengeWindowSnap` | 积分派款入 `credit[]`；`SessionSettled` |
+| Pending → Disputed | `challenge` | `now < pendingAt + challengeWindowSnap`；`points[msg.sender] ≥ challengeBondSnap`（按快照扣 bond） | `SessionChallenged` |
+| Disputed → Settled | `resolveDispute(sid, false, s)` | arbiter；`digest(s) == pendingDigest` | 执行派款（同一套 `_payout` 上限校验）；bond 归 host；`DisputeResolved(false)` + `SessionSettled` |
+| Disputed → Cancelled | `resolveDispute(sid, true, s)` | arbiter | 拆分退款（同 `expire`：host 退 `escrow − feeJoin`，player1 退 `feeJoin`）+ 退挑战者 bond；`DisputeResolved(true)` + 按收款人各一条 `SessionCancelled` |
+| Frozen → Settled | `resolveFrozen(sid, rewards, prize, winner)` | arbiter；`Σrewards ≤ rewardBudget`；守恒；`prize>0 ⇒ winner<2` | 派款（`fee = feeCreate + feeJoin` 给 treasury）；`FrozenResolved(sid, digest, rewards, prize, winner)`（不发 `SessionSettled`） |
+| Opened / Active → Cancelled | `expire` | `now > deadline + settleGraceSnap` | Opened 全退 host；Active 退 host `escrow − feeJoin` + 退 player1 `feeJoin`；按收款人各一条 `SessionCancelled`（`uint256`） |
 
 ---
 
@@ -114,9 +119,9 @@ contract PummelSettlement {
         bytes32    lastBlockHash; // EndBlock.last_block_hash
         bytes32    stateRoot;     // 最后一个 BlockHeader.new_state_root（= node.tipStateRoot）
         bytes32    headerRoot;    // 区块头 Merkle 根（证据指针，合约不重算）
-        uint128[4] rewards;       // 按验证者索引 0..3，单位：积分（points）
-        uint128    prize;         // winner == 2 时必须为 0
-        uint64     totalFee;      // 必须 == feeCreate + feeJoin
+        uint128[4] rewards;       // 按验证者索引 0..3，单位：积分（points）；Σ ≤ rewardBudget
+        uint128    prize;         // 仅 result==0 且 winner<2 可 >0
+        uint128    totalFee;      // 必须 == feeCreate + feeJoin（uint128，与费用同宽）
         uint8      winner;        // 0 | 1 | 2(无/平/冻结)
         uint8      result;        // 0 normal | 1 audit-freeze | 2 draw
     }
@@ -131,6 +136,8 @@ contract PummelSettlement {
         bytes32   rulesHash;
         bytes32   genesisHash;
         uint32    deadline;       // unix 秒
+        uint32    challengeWindowSnap; // open 时的 challengeWindow 快照
+        uint32    settleGraceSnap;     // open 时的 settleGrace 快照
         uint16    valEpoch;       // open 时的验证者集合代号（快照）
         uint8     state;
         bool      joined;         // feeJoin==0 时 open 即 true
@@ -138,7 +145,8 @@ contract PummelSettlement {
         bytes32   pendingDigest;
         uint8     pendingValidSigs; // Pending 时缓存的通过验签数（finalize 时写入 SessionSettled.validSigs）
         address   challenger;     // Disputed 时写入
-        uint256   bond;           // Disputed 时写入（积分）
+        uint256   bond;           // Disputed 时写入（积分，取自 challengeBondSnap）
+        uint256   challengeBondSnap; // open 时的 challengeBond 快照
         bytes32   evidenceHash;   // Disputed 时写入
     }
 
@@ -152,13 +160,14 @@ contract PummelSettlement {
 说明：
 
 - `escrow` 不落存储，由 `escrowOf(s)` 视图函数按 §2 公式现算，省一个 slot。
-- 首次写入约 7–8 个 slot（≈ 150–180k gas）。
+- 首次写入约 10–11 个 slot（含 3 个参数快照，≈ 190–230k gas）。
 - 合约**不持有 ETH**：`open / join / settle / challenge / expire / withdraw / mintPoints / 治理 / 仲裁` 全部 non-payable，无 `receive()`/`fallback()`，直接向合约转 ETH 会 revert；部署者账户只需 ETH 付 gas。也没有 ERC-20 接口。
 - `mintPoints(address to, uint256 amount)` 仅 owner 可调：`to == 0 → ZeroAddress`，`amount == 0 → BadAmount`；`points[to] += amount; totalMinted += amount; emit PointsMinted(to, amount)`。没有销毁函数，总供给只增不减，由 `totalMinted` 记账。
 - `Settlement` 的结构体在 calldata 里是静态 tuple（13 个字），没有动态偏移；`settle` 的 `sigs` 是 `bytes[]` 动态数组。
 - `validators` 表：`mapping(uint16 => address[4]) public validators; uint16 public valEpoch = 1;`（0 保留为非法）。
 - 顺序约定：`validators[valEpoch][i]` ↔ `descriptor.miners` 按 `id` 升序排列的第 i 个矿工；注册验证者时按同一顺序写。`rewards[i]` 就付给该地址。
-- 实现细节：`sessions` 映射为 `private`，读状态用 `getSession(sid)`（18 字段 struct 的自动 getter 在 legacy codegen 下会触发 stack too deep）；`valEpoch` 初值 0（未注册验证者），首次 `setValidators` 后为 1。
+- 实现细节：`sessions` 映射为 `private`，读状态用 `getSession(sid)`（21 字段 struct 的自动 getter 在 legacy codegen 下会触发 stack too deep）；`valEpoch` 初值 0（未注册验证者），首次 `setValidators` 后为 1。
+- P0 加固（2026-12-19）：`totalFee` 由 `uint64` 扩为 `uint128`（与 `feeCreate + feeJoin` 同宽，避免大额费用被静默截断）；`Session` 在 `open` 时快照 `challengeWindowSnap / settleGraceSnap / challengeBondSnap` 并贯穿 `settle / challenge / expire`；`Settlement` 证书随 `SettlementProposed / SessionFrozen` 事件完整公开，`FrozenResolved` 带 `digest`；`_payout` 强制 `Σrewards ≤ rewardBudget`（`RewardsExceedBudget`）且 `prize > 0` 只能用于 `result == 0 且 winner < 2`（`PrizeWithoutWinner`）。
 
 ---
 
@@ -193,7 +202,7 @@ digest = keccak256(abi.encode(
 | 8 | `headerRoot` | 32B |
 | 9–12 | `rewards[0..3]` | uint128 大端，各 1 字 |
 | 13 | `prize` | uint128 |
-| 14 | `totalFee` | uint64 |
+| 14 | `totalFee` | uint128（原 uint64 扩宽；该字本就占满 32B，digest 布局与 golden 不变） |
 | 15 | `winner` | uint8 |
 | 16 | `result` | uint8 |
 
@@ -293,11 +302,11 @@ ABI 串（cast / viem 用）：
 ```
 open(bytes16,bytes32,bytes32,address,uint32,uint128,uint128,uint128,uint128)
 join(bytes16)
-settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8),bytes[])
+settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8),bytes[])
 challenge(bytes16,bytes32)
 ```
 
-> 积分改造只改了上述函数的 mutability（`payable → non-payable`）与函数体扣款方式：**函数 selector、参数编码、`Settlement` tuple、digest 公式、`VERSION = 3` 全部不变**（EVM selector 基于签名串，不含 mutability）。
+> 积分改造只改了上述函数的 mutability（`payable → non-payable`）与函数体扣款方式，当时 selector 未变。**P0 加固（`Settlement.totalFee` uint64 → uint128）**：tuple 编码仍是 13 个静态字、digest 17 字布局与 `VERSION = 3` 不变（golden digest 逐字节一致），但 ABI 签名串变了 → `settle` selector 更新为 `0xfa3896bf`，`resolveDispute` 更新为 `0x18a85483`；其余入口（`open` / `join` / `challenge` / `expire` / `withdraw` / `resolveFrozen` / 治理 / 视图）selector 不变。`evm-tx.js` 的 `SETTLE_SIGNATURE` 由 `SETTLEMENT_TUPLE_TYPE` 拼接，避免再手写漂移。
 
 ### 7.2 `open` / `join`
 
@@ -306,8 +315,9 @@ challenge(bytes16,bytes32)
 - `host = msg.sender`；`require(player1 != address(0) && player1 != host)`。
 - `require(points[host] >= uint256(rewardBudget) + prize + feeCreate)`，否则 `InsufficientPoints`；随后 `points[host] -= ...`，这部分积分进入本会话 escrow。
 - `require(deadline > block.timestamp)`；`require(sessions[sid].state == State.None)`。
-- `sessions[sid] = Session{host, player1, ..., valEpoch: valEpoch, state: feeJoin == 0 ? Active : Opened, joined: feeJoin == 0}`。
-- `emit SessionOpened(sid, host, player1, rulesHash, genesisHash, rewardBudget, prize, feeCreate, feeJoin, deadline, valEpoch)`。
+- 快照治理参数：`challengeWindowSnap = challengeWindow`、`settleGraceSnap = settleGrace`、`challengeBondSnap = challengeBond`、`valEpoch = valEpoch`（之后 owner 改参数不影响本会话）。
+- `sessions[sid] = Session{host, player1, ..., valEpoch, challengeWindowSnap, settleGraceSnap, challengeBondSnap, state: feeJoin == 0 ? Active : Opened, joined: feeJoin == 0}`。
+- `emit SessionOpened(sid, host, player1, rulesHash, genesisHash, rewardBudget, prize, feeCreate, feeJoin, deadline, valEpoch)`（快照参数不新增事件字段，可从 `getSession` 读取）。
 
 `join`：
 
@@ -322,22 +332,22 @@ challenge(bytes16,bytes32)
 1. `s.state == Active || s.state == Pending`，否则 `BadState(state)`。
 2. `s.sessionId == sid`，否则 `PayloadSessionMismatch`；`digest = settlementDigest(s)`。
 3. **Active 分支**：
-   - `require(block.timestamp <= uint256(sess.deadline) + settleGrace)`，否则 `Expired`。
-   - 载荷检查（`_checkSettlement`）：`result > 2` → `BadResult`；`winner > 2` → `BadWinner`；`prize > 0 && winner >= 2` → `PrizeWithoutWinner`；`totalFee != feeCreate + feeJoin` → `BadFeeTotal`；`Σrewards + prize + totalFee > escrow` → `Overdraw`。
+   - `require(block.timestamp <= uint256(sess.deadline) + uint256(sess.settleGraceSnap))`，否则 `Expired`（用 open 时快照，不读当前 `settleGrace`）。
+   - 载荷检查（`_checkSettlement`）：`result > 2` → `BadResult`；`winner > 2` → `BadWinner`；`prize > 0 && (winner >= 2 || result != 0)` → `PrizeWithoutWinner`；`totalFee != feeCreate + feeJoin` → `BadFeeTotal`；`Σrewards + prize + totalFee > escrow` → `Overdraw`。
    - 签名验证（§6.2，`_verifySigners`）：`1 ≤ sigs.length ≤ 4`，每条 65B、low-s、`v ∈ {27,28}`、`ecrecover != 0`、在 `validators[sess.valEpoch]` 内、去重，`validSigs ≥ 3` 否则 `QuorumNotMet`。
-   - `result == 1` → 直接 `Frozen`（不派款，存 `pendingDigest` 备查 `resolveFrozen`），`emit SessionFrozen`。
-   - `challengeWindow == 0` → `_execute(...)`：状态 `Settled`，按 §9 派款，`emit SessionSettled`。
-   - `challengeWindow > 0` → `state = Pending; pendingAt = now; pendingDigest = digest; pendingValidSigs = validSigs`；`emit SettlementProposed`。
-4. **Pending 分支**（不再验签）：`digest == sess.pendingDigest` 否则 `PendingDigestMismatch`；`block.timestamp >= uint256(sess.pendingAt) + challengeWindow` 否则 `PendingNotMature`；`_execute(...)` 用缓存的 `pendingValidSigs` 派款（`sigs` 可传空数组）。
+   - `result == 1` → 直接 `Frozen`（不派款，存 `pendingDigest` 备查 `resolveFrozen`），`emit SessionFrozen(sid, digest, s)`（完整证书上链）。
+   - `challengeWindowSnap == 0` → `_execute(...)`：`_payout` 校验 `Σrewards ≤ rewardBudget`（否则 `RewardsExceedBudget`）与 `Σ+prize+fee ≤ escrow`，状态 `Settled`，按 §9 派款，`emit SessionSettled`。
+   - `challengeWindowSnap > 0` → `state = Pending; pendingAt = now; pendingDigest = digest; pendingValidSigs = validSigs`；`emit SettlementProposed(sid, digest, now32, s)`（完整证书 + digest，任何人可离线复算/续跑 finalize）。
+4. **Pending 分支**（不再验签）：`digest == sess.pendingDigest` 否则 `PendingDigestMismatch`；`block.timestamp >= uint256(sess.pendingAt) + uint256(sess.challengeWindowSnap)` 否则 `PendingNotMature`；`_execute(...)` 用缓存的 `pendingValidSigs` 派款（`sigs` 可传空数组）。
 
-`_execute` 的余额检查在 Active 分支的 `_checkSettlement` 已做（`resolveFrozen` 走 `_payout` 时再检查一次）；用 CEI：先改状态、记 `credit[]`（纯存储记账，无外部调用，`withdraw()` 也只是 `credit → points` 记账）。
+`_execute` 的余额检查在 Active 分支的 `_checkSettlement` 已做；`_payout` 内部再强制一次 `Σrewards ≤ rewardBudget` 与 `Σ+prize+fee ≤ escrow`（`resolveFrozen`、`resolveDispute(false)` 与 finalize 共用同一 `_payout`）；用 CEI：先改状态、记 `credit[]`（纯存储记账，无外部调用，`withdraw()` 也只是 `credit → points` 记账）。
 
 ### 7.4 `challenge`
 
-按顺序检查：`state == Pending`（否则 `BadState`）；`block.timestamp < uint256(sess.pendingAt) + challengeWindow`（否则 `ChallengeClosed`）；`evidenceHash != 0`（否则 `BadEvidenceHash`）；`points[msg.sender] >= challengeBond`（否则 `InsufficientPoints`），并从 `points[msg.sender]` 扣除 `challengeBond`。
+按顺序检查：`state == Pending`（否则 `BadState`）；`block.timestamp < uint256(sess.pendingAt) + challengeWindowSnap`（否则 `ChallengeClosed`）；`evidenceHash != 0`（否则 `BadEvidenceHash`）；`points[msg.sender] >= challengeBondSnap`（否则 `InsufficientPoints`），并从 `points[msg.sender]` 扣除 `challengeBondSnap`（open 时快照，事后改 `challengeBond` 不影响本会话）。
 
-- `s.state = Disputed; s.challenger = msg.sender; s.bond = challengeBond; s.evidenceHash = evidenceHash`。
-- `emit SessionChallenged(sid, msg.sender, evidenceHash, challengeBond)`。
+- `s.state = Disputed; s.challenger = msg.sender; s.bond = challengeBondSnap; s.evidenceHash = evidenceHash`。
+- `emit SessionChallenged(sid, msg.sender, evidenceHash, challengeBondSnap)`。
 - 分歧由 `resolveDispute` 处理（§10）。同一会话只能被挑战一次（进入 Disputed 即离开 Pending）。
 
 ---
@@ -347,54 +357,58 @@ challenge(bytes16,bytes32)
 | 函数 | 权限 | 行为 |
 | --- | --- | --- |
 | `mintPoints(address to, uint256 amount)` | owner | **演示水龙头**（唯一增发入口）：`to == 0 → ZeroAddress`；`amount == 0 → BadAmount`；`points[to] += amount; totalMinted += amount; emit PointsMinted(to, amount)`。无上限，但积分不可转让/不可提现为任何资产，仅用于演示与测试 |
-| `expire(bytes16 sid)` | 任何人 | `state ∈ {Opened, Active}`（未加入的 `Opened` 会话也可超时退款）且 `block.timestamp > deadline + settleGrace` → `Cancelled`，全额 `escrow` 记入 `credit[host]`（积分）；`emit SessionCancelled` |
+| `expire(bytes16 sid)` | 任何人 | `state ∈ {Opened, Active}`（未加入的 `Opened` 会话也可超时退款）且 `block.timestamp > deadline + settleGraceSnap` → `Cancelled`；`_refundEscrow`：Active 会话 `feeJoin` 记入 `credit[player1]`、`escrow − feeJoin` 记入 `credit[host]`；Opened 会话全额记 `credit[host]`；按收款人各 emit 一条 `SessionCancelled(sid, to, refund)`（`uint256`） |
 | `withdraw()` | 任何人（自己） | `credit[msg.sender]` 清零后加到 `points[msg.sender]`（credit → points，**无外部转账/无 ETH/无代币**）；无 credit revert `NoCredit`；`emit Withdrawn(msg.sender, amount)` |
 | `setValidators(address[4])` | owner | `valEpoch++`；写新表；禁 0 地址/重复地址；`emit ValidatorsChanged` |
 | `setTreasury(address)` | owner | 禁 0 地址；`emit TreasuryChanged` |
 | `setArbiter(address)` | owner | 禁 0 地址；`emit ArbiterChanged` |
 | `setChallengeConfig(uint32 window, uint256 bond)` | owner | 改挑战期/保证金（bond 单位为积分）；`emit ChallengeConfigChanged` |
 | `setSettleGrace(uint32 grace)` | owner | 改结算宽限期；`emit SettleGraceChanged` |
-| `resolveDispute(bytes16 sid, bool uphold, Settlement calldata s)` | arbiter | 见 §10 |
-| `resolveFrozen(bytes16 sid, uint128[4] calldata rewards, uint128 prize, uint8 winner)` | arbiter | `state == Frozen`；守恒校验；按 §9 派款（不付 `totalFee`？见下）；`emit FrozenResolved` |
+| `resolveDispute(bytes16 sid, bool uphold, Settlement calldata s)` | arbiter | 见 §10（`uphold=true` 走 `_refundEscrow` 拆分退款；`false` 走 `_payout` 上限校验） |
+| `resolveFrozen(bytes16 sid, uint128[4] calldata rewards, uint128 prize, uint8 winner)` | arbiter | `state == Frozen`；`winner ≤ 2`；`prize > 0 && winner >= 2` → `PrizeWithoutWinner`；`_payout` 强制 `Σrewards ≤ rewardBudget`（`RewardsExceedBudget`）与守恒；`fee` 固定取 `feeCreate + feeJoin` 给 treasury；`emit FrozenResolved(sid, digest, rewards, prize, winner)` |
 
-- `resolveFrozen` 的派款：`validators[i] ← rewards[i]`、`players[winner] ← prize`（`prize>0` 要求 `winner<2`）、`treasury ← totalFee`（若该会话 `totalFee` 仍应支付；若不支付则 `treasury ← 0`）、`host ← escrow − Σ − prize − totalFee`。为保持与 §2 不变量一致，约定 `resolveFrozen` 仍收 `totalFee` 给 treasury，也可由 arbiter 传 `rewards` 全 0 达成"全额退 host"。
+- `resolveFrozen` 的派款：`validators[i] ← rewards[i]`、`players[winner] ← prize`（`prize>0` 要求 `winner<2`）、`treasury ← feeCreate + feeJoin`、`host ← escrow − Σ − prize − fee`。要"全额退 host"由 arbiter 传 `rewards` 全 0、`prize = 0`、`winner = 2` 达成（fee 仍付 treasury）。
 - owner / arbiter 生产环境必须为多签；v1 不做时间锁，列为已知中心化点。
 
 ---
 
 ## 9. 派款规则与算例
 
-`_execute` / `resolveFrozen` 写入 credit：
+`_execute`（settle / finalize / resolveDispute(false)）与 `resolveFrozen` 共用 `_payout`，写入 credit：
 
 ```
+require(Σ rewards[i] ≤ rewardBudget)                      // 否则 RewardsExceedBudget
+require(Σ rewards[i] + prize + fee ≤ escrow)              // 否则 Overdraw（fee = totalFee 或 feeCreate+feeJoin）
+require(prize == 0 || (winner < 2 && result == 0))        // PrizeWithoutWinner（settle 的 _checkSettlement 与 resolveFrozen）
 validators[valEpoch][i] += rewards[i]                     // i = 0..3，0 跳过
 players[winner]         += prize                          // 仅 winner < 2 且 prize > 0
-treasury                += totalFee
-host                    += escrow − Σ rewards − prize − totalFee
+treasury                += fee
+host                    += escrow − Σ rewards − prize − fee
 ```
 
 算例（单位：积分，`rewardScale = 1` 时与链下账本积分 1:1）：
 
 - `open`：rewardBudget=30000、prize=20000、feeCreate=10、feeJoin=5 → 存 50010；`join` 存 5 → escrow=50015。
-- `settle`：rewards=[10000,10000,5000,0]（Σ=25000）、prize=20000 给 winner=1、totalFee=15 → treasury；host 退 50015−25000−20000−15 = 5000。
-- `result == 2`（draw）：通常由签名内容把 `prize` 置 0（合约不强制，只校验守恒）→ 余款全部退 host。
-- `result == 1`（audit-freeze）：进 Frozen，不派款，等 arbiter `resolveFrozen`。
+- `settle`：rewards=[10000,10000,5000,0]（Σ=25000 ≤ rewardBudget）、prize=20000 给 winner=1、totalFee=15 → treasury；host 退 50015−25000−20000−15 = 5000（与账本 `settle` 的 `hostRefund` 同口径）。
+- `result == 0`、`rewards=[30000,20000,30000,0]`（Σ=80000 > rewardBudget 30000）→ 即使 `Σ+prize+fee ≤ escrow` 也 revert `RewardsExceedBudget`：prize、费用、未用预算都不能被当成 validator 奖励派走。
+- `result == 2`（draw）：`_checkSettlement` 强制 `prize == 0`（否则 `PrizeWithoutWinner`，不再只是签名内容约定），无胜者 → 余款全部退 host。
+- `result == 1`（audit-freeze）：进 Frozen，不派款，等 arbiter `resolveFrozen`（同受 `Σrewards ≤ rewardBudget` 与 `prize` 规则约束）。
 
 ---
 
-## 10. 挑战期与争议处理（P1 占位）
+## 10. 挑战期与争议处理（arbiter 裁决）
 
-- 部署参数 `challengeWindow`：PoC 设 0（一阶段，`settle` 当场派款，即"一局一次结算"）；真钱场景建议 ≥ 1 小时。
+- 部署参数 `challengeWindow`：PoC 设 0（一阶段，`settle` 当场派款，即"一局一次结算"）；真钱场景建议 ≥ 1 小时。每个会话在 `open` 时快照 `challengeWindowSnap / settleGraceSnap / challengeBondSnap`，之后 owner 调 `setChallengeConfig / setSettleGrace` 只影响新会话。
 - 两阶段流程：
-  1. `settle` 首次调用 → `Pending`，只存 `pendingDigest / pendingAt / pendingValidSigs`，不派款；事件 `SettlementProposed` 公开完整 `Settlement` 内容与验证者签名。
-  2. 窗口内任何人可 `challenge(sid, evidenceHash)` 并从自己的 `points[]` 押 `challengeBond` 积分 → `Disputed`。
+  1. `settle` 首次调用 → `Pending`，存 `pendingDigest / pendingAt / pendingValidSigs`，不派款；事件 `SettlementProposed(sid, digest, pendingAt, s)` **携带完整 `Settlement`**（`rewards / prize / totalFee / lastBlockHash / stateRoot / headerRoot …`），indexer 可离线重建证书，finalize 方不必依赖提议者重新提供 calldata。
+  2. 窗口内（`pendingAt + challengeWindowSnap` 之前）任何人可 `challenge(sid, evidenceHash)` 并从自己的 `points[]` 押 `challengeBondSnap` 积分 → `Disputed`。
   3. 窗口未挑战：任何人再次 `settle(sid, s, sigs)`（`digest == pendingDigest` 即可，`sigs` 可传空数组，不再重复验签）→ 派款。
 - `resolveDispute(sid, uphold, s)`（arbiter）：
-  - `uphold == true`（挑战成立）：要求 `s === pendingDigest` 对应的结算作废 → `Cancelled`；`escrow` 全额记 `credit[host]`，`bond` 退挑战者；`emit DisputeResolved(sid, true)`。v1 对作恶验证者**不罚没**（P2 再做 slash）。
-  - `uphold == false`（挑战驳回）：`require(digest(s) == pendingDigest)` → 执行派款；`bond` 归 host；`emit DisputeResolved(sid, false)` + `SessionSettled`。
+  - `uphold == true`（挑战成立）：`Cancelled`；`_refundEscrow` 拆分退款——Active 会话 `feeJoin` 记 `credit[player1]`、`escrow − feeJoin` 记 `credit[host]`（Opened 会话全退 host），挑战者 `bond` 记 `credit[challenger]`；`emit DisputeResolved(sid, true)` + 按收款人各一条 `SessionCancelled`。v1 对作恶验证者**不罚没**（后续再做 slash）。
+  - `uphold == false`（挑战驳回）：`require(digest(s) == pendingDigest)` → `_execute` 派款（同一套 `_payout` 上限校验）；`bond` 归 host；`emit DisputeResolved(sid, false)` + `SessionSettled`。
 - 挑战证据（replay JSON、headers、`diffShards` 定位）不上链，只把 `evidenceHash` 与裁决结果上链。
-- **已知局限**：v1 争议裁决依赖 arbiter 多签，是"信任中心"，不是 trustless。P2 可把裁决换成：提交 `replay` 证据 → 用现有 `replay.js` 的确定性重放 + `diffShards` 分片二分定位 → 链上（或 zk）判定；P3 再上 zkVM validity proof（§15）。
-- 为什么 `Settlement` 不存 storage：`Pending` 只存 32B digest；`resolveDispute`/二次 `settle` 时由调用者重新带 `s`，用 digest 相等做绑定（keccak 抗碰撞）。
+- **已知局限**：v1 争议裁决依赖 arbiter 多签，是"信任中心"，不是 trustless。后续可把裁决换成：提交 `replay` 证据 → 用现有 `replay.js` 的确定性重放 + `diffShards` 分片二分定位 → 链上（或 zk）判定；再往后上 zkVM validity proof（§15）。
+- 为什么 `Settlement` 不存 storage：`Pending` 只存 32B digest；`resolveDispute`/二次 `settle` 时由调用者重新带 `s`，用 digest 相等做绑定（keccak 抗碰撞）。完整证书在 `SettlementProposed` / `SessionFrozen` 事件 data 里（静态 tuple，无动态偏移），`FrozenResolved` 也带 `digest` 以绑定冻结时的证书。
 
 ---
 
@@ -407,15 +421,15 @@ event SessionOpened(bytes16 indexed sid, address indexed host, address indexed p
     bytes32 rulesHash, bytes32 genesisHash, uint128 rewardBudget, uint128 prize,
     uint128 feeCreate, uint128 feeJoin, uint32 deadline, uint16 valEpoch);
 event SessionJoined(bytes16 indexed sid, address indexed player1, uint128 feeJoin);
-event SettlementProposed(bytes16 indexed sid, bytes32 digest, uint32 pendingAt);
+event SettlementProposed(bytes16 indexed sid, bytes32 digest, uint32 pendingAt, Settlement s); // data = digest,pendingAt + 13 字证书
 event SessionSettled(bytes16 indexed sid, bytes32 digest, uint8 result, uint8 winner,
     uint32 lastEpoch, bytes32 lastBlockHash, bytes32 stateRoot, bytes32 headerRoot,
-    uint128 prize, uint128[4] rewards, uint64 totalFee, uint8 validSigs);
-event SessionFrozen(bytes16 indexed sid, bytes32 digest);
+    uint128 prize, uint128[4] rewards, uint128 totalFee, uint8 validSigs);
+event SessionFrozen(bytes16 indexed sid, bytes32 digest, Settlement s);                        // data = digest + 13 字证书
 event SessionChallenged(bytes16 indexed sid, address indexed challenger, bytes32 evidenceHash, uint256 bond);
 event DisputeResolved(bytes16 indexed sid, bool upheld);
-event FrozenResolved(bytes16 indexed sid, uint128[4] rewards, uint128 prize, uint8 winner);
-event SessionCancelled(bytes16 indexed sid, address indexed to, uint128 refund);
+event FrozenResolved(bytes16 indexed sid, bytes32 digest, uint128[4] rewards, uint128 prize, uint8 winner);
+event SessionCancelled(bytes16 indexed sid, address indexed to, uint256 refund);               // 每个收款人一条；全额 uint256
 event Withdrawn(address indexed to, uint256 amount);
 event PointsMinted(address indexed to, uint256 amount);
 event ValidatorsChanged(uint16 indexed valEpoch, address[4] validators);
@@ -425,7 +439,7 @@ event ChallengeConfigChanged(uint32 window, uint256 bond);
 event SettleGraceChanged(uint32 grace);
 ```
 
-索引器只靠事件即可还原全部结算历史（`stateRoot / headerRoot / lastBlockHash / rewards` 均只在事件里，不落存储）。
+证书事件均为静态元组（无动态偏移）：`SettlementProposed` data 15 字（`digest, pendingAt` + 13 字证书）、`SessionFrozen` 14 字（`digest` + 13 字）、`SessionSettled` 14 字、`FrozenResolved` 7 字（`digest, rewards[4], prize, winner`）。索引器只靠事件即可还原全部结算历史（`stateRoot / headerRoot / lastBlockHash / rewards` 均只在事件里，不落存储）——`src/chain/evm-indexer.js` 即按上述签名解码并按 `blockNumber` 分块 `eth_getLogs` 投影（§13.7）。
 
 ### 自定义错误
 
@@ -454,6 +468,7 @@ error BadResult();
 error BadWinner();              // winner > 2
 error PrizeWithoutWinner();
 error BadFeeTotal();
+error RewardsExceedBudget();    // Σrewards > rewardBudget（_payout：settle/finalize/resolveDispute(false)/resolveFrozen）
 error Overdraw();               // Σrewards + prize + totalFee > escrow
 error PendingNotMature();
 error ChallengeClosed();
@@ -471,19 +486,19 @@ error NoCredit();
 
 按 EVM 常量粗估（±30%）；部署与争议/仲裁路径已有本地 anvil 实测，见下方「实测」与 §13.5：
 
-| 操作 | 主要开销 | 估算 gas |
+| 操作 | 主要开销 | 估算 / 实测 gas |
 | --- | --- | --- |
-| 部署 | 代码（initcode 12,147 B，200 gas/B ≈ 2.43M）+ 3 个构造存储槽 | 实测 2,703,259（§13.5） |
-| `open`（新会话） | 7–8 个冷 SSTORE + 1 个 `points` 扣减 + calldata + event | ~150–200k |
+| 部署 | 代码（initcode 12,507 B，200 gas/B ≈ 2.50M）+ 3 个构造存储槽 | 实测 2,781,699（§13.5） |
+| `open`（新会话） | 10–11 个冷 SSTORE（含 3 个参数快照）+ 1 个 `points` 扣减 + calldata + event | ~190–230k |
 | `join` | 1–2 个 SSTORE + `points` 扣减 + event | ~30–50k |
-| `settle`（`challengeWindow == 0`，一次派款） | 3–4×ecrecover（3k/次）+ 状态写 + 5–6 个 `credit` 冷写 + event | 实测 225,701（4 签，§13.4） |
-| `settle` 两阶段：提议 → 期满 finalize（空 sigs） | 提议只写 pending 字段；finalize 不验签直接派款 | 实测 115,883 + 198,936（§13.5） |
-| `challenge` | `points` 扣减 + 3–4 个 SSTORE + event | ~45–60k |
-| `resolveDispute(uphold=true)` / `(false)` | 取消退款 2 个 credit 写 / 执行派款 | 实测 72,855 / 99,323（§13.5） |
-| `settle(result=1)` → Frozen / `resolveFrozen` | 只冻结 / arbiter 派款 | 实测 91,343 / 102,361（§13.5） |
-| `expire` | 1 个 SSTORE + `credit` 写 + event | 实测 43,398（§13.5） |
+| `settle`（`challengeWindowSnap == 0`，一次派款） | 3–4×ecrecover（3k/次）+ 状态写 + 5–6 个 `credit` 冷写 + event | 实测 224,005（4 签，§13.4） |
+| `settle` 两阶段：提议 → 期满 finalize（空 sigs） | 提议只写 pending 字段并 emit 完整证书；finalize 不验签直接派款 | 实测 116,963 + 199,105（§13.5） |
+| `challenge` | `points` 扣减 + 3–4 个 SSTORE + event | ~45–65k |
+| `resolveDispute(false)` / `(true)` | 执行派款 + bond 归 host / 取消 + 拆分退款（host+player1）+ 退 bond | 实测 99,577 / 99,626（§13.5） |
+| `settle(result=1)` → Frozen / `resolveFrozen` | 冻结并 emit 完整证书 / arbiter 派款 | 实测 94,396 / 104,898（§13.5） |
+| `expire` | 状态写 + `credit` 写（host，Active 时另加 player1）+ 1–2 条 `SessionCancelled` event | 实测 41,663（§13.5，Opened） |
 | `withdraw` | `credit` 清零 + `points` 写入（无外部 call） | 实测 28,296（§13.5） |
-| 治理 `setValidators` / `setChallengeConfig` | 4+1 个 SSTORE / 2 个 SSTORE | 实测 126,905 / 52,478（§13.5） |
+| 治理 `setValidators` / `setChallengeConfig` | 4+1 个 SSTORE / 2 个 SSTORE | 实测 126,905 / 52,456（§13.5） |
 | `mintPoints` | 2 个 SSTORE（`points`、`totalMinted`）+ event | ~45–55k（未单列进 gas 表） |
 
 按 L2 地板价量级估算：`settle` 的 L2 执行费在 $0.004 量级（0.005 gwei 地板），加上 `Settlement`+4 签名的 calldata（约 700–900B）L1 数据费，单局总成本美分级。以上 gas 以 ETH 计价支付（仅链上 gas 成本，与合约内托管的积分无关）。以实测为准。
@@ -519,12 +534,12 @@ error NoCredit();
 
 ### 13.2 其他改动（状态）
 
-- `contracts/PummelSettlement.sol` + `test/foundry/PummelSettlement.t.sol`（自包含、不依赖 forge-std）；`foundry.toml` 指定 solc 0.8.24 / optimizer 200 / cancun。Foundry 用例共 55 项（53 个 test 函数含 fuzz + 2 个状态机 invariant 函数；`forge test --match-path "test/foundry/*" -vv` 由 CI `evm-contract-and-e2e` job 每次 push 实跑）；`forge build`：runtime 11,819 B / initcode 12,147 B，与 `contracts/PummelSettlement.artifact.json` 一致。**积分托管版**（2026-12-19）：合约改为内部积分账本（无 ETH、无 ERC-20、无 payable 入口），Foundry 测试同步重写（`vm.deal` → owner `mintPoints`；`MsgValue` 用例改为 `InsufficientPoints`；`withdraw` 断言 credit→points 且 ETH 余额不变；invariant 断言 `totalMinted == Σ(points+credit) + escrow/bond` 且 `address(contract).balance == 0`），仍为 53 test + 2 invariant = 55 项全过。
+- `contracts/PummelSettlement.sol` + `test/foundry/PummelSettlement.t.sol`（自包含、不依赖 forge-std）；`foundry.toml` 指定 solc 0.8.24 / optimizer 200 / cancun。Foundry 用例共 64 项（62 个 test 函数含 fuzz + 2 个状态机 invariant 函数；`forge test --match-path "test/foundry/*" -vv` 由 CI `evm-contract-and-e2e` job 每次 push 实跑）；`forge build`：runtime 12,179 B / initcode 12,507 B，与 `contracts/PummelSettlement.artifact.json` 一致。**积分托管版**（2026-12-19）：合约改为内部积分账本（无 ETH、无 ERC-20、无 payable 入口），Foundry 测试同步重写（`vm.deal` → owner `mintPoints`；`MsgValue` 用例改为 `InsufficientPoints`；`withdraw` 断言 credit→points 且 ETH 余额不变；invariant 断言 `totalMinted == Σ(points+credit) + escrow/bond` 且 `address(contract).balance == 0`）。**P0/P1 加固后**（同日晚）：新增 9 个回归测试（参数快照 ×3、`SessionCancelled` uint256 全额、uint64 以上费用、`RewardsExceedBudget`、非 normal 带 prize revert、三处证书事件字数），62 test + 2 invariant = 64 项全过。
 - **已完成**：`src/chain/evm-settlement.js`（§13.1）、`src/chain/secp256k1.js`、`src/chain/evm-tx.js`、`src/chain/evm-relayer.js`、`scripts/evm-relayer.mjs`（§13.3）。
 - **已完成**：`descriptor.miners[i].settleAddress`（`room-chain.js`）——每个矿工席一把 dev-only 确定性 secp256k1 结算钥（域标签 `pummel-chain.room.v1:<roomId>:settle:<id>:<peerId>`，与 Ed25519 矿工/玩家钥分离；`roomChainSettleKey(roomId, minerId, peerId)` 导出原始派生，`settleAddressForMiner(id)` / `settleKeyForMiner(id)` 返回地址 / `{ privateKey(32B), privateKeyHex, address }`）。`descriptorToJson()` 直接带出 4 个 `settleAddress`（私钥永不进 JSON），`set-validators --descriptor d.json` 可一键注册。**dev-only：同房间任何人都能重算私钥，生产验证者地址/私钥由外部配置。**
 - **已完成**：`src/shared/browser-chain-files.js` 白名单共 32 个模块：`secp256k1.js` / `evm-settlement.js` / `evm-tx.js` / `evm-descriptor.js` / `evm-browser-settlement.js`，以及拆分模块 `consensus-config.js` / `consensus-sync.js` / `consensus-gossip.js` / `consensus-finality.js` / `duel-payload.js` / `room-chain-config.js` / `room-chain-messaging.js`（全部无 `node:` 导入；`/chain/` 路由与 `build-site` 同步带出）。**`evm-relayer.js` 已移出白名单**（含 JSON-RPC 客户端，不下发浏览器）；descriptor 序列化/归一化抽到纯数据模块 `evm-descriptor.js`，`evm-relayer.js` 在 Node 侧 re-export 保持兼容。生产签名应在独立 relayer 或外部钱包。
 - **已完成**：浏览器端结算签名面板（§13.4，**dev-only + 显式门禁**）——`src/chain/evm-browser-settlement.js`（纯 JS：`buildBrowserSettlementBundle / signBrowserSettlement / settlementExportJson`，从 `evm-descriptor.js` 导入）、`public/js/ui/chain.js` 的 `chainSettlementEl(app)` + `ensureChainSettlementEl(app)`（挂在 `<body>` 固定右下角，`#evm-settlement`，默认 chainId 84532 / rewardScale `1`（积分 1:1））；**仅当页面 `?evmSign=1`（或 `window.__P2P_EVM_SIGN__=true`）时才创建/显示**，标题标明「⛓ EVM 结算签名（dev-only）」并提示签名钥由公开房间信息推导、切勿用于真实资金；`renderChainStatus` 在 lobby/party 两种屏幕下驱动挂载，默认关闭时完全不暴露面板。
-- **已完成**：`scripts/e2e-chain-duel.mjs --evm`（§13.4，EVM 阶段抽到 `scripts/lib/e2e-evm-stage.mjs`），`npm run e2e:chain:evm`；本地零依赖 anvil 版 `npm run e2e:chain:evm:local`（`scripts/e2e-chain-evm-local.mjs` + `scripts/lib/local-evm.mjs`）；管理/争议 176 断言 `npm run e2e:evm:admin-dispute`（`scripts/e2e-evm-admin-dispute.mjs`，含 S0b `mint-points`/`points` CLI 与 S6 部署幂等续跑+积分守恒）；CI `evm-contract-and-e2e` job 自动跑 Foundry + 两个本地 E2E。
+- **已完成**：`scripts/e2e-chain-duel.mjs --evm`（§13.4，EVM 阶段抽到 `scripts/lib/e2e-evm-stage.mjs`），`npm run e2e:chain:evm`；本地零依赖 anvil 版 `npm run e2e:chain:evm:local`（`scripts/e2e-chain-evm-local.mjs` + `scripts/lib/local-evm.mjs`）；管理/争议 180 断言 `npm run e2e:evm:admin-dispute`（`scripts/e2e-evm-admin-dispute.mjs`，含 S0b `mint-points`/`points` CLI、S1 三参数快照断言、S3 `resolveDispute(true)` 的 host 310 / player1 5 拆分退款、S4 `RewardsExceedBudget` 与 S6 部署幂等续跑+脚本版本/记录角色校验+积分守恒）；CI `evm-contract-and-e2e` job 自动跑 Foundry + 两个本地 E2E。
 - **已完成**：部署 + 争议/仲裁路径（§13.5）——`contracts/PummelSettlement.artifact.json`（solc 0.8.24 产物）、`scripts/evm-deploy.mjs`（`npm run evm:deploy`）、`evm-tx.js` / `evm-relayer.js` / `scripts/evm-relayer.mjs` 增 `resolveDispute / resolveFrozen / setTreasury / setArbiter / owner,arbiter,treasury,challengeWindow,challengeBond,settleGrace` 视图、`info` 命令与合约创建交易（`to = null`、`computeCreateAddress`、`encodeSettlementDeployData`、`extractArtifactBytecode`、`deploySettlement`）。
 - `src/chain/duel-match.js` 的 `buildSettlementPayload` 现有字段已够用，无需改动（`stateRoot` 由 `node.tipStateRoot` 传入 `buildEvmSettlement`）。
 - `room-ledger.js` / `ledger.js` 保留为链下账本与镜像；合约为其 1:1 积分托管镜像（`activateRoomLedgerSession` ↔ `open`+`join`，`settleRoomLedgerSession` ↔ `settle`），同单位、不涉及真钱。
@@ -537,12 +552,19 @@ error NoCredit();
 | `src/chain/secp256k1.js` | 纯 JS sha256 / HMAC-SHA256（RFC 4231/180-4 对齐）、secp256k1 曲线运算（Jacobian 坐标标量乘，单次 modInv）、RFC 6979 确定性 ECDSA（low-s、65B `r‖s‖v`，v∈{27,28}）、地址推导（压缩/非压缩公钥）、`recoverAddress` / `verifyDigest` / `isCanonicalSignature` |
 | `src/chain/evm-tx.js` | 函数 selector、四业务入口 + 管理/仲裁/只读视图 + 积分扩展（`mintPoints(address,uint256)` / `points(address)` / `totalMinted()`）的 calldata 编码（`settle` 的静态 tuple 内联在 head，`bytes[] sigs` 走动态尾；`resolveDispute` 同样内联 tuple；含 `setTreasury / setArbiter` 与 `owner / treasury / arbiter / challengeWindow / challengeBond / settleGrace` 视图；与 viem `encodeFunctionData` 逐字节一致）、RLP、EIP-1559 交易签名 `signEip1559Tx`（`to = null/undefined` → 合约创建交易）、`encodeSettlementDeployData`（bytecode ++ owner/arbiter/treasury）、`computeCreateAddress`（CREATE 地址） |
 | `src/chain/evm-relayer.js` | `JsonRpcClient`（基于 fetch，带超时 / 错误映射）；`EvmRelayer`：`openSession / joinSession / settleSession / settleFromPayload / challengeSession / expireSession / resolveDisputeSession / resolveFrozenSession / withdraw / setValidators / setTreasury / setArbiter / setChallengeConfig / setSettleGrace / mintPoints`（全部发送 `value: 0n`，积分模式下没有任何命令携带 ETH）与只读 `getEscrow / getCredit / getPoints / getTotalMinted / getValEpoch / getValidator / getOwner / getTreasury / getArbiter / getChallengeWindow / getChallengeBond / getSettleGrace`；`withKey()` 换发送方；**不传 `contract` 的实例**可 `deploySettlement({ artifact, owner, arbiter, treasury }, txOpts)`（创建交易，返回 `contract` / `predictedContract`）；`extractArtifactBytecode()` 兼容本仓库 artifact、Foundry（`bytecode.object`）与 solc standard-json（`evm.bytecode.object`）；`descriptorToJson / descriptorFromJson` 纯数据往返；`buildOpenParams / openValue`（`openValue` 语义 = open 所需**积分** `rewardBudget + prize + feeCreate`，默认 `rewardScale = 1n`）；`signSettlement`（按验证者钥对 digest 签名，拒绝重复钥） |
-| `scripts/evm-relayer.mjs` | CLI：`address / digest / sign / mint-points / points / open / join / settle / challenge / expire / resolve-dispute / resolve-frozen / withdraw / set-validators / set-treasury / set-arbiter / set-challenge-config / set-settle-grace / info`；每条命令输出一个 JSON；`--dry-run` 只估气 + 本地签名不广播；`mint-points --to 0x.. --amount N`（owner 演示水龙头）；`points [--to 0x..]` 读 `points/credit/totalMinted`；`join` 不再接收 `--fee-join`，`challenge` 不再接收 `--bond`（bond 按链上 `challengeBond()` 从调用者积分扣）；`set-validators --descriptor d.json` 直接注册 `miners[].settleAddress`；`--network base-sepolia` 预设 RPC `https://sepolia.base.org` + chainId 84532（可替代 `--rpc/--chain-id`） |
-| `scripts/evm-deploy.mjs` + `contracts/PummelSettlement.artifact.json` | `npm run evm:deploy`：从 artifact 构造创建交易部署合约（`--owner` 必填，`--arbiter/--treasury` 默认同 owner），部署后可顺带执行 `--validators a,b,c,d \| --descriptor d.json`、`--challenge-window N --challenge-bond points`、`--settle-grace N`（要求 `--key == owner`）；输出 `{ contract, predictedContract, deployer, chainId, owner, arbiter, treasury, validators, txs{deploy,setValidators,setChallengeConfig,setSettleGrace} }`。**部署 gas 仍需真实 ETH**（仅用于支付 L2 gas，与合约内积分托管无关）。**新增只读预检**：`--network base-sepolia` / `--preflight --from 0x..`（§13.5），输出余额/预测地址/gas/L1 数据费/就绪状态，不签名不广播。`--record deployments/base-sepolia.json` 写入幂等部署记录（`--force-redeploy` 强制新部署），重跑自动校验 runtime bytecode 并只补治理差异；`deployments/README.md` 定义字段与 Base Sepolia 彩排清单；`npm run evm:preflight:base-sepolia` 为只读占位预检；详见 §13.6。artifact 为 solc `0.8.24+commit.e11b9ed9` 产物（无 Emscripten 后缀）：`bytecode` 12,147 B / `deployedBytecode` 11,819 B / `abi` 80 项 / `sourceSha256 = 48b91f2488e514a6beae818a3a43b9647d2d6c06f0a1d174871528a7b5133f8c`，与本地 anvil 部署后的 `eth_getCode` 逐字节一致 |
+| `scripts/evm-relayer.mjs` | CLI：`address / digest / sign / mint-points / points / open / join / settle / challenge / expire / resolve-dispute / resolve-frozen / withdraw / set-validators / set-treasury / set-arbiter / set-challenge-config / set-settle-grace / info / governance-calldata / safe-calldata / sync-record`；每条命令输出一个 JSON；`--dry-run` 只估气 + 本地签名不广播；`mint-points --to 0x.. --amount N`（owner 演示水龙头）；`points [--to 0x..]` 读 `points/credit/totalMinted`；`join` 不再接收 `--fee-join`，`challenge` 不再接收 `--bond`（bond 按链上 `challengeBond()` 从调用者积分扣）；`set-validators --descriptor d.json` 直接注册 `miners[].settleAddress`；`--network base-sepolia`（`https://sepolia.base.org` + 84532）与 `--network base-mainnet`（`https://mainnet.base.org` + 8453）预设；`--key-env VAR` / `--key-file PATH` 替代 `--key`（三者互斥）；`--mainnet-ack` 才允许主网链广播；离线 `governance-calldata`（别名 `safe-calldata`）`<set-validators\|set-challenge-config\|set-settle-grace\|set-treasury\|set-arbiter\|mint-points\|withdraw\|resolve-dispute\|resolve-frozen>` 用 `evm-tx.js` 编码器输出 `{ action, chainId, contract, value:"0", selector, data, safeBatch? }`，`--batch-only` 仅输出 Safe batch 数组，供 Safe 多签 owner/arbiter/treasury 使用（不需要私钥/RPC，§13.8）；`info` 与 `sync-record` 只调只读视图、无需私钥，`sync-record --record deployments/<network>.json [--dry-run]` 从链上原子刷新角色/参数并保留 `deployer/txHash/deployedAt/mainnetGate` |
+| `scripts/evm-deploy.mjs` + `contracts/PummelSettlement.artifact.json` | `npm run evm:deploy`：从 artifact 构造创建交易部署合约（`--owner` 必填，`--arbiter/--treasury` 默认同 owner），部署后可顺带执行 `--validators a,b,c,d \| --descriptor d.json`、`--challenge-window N --challenge-bond points`、`--settle-grace N`（要求 `--key == owner`）；输出 `{ contract, predictedContract, deployer, chainId, owner, arbiter, treasury, validators, txs{deploy,setValidators,setChallengeConfig,setSettleGrace} }`。**部署 gas 仍需真实 ETH**（仅用于支付 L2 gas，与合约内积分托管无关）。**新增只读预检**：`--network base-sepolia` / `--preflight --from 0x..`（§13.5），输出余额/预测地址/gas/L1 数据费/就绪状态，不签名不广播。`--record deployments/base-sepolia.json` 写入幂等部署记录（`--force-redeploy` 强制新部署），重跑自动校验 runtime bytecode 并只补治理差异；`deployments/README.md` 定义字段与 Base Sepolia 彩排清单；`npm run evm:preflight:base-sepolia` 为只读占位预检；`npm run evm:preflight:base-mainnet` 为 Base 主网只读占位预检（§13.8）；详见 §13.6。**P2 前置检查**：带治理参数时在广播前即校验 `--key == --owner`（不再先部署再失败）；`--record` 续跑时校验链上 `owner` 与请求一致（ drifted → fail），`arbiter/treasury` 默认沿用记录值、被治理轮换过则写入 `roleDrift` 报告，显式再声明且与链上不符才 fail。**主网（2026-12-19）**：`--network base-mainnet` 预设（`https://mainnet.base.org`，chainId 8453，浏览器 `https://basescan.org`）；`--key-env/--key-file` 安全密钥输入；非 `--dry-run` 且解析出主网 chainId 时在广播前强制 `checkMainnetGate()`（要求 `--mainnet-ack` + `--record` + `--attestation` 就绪声明 + `--testnet-record` Base Sepolia 真实记录 sha256 一致），记录额外写入 `mainnetGate.{attestationPath,attestationSha256,testnetRecordPath,testnetRecordSha256}`（模板 `deployments/base-mainnet.example.json`、`deployments/mainnet-attestation.example.json`）。artifact 为 solc `0.8.24+commit.e11b9ed9` 产物（无 Emscripten 后缀）：`bytecode` 12,507 B / `deployedBytecode` 12,179 B / `abi` 81 项 / `sourceSha256 = b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4`，与本地 anvil 部署后的 `eth_getCode` 逐字节一致 |
 | `src/chain/evm-browser-settlement.js` | 浏览器端结算助手（纯 JS）：`buildBrowserSettlementBundle` 把 `descriptorToJson + settlementPayload + stateRoot` 组成 `{ chainId, contract, descriptorJson, settlement, digest, stateRoot }`；`signBrowserSettlement` 用本地矿工 dev-only 结算钥签 digest；`settlementExportJson` 导出 bigint-safe JSON（供 relayer 收签）；`tests/chain-evm-browser-settlement.test.mjs` 5 例覆盖与 Node 侧 `buildEvmSettlement / settlementDigest / signDigestHex+verifyDigest` 一致性、JSON 往返、白名单与 UI 静态布线 |
 | `tests/chain-secp256k1.test.mjs` | 9 例：sha256 / hmac 与 node:crypto 对照、5 个已知地址、签名 golden、canonical（low-s / v）校验、recover 与 high-s 孪生对照、畸形签名拒绝 |
-| `tests/chain-evm-tx.test.mjs` | 15 例：selectors（含新增 `mintPoints / points / totalMinted`）、open/join/settle/challenge/expire/withdraw/管理入口/仲裁入口/视图 calldata 逐字、RLP 向量、EIP-1559 golden raw tx（与 viem 逐字节一致）、字段敏感性、`resolveDispute`（uphold true/false）、`resolveFrozen`、`setTreasury/setArbiter`、新视图 selector、CREATE 地址 golden（viem `getContractAddress`）、`encodeSettlementDeployData`、`to = null` 创建交易 golden（viem `signTransaction` 逐字节一致） |
-| `tests/chain-evm-relayer.test.mjs` | 18 例：JsonRpcClient 正常/错误路径、真实 `buildRoomChainSession` 描述符 JSON 往返（含 4 个 `settleAddress`、私钥不入 JSON）、`room-chain` 结算钥对 `settleAddress` 槽位签名恢复、`buildOpenParams`、`signSettlement` golden、mock RPC 下 open/join/settle/challenge/expire/withdraw/admin（积分模式下全部断言 `value == 0n`）与 `mintPoints / getPoints / getTotalMinted`、dryRun、revert/timeout、费率回退、view 解码、`settleFromPayload`（本地签名路径 + 链下收签路径 + 缺签/超发拒绝）、仲裁/治理新入口 calldata、治理视图、`extractArtifactBytecode`（repo artifact：initcode 12,147 B / abi 80 项 / 无 payable 函数与 receive/fallback / Foundry / solc）、`deploySettlement`（无 `to` 创建交易、dryRun、`predictedContract`） |
+| `tests/chain-evm-tx.test.mjs` | 16 例：selectors（含 P0 更新后的 `settle 0xfa3896bf` / `resolveDispute 0x18a85483`，签名串由 `SETTLEMENT_TUPLE_TYPE` 拼接防漂移；`mintPoints / points / totalMinted`）、open/join/settle/challenge/expire/withdraw/管理入口/仲裁入口/视图 calldata 逐字、RLP 向量、EIP-1559 golden raw tx（与 viem 逐字节一致）、字段敏感性、`resolveDispute`（uphold true/false）、`resolveFrozen`、`setTreasury/setArbiter`、新视图 selector、CREATE 地址 golden（viem `getContractAddress`）、`encodeSettlementDeployData`、`to = null` 创建交易 golden（viem `signTransaction` 逐字节一致） |
+| `tests/chain-evm-relayer.test.mjs` | 21 例：JsonRpcClient 正常/错误路径、真实 `buildRoomChainSession` 描述符 JSON 往返（含 4 个 `settleAddress`、私钥不入 JSON）、`room-chain` 结算钥对 `settleAddress` 槽位签名恢复、`buildOpenParams`、`signSettlement` golden、mock RPC 下 open/join/settle/challenge/expire/withdraw/admin（积分模式下全部断言 `value == 0n`）与 `mintPoints / getPoints / getTotalMinted`、dryRun、revert/timeout、费率回退、view 解码、`settleFromPayload`（本地签名路径 + 链下收签路径 + 缺签/超发拒绝）、仲裁/治理新入口 calldata、治理视图、`extractArtifactBytecode`（repo artifact：initcode 12,507 B / abi 81 项 / 无 payable 函数与 receive/fallback / Foundry / solc）、`deploySettlement`（无 `to` 创建交易、dryRun、`predictedContract`）、主网广播拦截（chainId 8453 默认抛错且不估气不广播、`dryRun` 放行、`allowMainnet:true` 放行、`withKey` 继承/覆盖、84532/31337 不受影响）、CLI Safe calldata（`withdraw`/`resolve-frozen`/`resolve-dispute` + `--batch-only`）、CLI `sync-record`（本地 mock HTTP RPC、`--dry-run` 不写盘、原子更新角色/参数并保留部署字段） |
+| `src/chain/evm-mainnet-gate.js` + `tests/chain-evm-mainnet-gate.test.mjs` | 主网广播门禁纯模块（§13.8）：`MAINNET_CHAIN_IDS`（10 条公链，含 Base 8453）、`isMainnetChainId`、`sha256Hex/sha256FileHex`、`validateReadinessAttestation`（version/network/chainId/artifactSourceSha256/audit/independentReview/keyManagement/testnetRecordSha256）、`validateTestnetRecord`（chainId 84532、非零 contract/txHash、deployedAt）、`checkMainnetGate`（ack + record + attestation + Base Sepolia 记录文件 sha256 绑定，返回 `{ok, issues}`）。7 例测试：主网链表、sha256 向量与文件哈希、就绪声明通过、各字段/绑定失配拒绝、测试网记录校验、完整门禁通过/逐项缺失拒绝、仓库模板占位永不通过；另含 `EvmRelayer` 主网广播拦截单测 |
+| `src/chain/evm-settlement-queue.js` + `scripts/evm-relayer-daemon.mjs` | 持久化结算队列守护（§13.7）：spool 目录作业文件（`settle / challenge / expire`）→ 本地验签（≥3 把 `validatorKeys`，或使用作业自带 `sigs`）→ `EvmRelayer` 提交 → 状态文件原子写（tmp+rename）记录 `pending/submitted/confirmed/failed/retrying` + `txHash/blockNumber/digest/attempts/lastError`；按 `eth_getTransactionReceipt` + `eth_blockNumber` 追踪确认深度（`head ≥ block + confirmations − 1`）；revert 永久失败、网络类错误有界重试；终态作业幂等跳过。CLI `npm run evm:daemon -- --rpc .. --contract .. --key .. --spool DIR [--once]` |
+| `src/chain/evm-indexer.js` + `scripts/evm-indexer.mjs` | 事件索引与对账（§13.7）：`EVM_EVENT_TOPICS`（16 个事件 canonical 签名）、`EvmEventIndexer` 分块 `eth_getLogs` 解码全部事件（静态 tuple 证书无动态偏移）为 `sessions / settlements / refunds / withdrawals / minted` 投影；`createReadonlyViews` 提供纯 `eth_call` 视图适配（含 `getTreasury`）；`reconcile()` 对照链上视图做 totalMinted、逐会话 `escrowOf == 承诺额`（参数一致性）与「points+credit+lockedEscrow+disputedBonds == totalMinted」总量守恒校验（`--reconcile` 非一致时退出码 2）；不签名不发交易 |
+| `src/chain/evm-points-bridge.js` + `scripts/evm-points-bridge.mjs` | 账本→链上积分桥（§13.7）：`ledgerBalances` 读 `LedgerService.accounts`，`normalizeMapping` 校验 pubkey→EVM 地址映射（多头映射按地址聚合），`computeBridgePlan` 以 `delta = 账本余额 − 链上 PointsMinted` 生成 1:1 `mintPoints` 清单；正差铸造、零差不动作、负差（合约无 burn）与未映射账户只报告不自动处理；`apply` 校验 `--key == owner` 后逐笔铸造，可重复运行（从链上历史重算，不重复铸造） |
+| `tests/chain-evm-settlement-queue.test.mjs` | 12 例：本地验签 + 确认深度（深度不足保持 submitted、达到后 confirmed）、预收签名免验证者钥、缺签且无钥永久失败、revert 终态不重试、瞬时错误重试至 `maxAttempts` 后失败与自愈、challenge/expire 分派、状态文件跨进程幂等、提交无回执后补回执确认、链上 revert 回执转 failed、畸形作业不阻断整轮、构造参数/状态版本校验、`drain` |
+| `tests/chain-evm-indexer.test.mjs` | 9 例：事件 topic 表自洽、`decodeSettlementWords` 与 `encodeSettlement` 逐字对齐、open→join→propose→challenge→dispute(uphold)→cancel 全链路回放（含两条 `SessionCancelled` 拆分）、SessionSettled 证书与 Frozen/SessionFrozen/FrozenResolved 路径、minted/withdrawn/治理事件与未知日志计数、`sync` 分块与 `lastBlock`/`syncToLatest`、`reconcile` 一致与各类漂移（totalMinted、`escrowOf` 与投影参数不一致/被清零、守恒缺口、points 异常、Disputed 托管+bond 守恒与 bond 未扣减）、`createReadonlyViews` selector 与 0x 解析、构造校验与截断 data 拒绝 |
+| `tests/chain-evm-points-bridge.test.mjs` | 5 例：按地址聚合的多 pubkey 1:1 计划（未映射/零差/负差/仅链上有积分）、对象形式 minted 与大写映射键、应用后重算幂等、映射校验（畸形 pubkey/地址/重复键）、真实 `LedgerService` 账户读取与计划 |
 | `src/chain/room-chain.js`（增量） | `miners[i].settleAddress`、`settleAddressForMiner(id)`、`settleKeyForMiner(id)`、导出 `roomChainSettleKey()`；派生结果按 `(roomId, minerId, peerId)` 缓存；`RoomChainSession.stats().miners[]` 同步带出 `settleAddress` |
 | `src/shared/browser-chain-files.js`（增量） | 白名单共 32 个模块：`secp256k1.js` / `evm-settlement.js` / `evm-tx.js` / `evm-descriptor.js` / `evm-browser-settlement.js`（**不含 `evm-relayer.js`**）及 consensus/duel/room-chain 拆分模块 |
 
@@ -579,9 +601,9 @@ node scripts/evm-relayer.mjs settle --rpc URL --contract 0x.. --key 0x<relayer> 
 
 - viem 对照：全部函数 calldata 与 `encodeFunctionData` 一致（含 `resolveDispute / resolveFrozen / setTreasury / setArbiter` 与 6 个新视图）；`signDigest` / `signSettlement` 与 viem `account.sign({ hash })` 逐字节一致；`signEip1559Tx` raw tx 与 viem `signTransaction` 逐字节一致（含 `to = null` 创建交易）；`encodeSettlementDeployData` 与 viem `encodeDeployData` 一致；`computeCreateAddress` 与 viem `getContractAddress` 5 个 nonce golden 一致（RFC 6979 确定性同值）。
 - ganache HTTP（chainId 31337）端到端（旧 ETH 托管版）：真实四节点 headless 对局 → `descriptorToJson` 往返 → `setValidators` → `open{value}` → `join{value}` → `settleFromPayload` → 断言 4 个验证者槽位 credit、treasury=15、host 退款、player1=0、credit 守恒；二次 settle 被拒、2 签 quorum 被拒、跨合约地址签名被拒；host `withdraw()` 后余额 = credit − gas；同一流程再用 CLI 复跑通过。51 项断言全过。
-- 仓库：`npm test` 399 例全过（48 个测试文件、30 个链测试文件 249 例）；`node scripts/lint.mjs` 通过；`npm run docs:check` 通过。
+- 仓库：`npm test` 435 例全过（52 个测试文件、34 个链测试文件 285 例）；`node scripts/lint.mjs` 通过；`npm run docs:check` 通过。
 - 浏览器包：`build-site` 产物带出 32 个浏览器安全模块（原 20 + consensus/duel/room-chain 拆分 7（`consensus-config`/`consensus-sync`/`consensus-gossip`/`consensus-finality`/`duel-payload`/`room-chain-config`/`room-chain-messaging`）+ secp256k1 / evm-settlement / evm-tx / evm-descriptor / evm-browser-settlement，**不含 `evm-relayer.js`**），构建后的 `room-chain.js` 在 Node ESM 下可独立加载并派生 `settleAddress`。
-- Foundry：`forge test --match-path "test/foundry/*"` 55 项（53 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数）；`forge build --sizes` 与 artifact 字节数一致。`forge`/`anvil` 为本地工具（CI 通过 `foundry-toolchain` 安装），未进仓库 npm 依赖。
+- Foundry：`forge test --match-path "test/foundry/*"` 64 项（62 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数）；`forge build --sizes` 与 artifact 字节数一致。`forge`/`anvil` 为本地工具（CI 通过 `foundry-toolchain` 安装），未进仓库 npm 依赖。
 
 ### 13.4 已落地：`scripts/e2e-chain-duel.mjs --evm`（`npm run e2e:chain:evm`）
 
@@ -597,12 +619,12 @@ node scripts/evm-relayer.mjs settle --rpc URL --contract 0x.. --key 0x<relayer> 
 
 验证记录：
 
-- **积分版（2026-12-19，本地 anvil）**：`node scripts/e2e-chain-evm-local.mjs` 通过（106 项断言）：部署默认 artifact → 4 浏览器真实对局 → owner `mintPoints` → host `open`（`SessionOpened`，escrow=12010 points，host `points` 扣减 12010）→ player1 `join`（escrow=12015 points，player1 扣减 feeJoin 5）→ `settle`（4/4 验证者签名，gasUsed ≈ 225.7k）→ 逐槽位 `credit` 与守恒断言 → 重复 settle 被拒 → host `withdraw()`（`Withdrawn`、credit 归零、`points` +credit）→ 浏览器 dev-only 签名面板 digest 与 Node relayer 一致、65B 签名可验签；4 页面无 JS 错误。
+- **积分版（2026-12-19，本地 anvil，P0/P1 加固后复跑通过）**：`node scripts/e2e-chain-evm-local.mjs` 通过（106 项断言）：部署默认 artifact → 4 浏览器真实对局 → owner `mintPoints` → host `open`（`SessionOpened`，escrow=12010 points，host `points` 扣减 12010）→ player1 `join`（escrow=12015 points，player1 扣减 feeJoin 5）→ `settle`（4/4 验证者签名，gasUsed 224,005）→ 逐槽位 `credit` 与守恒断言（host 退款 10700 = escrow − Σrewards − prize − fee，与账本 `hostRefund` 同口径）→ 重复 settle 被拒 → host `withdraw()`（`Withdrawn`、credit 归零、`points` +10700）→ 浏览器 dev-only 签名面板 digest 与 Node relayer 一致、65B 签名可验签；4 页面无 JS 错误。
 - 历史记录（ETH 托管版，积分改造前）：`%TEMP%\pummel-evm-verify\run_e2e_evm.mjs`（ganache HTTP chainId 31337 + viem 部署 `PummelSettlement`，4 个 Chrome 实例）曾以 ETH 托管跑通 101 项断言（rewards 300/200/200/200 × `1e12`、`open` budget `1.2e16` wei、`withdraw()` 余额 = credit − gas）；金额语义已被积分版取代，仅作 E2E 框架历史参考。截图/失败诊断时页面处于 `lobby` 屏幕，因此签名面板挂在 `document.body`（`ensureChainSettlementEl`），由 lobby/party 共用的 `renderChainStatus` 驱动，并受 `?evmSign=1` 显式门禁控制。
 
 ### 13.5 已落地：部署 + 争议/仲裁路径（`scripts/evm-deploy.mjs` / `resolveDispute` / `resolveFrozen`）
 
-`contracts/PummelSettlement.artifact.json`（积分托管版，2026-12-19 重建）：solc `0.8.24+commit.e11b9ed9`（legacy，optimizer 200，cancun；无 `.Emscripten.clang` 后缀）产物，含 `abi`（80 项）、`bytecode`（12,147 B）、`deployedBytecode`（11,819 B）、`compiler/settings/sourceSha256`（`48b91f2488e514a6beae818a3a43b9647d2d6c06f0a1d174871528a7b5133f8c`）。`bytecode` 与 §13.2/§13.4 已验证的运行时字节码同一份；本地 anvil 部署后 `eth_getCode` 与 `deployedBytecode` 逐字节一致。合约没有 payable 函数、没有 `receive/fallback`、没有 ERC-20 接口：只维护内部积分账本 `points[] / credit[] / totalMinted`。
+`contracts/PummelSettlement.artifact.json`（积分托管版 + P0/P1 加固，2026-12-19 重建）：solc `0.8.24+commit.e11b9ed9`（legacy，optimizer 200，cancun；无 `.Emscripten.clang` 后缀）产物，含 `abi`（81 项）、`bytecode`（12,507 B）、`deployedBytecode`（12,179 B）、`compiler/settings/sourceSha256`（`b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4`）。`bytecode` 与 §13.2/§13.4 部署的运行时字节码同一份；本地 anvil 部署后 `eth_getCode` 与 `deployedBytecode` 逐字节一致。合约没有 payable 函数、没有 `receive/fallback`、没有 ERC-20 接口：只维护内部积分账本 `points[] / credit[] / totalMinted`。
 
 **部署 CLI**（`npm run evm:deploy -- ...` 等价）：
 
@@ -619,8 +641,8 @@ node scripts/evm-deploy.mjs --rpc URL --key 0x<deployer> --owner 0x.. \
 - 创建交易走 `EvmRelayer` 无 `contract` 实例：`eth_estimateGas` 不带 `to`，本地签 EIP-1559（RLP `to` 为空），广播后输出 `{ contract, predictedContract, deployer, chainId, owner, arbiter, treasury, validators, challengeWindow, challengeBond, settleGrace, dryRun, txs{deploy,setValidators,setChallengeConfig,setSettleGrace} }`（`txs.deploy` 只含 hash/nonce/blockNumber/gasUsed/status；`contract` 为 `receipt.contractAddress`，`--dry-run/--no-wait` 时为 null，`predictedContract = computeCreateAddress(sender, nonce)`）。
 - 带治理参数时：要求 `--key` 即 `--owner`，部署交易上链后依次发 `setValidators` / `setChallengeConfig` / `setSettleGrace`；`--challenge-window` 与 `--challenge-bond` 必须成对给出；治理参数与 `--dry-run` 互斥。
 - **网络预设**：`--network base-sepolia`（`https://sepolia.base.org`，chainId 84532，浏览器 `https://sepolia.basescan.org`）可替代 `--rpc` + `--chain-id`；`--chain-id` 显式给出时必须与预设一致。`scripts/evm-relayer.mjs` 同样支持 `--network base-sepolia`。
-- **部署预检**（只读、不签名不广播）：`node scripts/evm-deploy.mjs --network base-sepolia --preflight --from 0x.. --owner 0x..`（也接受 `--key`）；依次做 schema/参数校验、`eth_chainId` 比对、`eth_getTransactionCount(pending)`、构造创建 calldata（12,243 B = initcode 12,147 B + 96 B 构造参数）、`computeCreateAddress` 预测合约地址、`eth_getBalance`、`eth_getBlockByNumber`（baseFee/gasLimit）、`eth_maxPriorityFeePerGas`、maxFee=`baseFee*2+tip`、`eth_estimateGas`、gasLimit=`estimate*1.25+5000`、OP-Stack `GasPriceOracle(0x4200…000F).getL1Fee(calldata)`、余额是否覆盖 `gasLimit*maxFee + l1Fee`、`governanceKeyOwner`（带治理参数时）；输出单个 JSON `{ mode:'preflight', ready, issues[], network, rpc, chainId, from, balanceWei, nonce, predictedContract, owner/arbiter/treasury, dataBytes, gasEstimate, gasLimit, blockGasLimit, baseFeePerGas, maxPriorityFeePerGas, maxFeePerGas, l2FeeWei, l1FeeWei, totalFeeWei, checks[] }`；`ready=false` 时进程退出码 2。`--preflight` 与 `--dry-run` 互斥。
-- **Base Sepolia 公共 RPC 实测预检（积分托管版，2026-12-19，只读未签名未广播）**：`npm run evm:preflight:base-sepolia`（`--from 0x…dEaD --owner 0x1111…1111`）返回 `ready:true`、exit 0：`dataBytes = 12,243 B`（initcode 12,147 B + 96 B 构造参数）、`artifactCompiler = solc 0.8.24+commit.e11b9ed9`、`chainId = 84532`、`nonce = 0`、`predictedContract = 0x9b137463d4e7986d7f535f9b79e28b4ef1938e9b`、`eth_estimateGas = 2,725,881`、`gasLimit = 3,412,351`（+25% 再 +5,000 缓冲；block gasLimit 120,000,000）、`baseFeePerGas = 5,000,000 wei`、`maxPriorityFeePerGas = 1,000,000 wei`、`maxFeePerGas = 11,000,000 wei`、`l2Fee = 37,535,861,000,000 wei`、`l1Fee = 11,664 wei`、`totalFee = 37,535,861,011,664 wei`（约 0.0000375 ETH，仅部署交易 gas 费用，与合约内积分托管无关）。该观察地址（`0x…dEaD`）余额 4,395.47 ETH 充足；仅 `--from` 只读模式不校验治理权限（`governance: null`），真实部署仍需 `--key == owner` 的有资金私钥，实际链上费用以回执为准。历史记录（ETH 托管版，旧字节码）：estimateGas 2,679,006、gasLimit 3,353,757、非 owner 地址 `0x6370…370c` 预检 `ready:false`。
+- **部署预检**（只读、不签名不广播）：`node scripts/evm-deploy.mjs --network base-sepolia --preflight --from 0x.. --owner 0x..`（也接受 `--key`）；依次做 schema/参数校验、`eth_chainId` 比对、`eth_getTransactionCount(pending)`、构造创建 calldata（当前 12,603 B = initcode 12,507 B + 96 B 构造参数；P0 加固前为 12,243 B = 12,147 + 96）、`computeCreateAddress` 预测合约地址、`eth_getBalance`、`eth_getBlockByNumber`（baseFee/gasLimit）、`eth_maxPriorityFeePerGas`、maxFee=`baseFee*2+tip`、`eth_estimateGas`、gasLimit=`estimate*1.25+5000`、OP-Stack `GasPriceOracle(0x4200…000F).getL1Fee(calldata)`、余额是否覆盖 `gasLimit*maxFee + l1Fee`、`governanceKeyOwner`（带治理参数时）；输出单个 JSON `{ mode:'preflight', ready, issues[], network, rpc, chainId, from, balanceWei, nonce, predictedContract, owner/arbiter/treasury, dataBytes, gasEstimate, gasLimit, blockGasLimit, baseFeePerGas, maxPriorityFeePerGas, maxFeePerGas, l2FeeWei, l1FeeWei, totalFeeWei, checks[] }`；`ready=false` 时进程退出码 2。`--preflight` 与 `--dry-run` 互斥。
+- **Base Sepolia 公共 RPC 实测预检（历史记录：积分托管版、P0 加固前字节码，2026-12-19，只读未签名未广播）**：`npm run evm:preflight:base-sepolia`（`--from 0x…dEaD --owner 0x1111…1111`）返回 `ready:true`、exit 0：`dataBytes = 12,243 B`（initcode 12,147 B + 96 B 构造参数）、`artifactCompiler = solc 0.8.24+commit.e11b9ed9`、`chainId = 84532`、`nonce = 0`、`predictedContract = 0x9b137463d4e7986d7f535f9b79e28b4ef1938e9b`、`eth_estimateGas = 2,725,881`、`gasLimit = 3,412,351`（+25% 再 +5,000 缓冲；block gasLimit 120,000,000）、`baseFeePerGas = 5,000,000 wei`、`maxPriorityFeePerGas = 1,000,000 wei`、`maxFeePerGas = 11,000,000 wei`、`l2Fee = 37,535,861,000,000 wei`、`l1Fee = 11,664 wei`、`totalFee = 37,535,861,011,664 wei`（约 0.0000375 ETH，仅部署交易 gas 费用，与合约内积分托管无关）。该观察地址（`0x…dEaD`）余额 4,395.47 ETH 充足；仅 `--from` 只读模式不校验治理权限（`governance: null`），真实部署仍需 `--key == owner` 的有资金私钥，实际链上费用以回执为准。P0 加固后 initcode 增至 12,507 B（+360 B）；最终字节码已于 2026-12-19 在 Base Sepolia 完成真实彩排部署（contract `0x96ece69da4acede3cb17cb10e2d37350d59a2061`，部署 calldata 12,603 B，实际 `gasUsed 0x2a7203`，runtime 12,179 B 与 artifact 逐字节一致；见 `deployments/base-sepolia.json`）。历史记录（ETH 托管版，更旧字节码）：estimateGas 2,679,006、gasLimit 3,353,757、非 owner 地址 `0x6370…370c` 预检 `ready:false`。
 
 **relayer CLI 新增命令**（`scripts/evm-relayer.mjs`）：
 
@@ -650,38 +672,38 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 
 | 路径 | 合约动作 | 事件 |
 | --- | --- | --- |
-| 提议 | `settle(sid, s, sigs)` 验签 + 守恒通过 → `Pending`（缓存 `pendingValidSigs`） | `SettlementProposed(sid, digest, pendingAt)` |
-| 期满 finalize | 任何人再调 `settle(sid, s, [])`（digest 必须等于 `pendingDigest`）→ 派款 | `SessionSettled` |
-| 窗口内挑战 | 任何人 `challenge(sid, evidenceHash)`（从调用者 `points[]` 扣 `challengeBond` 积分）→ `Disputed` | `SessionChallenged` |
-| 挑战成立 | arbiter `resolveDispute(sid, true, s)` → `Cancelled`：escrow 全额记 `credit[host]`，bond 记 `credit[challenger]` | `DisputeResolved(true)` + `SessionCancelled` |
-| 挑战驳回 | arbiter `resolveDispute(sid, false, s)` → 派款 + bond 归 host（记入 `credit[host]`） | `DisputeResolved(false)` + `SessionSettled` |
-| 审计冻结 | `settle` 的 `result == 1`（不受窗口影响）→ `Frozen`，不派款 | `SessionFrozen` |
-| 冻结裁决 | arbiter `resolveFrozen(sid, rewards, prize, winner)` → 派款 | `FrozenResolved` |
-| 超时退款 | 任意人 `expire(sid)`（Opened/Active 且 `block.timestamp > deadline + settleGrace`）→ `Cancelled`，escrow 记 `credit[host]` | `SessionCancelled` |
+| 提议 | `settle(sid, s, sigs)` 验签 + 守恒通过 → `Pending`（缓存 `pendingValidSigs`） | `SettlementProposed(sid, digest, pendingAt, s)`（完整证书） |
+| 期满 finalize | 任何人再调 `settle(sid, s, [])`（digest 必须等于 `pendingDigest`，成熟条件用 `challengeWindowSnap`）→ 派款 | `SessionSettled` |
+| 窗口内挑战 | 任何人 `challenge(sid, evidenceHash)`（从调用者 `points[]` 按 `challengeBondSnap` 扣积分）→ `Disputed` | `SessionChallenged` |
+| 挑战成立 | arbiter `resolveDispute(sid, true, s)` → `Cancelled`：`escrow − feeJoin` 记 `credit[host]`、`feeJoin` 记 `credit[player1]`、bond 记 `credit[challenger]` | `DisputeResolved(true)` + `SessionCancelled` ×2（`to=host`、`to=player1`） |
+| 挑战驳回 | arbiter `resolveDispute(sid, false, s)` → 派款（同一 `_payout` 上限校验）+ bond 归 host（记入 `credit[host]`） | `DisputeResolved(false)` + `SessionSettled` |
+| 审计冻结 | `settle` 的 `result == 1`（不受窗口影响）→ `Frozen`，不派款，`pendingDigest` 备查 | `SessionFrozen(sid, digest, s)`（完整证书） |
+| 冻结裁决 | arbiter `resolveFrozen(sid, rewards, prize, winner)` → 派款（`Σrewards ≤ rewardBudget`，`fee = feeCreate + feeJoin`） | `FrozenResolved(sid, digest, rewards, prize, winner)` |
+| 超时退款 | 任意人 `expire(sid)`（Opened/Active 且 `block.timestamp > deadline + settleGraceSnap`）→ `Cancelled`：Opened 全退 host；Active 退 host `escrow − feeJoin` + 退 player1 `feeJoin` | `SessionCancelled(sid, to, refund)`（每个收款人一条） |
 
 验证记录（积分版，本地 anvil，`node scripts/e2e-evm-admin-dispute.mjs`，真实 CLI 子进程 + `EvmRelayer` 模块混跑，`evm_increaseTime` 推进区块时间）：
 
 - **S0 部署/治理 CLI**：`evm-deploy.mjs` 默认 artifact（cwd 在仓库外）部署 + `--validators` / `--challenge-window 10 --challenge-bond 1000000000000000`（points）/ `--settle-grace 2` 三笔治理 tx 全部成功；`contract == predictedContract`，链上 runtime code == `artifact.deployedBytecode`；`info` 断言 owner/arbiter/treasury/参数/valEpoch=1/4 个验证者；`set-arbiter`、`set-treasury` CLI 生效（`ArbiterChanged` / `TreasuryChanged` 事件）；非 owner 调 `set-arbiter` 在估气阶段 revert。
 - **S0b 积分水龙头**：owner 用 CLI `mint-points` 给 host mint 1,000,000 积分（事件 `PointsMinted`，`points[host] == 1,000,000`）；owner 再用 `EvmRelayer.mintPoints` 给 player1（1,000,000）与 challenger（`4×BOND + 1,000,000`）发积分并断言各自 `points[]` 与 `totalMinted == 三者之和`；CLI `points --to host` 输出 `address/points/credit/totalMinted` 逐项匹配；非 owner 调 `mint-points` 退出非零（估气 revert `NotOwner`）。
-- **S1 两阶段**：`settle` → Pending（`pendingDigest`、`pendingValidSigs=3`、credits 不动）→ 立即 `settle(空 sigs)` 被拒 → `evm_increaseTime` 满窗 → 空 sigs finalize 成功 → 逐槽位核对 rewards/treasury/host/player1 守恒（积分，escrow 315）；已 Settled 再 settle 被拒。
-- **S2 挑战驳回（CLI `resolve-dispute --uphold false`）**：真实 EndBlock payload → `buildEvmSettlement` → Pending → `challenge`（从 challenger `points` 扣 `BOND`，Disputed，`challenger` / `bond` / `evidenceHash` 落库）→ 非 arbiter、篡改 tuple 的 `resolveDispute` 均估气 revert → CLI 用同一 descriptor/payload 复现 digest 并执行 → `DisputeResolved` + `SessionSettled`：validators `60×4`、treasury `15`、host `60 + bond`（bond 归 host）、challenger `+0`，总增量 `315 + bond`。
-- **S3 挑战成立 + 提现（credit → points）**：Pending → `challenge` → arbiter `resolveDispute(uphold=true)` → Cancelled：host credit `+315`、challenger credit `+bond`、validators/treasury `+0`；host 与 challenger 调 `withdraw()` 后 `credit` 归零、`points` 增量分别 == 原 credit（315+ 与 `bond`），**ETH 余额不增加**（仅因 gas 下降），合约 ETH 余额恒为 0；二次 `withdraw` revert `NoCredit`。
-- **S4 审计冻结（CLI `resolve-frozen`）**：`settle(result=1, winner=2)` → Frozen（不派款、无 `SessionSettled`）；非 arbiter / 超发（Overdraw）/ `prize>0 && winner=2`（PrizeWithoutWinner）/ 非 Frozen 状态均估气 revert；CLI 裁决 `[80,60,40,20]` → `FrozenResolved`：validators 得 `[80,60,40,20]`、treasury `15`、host 退款 `100`，守恒 315。
-- **S5 超时退款**：`open`（`feeJoin=5` 未 join → Opened，escrow 310，从 host `points` 扣）→ 立即 `expire` 被拒（NotExpired）→ 推进 `deadline + settleGrace` 后任何人 `expire` → `SessionCancelled`，host credit `+310`；再次 `expire` 被拒。
-- **S6 幂等部署续跑 + 积分守恒**：重跑 `evm-deploy.mjs --record` 零交易重发、记录角色偏差被拒；最终断言 `totalMinted == Σ_tracked(points + credit)`（所有会话已结算/取消）且 `address(contract).balance == 0`。
-- **176 项断言全过**。gas 实测（ETH 计价，gwei 价下可忽略，供成本核算）：
+- **S1 两阶段**：`open` 后读 `getSession` 断言三个治理参数快照 `challengeWindowSnap=10`、`settleGraceSnap=2`、`challengeBondSnap=1000000000000000` 与 `valEpoch=1`；`settle` → Pending（`pendingDigest`、`pendingValidSigs=3`、credits 不动，`SettlementProposed` 事件含 15 个 data 字 = digest/pendingAt + 完整 13 字证书）→ 立即 `settle(空 sigs)` 被拒 → `evm_increaseTime` 满窗 → 空 sigs finalize 成功 → 逐槽位核对 rewards/treasury/host/player1 守恒（积分，escrow 315）；已 Settled 再 settle 被拒。
+- **S2 挑战驳回（CLI `resolve-dispute --uphold false`）**：真实 EndBlock payload → `buildEvmSettlement` → Pending → `challenge`（从 challenger `points` 按快照扣 `BOND`，Disputed，`challenger` / `bond` / `evidenceHash` 落库）→ 非 arbiter、篡改 tuple 的 `resolveDispute` 均估气 revert → CLI 用同一 descriptor/payload 复现 digest 并执行 → `DisputeResolved` + `SessionSettled`：validators `60×4`、treasury `15`、host `60 + bond`（bond 归 host）、challenger `+0`，总增量 `315 + bond`。
+- **S3 挑战成立 + 提现（credit → points）**：Pending → `challenge` → arbiter `resolveDispute(uphold=true)` → Cancelled：host credit `+310`（`escrow − feeJoin`）、player1 credit `+5`（`feeJoin` 退回 player1，与账本 `cancelSession` 一致）、challenger credit `+bond`、validators/treasury `+0`；两条 `SessionCancelled`（`to=host` 310、`to=player1` 5，金额完整 `uint256`）；host / player1 / challenger 调 `withdraw()` 后 `credit` 归零、`points` 增量分别 == 原 credit（310 / 5 / `bond`），**ETH 余额不增加**（仅因 gas 下降），合约 ETH 余额恒为 0；二次 `withdraw` revert `NoCredit`。
+- **S4 审计冻结（CLI `resolve-frozen`）**：`settle(result=1, winner=2, prize=0)` → Frozen（不派款、无 `SessionSettled`，`SessionFrozen` 事件携带 digest + 完整 13 字证书）；非 arbiter / 超发（Overdraw）/ 奖励超预算（`RewardsExceedBudget`：`rewards=400 > rewardBudget=300`）/ `prize>0 && winner=2`（PrizeWithoutWinner）/ 非 Frozen 状态均估气 revert；CLI 裁决 `[80,60,40,20]` → `FrozenResolved`（含 `digest`）：validators 得 `[80,60,40,20]`、treasury `15`、host 退款 `100`，守恒 315。
+- **S5 超时退款**：`open`（`feeJoin=5` 未 join → Opened，escrow 310，从 host `points` 扣）→ 立即 `expire` 被拒（NotExpired）→ 推进 `deadline + settleGrace` 后任何人 `expire` → `SessionCancelled`，host credit `+310`（Opened 不拆 feeJoin）；再次 `expire` 被拒。
+- **S6 幂等部署续跑 + 积分守恒**：重跑 `evm-deploy.mjs --record` 零交易重发：owner 链上一致；S0 已用 `set-arbiter` / `set-treasury` 轮换过的 arbiter/treasury 与记录不同 → 不再误报成功或误拦截，而是输出 `roleDrift`（`chain` / `record`）与 `onchainRoles`；显式 `--arbiter` 与记录冲突被拒（记录角色偏差）、非 owner 带治理参数在部署前被拒；最终断言 `totalMinted == Σ_tracked(points + credit)`（所有会话已结算/取消）且 `address(contract).balance == 0`。
+- **180 项断言全过**。gas 实测（ETH 计价，gwei 价下可忽略，供成本核算）：
 
 | 交易 | gasUsed |
 | --- | --- |
-| 部署（12,147 B initcode + 构造参数） | 2,703,259 |
-| `setValidators` / `setChallengeConfig` | 126,905 / 52,478 |
-| `settle` 提议（Pending） | 115,883 |
-| 期满 finalize（空 sigs，含派款） | 198,936 |
-| `resolveDispute(false)` / `resolveDispute(true)` | 99,323 / 72,855 |
-| `settle(result=1)` → Frozen / `resolveFrozen` | 91,343 / 102,361 |
-| `expire` / `withdraw`（credit → points，无外部调用） | 43,398 / 28,296 |
+| 部署（12,507 B initcode + 构造参数） | 2,781,699 |
+| `setValidators` / `setChallengeConfig` | 126,905 / 52,456 |
+| `settle` 提议（Pending） | 116,963 |
+| 期满 finalize（空 sigs，含派款） | 199,105 |
+| `resolveDispute(false)` / `resolveDispute(true)` | 99,577 / 99,626 |
+| `settle(result=1)` → Frozen / `resolveFrozen` | 94,396 / 104,898 |
+| `expire`（Opened）/ `withdraw`（credit → points，无外部调用） | 41,663 / 28,296 |
 
-- 仓库回归：`npm test` 399 例全过；`node scripts/lint.mjs` OK；Foundry `test/foundry/PummelSettlement.t.sol` 55 项（53 个 test 函数 + 2 个状态机 invariant 函数，§17）；`npm run e2e:evm:admin-dispute` 在本地 anvil 上覆盖部署 CLI、mint-points/points CLI、治理、Pending/challenge/`resolveDispute`(true/false)/`resolveFrozen`/`expire`/`withdraw` 与 S6 幂等部署续跑（176 断言，零交易重发、记录偏差拒绝、积分守恒）。
+- 仓库回归：`npm test` 435 例全过；`node scripts/lint.mjs` OK；Foundry `test/foundry/PummelSettlement.t.sol` 64 项（62 个 test 函数 + 2 个状态机 invariant 函数，§17）；`npm run e2e:evm:admin-dispute` 在本地 anvil 上覆盖部署 CLI、mint-points/points CLI、治理、三参数快照、Pending/challenge/`resolveDispute`(true/false 拆分退款)/`resolveFrozen`/`expire`/`withdraw` 与 S6 幂等部署续跑（180 断言，零交易重发、记录角色偏差拒绝、角色漂移报告、积分守恒）。
 
 ---
 
@@ -689,10 +711,61 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 
 - **本地零依赖 EVM E2E 与 CI**：`scripts/lib/local-evm.mjs` 自动定位/拉起随机端口 `anvil`（`ANVIL_PATH`、PATH、`%TEMP%\foundry-bin`、`%LOCALAPPDATA%\foundry\bin`、`~/.foundry/bin`）；`npm run e2e:chain:evm:local` 部署默认 artifact 并跑 4 浏览器 `--evm`；`npm run e2e:evm:admin-dispute` 含 S6 部署幂等/记录校验。CI 增加 `evm-contract-and-e2e` job（Node 22 + Foundry v1.11.0 + `forge test` + 两个本地 E2E），`npm run docs:check` 校验文档口径。
 - **浏览器暴露面**：`evm-descriptor.js` 纯数据模块替代 `evm-relayer.js` 进入 `browser-chain-files.js`（共 32 个）；签名面板需 `?evmSign=1`。拆分 `consensus.js`（同步 mixin → `consensus-sync.js`，常量/纯函数 → `consensus-config.js`，玩家交易 gossip → `consensus-gossip.js`，EndBlock 结算/finality/心跳 → `consensus-finality.js`）、`room-chain.js`（常量/密钥 → `room-chain-config.js`，消息处理 mixin → `room-chain-messaging.js`）、`duel-match.js`（结算载荷编解码与跨端输入摘要 → `duel-payload.js`，原导出在 `duel-match.js` re-export）、Node-only `ledger.js`（基础类型/视图 → `ledger-common.js`，FrozenAudit 仲裁 mixin → `ledger-arbitration.js`）、`raft.js`（Raft 类型/日志快照校验/`MemoryRaftStorage` → `raft-storage.js`，原导出在 `raft.js` re-export）、`scripts/e2e-chain-duel.mjs`（EVM 阶段 → `scripts/lib/e2e-evm-stage.mjs`），旧导出/行为保持不变。
-- **合约测试（积分托管版）**：Foundry 55 项（53 个 test 函数含 fuzz + 2 个状态机 invariant 函数）。所有测试改为 owner `mintPoints` 发积分（不再 `vm.deal` / `{value:...}`）：`testOpenRevertsOnInsufficientPoints`（带 ETH 的低层调用 revert，因 non-payable）、`testJoinRevertsOnInsufficientPoints`、`testChallengeRevertsOnInsufficientPoints`、`testWithdrawFailureKeepsCredit`（`RejectingReceiver` 作为 player1：`withdraw()` 成功、credit→0、`points` 增加、合约与收款方 ETH 余额均为 0）、`testHappyPathSettleAndWithdraw` / `testExpireRefundsHostActive` 断言 `points[]` 增量、`testGovernanceSetters` 追加 `mintPoints` 权限/零地址/零金额。`SettlementInvariantHandler` 构造时给 HOST/PLAYER1/CHALLENGER 各 mint 1000e18 积分，随机执行 open/join/expire/settle(立即/延迟 finalize)/challenge/resolveDispute/resolveFrozen/withdraw，逐序列断言 `totalMinted == Σ_actors(points + credit) + Σ(未终态 escrow + Disputed bond)`（`invariant_PointsBackCreditsAndEscrow`）且 `address(contract).balance == 0`（`invariant_NoOrphanValue`），运行期 0 revert。
+- **合约测试（积分托管版 + P0/P1 加固）**：Foundry 64 项（62 个 test 函数含 fuzz + 2 个状态机 invariant 函数）。所有测试改为 owner `mintPoints` 发积分（不再 `vm.deal` / `{value:...}`）：`testOpenRevertsOnInsufficientPoints`（带 ETH 的低层调用 revert，因 non-payable）、`testJoinRevertsOnInsufficientPoints`、`testChallengeRevertsOnInsufficientPoints`、`testWithdrawFailureKeepsCredit`（`RejectingReceiver` 作为 player1：`withdraw()` 成功、credit→0、`points` 增加、合约与收款方 ETH 余额均为 0）、`testHappyPathSettleAndWithdraw` / `testExpireRefundsHostActive` 断言 `points[]` 增量、`testGovernanceSetters` 追加 `mintPoints` 权限/零地址/零金额。P0/P1 新增 9 个回归：`testChallengeWindowSnapshottedAtOpen`、`testSettleGraceSnapshottedAtOpen`、`testChallengeBondSnapshottedAtOpen`（open 后改治理参数不影响在途会话）、`testCancelEventRefundIsUint256`（escrow `2^128+1` 时 `SessionCancelled.refund` 完整无截断）、`testSettleWithFeesAboveUint64`、`testRewardsAboveRewardBudgetRevertOnSettle`、`testNonNormalResultWithPrizeReverts`、`testProposalEventCarriesCertificate`（15 字）、`testFrozenEventsCarryCertificate`（`SessionFrozen` 14 字 + `FrozenResolved` 7 字）；`testExpireRefundsHostActive` / `testChallengeUpheldCancelsAndRefunds` 断言拆分退款（host `budget+prize+feeCreate`、player1 `FEE_JOIN`）。`SettlementInvariantHandler` 构造时给 HOST/PLAYER1/CHALLENGER 各 mint 1000e18 积分，随机执行 open/join/expire/settle(立即/延迟 finalize)/challenge/resolveDispute/resolveFrozen/withdraw，逐序列断言 `totalMinted == Σ_actors(points + credit) + Σ(未终态 escrow + Disputed bond)`（`invariant_PointsBackCreditsAndEscrow`）且 `address(contract).balance == 0`（`invariant_NoOrphanValue`），运行期 0 revert。
 - **备份加密与密钥轮换**：`src/chain/backup-crypto.js`（Node-only，`node:crypto` AES-256-GCM + scrypt N=32768/r=8/p=1、每文件随机 16B salt 与 12B IV、header 作为 AAD；解密上限校验 KDF 参数防 DoS）；`chain-ledger-backup.mjs` 新增 `--encrypt`、`encrypt`、`decrypt`、`rekey`（旧/新口令经 `--old/--new-passphrase-file|env` 或 `P2P_BACKUP_PASSPHRASE(_OLD/_NEW)`，不接受 argv 明文口令）；`verify`/`restore` 透明解密，旧明文 v1 备份保持兼容；WAL 与 Raft 快照清单均可包裹。
 - **部署记录约定**：`deployments/README.md` + `deployments/base-sepolia.example.json`；真实记录路径 `deployments/<network>.json`，由 `evm-deploy.mjs --record` 原子写入，含 chainId/地址/角色/治理参数/txHash，永不含私钥。重跑校验 chainId、角色一致、链上 bytecode 与 artifact 一致后跳过部署，治理项逐项对账只补差异。
-- **Base Sepolia 彩排状态**：公共 RPC 只读预检通过（见 §13.5、`npm run evm:preflight:base-sepolia`）；本地 anvil 全链路（incl. 争议/仲裁/幂等记录）通过；**真实测试网部署仍受“无有资金私钥”阻塞，未广播任何真实交易**。
+- **Base Sepolia 彩排状态（2026-12-19 更新）**：真实测试网部署、治理、Safe 2-of-3 治理与对局结算彩排均已完成——`deployments/base-sepolia.json` 记录 canonical contract `0x96ece69da4acede3cb17cb10e2d37350d59a2061`、部署 tx `0x312e5be9e10708b22c3d98211431bbc000973d68b8ec328834bb003abe240c1d`、owner `0x2d6652ee676a450d1a8c459fb385ef6bc5709441`（彩排 EOA，非生产 Safe）、4 个 validator、`challengeWindow=3600`、`challengeBond=1000000000000000`、`settleGrace=600`、`valEpoch=1`；`evm-relayer info` 与 `sync-record --dry-run` 一致，链上 runtime bytecode 12,179 B 与 artifact `deployedBytecode` 逐字节一致。同日额外完成：
+  - **Safe 2-of-3 彩排**：测试 Safe `0xb47d9d8080452a2204555b4aa2d928c9981bad4c`（owner/arbiter/treasury 测试 EOA，阈值 2）；部署 Safe-owned 测试合约 `0x20e83b1ef22d91493d7233c71e6d8da1f47198aa`（部署 tx `0x20ba61fbaeee0ef6e4793c6fe6b6384232cbb0d1409dd018d7cd511010d71c3d`）；`governance-calldata` 导出的 `set-validators`（tx `0x41c526b36e6550e7ddc9fb47f4ab0f376791e64066f46e9fccb2aa66e5c01f30`）、`set-challenge-config`（`0x571815c35ca68c094954dbd6b5ea7b24360155a8ad9100216861f06d28205703`）、`set-settle-grace`（`0xd2be83ad4b2880fc6f34931310f7f7dd55c380574ea8867ebec22c76be44e8ab`）经 Safe `execTransaction` 上链（Safe nonce 0/1/2），随后 `info` 与 `sync-record --dry-run`/`sync-record` 核对通过。
+  - **对局结算彩排**（canonical 合约，测试角色）：两局会话 A/B 均完成 `mint-points → open → join → 3/4 validator 签名 settle 提案 → challenge`；A 由 arbiter `resolveDispute(uphold=false)` 结算支付（host/treasury/validators credit），B 由 `resolveDispute(uphold=true)` 取消并全退（host/player1/challenger credit）；随后 `withdraw` 把 credit 转回 points。覆盖证据见 `deployments/base-sepolia-rehearsal.json`；最终 `totalMinted == Σ points+credit`、合约 ETH 余额 0。真实测试网未等待 3600s 挑战窗口走无争议 finalize 路径（由本地 anvil 全链路覆盖）；本地 anvil 全链路通过。
+
+---
+
+### 13.7 运维化三件套（P2）：队列守护 / 事件索引对账 / 账本→链上积分桥
+
+针对评审指出的系统级缺口（relayer 单次调用无队列与确认深度、无事件索引/对账、链上积分与链下账本两套余额不互通），新增三个纯 Node、零 npm 依赖模块及 CLI；单元测试 26 例（`chain-evm-settlement-queue` 12 + `chain-evm-indexer` 9 + `chain-evm-points-bridge` 5），均已入 CI 的 `npm test`。
+
+**1) 结算队列 + 守护进程**（`src/chain/evm-settlement-queue.js` / `scripts/evm-relayer-daemon.mjs`，`npm run evm:daemon`）
+
+- 作业文件（`<spool>/<id>.json`）描述意图：`type: "settle" | "challenge" | "expire"`、`sid`（16B hex）、settle 需 `settlement`（可选 `sigs`，不足 3 个且配置了 `--validator-key` 时本地补签）、challenge 需 `evidenceHash`。
+- 状态文件（`--state`，默认 spool 同级 `relayer-queue-state.json`；tmp + rename 原子写）逐作业记录 `{ status, digest, sid, txHash, blockNumber, attempts, lastError, receipt, updatedAt }`；状态机 `pending → submitted → confirmed | failed`（瞬时 RPC/超时错误进 `retrying`，至多 `--max-attempts` 次）。`submitted` 表示交易已上链（receipt.status = 1）但确认深度不足；`confirmed` 条件为 `eth_blockNumber ≥ receiptBlock + confirmations − 1`（`--confirmations`，默认 2）。链上 revert 或估气 revert（如过期 digest / 窗口关闭）为终态 `failed`，不自动重试——运维查 `lastError` 后用新作业 id 重新入队。
+- 幂等：已 `confirmed/failed` 的作业 id 再扫描直接跳过；进程重启读回状态文件即可续跟确认深度。`--once` 跑一轮退出（用于 cron / CI / 本地演练），否则每 `--interval-ms` 轮询一次并逐轮输出单行 JSON 摘要。
+- 测试用 stub relayer（仅依赖 `client.call / chainId / contract / settleSession / challengeSession / expireSession`）覆盖 12 个场景（见 §13.3 表）。
+
+**2) 事件索引与对账**（`src/chain/evm-indexer.js` / `scripts/evm-indexer.mjs`，`npm run evm:index`）
+
+- `EVM_EVENT_TOPICS` 以 canonical 签名算 topic0（与合约 `emit` 一致：`SessionOpened / SessionJoined / SettlementProposed / SessionSettled / SessionFrozen / SessionChallenged / DisputeResolved / FrozenResolved / SessionCancelled / Withdrawn / PointsMinted / ValidatorsChanged / TreasuryChanged / ArbiterChanged / ChallengeConfigChanged / SettleGraceChanged`）；证书事件均为静态元组，按固定字数解码（15 / 14 / 14 / 7 字）。
+- `EvmEventIndexer({ client, contract, fromBlock, chunkSize })` 分块 `eth_getLogs` 推进 `lastBlock`，维护投影：`sessions`（状态、各参数、`proposal` 证书、`certificate`、`frozenResolution`、`escrowLocked`、`refundedTotal`、`hostRefund`、`challenger/bond/evidenceHash`）、`settlements`、`refunds`（逐收款人）、`withdrawals`、`minted / withdrawn` 累计（BigInt，snapshot 转字符串）、`unknownLogs` 计数。
+- `reconcile(views)` 对照链上视图（`createReadonlyViews` 纯 `eth_call`：`getTotalMinted / getEscrow / getPoints / getCredit / getTreasury`，CLI 不需要私钥）：
+  1. `Σ PointsMinted == getTotalMinted`；
+  2. 逐会话：`escrowOf(sid)` 是合约按会话参数现算的**承诺额**（不是剩余余额，终态会话同样非零，见 §4 `escrow` 不落存储），必须等于索引投影按 `open/join` 参数算出的 `rewardBudget + prize + feeCreate + (joined ? feeJoin : 0)`；
+  3. **积分总量守恒**：`Σ_已知地址(points + credit) + Σ_锁定态(Opened/Active/Pending/Frozen/Disputed) escrowOf(sid) + Σ_Disputed bond == getTotalMinted`。已知地址 = 投影中所有事件出现过的地址（`PointsMinted`、会话 host/player1/challenger、退款与提现收款人、历届验证者/treasury/arbiter）+ 链上 `treasury()` 视图；从未在事件中出现且不是当前 treasury 的地址（例如治理轮换前收过手续费的旧 treasury）链上无法枚举，会表现为守恒不匹配（fail-closed，不会静默通过）。
+  返回 `{ ok, checked, issues, totals: { totalMinted, spendable, lockedEscrow, disputedBonds } }`。`--out` 落盘快照，`--reconcile` 不一致时退出码 2。
+
+**3) 账本 → 链上积分桥**（`src/chain/evm-points-bridge.js` / `scripts/evm-points-bridge.mjs`，`npm run evm:points-bridge`）
+
+- 目标：让链下账本（Ed25519 账户余额）与链上 `points` 两套积分 1:1 对齐，不再依赖手工 `mint-points`。
+- `plan`：读 `--ledger-wal`（`LedgerService` 重放 WAL 得到各 pubkey 余额）与 `--mapping`（`{ "<64hex pubkey>": "0x<evm address>" }`，一个地址可聚合多个 pubkey）；用 indexer 扫链上全部 `PointsMinted` 历史得 `minted[address]`；`delta = 账本余额 − minted`。输出 `allocations`（`delta > 0`，待 `mintPoints`）、`unchanged`（`delta == 0`）、`surplus`（`delta < 0` 或链上有积分但无账本账户——**合约没有 burn/扣减入口，只报告不自动处理**）、`unmapped`（有余额但无映射的 pubkey）与 `totals`；有 `unmapped` 或 `surplus` 时退出码 2。
+- `apply`（需 `--rpc --contract --key`）：先校验 `--key == owner`（否则 `mintPoints` 必 revert），按 `allocations` 逐笔 `mintPoints(address, mint)`（`--dry-run` 只签不广播）；因为计划来自链上 `PointsMinted` 历史，重跑 `apply` 不会重复铸造（中断后重算差额即可续跑）。
+- **限制与口径**：只做「账面余额 → 链上可用积分」单向补差；链上已消耗但账本未扣、或链上超前于账本的负差不会被自动纠正（无 burn）；`withdraw()` 只做 credit→points，不体现为桥的差额。
+- **CLI 冒烟记录（2026-12-19，本地 anvil 19545，临时脚本 15 项断言全过）**：`evm-deploy.mjs` 带治理参数部署（非 owner 带治理参数在广播前被拒，nonce 0→0）→ `evm-relayer.mjs mint-points` → `open`（budget 1000 + feeCreate 10）→ `evm_increaseTime` 越过 `deadline + settleGraceSnap` → `evm-relayer-daemon.mjs --once` 消费 `expire` 作业并 `confirmed`（状态文件含 txHash/receipt；重跑幂等 attempts=1；不存在会话的作业落为 `failed`，`lastError` 为估气 revert）→ `evm-indexer.mjs --reconcile` 通过（`checked=12`，`points+credit(55000) + lockedEscrow(0) + disputedBonds(0) == totalMinted(55000)`，sessions=1 / refunds=1 / minted 地址 2 / unknownLogs=0）→ `evm-points-bridge.mjs plan` 在空账本下把链上已 mint 地址列为 `surplus` 并退出码 2，`apply` 拒绝非 owner 私钥、owner `--dry-run` 在 0 笔分配时通过。**该冒烟发现并修复了 indexer `reconcile` 的一个真实语义错误**：初版把 `escrowOf(sid)` 当作剩余托管额、要求 Settled/Cancelled 会话 `getEscrow == 0`，但合约 `escrowOf` 是按会话参数现算的承诺额（终态不归零），导致真实链上误报；已改为「参数一致性 + 总量守恒」口径并补单测。
+
+### 13.8 主网广播硬门禁与只读预检（2026-12-19）
+
+目标：在不违反 `positioning.md` §5「未审计即不接真资产」的前提下，把「上主网」推进到**可验证的工程门禁与操作模板**——真实主网广播被代码拒绝，直到外部审计、独立评审、独立密钥管理全部以文件哈希形式落地，并绑定真实的 Base Sepolia 部署记录（`deployments/base-sepolia.json` 已于 2026-12-19 生成）；完整阶段清单、信任模型与操作手册见 [docs/mainnet-readiness.md](mainnet-readiness.md)。
+
+- **门禁模块 `src/chain/evm-mainnet-gate.js`**：`MAINNET_CHAIN_IDS`（1/10/56/137/324/8453/42161/59144/534352/81457，Base 主网 8453 在内）、`isMainnetChainId()`、`sha256Hex/sha256FileHex`、`validateReadinessAttestation()`、`validateTestnetRecord()`、`checkMainnetGate()`。
+- **库层拦截 `EvmRelayer`**：新增构造参数 `allowMainnet`（默认 `false`）与 `withKey()` 透传/覆盖；`send()` 在 `!dryRun` 且 `isMainnetChainId(chainId)` 且未 `allowMainnet` 时，在估气/签名/广播之前抛出 `refusing to broadcast a transaction on mainnet chainId <id> ... (see docs/mainnet-readiness.md)`。`dryRun` 仅本地签名不拦截；Base Sepolia 84532 / anvil 31337 不受影响。部署 CLI、relayer CLI、daemon、points-bridge 仅在显式 `--mainnet-ack` 时才对 `EvmRelayer` 传 `allowMainnet: true`；daemon 启动时先解析 chainId，主网链未带 `--mainnet-ack` 直接拒绝（不读 spool）。
+- **部署 CLI 硬门禁 `scripts/evm-deploy.mjs`**：新增 `--network base-mainnet` 预设（`https://mainnet.base.org`，chainId 8453，浏览器 `https://basescan.org`）与 `--key-env VAR` / `--key-file PATH` / `--mainnet-ack` / `--attestation FILE` / `--testnet-record FILE`（`--key`/`--key-env`/`--key-file` 三选一）。非 `--dry-run` 且 RPC 解析出的 chainId 为主网时，在治理 key 检查、旧记录读取与任何交易之前跑 `checkMainnetGate()`，要求：
+  1. `--mainnet-ack` 显式确认；
+  2. `--record <path>` 持久化记录路径；
+  3. `--attestation`（默认 `deployments/mainnet-attestation.json`）通过校验：`version:1`、`network`、`chainId`、`artifactSourceSha256` 绑定当前 artifact、`audit.completed:true` + auditor + 64hex reportSha256 + completedAt、`independentReview.completed:true` + reviewer + 64hex reportSha256、`keyManagement.independent:true` + custody、`testnetRecordSha256` 为 64hex；
+  4. `--testnet-record`（默认 `deployments/base-sepolia.json`）真实存在且 `chainId:"84532"`、非零 `contract`/`txHash`、`deployedAt` 非空，且其**文件原始字节 sha256** 等于 `attestation.testnetRecordSha256`。
+  任一不满足即 `mainnet broadcast refused (chainId 8453)` 退出 1；通过后记录额外原子写入 `mainnetGate.{attestationPath,attestationSha256,testnetRecordPath,testnetRecordSha256}`（模板 `deployments/base-mainnet.example.json`、`deployments/mainnet-attestation.example.json`；`deployments/README.md` 与 `docs/mainnet-readiness.md` 说明字段与流程）。
+- **Safe 多签治理 calldata**：合约 `owner` 构造时设定且无 `transferOwnership`，主网 owner 若为 Safe 必须在部署构造时即指定。`evm-relayer.mjs governance-calldata`（别名 `safe-calldata`）`<set-validators|set-challenge-config|set-settle-grace|set-treasury|set-arbiter|mint-points|withdraw|resolve-dispute|resolve-frozen>` 离线输出 `{ action, …, chainId, contract, value:"0", selector, data, safeBatch? }`（复用 `evm-tx.js` 编码器，不读私钥不连 RPC），`--batch-only` 只输出 Safe Transaction Builder 数组；6 个 owner 治理 selector 与 3 个 arbiter/treasury selector（`withdraw`/`resolveDispute`/`resolveFrozen`）均已与 `cast sig`/编码器测试对照。另新增只读 `sync-record`（无需私钥，`--dry-run` 可选），供 Safe 执行治理后从链上原子刷新部署记录并保留 `mainnetGate` 等字段。
+- **Base 主网只读预检（2026-12-19 实测，未签名未广播）**：`npm run evm:preflight:base-mainnet`（`--from 0x…dEaD --owner 0x1111…1111`）返回 `ready:true`、exit 0：`network: base-mainnet`、`chainId: 8453`、`explorer: https://basescan.org`、`dataBytes: 12,603`（12,507 B initcode + 96 B 构造参数）、`solc 0.8.24+commit.e11b9ed9`、`gasEstimate: 2,804,943`、`gasLimit: 3,511,178`（block gasLimit 40,000,000）、`baseFeePerGas: 5,000,000` / `maxPriorityFeePerGas: 1,000,000` / `maxFeePerGas: 11,000,000` wei、`l2FeeWei: 38,622,958,000,000`、`l1FeeWei: 63,764,985,150`、`totalFeeWei: 38,686,722,985,150`（约 0.0000387 ETH，仅部署 gas，与合约内积分托管无关）；4 项 `checks`（chainId/feeFloor/estimateGas/balance）全 ok。`--preflight` 只读且不触发主网门禁；`ready:true` 仅代表该占位地址当时余额充足（Base 上 `0x…dEaD` 恰有 4.62 ETH），不代表获准广播。
+- **本地 8453 门禁演练（2026-12-19，anvil `--chain-id 8453` 端口 19545，临时脚本 28 项断言全过）**：无 `--mainnet-ack` → 拒绝且 deployer nonce 保持 0、不写记录；有 ack 但缺 attestation/测试网记录 → 拒绝并同时列出两项缺失；用模板 `mainnet-attestation.example.json` → 拒绝并列出 audit/independentReview/keyManagement/testnetRecordSha256 失配；完整门禁（临时 attestation + 临时 Base Sepolia 记录）→ 部署 + 治理均成功且记录写入 `mainnetGate` 哈希；幂等重跑 `resumed:true` + 治理 `already-set`；relayer CLI `--key-file` 正常、未 `--mainnet-ack` 广播被拒；daemon 未 ack 启动被拒、带 ack 空 spool `--once` 通过；6 个 governance-calldata selector 与 `cast sig` 一致。**未向真实主网 RPC 广播任何交易。**
+- **单元测试**：`tests/chain-evm-mainnet-gate.test.mjs` 7 例 + `tests/chain-evm-relayer.test.mjs` 21 例（含 2 例新增：CLI Safe calldata 导出与 `sync-record` 只读同步）；全套 `npm test` 435 例全过（52 个测试文件、34 个链测试文件 285 例）。
+- **明确未完成/阻塞（真实主网广播红线）**：外部审计、独立安全评审、独立密钥管理（如生产 Safe 多签）、`deployments/mainnet-attestation.json`、有资金的 Base 主网 deployer 私钥、以及主网是否采用 Safe/角色地址等决策均未落地；因此**当前无法也不得在主网广播**，任何门禁通过的前提文件都必须是真实外部产出，禁止伪造审计/记录。Base Sepolia 测试网彩排部署、治理、Safe 2-of-3 彩排与对局结算彩排证据已生成（`deployments/base-sepolia.json`、`deployments/base-sepolia-rehearsal.json`，测试角色/EOA owner，用于测试网流程验证，不构成主网密钥管理或独立评审）。
 
 ---
 
@@ -705,8 +778,8 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 | 签名延展 | 强制 low-s，v ∈ {27,28}；`ecrecover==0` 拒绝 |
 | 重复签名者凑数 | `seen` 位图按验证者索引去重 |
 | 验签 gas 灌水 | `sigs.length ≤ 4` |
-| 验证者中途换人 | 会话 `open` 时快照 `valEpoch` |
-| 超付 / 负值 | uint 类型 + `Σ ≤ escrow` 守恒检查（uint256 中间计算防溢出） |
+| 验证者 / 参数中途换人 | 会话 `open` 时快照 `valEpoch` 与 `challengeWindowSnap / settleGraceSnap / challengeBondSnap`，在途会话不受后续治理影响 |
+| 超付 / 负值 | uint 类型 + `Σrewards ≤ rewardBudget`（`RewardsExceedBudget`）+ `Σrewards + prize + fee ≤ escrow`（`Overdraw`，uint256 中间计算防溢出）；`prize > 0` 仅限 `result == 0 且 winner < 2`（`PrizeWithoutWinner`）；`totalFee` 与费用同宽 uint128，杜绝截断 |
 | 积分不足 / 非法参数 | `open / join / challenge` 先检查 `points[msg.sender]` 再扣减（不足 `InsufficientPoints`）；`mintPoints` 禁 0 地址（`ZeroAddress`）与 0 金额（`BadAmount`） |
 | 积分真实性 / 无限增发 | 积分不是真资产：无 payable / receive / fallback，合约不持有 ETH，无 ERC-20 接口，无 transfer/approve/销毁函数，不可转让、不可兑现；唯一增发入口 `mintPoints` 仅 owner 可调且计入 `totalMinted`，由 invariant `totalMinted == Σ(points+credit) + locked` 覆盖；owner 是信任中心（v1 单地址，生产应多签/时间锁） |
 | 派款卡死 / 重入 | 积分模式无外部调用：`_execute/resolveFrozen/expire/resolveDispute` 只写 `credit[]`，`withdraw()` 只做 `credit → points` 记账（CEI：先清零 credit 再记账），不存在收款合约 revert 卡死或重入面 |
@@ -716,7 +789,8 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 | 时间戳依赖 | `deadline / challengeWindow / settleGrace` 用 `block.timestamp`；L2 sequencer 漂移秒级，宽限期足够 |
 | 管理员权力 | owner 可换验证者（只影响新会话）、改 treasury/参数；arbiter 可裁决争议；生产用多签，v1 无时间锁（已知中心化点） |
 | 合约不可升级 | v1 不设代理，逻辑不可改；升级走新合约 + 新 `chainId` 会话 |
-| 未审计 | 主网前必须审计；本文件与代码均为草案 |
+| 未审计 | 主网前必须审计；本文件与代码均为草案。主网广播已被代码门禁拒绝（`EvmRelayer` 默认 `allowMainnet=false`；deploy CLI 要求 `--mainnet-ack + --record + readiness attestation + Base Sepolia 真实记录 sha256`，§13.8），门禁通过不等于审计通过，外部审计/独立评审/独立密钥管理仍是人工前置条件 |
+| 主网 owner 永久性 | 合约无 `transferOwnership`/`renounceOwnership`/upgrade/pause；owner 可无限 `mintPoints`、轮换 validators/arbiter/treasury/参数。主网应在构造时即用 Safe 多签作 owner（`governance-calldata` 导出 calldata），否则只能新合约迁移；详见 `docs/mainnet-readiness.md` §3 |
 
 ---
 
@@ -746,25 +820,25 @@ node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<a
 
 ## 17. 测试矩阵（Foundry）
 
-已落地：`test/foundry/PummelSettlement.t.sol`（55 用例 = 53 单元/fuzz + 2 状态机 invariant，不依赖 forge-std，内置最小 `Vm` cheatcode 接口与断言；`foundry.toml` 指定 `solc 0.8.24`、`src=contracts`、`test=test/foundry`、`code_size_limit=100000` 以容纳单个大测试合约）。运行：`forge test --match-path "test/foundry/*" -vvv`。**`forge v1.11.0` 实跑记录**：积分托管版 55 项全过（53 个 test 函数含 fuzz + 2 个 invariant 套件；`SettlementInvariantHandler` 随机动作序列全部运行期 0 revert，`invariant_PointsBackCreditsAndEscrow` 与 `invariant_NoOrphanValue` 通过）；`forge build` 产物 runtime 11,819 B / initcode 12,147 B，与 `contracts/PummelSettlement.artifact.json` 一致。CI `evm-contract-and-e2e` 的 `forge test` 门禁实跑。
+已落地：`test/foundry/PummelSettlement.t.sol`（64 用例 = 62 单元/fuzz + 2 状态机 invariant，不依赖 forge-std，内置最小 `Vm` cheatcode 接口与断言；`foundry.toml` 指定 `solc 0.8.24`、`src=contracts`、`test=test/foundry`、`code_size_limit=100000` 以容纳单个大测试合约）。运行：`forge test --match-path "test/foundry/*" -vvv`。**`forge v1.11.0` 实跑记录**：积分托管版 + P0/P1 加固 64 项全过（62 个 test 函数含 fuzz + 2 个 invariant 函数；forge 输出 `Ran 62 tests for PummelSettlementTest` + invariant 合约 `1 passed` 汇总行，两个 invariant 函数 `invariant_PointsBackCreditsAndEscrow` / `invariant_NoOrphanValue` 均 `[PASS]`，`SettlementInvariantHandler` 随机动作序列全部运行期 0 revert）；`forge build` 产物 runtime 12,179 B / initcode 12,507 B，与 `contracts/PummelSettlement.artifact.json` 一致。CI `evm-contract-and-e2e` 的 `forge test` 门禁实跑。
 
 | 类别 | 用例 |
 | --- | --- |
 | `open` | 积分不足 revert `InsufficientPoints`（低层带 ETH 调用因 non-payable revert）；sid 为 0 revert；sid 复用 revert；player1 为 0/host revert；deadline 过期 revert；无验证者 revert；`feeJoin==0` 直接 Active；`getSession` 字段核对 |
 | `join` | 非 player1 revert；积分不足 revert `InsufficientPoints`；非 Opened 状态 revert；成功后 escrow 修正 |
-| `settle` 正常 | 3 签通过；4 签通过；`challengeWindow==0` 立即派款；`result==2` 且 prize=0；`withdraw` 后 credit 清零且 points 增加（合约 ETH 余额保持 0）；credit 分配（validators / treasury / winner / host 退款）逐一核对（`points[]` 增量） |
-| `settle` 异常 | 2 签 → QuorumNotMet；重复签 → DuplicateSigner；非验证者签 → InvalidSignature；高位 s → SignatureMalleable；空/超长/畸形签名 → BadSignatureLength；错 sid → PayloadSessionMismatch；totalFee 不符 → BadFeeTotal；Σ+prize+fee > escrow → Overdraw；`prize>0 && winner>=2` → PrizeWithoutWinner；`result>2` → BadResult；`winner>2` → BadWinner；二次 settle → BadState；超 `deadline+settleGrace` → Expired |
-| 两阶段 | 提议后立即 finalize → PendingNotMature；窗口期满 + 空 sigs finalize 成功；已提议载荷被改 → PendingDigestMismatch；窗口内 challenge 成功；窗口后 challenge → ChallengeClosed；挑战者积分不足 → `InsufficientPoints`；evidenceHash 为 0 → BadEvidenceHash；非 Pending 状态 challenge → BadState；重复 challenge → BadState |
-| `resolveDispute` | arbiter 权限；非 Disputed 状态 revert；uphold=true → Cancelled + host 全额 + 退 bond（credit）；uphold=false → 派款 + bond 归 host；digest 不符 → PendingDigestMismatch |
-| `expire` | 未到期 revert；`deadline+grace` 后成功且全额退 host（Active 与 Opened 两种）；已 Settled 后 revert `BadState` |
-| `resolveFrozen` | result=1 → Frozen 不派款；非 arbiter revert；守恒校验（Overdraw / PrizeWithoutWinner / BadWinner）；arbiter 分配守恒且 treasury 收 fee；非 Frozen 状态 revert |
-| 验证者 / 治理 | `setValidators` 权限；轮换后老会话仍认旧快照、新会话只认新表；0 地址/重复地址拒绝；治理 setter（treasury/arbiter/challengeConfig/settleGrace）权限与零地址检查；`mintPoints` 仅 owner、0 地址 → ZeroAddress、0 金额 → BadAmount、`totalMinted` 累加 |
+| `settle` 正常 | 3 签通过；4 签通过；`challengeWindowSnap==0` 立即派款；`result==2` 且 prize=0；`withdraw` 后 credit 清零且 points 增加（合约 ETH 余额保持 0）；credit 分配（validators / treasury / winner / host 退款）逐一核对（`points[]` 增量）；`totalFee > uint64`（`2^64 + …`，feeCreate/feeJoin 超过 uint64）可正常 propose/settle（P0 宽度回归） |
+| `settle` 异常 | 2 签 → QuorumNotMet；重复签 → DuplicateSigner；非验证者签 → InvalidSignature；高位 s → SignatureMalleable；空/超长/畸形签名 → BadSignatureLength；错 sid → PayloadSessionMismatch；totalFee 不符 → BadFeeTotal；Σ+prize+fee > escrow → Overdraw；`Σrewards > rewardBudget`（即使 Σ+prize+fee ≤ escrow）→ `RewardsExceedBudget`；`prize>0 && winner>=2` → PrizeWithoutWinner；`prize>0 && result!=0`（draw / audit-freeze 带 prize）→ PrizeWithoutWinner；`result>2` → BadResult；`winner>2` → BadWinner；二次 settle → BadState；超 `deadline+settleGraceSnap` → Expired |
+| 两阶段 | 提议后立即 finalize → PendingNotMature；窗口期满 + 空 sigs finalize 成功；已提议载荷被改 → PendingDigestMismatch；窗口内 challenge 成功；窗口后 challenge → ChallengeClosed；挑战者积分不足 → `InsufficientPoints`；evidenceHash 为 0 → BadEvidenceHash；非 Pending 状态 challenge → BadState；重复 challenge → BadState；`SettlementProposed` 事件 data 为 15 字（digest, pendingAt, 完整 13 字 Settlement 证书） |
+| `resolveDispute` | arbiter 权限；非 Disputed 状态 revert；uphold=true → Cancelled + 拆分退款（host `rewardBudget+prize+feeCreate`、player1 `FEE_JOIN`）+ 退 bond（credit）；uphold=false → 派款 + bond 归 host；digest 不符 → PendingDigestMismatch |
+| `expire` | 未到期 revert；`deadline+settleGraceSnap` 后成功：Active 会话 host 退 `escrow − feeJoin`、player1 退 `feeJoin`（两条 `SessionCancelled`），Opened 会话全额退 host（单条）；已 Settled 后 revert `BadState`；`SessionCancelled.refund` 为完整 `uint256`（escrow `2^128+1` 用例 `testCancelEventRefundIsUint256`） |
+| `resolveFrozen` | result=1 → Frozen 不派款（`SessionFrozen` 14 字证书）；非 arbiter revert；守恒校验（`RewardsExceedBudget` / Overdraw / PrizeWithoutWinner / BadWinner）；arbiter 分配守恒且 treasury 收 `feeCreate+feeJoin`（`FrozenResolved` 7 字含 digest）；非 Frozen 状态 revert |
+| 验证者 / 治理 | `setValidators` 权限；轮换后老会话仍认旧快照、新会话只认新表；0 地址/重复地址拒绝；治理 setter（treasury/arbiter/challengeConfig/settleGrace）权限与零地址检查；`mintPoints` 仅 owner、0 地址 → ZeroAddress、0 金额 → BadAmount、`totalMinted` 累加；**参数快照**：open 后改 `challengeWindow` / `settleGrace` / `challengeBond`，在途会话的 `settle`（Pending 成熟 / Expired）、`challenge`（bond 扣减与窗口）仍按 open 时快照执行 |
 | digest | 随 `chainId`、`address(this)` 变化（17 字编码域分离；积分改造未改 digest） |
 | `withdraw` | credit 清零；`RejectingReceiver` 作为 player1 仍能 `withdraw()`（无外部转账）：credit→points、接收合约与 `PummelSettlement` 的 ETH 余额均为 0 |
 | 模糊测试 | 随机 `r0 / r1 ≤ pool` 组合下：不变式 `Σcredit == escrow` 恒成立、host 余款 = pool − r0 − r1；随机超付额 → Overdraw 且状态不变 |
 | 状态机 invariant（2） | `SettlementInvariantHandler` 随机序列下 `invariant_PointsBackCreditsAndEscrow`：`totalMinted == Σ_actors(points + credit) + Σ(未终态 escrow + Disputed bond)`；`invariant_NoOrphanValue`：`address(contract).balance == 0`；runs=256 / calls=128000 / reverts=0 |
-| E2E（本地，已完成） | `npm run e2e:chain:evm:local`（自动起 anvil + 部署默认 artifact + 4 个真实 Chrome 对局 `--evm`，含 owner mintPoints / open/join 积分扣减 / settle 积分 credit / withdraw credit→points，106 断言，§13.4）；`npm run e2e:evm:admin-dispute`（本地 anvil 上部署 CLI + 治理 + mint-points/points CLI + Pending/challenge/`resolveDispute`(true/false)/`resolveFrozen`/`expire`/`withdraw` + S6 幂等部署续跑与积分守恒，176 断言，§13.5/§13.6）；CI `evm-contract-and-e2e` 自动运行。 |
-| E2E（真实测试网，待做） | Base Sepolia：`evm-deploy.mjs --network base-sepolia --preflight` 已对公共 RPC 实跑预检通过（§13.5，只读；`npm run evm:preflight:base-sepolia` 可快速冒烟）；真实部署/结算需用户提供有资金私钥后按 `deployments/README.md` 彩排手册执行。 |
+| E2E（本地，已完成） | `npm run e2e:chain:evm:local`（自动起 anvil + 部署默认 artifact + 4 个真实 Chrome 对局 `--evm`，含 owner mintPoints / open/join 积分扣减 / settle 积分 credit（host 退款与账本同口径）/ withdraw credit→points，106 断言，§13.4）；`npm run e2e:evm:admin-dispute`（本地 anvil 上部署 CLI + 治理 + mint-points/points CLI + 三参数快照 + Pending/challenge/`resolveDispute`(true/false 含拆分退款)/`resolveFrozen`/`expire`/`withdraw` + S6 幂等部署续跑、角色漂移报告与积分守恒，180 断言，§13.5/§13.6）；CI `evm-contract-and-e2e` 自动运行。 |
+| E2E（真实测试网，已完成彩排） | Base Sepolia：2026-12-19 已完成真实部署 + owner 治理（4 validators / challengeWindow=3600 / challengeBond=1000000000000000 / settleGrace=600），`deployments/base-sepolia.json` 已落盘（contract `0x96ece69da4acede3cb17cb10e2d37350d59a2061`，部署 tx `0x312e5be9e10708b22c3d98211431bbc000973d68b8ec328834bb003abe240c1d`，runtime bytecode 与 artifact 逐字节一致，§13.8）；同日完成 Safe 2-of-3 治理彩排（测试 Safe `0xb47d9d80...bad4c` 拥有测试合约 `0x20e83b1e...198aa`）与两局真实测试网对局结算彩排（`mint-points/open/join/settle 提案/challenge/resolveDispute/withdraw`，含驳回与支持路径，积分守恒、合约 ETH 余额 0），证据见 `deployments/base-sepolia-rehearsal.json`；真实测试网未等待 3600s 走无争议 finalize（本地 anvil 已覆盖）。Base 主网：`npm run evm:preflight:base-mainnet` 只读预检已通过（§13.8，`ready:true`，未签名未广播）；真实广播被主网门禁阻塞于外部审计/独立评审/独立密钥管理/有资金主网私钥（`deployments/base-sepolia.json` sha256 `111c2b93d9a16a0d70e86c122ee71065072dcb8b9f1f969824018812a7db4bb4` 待绑定 attestation），本地 8453 门禁演练 28 项断言全过（§13.8）。 |
 
 ---
 

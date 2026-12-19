@@ -73,7 +73,7 @@ test('function selectors match the PummelSettlement ABI (viem cross-checked)', (
   assert.equal(functionSelectorHex('transfer(address,uint256)'), '0xa9059cbb');
   assert.equal(SELECTORS.open, '0x78d9db24');
   assert.equal(SELECTORS.join, '0x95a49b8d');
-  assert.equal(SELECTORS.settle, '0x6b73b250');
+  assert.equal(SELECTORS.settle, '0xfa3896bf');
   assert.equal(SELECTORS.challenge, '0x76d2fdcf');
   assert.equal(SELECTORS.expire, '0x9e70450d');
   assert.equal(SELECTORS.withdraw, '0x3ccfd60b');
@@ -94,7 +94,7 @@ test('function selectors match the PummelSettlement ABI (viem cross-checked)', (
   assert.equal(FUNCTION_SIGNATURES.totalMinted, 'totalMinted()');
   assert.deepEqual(functionSelector('withdraw()'), hexToBytes('0x3ccfd60b'));
   assert.equal(FUNCTION_SIGNATURES.settle,
-    'settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8),bytes[])');
+    'settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8),bytes[])');
 });
 
 // ---------------------------------------------------------------------------
@@ -292,12 +292,12 @@ test('view calldata encoders', () => {
 // ---------------------------------------------------------------------------
 
 test('resolveDispute: selector + sid + bool + inline Settlement tuple (viem byte-identical)', () => {
-  assert.equal(SELECTORS.resolveDispute, '0x2360a012');
+  assert.equal(SELECTORS.resolveDispute, '0x18a85483');
   assert.equal(SELECTORS.resolveFrozen, '0x29c4f079');
   assert.equal(SELECTORS.setTreasury, '0xf0f44260');
   assert.equal(SELECTORS.setArbiter, '0x1c9c088a');
   assert.equal(FUNCTION_SIGNATURES.resolveDispute,
-    'resolveDispute(bytes16,bool,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8))');
+    'resolveDispute(bytes16,bool,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))');
   assert.equal(FUNCTION_SIGNATURES.resolveFrozen, 'resolveFrozen(bytes16,uint128[4],uint128,uint8)');
 
   const tupleHex = bytesToHex(encodeSettlement(SAMPLE_SETTLEMENT));

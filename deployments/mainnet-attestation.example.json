@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "network": "base-mainnet",
+  "chainId": "8453",
+  "artifactSourceSha256": "b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4",
+  "testnetRecordSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "audit": {
+    "completed": false,
+    "auditor": "",
+    "reportSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "completedAt": ""
+  },
+  "independentReview": {
+    "completed": false,
+    "reviewer": "",
+    "reportSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "keyManagement": {
+    "independent": false,
+    "custody": ""
+  },
+  "notes": "TEMPLATE ONLY. Copy to deployments/mainnet-attestation.json and fill only after a real external audit, independent security review and independent key custody exist. While any completed/independent flag is false (or any report hash is missing) the deploy CLI refuses any mainnet broadcast. testnetRecordSha256 must equal sha256 of the raw bytes of deployments/base-sepolia.json once that record holds a real Base Sepolia deployment."
+}

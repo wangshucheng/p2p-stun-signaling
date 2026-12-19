@@ -174,7 +174,7 @@ test('encodeSettlement rejects malformed fields', () => {
   assert.throws(() => encodeSettlement({ ...base, lastEpoch: 2 ** 32 }), RangeError);
   assert.throws(() => encodeSettlement({ ...base, rewards: [-1n, 0n, 0n, 0n] }), RangeError);
   assert.throws(() => encodeSettlement({ ...base, rewards: [1n << 128n, 0n, 0n, 0n] }), RangeError);
-  assert.throws(() => encodeSettlement({ ...base, totalFee: 1n << 64n }), RangeError);
+  assert.throws(() => encodeSettlement({ ...base, totalFee: 1n << 128n }), RangeError);
   assert.throws(() => encodeSettlement({ ...base, winner: 256 }), RangeError);
   assert.throws(() => encodeSettlement({ ...base, result: 1.5 }), RangeError);
   assert.throws(() => encodeSettlement({ ...base, stateRoot: 'zz' }), Error);
@@ -284,9 +284,9 @@ test('buildEvmSettlement maps descriptor/EndBlock/payload into a Settlement tupl
   assert.equal(EVM_FEE_CREATE + EVM_FEE_JOIN, 15n);
   assert.equal(EVM_REWARD_EPOCHS, 120n);
   assert.equal(SETTLEMENT_TUPLE_TYPE,
-    '(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8)');
+    '(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8)');
   assert.equal(SETTLE_SIGNATURE,
-    'settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8),bytes[])');
+    'settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8),bytes[])');
 });
 
 test('buildEvmSettlement: explicit stateRoot overrides node; headerRoot of empty headers is zero', () => {

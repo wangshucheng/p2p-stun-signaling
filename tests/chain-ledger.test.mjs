@@ -71,14 +71,16 @@ test('ledger-backed game: atomic fees/escrow, EndBlock settlement, idempotency, 
 
   const settled = game.ledger.getSession(game.sessionId);
   assert.equal(settled.status, 'settled');
-  assert.equal(settled.escrowRemaining, (5000n - BigInt(st.totalReward)).toString());
+  assert.equal(settled.escrowRemaining, '0');
+  assert.equal(settled.hostRefund, (5000n - BigInt(st.totalReward)).toString());
   assert.equal(settled.feesCollected, '15');
   assert.equal(settled.result, 0);
   assert.equal(settled.playerViolations.length, 1);
   assert.equal(settled.playerViolations[0].playerId, 0);
   assert.equal(settled.playerViolations[0].kind, 'invalid_hand_proof');
-  // host never gets reward; fees/escrow already deducted
-  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+  // host pays rewards + feeCreate; the unused reward budget is refunded on settle
+  const hostRefund = 5000n - BigInt(st.totalReward);
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n + hostRefund);
   assert.equal(game.ledger.getAccount(game.p1.publicKey).balance, 95n);
   for (const c of st.credits) {
     const acct = game.ledger.getAccount(c.pubkey);
@@ -90,7 +92,7 @@ test('ledger-backed game: atomic fees/escrow, EndBlock settlement, idempotency, 
   const dup = game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
   assert.equal(dup.duplicate, true);
   assert.equal(dup.settlement.idempotencyKey, st.idempotencyKey);
-  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n);
+  assert.equal(game.ledger.getAccount(game.p0.publicKey).balance, 990n + hostRefund);
   // a replay with a mismatched off-chain reward list is rejected, not silently accepted
   assert.throws(
     () => game.ledger.settleSession(game.sessionId, { endBlock: fin.endBlock, rewards: [{ minerId: 0, epochs: 1, amount: '1' }], headers: fin.headers }),
@@ -983,7 +985,9 @@ test('ledger HTTP service: health, admin token, account create, settle, session 
     assert.equal(body.session.status, 'settled');
     assert.equal(body.session.playerViolations.length, 1);
     assert.equal(body.session.playerViolations[0].kind, 'malformed_payload');
-    assert.equal(body.session.escrowRemaining, (5000n - BigInt(fin.rewards.reduce((a, x) => a + BigInt(x.amount), 0n))).toString());
+    const httpRefund = 5000n - BigInt(fin.rewards.reduce((a, x) => a + BigInt(x.amount), 0n));
+    assert.equal(body.session.escrowRemaining, '0');
+    assert.equal(body.session.hostRefund, httpRefund.toString());
 
     r = await fetch(`${base}/sessions/${'1'.repeat(32)}/settle`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-ledger-admin-token': adminToken },
@@ -1090,7 +1094,9 @@ test('ledger WAL backup: self-contained manifest, digest/event replay verificati
     assert.equal(restoredInfo.eventCount, original.events.length);
     const restored = new LedgerService({ walPath: restoredWal });
     assert.equal(restored.events.length, original.events.length);
-    assert.equal(restored.getAccount(game.p0.publicKey).balance, 990n);
+    const backupRefund = BigInt(original.getSession(game.sessionId).hostRefund);
+    assert.ok(backupRefund > 0n);
+    assert.equal(restored.getAccount(game.p0.publicKey).balance, 990n + backupRefund);
     assert.equal(restored.getAccount(game.p1.publicKey).balance, 95n);
     assert.equal(restored.getSession(game.sessionId).status, 'settled');
     assert.equal(restored.getSession(game.sessionId).escrowRemaining, original.getSession(game.sessionId).escrowRemaining);

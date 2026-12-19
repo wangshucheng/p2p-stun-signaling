@@ -257,7 +257,21 @@ export class LedgerService extends LedgerArbitrationMixin {
           a.balance += BigInt(r.amount);
           a.reputation += 1;
         }
-        s.escrowRemaining -= BigInt(ev.totalReward);
+        // Parity with PummelSettlement._payout: on a final settle (normal/draw), the unspent
+        // reward budget returns to the host's balance and the session escrow is fully
+        // distributed (escrowRemaining => 0). An audit-freeze (result=1) never settles the
+        // economics: escrow stays locked for the arbitration flow (on-chain: resolveFrozen).
+        const isFreeze = Number(ev.result) === 1;
+        const refund = isFreeze ? 0n : s.escrowRemaining - BigInt(ev.totalReward);
+        if (refund > 0n) {
+          const host = this.accounts.get(s.hostPubkey);
+          if (!host) throw new LedgerError('NO_ACCOUNT', 'host account missing in WAL');
+          host.balance += refund;
+          s.escrowRemaining = 0n;
+        } else if (!isFreeze) {
+          s.escrowRemaining = 0n;
+        }
+        s.hostRefund = refund;
         s.status = 'settled';
         s.result = ev.result;
         s.settledEpoch = ev.lastEpoch;
@@ -273,6 +287,7 @@ export class LedgerService extends LedgerArbitrationMixin {
           rewardsRoot: ev.rewardsRoot,
           totalFee: ev.totalFee,
           totalReward: ev.totalReward,
+          hostRefund: amountStr(refund),
           credits: ev.credits,
           endBlockHash: ev.endBlockHash,
           endBlockPreimage: ev.endBlockPreimage || null,

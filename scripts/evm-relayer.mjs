@@ -46,6 +46,34 @@
 //   node scripts/evm-relayer.mjs set-settle-grace --rpc URL --contract 0x.. --key 0x<owner> --grace secs
 //   node scripts/evm-relayer.mjs info      --rpc URL --contract 0x.. --key 0x..  (owner/arbiter/treasury/params/validators; --key 仅用于构造 relayer，不发交易)
 //
+// Key input: --key 0x.. | --key-env VAR | --key-file PATH (pick one; env/file keep the key
+// out of argv and shell history — recommended for Base Sepolia / mainnet).
+// Networks: --network base-sepolia (84532 preset) | --network base-mainnet (8453 preset).
+// Mainnet broadcast gate: on any known mainnet chain id the relayer refuses to broadcast
+// unless --mainnet-ack is passed (EvmRelayer allowMainnet; see docs/mainnet-readiness.md).
+// Production deployments should use the stricter deploy CLI gate (src/chain/evm-mainnet-gate.js).
+//
+// Offline governance calldata export (for a Safe multisig owner; never signs or broadcasts):
+//   node scripts/evm-relayer.mjs governance-calldata set-validators --contract 0x.. \
+//        --validators 0x..,0x..,0x..,0x.. | --descriptor descriptor.json
+//   node scripts/evm-relayer.mjs governance-calldata set-challenge-config --window secs --bond points
+//   node scripts/evm-relayer.mjs governance-calldata set-settle-grace --grace secs
+//   node scripts/evm-relayer.mjs governance-calldata set-treasury --treasury 0x..
+//   node scripts/evm-relayer.mjs governance-calldata set-arbiter --arbiter 0x..
+//   node scripts/evm-relayer.mjs governance-calldata mint-points --to 0x.. --amount points
+//   node scripts/evm-relayer.mjs governance-calldata withdraw
+//   node scripts/evm-relayer.mjs governance-calldata resolve-dispute --sid <32hex> --uphold true|false \
+//        --descriptor d.json --settlement payload.json --state-root 0x<64hex> [...]
+//   node scripts/evm-relayer.mjs governance-calldata resolve-frozen --sid <32hex> \
+//        --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2]
+// `safe-calldata` is an alias of `governance-calldata`. Prints
+// { action, chainId, contract, value:'0', selector, data, safeBatch? } as JSON.
+//
+//   node scripts/evm-relayer.mjs sync-record --record deployments/base-mainnet.json [--rpc URL]
+//        Read-only: refresh owner/arbiter/treasury/validators/challengeWindow/challengeBond/
+//        settleGrace from the chain after Safe governance, then atomically rewrite the record
+//        (use --dry-run to print the proposed record without writing; no private key needed).
+//
 // Deployment is a separate CLI: `node scripts/evm-deploy.mjs --rpc URL --key 0x.. --owner 0x.. ...`
 //
 // Common tx options: --chain-id N (default eth_chainId), --gas-limit N, --max-fee wei,
@@ -81,18 +109,35 @@ import {
   toBigInt,
 } from '../src/chain/evm-relayer.js';
 import { buildEvmSettlement, settlementDigest } from '../src/chain/evm-settlement.js';
+import {
+  encodeMintPointsCalldata,
+  encodeResolveDisputeCalldata,
+  encodeResolveFrozenCalldata,
+  encodeSetArbiterCalldata,
+  encodeSetChallengeConfigCalldata,
+  encodeSetSettleGraceCalldata,
+  encodeSetTreasuryCalldata,
+  encodeSetValidatorsCalldata,
+  encodeWithdrawCalldata,
+} from '../src/chain/evm-tx.js';
 import { bytesToHex } from '../src/chain/bytes.js';
 import { addressFromPrivateKey } from '../src/chain/secp256k1.js';
 
 const NETWORK_PRESETS = {
   'base-sepolia': { rpc: 'https://sepolia.base.org', chainId: 84532n },
+  'base-mainnet': { rpc: 'https://mainnet.base.org', chainId: 8453n },
 };
 
 const OPTIONS = {
   network: { type: 'string' },
   rpc: { type: 'string' },
   contract: { type: 'string' },
+  record: { type: 'string' },
   key: { type: 'string' },
+  'key-env': { type: 'string' },
+  'key-file': { type: 'string' },
+  'mainnet-ack': { type: 'boolean', default: false },
+  'batch-only': { type: 'boolean', default: false },
   'chain-id': { type: 'string' },
   descriptor: { type: 'string' },
   settlement: { type: 'string' },
@@ -141,6 +186,40 @@ function requireOpt(values, name) {
   return v;
 }
 
+/** Resolve the signing key from --key, --key-env or --key-file (at most one). Returns null when absent. */
+function resolveKey(values) {
+  const sources = [];
+  if (values.key !== undefined) sources.push('--key');
+  if (values['key-env'] !== undefined) sources.push('--key-env');
+  if (values['key-file'] !== undefined) sources.push('--key-file');
+  if (sources.length > 1) fail(`use only one of --key / --key-env / --key-file (got ${sources.join(', ')})`);
+  if (sources.length === 0) return null;
+  let raw;
+  if (values['key-env'] !== undefined) {
+    const name = values['key-env'];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) fail(`invalid --key-env variable name '${name}'`);
+    raw = process.env[name];
+    if (raw === undefined || raw === '') fail(`--key-env ${name} is unset or empty`);
+  } else if (values['key-file'] !== undefined) {
+    try {
+      raw = fs.readFileSync(path.resolve(values['key-file']), 'utf8');
+    } catch (err) {
+      fail(`cannot read --key-file ${values['key-file']}: ${err.message}`);
+    }
+  } else {
+    raw = values.key;
+  }
+  const key = String(raw).trim();
+  if (!/^0x[0-9a-fA-F]{64}$/.test(key)) fail('private key must be 0x-prefixed 32-byte hex');
+  return key;
+}
+
+function requireKey(values) {
+  const key = resolveKey(values);
+  if (!key) fail('missing required option --key (or --key-env / --key-file)');
+  return key;
+}
+
 function readJson(file) {
   try {
     return JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
@@ -168,6 +247,20 @@ function resolveNetwork(values) {
   return preset;
 }
 
+const READ_ONLY_KEY = '0x' + '00'.repeat(31) + '01';
+
+function makeReadOnlyRelayer(values) {
+  const net = resolveNetwork(values);
+  const rpc = values.rpc !== undefined ? values.rpc : (net ? net.rpc : requireOpt(values, 'rpc'));
+  const chainId = values['chain-id'] !== undefined ? values['chain-id'] : (net ? net.chainId : null);
+  return new EvmRelayer({
+    rpcUrl: rpc,
+    contract: requireOpt(values, 'contract'),
+    privateKey: READ_ONLY_KEY,
+    chainId,
+  });
+}
+
 function makeRelayer(values) {
   const net = resolveNetwork(values);
   const rpc = values.rpc !== undefined ? values.rpc : (net ? net.rpc : requireOpt(values, 'rpc'));
@@ -175,8 +268,9 @@ function makeRelayer(values) {
   return new EvmRelayer({
     rpcUrl: rpc,
     contract: requireOpt(values, 'contract'),
-    privateKey: requireOpt(values, 'key'),
+    privateKey: requireKey(values),
     chainId,
+    allowMainnet: Boolean(values['mainnet-ack']),
   });
 }
 
@@ -209,6 +303,13 @@ function settlementArgs(values) {
   if (values['fee-join'] !== undefined) args.feeJoin = toBigInt(values['fee-join'], '--fee-join');
   if (values['reward-budget'] !== undefined) args.rewardBudget = toBigInt(values['reward-budget'], '--reward-budget');
   return args;
+}
+
+function parseUphold(values) {
+  const raw = requireOpt(values, 'uphold').trim().toLowerCase();
+  if (raw === 'true' || raw === '1' || raw === 'yes') return true;
+  if (raw === 'false' || raw === '0' || raw === 'no') return false;
+  fail('--uphold must be true or false');
 }
 
 function commonSettlementContract(values) {
@@ -250,9 +351,28 @@ Commands:
   set-arbiter    --rpc URL --contract 0x.. --key 0x<owner> --arbiter 0x.. [tx opts]
   set-challenge-config --rpc URL --contract 0x.. --key 0x.. --window secs --bond points [tx opts]
   set-settle-grace     --rpc URL --contract 0x.. --key 0x.. --grace secs [tx opts]
-  info           --rpc URL --contract 0x.. --key 0x..            owner/arbiter/treasury/params/validators
+  info           --rpc URL --contract 0x..                     owner/arbiter/treasury/params/validators (read-only)
+  sync-record    --record deployments/<network>.json [--rpc URL] [--dry-run]
+                 read chain roles/params and atomically refresh the deployment record (no key needed;
+                 --dry-run prints the proposed record without writing)
+  governance-calldata <action> [--network base-mainnet|base-sepolia | --chain-id N] [--contract 0x..]
+                 [--batch-only] (prints only the Safe Transaction Builder batch JSON array)
+                 (alias: safe-calldata) offline: encodes owner/arbiter/treasury calldata
+                 (no key, no RPC); action =
+                   set-validators (--validators a,b,c,d | --descriptor d.json)
+                 | set-challenge-config --window secs --bond points
+                 | set-settle-grace --grace secs
+                 | set-treasury --treasury 0x.. | set-arbiter --arbiter 0x..
+                 | mint-points --to 0x.. --amount points
+                 | withdraw
+                 | resolve-dispute --sid <32hex> --uphold true|false --descriptor d.json
+                   --settlement p.json --state-root 0x.. [settlement opts]
+                 | resolve-frozen --sid <32hex> --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2]
 
-tx opts: --network base-sepolia (rpc+chainId 84532 preset) --chain-id N  --gas-limit N  --max-fee wei  --priority-fee wei  --nonce N
+key input: --key 0x.. | --key-env VAR | --key-file PATH (pick one; env/file keep the key out of argv)
+tx opts: --network base-sepolia (rpc+chainId 84532 preset) | --network base-mainnet (rpc+chainId 8453 preset)
+         --mainnet-ack (required to broadcast on known mainnet chain ids; see docs/mainnet-readiness.md)
+         --chain-id N  --gas-limit N  --max-fee wei  --priority-fee wei  --nonce N
          --dry-run  --no-wait  --timeout-ms N
 `;
 
@@ -272,7 +392,7 @@ async function main() {
 
   switch (command) {
     case 'address': {
-      const key = requireOpt(values, 'key');
+      const key = requireKey(values);
       const out = { address: addressFromPrivateKey(key) };
       if ((values.rpc || values.network) && values.contract) {
         const relayer = makeRelayer(values);
@@ -281,6 +401,117 @@ async function main() {
         out.chainId = chainId.toString();
         out.credit = (await relayer.getCredit(relayer.address)).toString();
         out.points = (await relayer.getPoints(relayer.address)).toString();
+      }
+      jsonOut(out);
+      return;
+    }
+
+    case 'governance-calldata':
+    case 'safe-calldata': {
+      const action = positionals[1];
+      if (!action) {
+        fail('usage: governance-calldata <set-validators|set-challenge-config|set-settle-grace|set-treasury|set-arbiter|mint-points|withdraw|resolve-dispute|resolve-frozen> [options]');
+      }
+      let data;
+      let summary;
+      switch (action) {
+        case 'set-validators': {
+          let validators;
+          if (values.validators !== undefined) {
+            validators = values.validators.split(',').map((s) => s.trim()).filter(Boolean).map(normalizeAddress);
+          } else if (values.descriptor !== undefined) {
+            const d = loadDescriptor(values.descriptor);
+            const sorted = [...d.miners].sort((a, b) => a.id - b.id);
+            validators = sorted.map((m) => m.settleAddress);
+            if (sorted.length !== 4 || validators.some((v) => !v)) fail('descriptor needs 4 miners with settleAddress');
+            validators = validators.map(normalizeAddress);
+          } else {
+            fail('missing required option --validators (or --descriptor)');
+          }
+          if (validators.length !== 4) fail('--validators needs 4 comma-separated addresses');
+          data = encodeSetValidatorsCalldata(validators);
+          summary = { validators };
+          break;
+        }
+        case 'set-challenge-config': {
+          const window = toBigInt(requireOpt(values, 'window'), '--window');
+          const bond = toBigInt(requireOpt(values, 'bond'), '--bond');
+          data = encodeSetChallengeConfigCalldata(window, bond);
+          summary = { window: window.toString(), bond: bond.toString() };
+          break;
+        }
+        case 'set-settle-grace': {
+          const grace = toBigInt(requireOpt(values, 'grace'), '--grace');
+          data = encodeSetSettleGraceCalldata(grace);
+          summary = { grace: grace.toString() };
+          break;
+        }
+        case 'set-treasury': {
+          const treasury = normalizeAddress(requireOpt(values, 'treasury'));
+          data = encodeSetTreasuryCalldata(treasury);
+          summary = { treasury };
+          break;
+        }
+        case 'set-arbiter': {
+          const arbiter = normalizeAddress(requireOpt(values, 'arbiter'));
+          data = encodeSetArbiterCalldata(arbiter);
+          summary = { arbiter };
+          break;
+        }
+        case 'mint-points': {
+          const to = normalizeAddress(requireOpt(values, 'to'));
+          const amount = toBigInt(requireOpt(values, 'amount'), '--amount');
+          data = encodeMintPointsCalldata(to, amount);
+          summary = { to, amount: amount.toString() };
+          break;
+        }
+        case 'withdraw': {
+          data = encodeWithdrawCalldata();
+          summary = {};
+          break;
+        }
+        case 'resolve-dispute': {
+          const sid = requireOpt(values, 'sid');
+          const uphold = parseUphold(values);
+          const settlement = buildEvmSettlement(settlementArgs(values));
+          data = encodeResolveDisputeCalldata({ sid, uphold, settlement });
+          summary = { sid, uphold, settlement };
+          break;
+        }
+        case 'resolve-frozen': {
+          const sid = requireOpt(values, 'sid');
+          const rewards = requireOpt(values, 'rewards').split(',').map((s) => s.trim()).filter(Boolean);
+          if (rewards.length !== 4) fail('--rewards needs 4 comma-separated uint128 values');
+          const normalizedRewards = rewards.map((r) => toBigInt(r, '--rewards'));
+          const prize = values.prize !== undefined ? toBigInt(values.prize, '--prize') : 0n;
+          const winner = values.winner !== undefined ? Number(toBigInt(values.winner, '--winner')) : 2;
+          data = encodeResolveFrozenCalldata({ sid, rewards: normalizedRewards, prize, winner });
+          summary = { sid, rewards: normalizedRewards.map(String), prize: prize.toString(), winner };
+          break;
+        }
+        default:
+          fail(`unknown governance-calldata action ${action} (supported: set-validators, set-challenge-config, set-settle-grace, set-treasury, set-arbiter, mint-points, withdraw, resolve-dispute, resolve-frozen)`);
+      }
+      const net = resolveNetwork(values);
+      let chainId = null;
+      if (values['chain-id'] !== undefined) chainId = toBigInt(values['chain-id'], '--chain-id');
+      else if (net) chainId = net.chainId;
+      const contract = values.contract !== undefined ? normalizeAddress(values.contract) : null;
+      const dataHex = '0x' + bytesToHex(data);
+      const out = {
+        action,
+        ...summary,
+        chainId: chainId === null ? null : chainId.toString(),
+        contract,
+        value: '0',
+        selector: dataHex.slice(0, 10),
+        data: dataHex,
+      };
+      if (contract) out.safeBatch = [{ to: contract, value: '0', data: dataHex }];
+      if (values['batch-only']) {
+        if (!contract) fail('--batch-only requires --contract');
+        jsonOut(out.safeBatch);
+        return;
       }
       jsonOut(out);
       return;
@@ -389,12 +620,8 @@ async function main() {
 
     case 'resolve-dispute': {
       const relayer = makeRelayer(values);
-      const raw = requireOpt(values, 'uphold').trim().toLowerCase();
-      let uphold;
-      if (raw === 'true' || raw === '1' || raw === 'yes') uphold = true;
-      else if (raw === 'false' || raw === '0' || raw === 'no') uphold = false;
-      else fail('--uphold must be true or false');
       // The tuple must reproduce the pendingDigest → use the same descriptor/payload/scale/prize as settle.
+      const uphold = parseUphold(values);
       const settlement = buildEvmSettlement(settlementArgs(values));
       const sid = requireOpt(values, 'sid');
       const tx = await relayer.resolveDisputeSession({ sid, uphold, settlement }, txOpts(values));
@@ -477,7 +704,7 @@ async function main() {
     }
 
     case 'info': {
-      const relayer = makeRelayer(values);
+      const relayer = makeReadOnlyRelayer(values);
       const chainId = await relayer.resolveChainId();
       const valEpoch = await relayer.getValEpoch();
       const validators = [];
@@ -494,6 +721,62 @@ async function main() {
         valEpoch,
         validators,
       });
+      return;
+    }
+
+    case 'sync-record': {
+      const recordPath = requireOpt(values, 'record');
+      let record;
+      try {
+        record = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
+      } catch (err) {
+        fail(`cannot read record ${recordPath}: ${err.message}`);
+      }
+      if (!record || typeof record !== 'object' || Array.isArray(record)) fail('record must be a JSON object');
+      if (!record.contract || /^0x0+$/i.test(record.contract)) fail('record.contract is missing or zero');
+      const contract = normalizeAddress(record.contract);
+      if (values.contract !== undefined && normalizeAddress(values.contract) !== contract) {
+        fail(`--contract ${values.contract} does not match record.contract ${record.contract}`);
+      }
+      const net = resolveNetwork(values)
+        || (record.network && NETWORK_PRESETS[record.network] ? NETWORK_PRESETS[record.network] : null);
+      const rpc = values.rpc !== undefined ? values.rpc : (net ? net.rpc : null);
+      if (!rpc) fail('missing --rpc (record.network has no RPC preset)');
+      const chainId = values['chain-id'] !== undefined
+        ? values['chain-id']
+        : (record.chainId !== undefined ? record.chainId : (net ? net.chainId : null));
+      if (chainId === null || chainId === undefined || chainId === '') fail('missing chainId in record/--chain-id/--network');
+      const relayer = new EvmRelayer({ rpcUrl: rpc, contract, privateKey: READ_ONLY_KEY, chainId });
+      const actualChainId = await relayer.resolveChainId();
+      if (record.chainId !== undefined && String(record.chainId) !== actualChainId.toString()) {
+        fail(`record.chainId ${record.chainId} does not match RPC chainId ${actualChainId.toString()}`);
+      }
+      const valEpoch = await relayer.getValEpoch();
+      const validators = [];
+      for (let i = 0; i < 4; i += 1) validators.push(await relayer.getValidator(valEpoch, i));
+      const onchain = {
+        owner: await relayer.getOwner(),
+        arbiter: await relayer.getArbiter(),
+        treasury: await relayer.getTreasury(),
+        validators,
+        challengeWindow: String(await relayer.getChallengeWindow()),
+        challengeBond: (await relayer.getChallengeBond()).toString(),
+        settleGrace: String(await relayer.getSettleGrace()),
+      };
+      const changes = {};
+      for (const [key, value] of Object.entries(onchain)) {
+        if (JSON.stringify(record[key]) !== JSON.stringify(value)) changes[key] = { from: record[key] ?? null, to: value };
+      }
+      const updatedAt = new Date().toISOString();
+      const next = { ...record, ...onchain, updatedAt };
+      if (values['dry-run']) {
+        jsonOut({ path: recordPath, dryRun: true, changed: Object.keys(changes).length > 0, changes, onchain, proposed: next });
+        return;
+      }
+      const tmp = `${recordPath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n');
+      fs.renameSync(tmp, recordPath);
+      jsonOut({ path: recordPath, dryRun: false, changed: Object.keys(changes).length > 0, changes, onchain, updatedAt });
       return;
     }
 

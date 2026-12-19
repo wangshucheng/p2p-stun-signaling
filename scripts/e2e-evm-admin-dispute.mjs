@@ -102,13 +102,13 @@ const topic = (sig) => '0x' + keccak256Hex(utf8(sig));
 const TOPIC = {
   SessionOpened: topic('SessionOpened(bytes16,address,address,bytes32,bytes32,uint128,uint128,uint128,uint128,uint32,uint16)'),
   SessionJoined: topic('SessionJoined(bytes16,address,uint128)'),
-  SettlementProposed: topic('SettlementProposed(bytes16,bytes32,uint32)'),
-  SessionSettled: topic('SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint64,uint8)'),
-  SessionFrozen: topic('SessionFrozen(bytes16,bytes32)'),
+  SettlementProposed: topic('SettlementProposed(bytes16,bytes32,uint32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))'),
+  SessionSettled: topic('SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint128,uint8)'),
+  SessionFrozen: topic('SessionFrozen(bytes16,bytes32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))'),
   SessionChallenged: topic('SessionChallenged(bytes16,address,bytes32,uint256)'),
   DisputeResolved: topic('DisputeResolved(bytes16,bool)'),
-  SessionCancelled: topic('SessionCancelled(bytes16,address,uint128)'),
-  FrozenResolved: topic('FrozenResolved(bytes16,uint128[4],uint128,uint8)'),
+  SessionCancelled: topic('SessionCancelled(bytes16,address,uint256)'),
+  FrozenResolved: topic('FrozenResolved(bytes16,bytes32,uint128[4],uint128,uint8)'),
   Withdrawn: topic('Withdrawn(address,uint256)'),
   TreasuryChanged: topic('TreasuryChanged(address)'),
   ArbiterChanged: topic('ArbiterChanged(address)'),
@@ -287,15 +287,18 @@ async function readSession(sid) {
     host: '0x' + word(0).slice(24),
     player1: '0x' + word(1).slice(24),
     deadline: Number(BigInt('0x' + word(8))),
-    valEpoch: Number(BigInt('0x' + word(9))),
-    state: Number(BigInt('0x' + word(10))),
-    joined: BigInt('0x' + word(11)) === 1n,
-    pendingAt: Number(BigInt('0x' + word(12))),
-    pendingDigest: '0x' + word(13),
-    pendingValidSigs: Number(BigInt('0x' + word(14))),
-    challenger: '0x' + word(15).slice(24),
-    bond: BigInt('0x' + word(16)),
-    evidenceHash: '0x' + word(17),
+    challengeWindowSnap: Number(BigInt('0x' + word(9))),
+    settleGraceSnap: Number(BigInt('0x' + word(10))),
+    valEpoch: Number(BigInt('0x' + word(11))),
+    state: Number(BigInt('0x' + word(12))),
+    joined: BigInt('0x' + word(13)) === 1n,
+    pendingAt: Number(BigInt('0x' + word(14))),
+    pendingDigest: '0x' + word(15),
+    pendingValidSigs: Number(BigInt('0x' + word(16))),
+    challenger: '0x' + word(17).slice(24),
+    bond: BigInt('0x' + word(18)),
+    challengeBondSnap: BigInt('0x' + word(19)),
+    evidenceHash: '0x' + word(20),
   };
 }
 function settleTuple(sid, { rewards = [100n, 50n, 50n, 50n], prize = 0n, winner = 0, result = 0, lastEpoch = 7 } = {}) {
@@ -369,6 +372,9 @@ const s1p = await readSession(sid1);
 eqNum(s1p.state, 3, 'S1 Pending state');
 eq(s1p.pendingDigest, signed1.digest, 'S1 pendingDigest == signed digest');
 eqNum(s1p.pendingValidSigs, 3, 'S1 pendingValidSigs cached 3');
+eqNum(s1p.challengeWindowSnap, WINDOW, 'S1 challengeWindow snapshotted at open');
+eqNum(s1p.settleGraceSnap, GRACE, 'S1 settleGrace snapshotted at open');
+eq(s1p.challengeBondSnap, BOND, 'S1 challengeBond snapshotted at open');
 const afterPropose1 = await snapCredits();
 arrDeep(Object.values(afterPropose1), Object.values(snap1), 'S1 credits unchanged while Pending');
 await rejectsGas(relayerR, TX.encodeSettleCalldata({ sid: sid1, settlement: set1, sigs: [] }), /revert|PendingNotMature/i, 'S1 early finalize rejected');
@@ -511,11 +517,12 @@ ok(hasEvent(upTx.receipt, TOPIC.SessionCancelled, contract), 'S3 SessionCancelle
 ok(!hasEvent(upTx.receipt, TOPIC.SessionSettled, contract), 'S3 no SessionSettled on cancel');
 eqNum((await readSession(sid3)).state, 7, 'S3 Cancelled state');
 const snap3b = await snapCredits();
-eq(snap3b.host - snap3.host, 315n, 'S3 host full escrow refund');
+eq(snap3b.host - snap3.host, 310n, 'S3 host refund = escrow - feeJoin');
 eq(snap3b.challenger - snap3.challenger, BOND, 'S3 challenger bond returned');
 eq(snap3b.treasury - snap3.treasury, 0n, 'S3 treasury untouched');
 eq(snap3b.v0 - snap3.v0, 0n, 'S3 validator untouched');
-eq(snap3b.player1 - snap3.player1, 0n, 'S3 player1 untouched');
+eq(snap3b.player1 - snap3.player1, 5n, 'S3 player1 join fee returned');
+eq((snap3b.host - snap3.host) + (snap3b.player1 - snap3.player1), 315n, 'S3 cancellation refunds the full escrow');
 
 // withdraw host credit: credit -> spendable points (contract holds no ETH, nothing is transferred)
 {
@@ -564,7 +571,7 @@ const afterFrz4 = await snapCredits();
 arrDeep(Object.values(afterFrz4), Object.values(snap4), 'S4 credits unchanged while Frozen');
 
 await rejectsGas(hostR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [80n, 60n, 40n, 20n] }), /revert|NotArbiter/i, 'S4 non-arbiter resolveFrozen rejected');
-await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [400n, 0n, 0n, 0n] }), /revert|Overdraw/i, 'S4 overdraw resolveFrozen rejected');
+await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [400n, 0n, 0n, 0n] }), /revert|RewardsExceedBudget/i, 'S4 rewards above rewardBudget rejected');
 await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [80n, 60n, 40n, 20n], prize: 1n, winner: 2 }), /revert|PrizeWithoutWinner/i, 'S4 prize without winner rejected');
 await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid2, rewards: [80n, 60n, 40n, 20n] }), /revert|BadState/i, 'S4 resolveFrozen on Settled rejected');
 

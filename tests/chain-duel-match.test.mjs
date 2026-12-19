@@ -554,7 +554,8 @@ test('four RoomChainSession peers auto-play a full duel to EndBlock and settle t
     const finalSession = ledger.getSession(descriptor.sessionIdHex);
     assert.equal(finalSession.status, 'settled');
     assert.equal(finalSession.settledEpoch, chainLen - 1);
-    assert.equal(finalSession.escrowRemaining, String(12000 - chainLen * 100));
+    assert.equal(finalSession.escrowRemaining, '0');
+    assert.equal(finalSession.hostRefund, String(12000 - chainLen * 100));
     assert.equal(finalSession.playerViolations.length, 0);
 
     const again = settleRoomLedgerSession(ledger, descriptor, sp0);

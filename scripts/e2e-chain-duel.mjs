@@ -758,7 +758,8 @@ async function main() {
       'second player payload replays idempotently against the same ledger settlement');
     const budget = BigInt(descriptor.params.rewardPerEpoch) * 120n;
     const view = ledger.getSession(descriptor.sessionIdHex);
-    assert(view.escrowRemaining === (budget - rewardSum).toString(), `escrow remaining ${view.escrowRemaining} matches budget ${budget} - rewards ${rewardSum}`);
+    assert(view.escrowRemaining === '0' && view.hostRefund === (budget - rewardSum).toString(),
+      `settled escrow fully distributed: hostRefund ${view.hostRefund} matches budget ${budget} - rewards ${rewardSum}, escrowRemaining=${view.escrowRemaining}`);
 
     // 6b. Optional EVM settlement stage: browser payload → PummelSettlement settle → payouts.
     let evmInfo = '';

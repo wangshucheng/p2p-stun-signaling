@@ -1,0 +1,416 @@
+{
+  "version": 1,
+  "network": "base-sepolia",
+  "chainId": "84532",
+  "kind": "testnet-rehearsal-log",
+  "generatedAt": "2026-12-19T11:14:21.776Z",
+  "note": "Base Sepolia testnet rehearsal evidence only. No private keys. Test keys/roles are not mainnet key management and must not be used on mainnet.",
+  "safeRehearsal": {
+    "network": "base-sepolia",
+    "chainId": 84532,
+    "safe": {
+      "address": "0xb47d9d8080452a2204555b4aa2d928c9981bad4c",
+      "owners": [
+        "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+        "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+        "0x2d6652ee676a450d1a8c459fb385ef6bc5709441"
+      ],
+      "threshold": 2,
+      "fallbackHandler": "0xfd0732dc9e303f09fcef3a7388ad10a83459ec99",
+      "singleton": "0x29fcb43b46531bca003ddc8fcb67ffe91900c762",
+      "createTx": "0x07f719c2463fa5e1a31ab3016a41d4c3419b216b7c15dde792e80daa972135c0",
+      "createBlock": "73783990",
+      "createGasUsed": "305883"
+    },
+    "contract": {
+      "address": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+      "owner": "0xb47d9d8080452a2204555b4aa2d928c9981bad4c",
+      "arbiter": "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+      "treasury": "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+      "deployer": "0x4c0e02591b087b9e90ee0e849c607e47f6112ff5",
+      "txHash": "0x20ba61fbaeee0ef6e4793c6fe6b6384232cbb0d1409dd018d7cd511010d71c3d",
+      "blockNumber": "73784145",
+      "gasUsed": "2781699"
+    },
+    "governance": [
+      {
+        "action": "set-validators",
+        "selector": "0x58ceba76",
+        "safeBatch": [
+          {
+            "to": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+            "value": "0",
+            "data": "0x58ceba760000000000000000000000009fb03a8aa28dee698093cd6c24989286bb18f35b00000000000000000000000092118ba4c9f6e9a985c07f545b7148450247cbea00000000000000000000000055f12478c6d6cb1b196cbdb879334f68b5081b1200000000000000000000000060397f4edd40fdac4b69103f43ce41ca2fcbdeec"
+          }
+        ],
+        "txHash": "0x41c526b36e6550e7ddc9fb47f4ab0f376791e64066f46e9fccb2aa66e5c01f30",
+        "blockNumber": "73784155",
+        "gasUsed": "191805",
+        "safeNonce": "0",
+        "safeTxHash": "60b4e5c87ac513b43333bbd7d7da1d2fe9f4ba40119a2e86a8d0bf0833bd114b"
+      },
+      {
+        "action": "set-challenge-config",
+        "selector": "0x9bb844b4",
+        "safeBatch": [
+          {
+            "to": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+            "value": "0",
+            "data": "0x9bb844b40000000000000000000000000000000000000000000000000000000000000e1000000000000000000000000000000000000000000000000000038d7ea4c68000"
+          }
+        ],
+        "txHash": "0x571815c35ca68c094954dbd6b5ea7b24360155a8ad9100216861f06d28205703",
+        "blockNumber": "73784164",
+        "gasUsed": "99719",
+        "safeNonce": "1",
+        "safeTxHash": "1451f971436ece62ba6e50aea363853329714d0b7e96d360c90e994685fa4028"
+      },
+      {
+        "action": "set-settle-grace",
+        "selector": "0x7381164e",
+        "safeBatch": [
+          {
+            "to": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+            "value": "0",
+            "data": "0x7381164e0000000000000000000000000000000000000000000000000000000000000258"
+          }
+        ],
+        "txHash": "0xd2be83ad4b2880fc6f34931310f7f7dd55c380574ea8867ebec22c76be44e8ab",
+        "blockNumber": "73784174",
+        "gasUsed": "76835",
+        "safeNonce": "2",
+        "safeTxHash": "3d04dd7e79b6ea62cd5f1be604c7807265ff785d4c9035bf98fe171f815c09dc"
+      }
+    ],
+    "info": {
+      "contract": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+      "chainId": "84532",
+      "owner": "0xb47d9d8080452a2204555b4aa2d928c9981bad4c",
+      "arbiter": "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+      "treasury": "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+      "challengeWindow": 3600,
+      "challengeBond": "1000000000000000",
+      "settleGrace": 600,
+      "valEpoch": 1,
+      "validators": [
+        "0x9fb03a8aa28dee698093cd6c24989286bb18f35b",
+        "0x92118ba4c9f6e9a985c07f545b7148450247cbea",
+        "0x55f12478c6d6cb1b196cbdb879334f68b5081b12",
+        "0x60397f4edd40fdac4b69103f43ce41ca2fcbdeec"
+      ]
+    },
+    "syncDryRunChanged": true,
+    "record": {
+      "version": 1,
+      "network": "base-sepolia",
+      "chainId": "84532",
+      "contract": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+      "predictedContract": "0x20e83b1ef22d91493d7233c71e6d8da1f47198aa",
+      "deployer": "0x4c0e02591b087b9e90ee0e849c607e47f6112ff5",
+      "owner": "0xb47d9d8080452a2204555b4aa2d928c9981bad4c",
+      "arbiter": "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+      "treasury": "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+      "validators": [
+        "0x9fb03a8aa28dee698093cd6c24989286bb18f35b",
+        "0x92118ba4c9f6e9a985c07f545b7148450247cbea",
+        "0x55f12478c6d6cb1b196cbdb879334f68b5081b12",
+        "0x60397f4edd40fdac4b69103f43ce41ca2fcbdeec"
+      ],
+      "challengeWindow": "3600",
+      "challengeBond": "1000000000000000",
+      "settleGrace": "600",
+      "txHash": "0x20ba61fbaeee0ef6e4793c6fe6b6384232cbb0d1409dd018d7cd511010d71c3d",
+      "deployedAt": "2026-12-19T11:11:35.850Z",
+      "updatedAt": "2026-12-19T11:11:51.974Z",
+      "resumed": false
+    },
+    "recordSha256": "e36d01582e254a26ea05b82c4848221d73d4bc43ea8fb8749aeac2a879c2824a",
+    "completedAt": "2026-12-19T11:11:51.989Z"
+  },
+  "settlementRehearsal": {
+    "network": "base-sepolia",
+    "chainId": 84532,
+    "contract": "0x96ece69da4acede3cb17cb10e2d37350d59a2061",
+    "actors": {
+      "deployer": "0x4c0e02591b087b9e90ee0e849c607e47f6112ff5",
+      "owner": "0x2d6652ee676a450d1a8c459fb385ef6bc5709441",
+      "arbiter": "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+      "treasury": "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+      "validator0": "0x9fb03a8aa28dee698093cd6c24989286bb18f35b",
+      "validator1": "0x92118ba4c9f6e9a985c07f545b7148450247cbea",
+      "validator2": "0x55f12478c6d6cb1b196cbdb879334f68b5081b12",
+      "validator3": "0x60397f4edd40fdac4b69103f43ce41ca2fcbdeec",
+      "host": "0xbe68af5609528541c4bc02b826069aecfbb88e4b",
+      "player1": "0xba7d7af1c499c2307602879e588ab2a270469d57",
+      "challenger": "0x812bb27ac08b49aa3757d2e12d4fe95421d54cc5"
+    },
+    "steps": {
+      "fund.arbiter": {
+        "hash": "0xf87adfb0f6d9026467c9d1f940a2d56ef82c92e64b1828796e5d3a5fad94fd0c",
+        "blockNumber": "73784577",
+        "gasUsed": "21000",
+        "status": "0x1"
+      },
+      "fund.host": {
+        "hash": "0x0033a3f4e76518422ca070094621f07a4ec5d45b6927dff498feb5169f4ee3c4",
+        "blockNumber": "73784587",
+        "gasUsed": "21000",
+        "status": "0x1"
+      },
+      "fund.player1": {
+        "hash": "0xcaef9c20267b8debeb21c2d69fb7c9467089e4fd9855787761093de048a6b2ba",
+        "blockNumber": "73784597",
+        "gasUsed": "21000",
+        "status": "0x1"
+      },
+      "fund.challenger": {
+        "hash": "0xc7348d3be3f5e54aa5cd70399056ed3a4f73fba4919250e284677de233c7d5ef",
+        "blockNumber": "73784607",
+        "gasUsed": "21000",
+        "status": "0x1"
+      },
+      "mint.host": {
+        "hash": "0x35b5466ebef78ebbaaa4a8bc6b8304abada2e5f473ae72078e4f69d2f723ac78",
+        "blockNumber": "73784615",
+        "gasUsed": "70167",
+        "status": "0x1"
+      },
+      "mint.player1": {
+        "hash": "0xa0974671239c1b460096e468084583d7a06b98787575608870b64944d20230ca",
+        "blockNumber": "73784624",
+        "gasUsed": "53067",
+        "status": "0x1"
+      },
+      "mint.challenger": {
+        "hash": "0xcd76b1918cb0e5016c7803271df7adb87e224ddf4108d43e4d89c88a732bc3d5",
+        "blockNumber": "73784633",
+        "gasUsed": "53115",
+        "status": "0x1"
+      },
+      "A.open": {
+        "hash": "0x701ada04a63d84048e737dbb6eb10bf963e27b371e4c71bb9b0d960aa375ef01",
+        "blockNumber": "73784644",
+        "gasUsed": "222911",
+        "status": "0x1"
+      },
+      "A.join": {
+        "hash": "0x611bf7f9e8d617b9afaab3a4e5eee25354dd15fc7d7e359934626f5decf4381a",
+        "blockNumber": "73784652",
+        "gasUsed": "38720",
+        "status": "0x1"
+      },
+      "A.propose": {
+        "hash": "0xcf4458e4f9a283815140d2d5286667c3f23d7e660a0e9ce625c48f2a00b38855",
+        "blockNumber": "73784661",
+        "gasUsed": "117015",
+        "status": "0x1",
+        "digest": "0x0c7e8c88195c7ba029aeea1e652f443adb91451281c2eb47b8c6f6ae11795232",
+        "pendingValidSigs": 3
+      },
+      "A.challenge": {
+        "hash": "0xc168b23bdcae7f78c8106875ae7268f0c33342c3601f235da3259e855eda6bf3",
+        "blockNumber": "73784671",
+        "gasUsed": "86742",
+        "status": "0x1"
+      },
+      "A.resolve": {
+        "hash": "0xad62198c475408bccb8202b436366421fc97bf8c470950708fa2b33265b7955f",
+        "blockNumber": "73784681",
+        "gasUsed": "202561",
+        "status": "0x1"
+      },
+      "B.open": {
+        "hash": "0xad06c32783162cf24323154732db2ec1fff4f846e4fd2e7cc719c5b0550f5197",
+        "blockNumber": "73784692",
+        "gasUsed": "222911",
+        "status": "0x1"
+      },
+      "B.join": {
+        "hash": "0x933c09d8cd2a46862a45877dd03d76607a91c8b3833e097d4c3bcb350a48f9d6",
+        "blockNumber": "73784701",
+        "gasUsed": "38720",
+        "status": "0x1"
+      },
+      "B.propose": {
+        "hash": "0xa9c0a0a30a52b10f13f4266a42b399115d88307495063cbe3244a04b2ef10c58",
+        "blockNumber": "73784709",
+        "gasUsed": "117007",
+        "status": "0x1",
+        "digest": "0xc1d3547fcc2288a70231b9b79bbad29d08ba6f1710e1248f1663cee4702012f2",
+        "pendingValidSigs": 3
+      },
+      "B.challenge": {
+        "hash": "0x70660cb968670e1564c05bd1ff40a72f91d5028d78d698a4452576e24484b226",
+        "blockNumber": "73784719",
+        "gasUsed": "86742",
+        "status": "0x1"
+      },
+      "B.resolve": {
+        "hash": "0x9ac625015bde974f60de495be0d72fa32b280d4962736be11f222e02d957e862",
+        "blockNumber": "73784730",
+        "gasUsed": "99626",
+        "status": "0x1"
+      },
+      "A.withdraw.host": {
+        "hash": "0xa59c5942801ce21ff5e756fe125ed2b9c09691837fbeb6d46592e295764c59e5",
+        "blockNumber": "73784743",
+        "gasUsed": "28296",
+        "status": "0x1",
+        "who": "0xbe68af5609528541c4bc02b826069aecfbb88e4b",
+        "creditBefore": "1000000000000370",
+        "pointsDelta": "1000000000000370"
+      },
+      "B.withdraw.player1": {
+        "hash": "0x5004d219eeb9e3ceb5174c9a5f3f16257524808075e2ac1914c46831e80671ab",
+        "blockNumber": "73784813",
+        "gasUsed": "28296",
+        "status": "0x1",
+        "who": "0xba7d7af1c499c2307602879e588ab2a270469d57",
+        "creditBefore": "5",
+        "pointsDelta": "5"
+      },
+      "B.withdraw.challenger": {
+        "hash": "0x596534bea03e0d9bd924cff13f8a1efdac06718485db6b7ab3c0a30836816ebe",
+        "blockNumber": "73784828",
+        "gasUsed": "28296",
+        "status": "0x1",
+        "who": "0x812bb27ac08b49aa3757d2e12d4fe95421d54cc5",
+        "creditBefore": "1000000000000000",
+        "pointsDelta": "1000000000000000"
+      }
+    },
+    "sessions": {
+      "A": {
+        "sid": "4f4dc85fa45f4893af109e60f2edec32",
+        "rewards": [
+          "60",
+          "60",
+          "60",
+          "60"
+        ],
+        "lastEpoch": 101,
+        "lastBlockHash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "stateRoot": "2222222222222222222222222222222222222222222222222222222222222222",
+        "headerRoot": "3333333333333333333333333333333333333333333333333333333333333333",
+        "totalFee": "15",
+        "prize": "0",
+        "winner": 0,
+        "result": 0,
+        "evidenceHash": "0xabababababababababababababababababababababababababababababababab",
+        "uphold": false
+      },
+      "B": {
+        "sid": "99f8f2e4b5da5cccf4034f8a370caa08",
+        "rewards": [
+          "70",
+          "70",
+          "70",
+          "70"
+        ],
+        "lastEpoch": 202,
+        "lastBlockHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "stateRoot": "5555555555555555555555555555555555555555555555555555555555555555",
+        "headerRoot": "6666666666666666666666666666666666666666666666666666666666666666",
+        "totalFee": "15",
+        "prize": "0",
+        "winner": 0,
+        "result": 0,
+        "evidenceHash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "uphold": true
+      }
+    },
+    "final": {
+      "totalMinted": "3000000006000000",
+      "accounted": "3000000006000000",
+      "contractEthBalanceWei": "0",
+      "sessionA": {
+        "sid": "4f4dc85fa45f4893af109e60f2edec32",
+        "state": 4,
+        "rewards": [
+          "60",
+          "60",
+          "60",
+          "60"
+        ],
+        "lastEpoch": 101,
+        "lastBlockHash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "stateRoot": "2222222222222222222222222222222222222222222222222222222222222222",
+        "headerRoot": "3333333333333333333333333333333333333333333333333333333333333333",
+        "totalFee": "15",
+        "prize": "0",
+        "winner": 0,
+        "result": 0,
+        "evidenceHash": "0xabababababababababababababababababababababababababababababababab",
+        "uphold": false
+      },
+      "sessionB": {
+        "sid": "99f8f2e4b5da5cccf4034f8a370caa08",
+        "state": 7,
+        "rewards": [
+          "70",
+          "70",
+          "70",
+          "70"
+        ],
+        "lastEpoch": 202,
+        "lastBlockHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "stateRoot": "5555555555555555555555555555555555555555555555555555555555555555",
+        "headerRoot": "6666666666666666666666666666666666666666666666666666666666666666",
+        "totalFee": "15",
+        "prize": "0",
+        "winner": 0,
+        "result": 0,
+        "evidenceHash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "uphold": true
+      },
+      "balances": {
+        "host": {
+          "address": "0xbe68af5609528541c4bc02b826069aecfbb88e4b",
+          "points": "1000000001999750",
+          "credit": "0"
+        },
+        "player1": {
+          "address": "0xba7d7af1c499c2307602879e588ab2a270469d57",
+          "points": "1999995",
+          "credit": "0"
+        },
+        "challenger": {
+          "address": "0x812bb27ac08b49aa3757d2e12d4fe95421d54cc5",
+          "points": "2000000002000000",
+          "credit": "0"
+        },
+        "arbiter": {
+          "address": "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+          "points": "0",
+          "credit": "0"
+        },
+        "treasury": {
+          "address": "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+          "points": "0",
+          "credit": "15"
+        },
+        "validator0": {
+          "address": "0x9fb03a8aa28dee698093cd6c24989286bb18f35b",
+          "points": "0",
+          "credit": "60"
+        },
+        "validator1": {
+          "address": "0x92118ba4c9f6e9a985c07f545b7148450247cbea",
+          "points": "0",
+          "credit": "60"
+        },
+        "validator2": {
+          "address": "0x55f12478c6d6cb1b196cbdb879334f68b5081b12",
+          "points": "0",
+          "credit": "60"
+        },
+        "validator3": {
+          "address": "0x60397f4edd40fdac4b69103f43ce41ca2fcbdeec",
+          "points": "0",
+          "credit": "60"
+        }
+      }
+    },
+    "completedAt": "2026-12-19T11:13:59.353Z"
+  }
+}

@@ -30,6 +30,7 @@ import {
   EVM_REWARD_EPOCHS,
 } from './evm-settlement.js';
 import { addressFromPrivateKey, signDigestHex } from './secp256k1.js';
+import { isMainnetChainId } from './evm-mainnet-gate.js';
 import {
   encodeOpenCalldata,
   encodeJoinCalldata,
@@ -304,8 +305,10 @@ export class EvmRelayer {
    * @param {string|null} [config.contract] PummelSettlement address; omit/null for a deployer-only instance
    * @param {string|Uint8Array|bigint} config.privateKey sending key (msg.sender)
    * @param {string|number|bigint} [config.chainId] pin chainId (otherwise eth_chainId)
+   * @param {boolean} [config.allowMainnet=false] explicit opt-in required to broadcast on a
+   *   known mainnet chain id (the CLI sets it only with --mainnet-ack)
    */
-  constructor({ client = null, rpcUrl = null, fetchImpl, contract = null, privateKey, chainId = null } = {}) {
+  constructor({ client = null, rpcUrl = null, fetchImpl, contract = null, privateKey, chainId = null, allowMainnet = false } = {}) {
     if (!client) {
       if (!rpcUrl) throw new TypeError('rpcUrl or client is required');
       client = new JsonRpcClient(rpcUrl, fetchImpl ? { fetchImpl } : undefined);
@@ -316,15 +319,17 @@ export class EvmRelayer {
     this.privateKey = privateKey;
     this.address = addressFromPrivateKey(privateKey);
     this.chainId = chainId === null || chainId === undefined ? null : toBigInt(chainId, 'chainId');
+    this.allowMainnet = Boolean(allowMainnet);
   }
 
   /** New relayer bound to the same RPC/contract but a different sending key. */
-  withKey(privateKey, { chainId = undefined } = {}) {
+  withKey(privateKey, { chainId = undefined, allowMainnet = undefined } = {}) {
     return new EvmRelayer({
       client: this.client,
       contract: this.contract,
       privateKey,
       chainId: chainId !== undefined ? chainId : this.chainId,
+      allowMainnet: allowMainnet !== undefined ? Boolean(allowMainnet) : this.allowMainnet,
     });
   }
 
@@ -397,6 +402,15 @@ export class EvmRelayer {
     timeoutMs = 60_000,
   } = {}) {
     const chainId = await this.resolveChainId();
+    // Defense in depth (docs/mainnet-readiness.md): never broadcast on a known mainnet chain
+    // unless the caller explicitly opted in (deploy CLI requires --mainnet-ack + readiness
+    // attestation + --record on top of this). dryRun only signs locally, so it is not blocked.
+    if (!dryRun && isMainnetChainId(chainId) && !this.allowMainnet) {
+      throw new Error(
+        `refusing to broadcast a transaction on mainnet chainId ${chainId} without explicit opt-in `
+        + '(EvmRelayer allowMainnet / CLI --mainnet-ack; see docs/mainnet-readiness.md)',
+      );
+    }
     const target = to === undefined ? this.contract : (to === null ? null : normalizeAddress(to));
     const val = toBigInt(value, 'value');
     const dataHex = normalizeHex(data);

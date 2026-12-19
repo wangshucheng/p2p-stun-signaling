@@ -35,9 +35,13 @@
     "chain:ledger": "node scripts/chain-ledger-server.mjs",
     "evm:relayer": "node scripts/evm-relayer.mjs",
     "evm:deploy": "node scripts/evm-deploy.mjs",
+    "evm:daemon": "node scripts/evm-relayer-daemon.mjs",
+    "evm:index": "node scripts/evm-indexer.mjs",
+    "evm:points-bridge": "node scripts/evm-points-bridge.mjs",
     "test": "node --test \"tests/*.test.mjs\"",
     "test:coverage": "node --test --experimental-test-coverage \"tests/*.test.mjs\"",
     "docs:check": "node scripts/check-docs.mjs",
-    "evm:preflight:base-sepolia": "node scripts/evm-deploy.mjs --network base-sepolia --preflight --from 0x000000000000000000000000000000000000dEaD --owner 0x1111111111111111111111111111111111111111"
+    "evm:preflight:base-sepolia": "node scripts/evm-deploy.mjs --network base-sepolia --preflight --from 0x000000000000000000000000000000000000dEaD --owner 0x1111111111111111111111111111111111111111",
+    "evm:preflight:base-mainnet": "node scripts/evm-deploy.mjs --network base-mainnet --preflight --from 0x000000000000000000000000000000000000dEaD --owner 0x1111111111111111111111111111111111111111"
   }
 }

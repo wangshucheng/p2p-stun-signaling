@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawnSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   JsonRpcClient,
   RpcError,
@@ -499,6 +504,32 @@ test('EvmRelayer dryRun skips broadcast; revert receipts and timeouts raise clea
   }
 });
 
+test('EvmRelayer refuses to broadcast on mainnet chain ids unless allowMainnet is set', async () => {
+  const client = new MockClient();
+  const blocked = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 8453 });
+  await assert.rejects(
+    () => blocked.withdraw({ pollMs: 1 }),
+    /refusing to broadcast a transaction on mainnet chainId 8453/,
+  );
+  assert.equal(client.methods().includes('eth_sendRawTransaction'), false);
+  assert.equal(client.methods().includes('eth_estimateGas'), false);
+  // dryRun only signs locally → still allowed on mainnet chains
+  const dry = await blocked.withdraw({ dryRun: true });
+  assert.equal(dry.receipt, null);
+  assert.ok(dry.raw.startsWith('0x02'));
+  // explicit opt-in allows broadcast; withKey inherits / can override it
+  const allowed = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 8453, allowMainnet: true });
+  const res = await allowed.withdraw({ pollMs: 1 });
+  assert.equal(res.receipt.status, '0x1');
+  assert.equal(allowed.withKey(KEY2).allowMainnet, true);
+  assert.equal(allowed.withKey(KEY2, { allowMainnet: false }).allowMainnet, false);
+  // non-mainnet chain ids (Base Sepolia / anvil) are unaffected
+  const sepolia = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 84532 });
+  assert.equal((await sepolia.withdraw({ pollMs: 1 })).receipt.status, '0x1');
+  const anvil = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  assert.equal((await anvil.withdraw({ pollMs: 1 })).receipt.status, '0x1');
+});
+
 test('EvmRelayer fee fallbacks, gas overrides, wait:false and withKey', async () => {
   // eth_maxPriorityFeePerGas unsupported → tip falls back to 1 gwei; maxFee = 2*baseFee + tip
   {
@@ -684,8 +715,8 @@ test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard art
   const code = extractArtifactBytecode(art);
   assert.match(code, /^0x[0-9a-f]+$/);
   assert.equal(code, art.bytecode);
-  assert.equal((code.length - 2) / 2, 12147);
-  assert.equal(art.abi.length, 80);
+  assert.equal((code.length - 2) / 2, 12507);
+  assert.equal(art.abi.length, 81);
   assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'mintPoints'));
   assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'points'));
   assert.ok(!art.abi.some((x) => x.type === 'receive' || x.type === 'fallback'), 'points-escrow contract has no ETH entry point');
@@ -749,5 +780,148 @@ test('EvmRelayer.deploySettlement sends a creation tx (no to) and reports the CR
     const client = new MockClient();
     const bound = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY11, chainId: 31337 });
     await assert.rejects(() => bound.deploySettlement({ artifact, owner, arbiter, treasury }), /without contract/);
+  }
+});
+
+test('evm-relayer CLI exports Safe calldata for withdraw, resolve-frozen and resolve-dispute', () => {
+  const run = (args) => {
+    const res = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', ...args], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return JSON.parse(res.stdout);
+  };
+  const batch = run(['governance-calldata', 'withdraw', '--contract', CONTRACT, '--batch-only']);
+  assert.deepEqual(batch, [{ to: CONTRACT, value: '0', data: SELECTORS.withdraw }]);
+
+  const frozen = run([
+    'safe-calldata', 'resolve-frozen', '--contract', CONTRACT, '--sid', SID,
+    '--rewards', '1,2,3,4', '--prize', '5', '--winner', '0',
+  ]);
+  assert.equal(frozen.action, 'resolve-frozen');
+  assert.equal(frozen.selector, SELECTORS.resolveFrozen);
+  assert.equal(frozen.safeBatch[0].data, frozen.data);
+  assert.deepEqual(frozen.rewards, ['1', '2', '3', '4']);
+  assert.equal(frozen.prize, '5');
+  assert.equal(frozen.winner, 0);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-safe-calldata-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    const payloadPath = path.join(dir, 'payload.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID,
+      rulesHash: 'aa'.repeat(32),
+      genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100,
+      miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+    const dispute = run([
+      'governance-calldata', 'resolve-dispute', '--contract', CONTRACT, '--sid', SID, '--uphold', 'true',
+      '--descriptor', descriptorPath, '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+    ]);
+    assert.equal(dispute.action, 'resolve-dispute');
+    assert.equal(dispute.selector, SELECTORS.resolveDispute);
+    assert.equal(dispute.uphold, true);
+    assert.equal(dispute.safeBatch[0].to, CONTRACT);
+    assert.equal(dispute.safeBatch[0].value, '0');
+    assert.equal(dispute.safeBatch[0].data, dispute.data);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI sync-record refreshes roles/params from read-only RPC and respects --dry-run', async () => {
+  const owner = '0x' + '11'.repeat(20);
+  const arbiter = '0x' + '22'.repeat(20);
+  const treasury = '0x' + '33'.repeat(20);
+  const validators = [1, 2, 3, 4].map((i) => '0x' + String(i).padStart(2, '0').repeat(20));
+  const oldOwner = '0x' + '99'.repeat(20);
+  const addrWord = (addr) => '0x' + '0'.repeat(24) + addr.slice(2);
+  const uintWord = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const call = JSON.parse(body);
+      let result;
+      try {
+        if (call.method === 'eth_chainId') result = '0x14a34';
+        else if (call.method === 'eth_call') {
+          const data = String(call.params[0].data).toLowerCase();
+          const sel = data.slice(0, 10);
+          if (sel === SELECTORS.owner) result = addrWord(owner);
+          else if (sel === SELECTORS.arbiter) result = addrWord(arbiter);
+          else if (sel === SELECTORS.treasury) result = addrWord(treasury);
+          else if (sel === SELECTORS.challengeWindow) result = uintWord(3600);
+          else if (sel === SELECTORS.challengeBond) result = uintWord(10n ** 15n);
+          else if (sel === SELECTORS.settleGrace) result = uintWord(600);
+          else if (sel === SELECTORS.valEpoch) result = uintWord(2);
+          else if (sel === SELECTORS.validators) result = addrWord(validators[Number(BigInt(data.slice(-64)))]);
+          else throw new Error(`unexpected selector ${sel}`);
+        } else throw new Error(`unexpected RPC ${call.method}`);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
+      } catch (err) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, error: { code: -32000, message: err.message } }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-sync-record-'));
+  const recordPath = path.join(dir, 'base-sepolia.json');
+  const initial = {
+    version: 1,
+    network: 'base-sepolia',
+    chainId: '84532',
+    contract: CONTRACT,
+    deployer: '0x' + '55'.repeat(20),
+    owner: oldOwner,
+    arbiter: oldOwner,
+    treasury: oldOwner,
+    validators: null,
+    challengeWindow: null,
+    challengeBond: null,
+    settleGrace: null,
+    txHash: '0x' + 'ab'.repeat(32),
+    deployedAt: '2026-12-19T00:00:00.000Z',
+    updatedAt: '2026-12-19T00:00:00.000Z',
+    resumed: false,
+  };
+  fs.writeFileSync(recordPath, JSON.stringify(initial, null, 2) + '\n');
+  const execFileAsync = promisify(execFile);
+  try {
+    const dry = await execFileAsync(process.execPath, [
+      'scripts/evm-relayer.mjs', 'sync-record', '--record', recordPath, '--rpc', `http://127.0.0.1:${port}`, '--dry-run',
+    ]);
+    const dryOut = JSON.parse(dry.stdout);
+    assert.equal(dryOut.dryRun, true);
+    assert.equal(dryOut.changed, true);
+    assert.equal(dryOut.proposed.owner, owner);
+    assert.equal(dryOut.proposed.txHash, initial.txHash);
+    assert.deepEqual(JSON.parse(fs.readFileSync(recordPath, 'utf8')), initial);
+
+    const real = await execFileAsync(process.execPath, [
+      'scripts/evm-relayer.mjs', 'sync-record', '--record', recordPath, '--rpc', `http://127.0.0.1:${port}`,
+    ]);
+    const out = JSON.parse(real.stdout);
+    assert.equal(out.dryRun, false);
+    assert.equal(out.changes.validators.from, null);
+    const updated = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
+    assert.equal(updated.owner, owner);
+    assert.equal(updated.arbiter, arbiter);
+    assert.equal(updated.treasury, treasury);
+    assert.deepEqual(updated.validators, validators);
+    assert.equal(updated.challengeWindow, '3600');
+    assert.equal(updated.challengeBond, '1000000000000000');
+    assert.equal(updated.settleGrace, '600');
+    assert.equal(updated.deployer, initial.deployer);
+    assert.equal(updated.txHash, initial.txHash);
+    assert.equal(updated.deployedAt, initial.deployedAt);
+    assert.notEqual(updated.updatedAt, initial.updatedAt);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

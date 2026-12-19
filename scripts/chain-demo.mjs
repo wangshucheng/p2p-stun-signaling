@@ -195,6 +195,7 @@ export function runChainDemo({
     ledger: {
       sessionStatus: finalSession.status,
       escrowRemaining: finalSession.escrowRemaining,
+      hostRefund: finalSession.hostRefund,
       feesCollected: finalSession.feesCollected,
       playerViolations: finalSession.playerViolations.length,
       player0Balance: ledger.getAccount(p0.publicKey).balance.toString(),

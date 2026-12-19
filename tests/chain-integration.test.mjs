@@ -46,9 +46,10 @@ test('runChainDemo: full session -> selection -> genesis -> BFT duel -> EndBlock
   assert.equal(creditSum, totalReward);
   assert.equal(r.settlement.credits.reduce((a, c) => a + c.epochs, 0), r.blockCount);
   assert.equal(r.ledger.sessionStatus, 'settled');
-  assert.equal(r.ledger.escrowRemaining, (5000n - totalReward).toString());
+  assert.equal(r.ledger.escrowRemaining, '0');
+  assert.equal(r.ledger.hostRefund, (5000n - totalReward).toString());
   assert.equal(r.ledger.feesCollected, '15');
-  assert.equal(r.ledger.player0Balance, '990');
+  assert.equal(r.ledger.player0Balance, (990n + 5000n - totalReward).toString());
   assert.equal(r.ledger.player1Balance, '95');
   // client confirmed every block with zero mismatch/anomaly
   assert.equal(r.client.confirmedEpoch, r.blockCount - 1);

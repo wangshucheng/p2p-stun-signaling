@@ -81,11 +81,11 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.11.0
-      - name: Foundry test (53 test + 2 invariant = 55 cases)
+      - name: Foundry test (62 test + 2 invariant = 64 cases)
         run: forge test --match-path "test/foundry/*" -vv
-      - name: Deploy/governance/dispute/arbitration E2E (anvil, 148 assertions)
+      - name: Deploy/governance/dispute/arbitration E2E (anvil, 180 assertions)
         run: npm run e2e:evm:admin-dispute
-      - name: 4-browser duel + browser signing panel + on-chain settle (anvil)
+      - name: 4-browser duel + browser signing panel + on-chain settle (anvil, 106 assertions)
         run: npm run e2e:chain:evm:local
 
   postgres-e2e:

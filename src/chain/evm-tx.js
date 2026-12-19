@@ -93,7 +93,7 @@ function encodeBytesArray(items) {
 export const FUNCTION_SIGNATURES = Object.freeze({
   open: 'open(bytes16,bytes32,bytes32,address,uint32,uint128,uint128,uint128,uint128)',
   join: 'join(bytes16)',
-  settle: 'settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8),bytes[])',
+  settle: `settle(bytes16,${SETTLEMENT_TUPLE_TYPE},bytes[])`,
   challenge: 'challenge(bytes16,bytes32)',
   expire: 'expire(bytes16)',
   withdraw: 'withdraw()',

@@ -156,6 +156,9 @@ for (const rel of [
   'docs/evm-l2-settlement.md', 'docs/positioning.md', 'deployments/README.md', 'deployments/base-sepolia.example.json',
   'contracts/PummelSettlement.sol', 'test/foundry/PummelSettlement.t.sol',
   'src/chain/evm-descriptor.js', 'src/chain/backup-crypto.js',
+  'src/chain/evm-mainnet-gate.js', 'tests/chain-evm-mainnet-gate.test.mjs',
+  'docs/mainnet-readiness.md', 'docs/audit-readiness-package.md', 'docs/safe-key-management.md',
+  'deployments/base-mainnet.example.json', 'deployments/mainnet-attestation.example.json',
   'scripts/e2e-chain-evm-local.mjs', 'scripts/e2e-evm-admin-dispute.mjs', 'scripts/lib/local-evm.mjs',
   'scripts/lib/e2e-evm-stage.mjs', 'src/chain/consensus-config.js', 'src/chain/consensus-sync.js',
   'src/chain/room-chain-config.js', 'src/chain/room-chain-messaging.js',
@@ -205,14 +208,25 @@ check(chainE2eYml.includes('schedule:') && chainE2eYml.includes('cron:'), 'chain
 check(chainE2eYml.includes('pull_request:') && chainE2eYml.includes('workflow_dispatch:'), 'chain-e2e workflow supports PR + manual dispatch');
 
 // ---- 5c. EVM commands + safety flags ---------------------------------------
-for (const script of ['e2e:chain:evm:local', 'e2e:evm:admin-dispute', 'docs:check', 'evm:preflight:base-sepolia', 'lint', 'e2e:chain', 'e2e:chain:cross-input']) {
+for (const script of ['e2e:chain:evm:local', 'e2e:evm:admin-dispute', 'docs:check', 'evm:preflight:base-sepolia', 'evm:preflight:base-mainnet', 'lint', 'e2e:chain', 'e2e:chain:cross-input']) {
   check(typeof pkg.scripts[script] === 'string', `package.json defines script ${script}`);
 }
 check(pkg.scripts['e2e:chain:evm:local'].includes('e2e-chain-evm-local.mjs'), 'local EVM E2E script wiring');
 check(pkg.scripts['e2e:evm:admin-dispute'].includes('e2e-evm-admin-dispute.mjs'), 'admin/dispute E2E script wiring');
-for (const cmd of ['npm run e2e:chain:evm:local', 'npm run e2e:evm:admin-dispute', 'npm run docs:check', 'npm run evm:preflight:base-sepolia']) {
+for (const cmd of ['npm run e2e:chain:evm:local', 'npm run e2e:evm:admin-dispute', 'npm run docs:check', 'npm run evm:preflight:base-sepolia', 'npm run evm:preflight:base-mainnet']) {
   check(readme.includes(cmd), `README documents ${cmd}`);
 }
+check(readme.includes('--mainnet-ack') && evmDoc.includes('--mainnet-ack') && deployReadme.includes('--mainnet-ack'), 'mainnet ack gate documented');
+check(readme.includes('docs/mainnet-readiness.md') && evmDoc.includes('mainnet-readiness.md') && deployReadme.includes('docs/mainnet-readiness.md'), 'mainnet readiness handbook cross-linked');
+check(evmDoc.includes('§13.8') && evmDoc.includes('governance-calldata') && readme.includes('governance-calldata'), 'mainnet gate + Safe calldata export documented');
+check(readme.includes('docs/audit-readiness-package.md') && readme.includes('docs/safe-key-management.md'), 'README links audit package + Safe key management runbook');
+check(read('docs/mainnet-readiness.md').includes('docs/audit-readiness-package.md') && read('docs/mainnet-readiness.md').includes('docs/safe-key-management.md'), 'mainnet readiness handbook links audit package + Safe runbook');
+check(read('docs/audit-readiness-package.md').includes('b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4'), 'audit package binds current artifact sourceSha256');
+check(read('docs/safe-key-management.md').includes('governance-calldata') && read('docs/safe-key-management.md').includes('transferOwnership'), 'Safe runbook covers governance-calldata + immutable owner');
+check(read('docs/safe-key-management.md').includes('safe-calldata') && read('docs/safe-key-management.md').includes('sync-record'), 'Safe runbook documents safe-calldata + sync-record');
+check(evmDoc.includes('sync-record') && readme.includes('sync-record'), 'README + evm doc document sync-record');
+check(!deployReadme.includes('--key "$DEPLOYER_KEY"'), 'deployments README avoids argv/plain --key in Base Sepolia steps');
+check(readme.includes('--key-env') && deployReadme.includes('--key-env') && evmDoc.includes('--key-env'), 'env/file key input documented');
 check(readme.includes('--record') && evmDoc.includes('--record') && deployReadme.includes('--record'), 'deploy record flag documented');
 check(readme.includes('--encrypt') && readme.includes('rekey') && deployReadme.length > 0, 'backup encryption + rekey documented');
 check(readme.includes('?evmSign=1') || readme.includes('evmSign=1'), 'README documents evmSign gating');
@@ -228,6 +242,36 @@ const exampleText = JSON.stringify(example).toLowerCase();
 check(!exampleText.includes('private') && !exampleText.includes('secret') && !exampleText.includes('passphrase'), 'deployment record example carries no secret fields');
 check(deployReadme.includes('不含私钥') && deployReadme.includes('--force-redeploy'), 'deployments README documents secret-free record + force redeploy');
 check(deployReadme.includes('有资金的部署私钥') && deployReadme.includes('base-sepolia.json'), 'deployments README documents funded-key prerequisite + record path');
+
+// ---- 6b. mainnet example templates + attestation placeholder safety --------
+const mainnetExample = JSON.parse(read('deployments/base-mainnet.example.json'));
+check(
+  mainnetExample.version === 1 && mainnetExample.network === 'base-mainnet' && mainnetExample.chainId === '8453',
+  'mainnet deployment example version/network/chainId = base-mainnet/8453',
+);
+for (const field of ['contract', 'deployedAt', 'updatedAt', 'txHash', 'resumed', 'mainnetGate']) {
+  check(Object.prototype.hasOwnProperty.call(mainnetExample, field), `mainnet deployment example field ${field}`);
+}
+const attExample = JSON.parse(read('deployments/mainnet-attestation.example.json'));
+const artifactMeta = JSON.parse(read('contracts/PummelSettlement.artifact.json'));
+check(
+  attExample.version === 1 && attExample.network === 'base-mainnet' && attExample.chainId === '8453',
+  'mainnet attestation example version/network/chainId = base-mainnet/8453',
+);
+check(
+  attExample.artifactSourceSha256 === artifactMeta.sourceSha256,
+  'mainnet attestation example binds the current artifact sourceSha256',
+);
+check(
+  attExample.audit?.completed === false && attExample.independentReview?.completed === false
+  && attExample.keyManagement?.independent === false,
+  'mainnet attestation example ships with every completed/independent flag false',
+);
+const mainnetTemplateText = JSON.stringify([mainnetExample, attExample]).toLowerCase();
+check(
+  !mainnetTemplateText.includes('private') && !mainnetTemplateText.includes('secret') && !mainnetTemplateText.includes('passphrase'),
+  'mainnet templates carry no secret fields',
+);
 
 // ---- report ----------------------------------------------------------------
 if (failures.length) {

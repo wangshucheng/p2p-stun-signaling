@@ -13,6 +13,9 @@ interface Vm {
     function chainId(uint256 newChainId) external;
     function addr(uint256 privateKey) external returns (address);
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
+    function recordLogs() external;
+    struct Log { bytes32[] topics; bytes data; address emitter; }
+    function getRecordedLogs() external returns (Log[] memory);
 }
 
 contract RejectingReceiver {
@@ -678,20 +681,28 @@ contract PummelSettlementTest {
         bytes16 sid = _openDefault();
         _joinDefault(sid);
         uint256 esc = app.escrowOf(sid);
+        _eq(esc, uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE) + uint256(FEE_JOIN));
 
         vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
         vm.prank(RELAYER);
         app.expire(sid);
 
         _eq(_state(sid), uint8(PummelSettlement.State.Cancelled));
-        _eq(app.credit(HOST), esc);
+        // Active expiry splits the refund: feeJoin returns to player1 (matches the
+        // off-chain LedgerService.cancelSession), the remaining escrow returns to host.
+        _eq(app.credit(PLAYER1), FEE_JOIN);
+        _eq(app.credit(HOST), esc - uint256(FEE_JOIN));
 
         vm.prank(HOST);
         app.withdraw();
-        // escrow after join = open cost (paid by host) + feeJoin (paid by player1);
-        // expire refunds the full escrow to host, so host ends +FEE_JOIN above its HOST_MINT float.
-        _eq(app.points(HOST), HOST_MINT + uint256(FEE_JOIN));
+        vm.prank(PLAYER1);
+        app.withdraw();
+        // host paid rewardBudget + prize + feeCreate at open and gets the full escrow back on
+        // expiry (feeCreate is refunded on cancel); player1 gets its feeJoin back: no fee is burned.
+        _eq(app.points(HOST), uint256(HOST_MINT));
+        _eq(app.points(PLAYER1), uint256(PLAYER1_MINT));
         _eq(app.credit(HOST), 0);
+        _eq(app.credit(PLAYER1), 0);
         _eq(address(app).balance, 0);
     }
 
@@ -778,13 +789,14 @@ contract PummelSettlementTest {
         app.resolveDispute(sid, true, st);
 
         _eq(_state(sid), uint8(PummelSettlement.State.Cancelled));
+        // cancelled Active session: host gets escrow - feeJoin, player1 gets its join fee back
         _eq(
             app.credit(HOST),
-            uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE) + uint256(FEE_JOIN)
+            uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)
         );
+        _eq(app.credit(PLAYER1), FEE_JOIN);
         _eq(app.credit(CHALLENGER), BOND);
         _eq(app.credit(TREASURY), 0);
-        _eq(app.credit(PLAYER1), 0);
     }
 
     function testChallengeRejectedSettlesAndForfeitsBond() public {
@@ -893,7 +905,11 @@ contract PummelSettlementTest {
         bytes16 sid = _openDefault();
         _joinDefault(sid);
         PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        // result=1 (audit-freeze) is not a normal result: certificate carries no prize/winner
+        // (buildEvmSettlement zeroes them the same way); the arbiter distributes in resolveFrozen.
         st.result = 1;
+        st.prize = 0;
+        st.winner = 2;
         bytes32 digest = app.settlementDigest(st);
         bytes[] memory sigs = _sigs3(digest);
 
@@ -926,14 +942,17 @@ contract PummelSettlementTest {
         _joinDefault(sid);
         PummelSettlement.Settlement memory st = _defaultSettlement(sid);
         st.result = 1;
+        st.prize = 0;
+        st.winner = 2;
         bytes32 digest = app.settlementDigest(st);
         bytes[] memory sigs = _sigs3(digest);
         vm.prank(RELAYER);
         app.settle(sid, st, sigs);
 
-        uint128[4] memory big = [uint128(5e16 + 1), uint128(0), uint128(0), uint128(0)];
+        // rewards above the host's rewardBudget are rejected even though they fit in escrow
+        uint128[4] memory big = [uint128(REWARD_BUDGET + 1), uint128(0), uint128(0), uint128(0)];
         vm.prank(ARBITER);
-        vm.expectRevert(PummelSettlement.Overdraw.selector);
+        vm.expectRevert(PummelSettlement.RewardsExceedBudget.selector);
         app.resolveFrozen(sid, big, 0, 2);
 
         uint128[4] memory ok = [uint128(0), uint128(0), uint128(0), uint128(0)];
@@ -1181,10 +1200,13 @@ contract PummelSettlementTest {
 
         uint256 esc = app.escrowOf(sid);
         uint256 fee = uint256(st.totalFee);
-        uint256 pool = esc - fee - uint256(st.prize);
-        uint256 bad = pool + 1 + (uint256(extra) % 1e30);
-        if (bad > type(uint128).max) bad = type(uint128).max;
-        st.rewards[0] = uint128(bad);
+        uint256 pool = esc - fee - uint256(st.prize); // == rewardBudget
+        // Rewards are capped at rewardBudget now, so Overdraw is triggered through prize alone.
+        st.rewards[0] = uint128(pool);
+        uint256 badPrize = uint256(st.prize) + pool + 1 + (uint256(extra) % 1e30);
+        if (badPrize > type(uint128).max) badPrize = type(uint128).max;
+        st.prize = uint128(badPrize);
+        st.winner = 1;
 
         bytes32 digest = app.settlementDigest(st);
         bytes[] memory sigs = _sigs3(digest);
@@ -1192,8 +1214,221 @@ contract PummelSettlementTest {
         vm.expectRevert(PummelSettlement.Overdraw.selector);
         app.settle(sid, st, sigs);
     }
-}
 
+    // ------------------------------------------------------------------
+    // Regression: governance parameter snapshots (P0)
+    // ------------------------------------------------------------------
+
+    function testChallengeWindowSnapshottedAtOpen() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _pendingSetup();
+        // Live window drops to 0 after the proposal; the in-flight session keeps WINDOW.
+        vm.prank(OWNER);
+        app.setChallengeConfig(0, BOND);
+        bytes[] memory none = new bytes[](0);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PendingNotMature.selector);
+        app.settle(sid, st, none);
+
+        // Challenge still works under the session's snapshot window.
+        vm.prank(CHALLENGER);
+        app.challenge(sid, keccak256("evidence"));
+        _eq(_state(sid), uint8(PummelSettlement.State.Disputed));
+    }
+
+    function testSettleGraceSnapshottedAtOpen() public {
+        vm.prank(OWNER);
+        app.setSettleGrace(1 days);
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        vm.warp(uint256(block.timestamp) + 1 hours + 2); // past deadline, inside grace
+
+        // Owner zeroes the live grace: the session's snapshot still protects both sides.
+        vm.prank(OWNER);
+        app.setSettleGrace(0);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.NotExpired.selector);
+        app.expire(sid);
+
+        // Settlement is still accepted inside the snapshotted grace.
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        vm.prank(RELAYER);
+        app.settle(sid, st, _sigs3(digest));
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+
+        // And expiry only opens after the snapshotted grace passes.
+        bytes16 sid2 = bytes16(keccak256("session-grace-2"));
+        _open(sid2, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
+        vm.prank(RELAYER);
+        app.expire(sid2);
+        _eq(_state(sid2), uint8(PummelSettlement.State.Cancelled));
+    }
+
+    function testChallengeBondSnapshottedAtOpen() public {
+        (bytes16 sid, ) = _pendingSetup();
+        // Owner raises the live bond 10x after the session was opened.
+        vm.prank(OWNER);
+        app.setChallengeConfig(WINDOW, BOND * 10);
+        uint256 before = app.points(CHALLENGER);
+        vm.prank(CHALLENGER);
+        app.challenge(sid, keccak256("evidence"));
+        _eq(app.getSession(sid).bond, BOND);
+        _eq(before - app.points(CHALLENGER), BOND);
+    }
+
+    // ------------------------------------------------------------------
+    // Regression: event widths and certificate events (P0/P1)
+    // ------------------------------------------------------------------
+
+    function _findLog(Vm.Log[] memory logs, bytes32 topic) internal pure returns (Vm.Log memory) {
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].topics.length > 0 && logs[i].topics[0] == topic) return logs[i];
+        }
+        revert AssertFailed();
+    }
+
+    function _word(bytes memory data, uint256 i) internal pure returns (bytes32 w) {
+        assembly {
+            w := mload(add(add(data, 32), mul(i, 32)))
+        }
+    }
+
+    function testCancelEventRefundIsUint256() public {
+        uint256 huge = uint256(type(uint128).max);
+        vm.prank(OWNER);
+        app.mintPoints(HOST, huge + 100);
+        bytes16 sid = bytes16(keccak256("session-big-escrow"));
+        // escrow = (2^128-1) + 1 + 1 = 2^128 + 1: overflows uint128
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), type(uint128).max, 1, 1, 0);
+        uint256 esc = app.escrowOf(sid);
+        _eq(esc, huge + 2);
+        _ok(esc > huge);
+
+        vm.warp(uint256(block.timestamp) + 1 hours + 1 days + 1);
+        vm.recordLogs();
+        app.expire(sid);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        Vm.Log memory ev = _findLog(logs, keccak256("SessionCancelled(bytes16,address,uint256)"));
+        _eq(uint256(_word(ev.data, 0)), esc); // full uint256 amount, no truncation
+        _eq(app.credit(HOST), esc);
+    }
+
+    function testSettleWithFeesAboveUint64() public {
+        uint128 bigFee = uint128(uint256(1) << 64); // 2^64 > uint64 max
+        vm.prank(OWNER);
+        app.mintPoints(HOST, uint256(bigFee) + 1e20);
+        bytes16 sid = bytes16(keccak256("session-big-fee"));
+        // feeJoin == 0 -> auto Active at open
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, 0, bigFee, 0);
+
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.prize = 0;
+        st.winner = 0;
+        st.totalFee = bigFee; // previously impossible: uint64 field could not hold feeCreate + feeJoin
+        bytes32 digest = app.settlementDigest(st);
+        vm.prank(RELAYER);
+        app.settle(sid, st, _sigs3(digest));
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.credit(TREASURY), bigFee);
+    }
+
+    function testRewardsAboveRewardBudgetRevertOnSettle() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.prize = 0;
+        st.winner = 0;
+        st.rewards[0] = REWARD_BUDGET + 1; // fits in escrow, but exceeds the host's rewardBudget
+        st.rewards[1] = 0;
+        st.rewards[2] = 0;
+        bytes32 digest = app.settlementDigest(st);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.RewardsExceedBudget.selector);
+        app.settle(sid, st, _sigs3(digest));
+    }
+
+    function testNonNormalResultWithPrizeReverts() public {
+        bytes16 sid = _openDefault();
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory draw = _defaultSettlement(sid);
+        draw.result = 2;
+        draw.prize = PRIZE; // draw must not carry a prize
+        draw.winner = 1;
+        bytes32 digest = app.settlementDigest(draw);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PrizeWithoutWinner.selector);
+        app.settle(sid, draw, _sigs3(digest));
+
+        PummelSettlement.Settlement memory frozen = _defaultSettlement(sid);
+        frozen.result = 1;
+        frozen.prize = PRIZE; // audit-freeze must not carry a prize either
+        frozen.winner = 2;
+        bytes32 digest2 = app.settlementDigest(frozen);
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.PrizeWithoutWinner.selector);
+        app.settle(sid, frozen, _sigs3(digest2));
+    }
+
+    function testProposalEventCarriesCertificate() public {
+        vm.prank(OWNER);
+        app.setChallengeConfig(WINDOW, BOND);
+        bytes16 sid = bytes16(keccak256("session-proposal-event"));
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        bytes32 digest = app.settlementDigest(st);
+        bytes[] memory sigs = _sigs3(digest);
+        vm.recordLogs();
+        vm.prank(RELAYER);
+        app.settle(sid, st, sigs);
+        Vm.Log memory proposed = _findLog(
+            vm.getRecordedLogs(),
+            keccak256("SettlementProposed(bytes16,bytes32,uint32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))")
+        );
+        // non-indexed: digest(1) + pendingAt(1) + Settlement(13) = 15 words
+        _eq(proposed.data.length, 15 * 32);
+        _ok(_word(proposed.data, 0) == digest);
+        _eq(uint256(_word(proposed.data, 1)), block.timestamp);
+        _ok(_word(proposed.data, 2) == bytes32(st.sessionId));
+        _ok(_word(proposed.data, 13) == bytes32(uint256(1))); // winner = 1
+        _ok(_word(proposed.data, 14) == bytes32(0)); // result = 0
+    }
+
+    function testFrozenEventsCarryCertificate() public {
+        bytes16 sid = bytes16(keccak256("session-frozen-event"));
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        _joinDefault(sid);
+        PummelSettlement.Settlement memory st = _defaultSettlement(sid);
+        st.result = 1;
+        st.prize = 0;
+        st.winner = 2;
+        bytes32 digest = app.settlementDigest(st);
+        vm.recordLogs();
+        vm.prank(RELAYER);
+        app.settle(sid, st, _sigs3(digest));
+        Vm.Log memory frozen = _findLog(
+            vm.getRecordedLogs(),
+            keccak256("SessionFrozen(bytes16,bytes32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))")
+        );
+        // non-indexed: digest(1) + Settlement(13) = 14 words
+        _eq(frozen.data.length, 14 * 32);
+        _ok(_word(frozen.data, 0) == digest);
+        _ok(_word(frozen.data, 1) == bytes32(st.sessionId));
+
+        uint128[4] memory rw = [uint128(1e16), uint128(0), uint128(0), uint128(0)];
+        vm.recordLogs();
+        vm.prank(ARBITER);
+        app.resolveFrozen(sid, rw, 0, 2);
+        Vm.Log memory resolved = _findLog(
+            vm.getRecordedLogs(),
+            keccak256("FrozenResolved(bytes16,bytes32,uint128[4],uint128,uint8)")
+        );
+        _eq(resolved.data.length, 7 * 32);
+        _ok(_word(resolved.data, 0) == digest);
+    }
+}
 /// @notice Randomized action handler for the stateful solvency/conservation invariant.
 contract SettlementInvariantHandler {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -1285,7 +1520,7 @@ contract SettlementInvariantHandler {
         bytes16 sid = sids[idx];
         PummelSettlement.Session memory s = app.getSession(sid);
         if (s.state != PummelSettlement.State.Opened && s.state != PummelSettlement.State.Active) return;
-        if (block.timestamp <= uint256(s.deadline) + uint256(app.settleGrace())) return;
+        if (block.timestamp <= uint256(s.deadline) + uint256(s.settleGraceSnap)) return;
         app.expire(sid);
     }
 
@@ -1302,11 +1537,12 @@ contract SettlementInvariantHandler {
         bytes16 sid = sids[idx];
         PummelSettlement.Session memory sess = app.getSession(sid);
         if (sess.state != PummelSettlement.State.Active) return;
-        if (block.timestamp > uint256(sess.deadline) + uint256(app.settleGrace())) return;
+        if (block.timestamp > uint256(sess.deadline) + uint256(sess.settleGraceSnap)) return;
         uint256 esc = app.escrowOf(sid);
         uint256 fee = uint256(sess.feeCreate) + uint256(sess.feeJoin);
         if (esc < fee) return;
         uint256 avail = esc - fee;
+        uint256 rewardCap = uint256(sess.rewardBudget) / 4 + 1;
 
         PummelSettlement.Settlement memory st;
         st.sessionId = sid;
@@ -1314,12 +1550,16 @@ contract SettlementInvariantHandler {
         st.lastBlockHash = keccak256(abi.encodePacked(idx, block.timestamp));
         st.stateRoot = keccak256("state");
         st.headerRoot = keccak256("header");
-        st.rewards[0] = uint128(uint256(r0) % (avail / 4 + 1));
-        st.rewards[1] = uint128(uint256(r1) % (avail / 4 + 1));
+        st.rewards[0] = uint128(uint256(r0) % rewardCap);
+        st.rewards[1] = uint128(uint256(r1) % rewardCap);
         st.prize = uint128(uint256(prize) % (avail / 4 + 1));
-        st.totalFee = uint64(uint256(sess.feeCreate) + uint256(sess.feeJoin));
+        st.totalFee = uint128(uint256(sess.feeCreate) + uint256(sess.feeJoin));
         st.winner = st.prize > 0 ? (winner % 2) : 0;
         st.result = (result % 3 == 1) ? 1 : 0;
+        if (st.result == 1) {
+            st.prize = 0;
+            st.winner = 2;
+        }
         uint256 sum = uint256(st.rewards[0]) + uint256(st.rewards[1]) + uint256(st.prize);
         if (sum > avail) return;
 

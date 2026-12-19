@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "network": "base-sepolia",
+  "chainId": "84532",
+  "contract": "0x96ece69da4acede3cb17cb10e2d37350d59a2061",
+  "predictedContract": "0x96ece69da4acede3cb17cb10e2d37350d59a2061",
+  "deployer": "0x4c0e02591b087b9e90ee0e849c607e47f6112ff5",
+  "owner": "0x2d6652ee676a450d1a8c459fb385ef6bc5709441",
+  "arbiter": "0x1185b37b6eaedddfd1442c723b5ccf7692f30e3d",
+  "treasury": "0x2871dcb3efc4dc8fff6ef643e85844e4d92af6dd",
+  "validators": [
+    "0x9fb03a8aa28dee698093cd6c24989286bb18f35b",
+    "0x92118ba4c9f6e9a985c07f545b7148450247cbea",
+    "0x55f12478c6d6cb1b196cbdb879334f68b5081b12",
+    "0x60397f4edd40fdac4b69103f43ce41ca2fcbdeec"
+  ],
+  "challengeWindow": "3600",
+  "challengeBond": "1000000000000000",
+  "settleGrace": "600",
+  "txHash": "0x312e5be9e10708b22c3d98211431bbc000973d68b8ec328834bb003abe240c1d",
+  "deployedAt": "2026-12-19T10:47:42.059Z",
+  "updatedAt": "2026-12-19T10:48:29.885Z",
+  "resumed": false
+}

@@ -102,6 +102,7 @@ export function sessionView(s) {
     escrowRef: s.escrowRef,
     rewardBudget: s.rewardBudget.toString(),
     escrowRemaining: s.escrowRemaining.toString(),
+    hostRefund: (s.hostRefund || 0n).toString(),
     feeCreate: s.feeCreate.toString(),
     feeJoin: s.feeJoin.toString(),
     totalFee: s.totalFee.toString(),

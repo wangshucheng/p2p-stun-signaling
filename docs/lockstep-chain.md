@@ -439,9 +439,9 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken, linearizableReads=false
 ## 运行命令
 
 ```bash
-# 全量测试（非链 150 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约 5 项）+ 链测试 249 项 = 399 项）
+# 全量测试（非链 150 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约 5 项）+ 链测试 285 项 = 435 项）
 npm test
-npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（249 项 / 30 个测试文件）
+npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（285 项 / 34 个测试文件）
 
 # 静态站点（含 32 个浏览器安全链模块复制到 deploy-site/chain/）
 node scripts/build-site.mjs
