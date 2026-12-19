@@ -16,7 +16,7 @@ import { descriptorToJson } from './evm-descriptor.js';
 import { addressFromPrivateKey, signDigestHex } from './secp256k1.js';
 
 export const EVM_UI_DEFAULT_CHAIN_ID = 84532; // Base Sepolia
-export const EVM_UI_DEFAULT_REWARD_SCALE = 1000000000000n; // 1e12: 1 off-chain reward unit = 1e12 wei
+export const EVM_UI_DEFAULT_REWARD_SCALE = 1n; // 1: 1 off-chain point == 1 on-chain point (points-escrow mode)
 
 function normalizeStateRoot(stateRoot) {
   const clean = String(stateRoot === undefined || stateRoot === null ? '' : stateRoot).replace(/^0x/i, '').toLowerCase();
@@ -63,7 +63,7 @@ function normalizeContract(contract) {
  * @param {string} args.stateRoot    page tip stateRoot (32-byte hex, with or without 0x)
  * @param {string|number|bigint} args.chainId   target EVM chain id (e.g. 84532 Base Sepolia)
  * @param {string} args.contract     deployed PummelSettlement address
- * @param {string|number|bigint} [args.rewardScale] wei per off-chain reward unit (default 1e12)
+ * @param {string|number|bigint} [args.rewardScale] point multiplier per off-chain reward unit (default 1)
  * @returns {{ chainId: string, contract: string, descriptorJson: object, settlement: object, digest: string, stateRoot: string }}
  */
 export function buildBrowserSettlementBundle({ descriptor, payload, stateRoot, chainId, contract, rewardScale } = {}) {

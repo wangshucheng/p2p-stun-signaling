@@ -312,7 +312,7 @@ export function computeHeaderRoot(headers) {
  * @param {bigint|number|string} [args.feeJoin=5n]    must match the session opened on-chain
  * @param {bigint|number|string|null} [args.rewardBudget=null] defaults to rewardPerEpoch * 120 * rewardScale
  * @param {bigint|number|string} [args.rewardScale=1n] multiplier applied to reward amounts, prize and the
- *   default rewardBudget (e.g. 1e12 to turn whole-token reward units into wei)
+ *   default rewardBudget (points-escrow mode: default 1n keeps 1 ledger point == 1 on-chain point)
  *
  * @returns {{
  *   sessionId: string, lastEpoch: number, lastBlockHash: string, stateRoot: string,

@@ -3,19 +3,27 @@ pragma solidity ^0.8.24;
 
 /**
  * @title PummelSettlement
- * @notice Minimal EVM L2 settlement escrow for Pummel P2P lockstep duel sessions.
+ * @notice Minimal on-chain POINTS settlement escrow for Pummel P2P lockstep duel sessions.
  *
- * Design spec: docs/evm-l2-settlement.md (v3).
+ * Design spec: docs/evm-l2-settlement.md (v3, points-escrow mode).
+ *
+ * Escrow is denominated in internal non-transferable POINTS, not ETH and not an ERC-20:
+ *   - the contract holds no ETH (all functions are non-payable; plain ETH transfers revert);
+ *   - points enter circulation only through the owner-only demo faucet mintPoints(to, amount);
+ *   - `points[addr]` is the spendable balance, `credit[addr]` is the claimable balance that
+ *     withdraw() moves into points (no external transfer);
+ *   - points have no economic value, cannot be withdrawn/redeemed as an asset, and cannot be
+ *     transferred between accounts.
  *
  * Business entry points (4):
- *   open      - host creates a session and escrows rewardBudget + prize + feeCreate
+ *   open      - host creates a session and escrows rewardBudget + prize + feeCreate (points)
  *   join      - player1 joins and escrows feeJoin (skipped when feeJoin == 0)
  *   settle    - permissionless submission of a Settlement certificate signed by >= 3 of 4
- *               secp256k1 validators; pays out (or enters Pending when challengeWindow > 0)
- *   challenge - freezes a Pending settlement during the challenge window (posts a bond)
+ *               secp256k1 validators; credits payouts (or enters Pending when challengeWindow > 0)
+ *   challenge - freezes a Pending settlement during the challenge window (posts a point bond)
  *
  * Utility / governance (outside the 4 business entries):
- *   expire, withdraw, setValidators, setTreasury, setArbiter, setChallengeConfig,
+ *   mintPoints, expire, withdraw, setValidators, setTreasury, setArbiter, setChallengeConfig,
  *   setSettleGrace, resolveDispute, resolveFrozen
  *
  * SECURITY: unaudited reference implementation. Off-chain lockstep chain keys
@@ -102,7 +110,12 @@ contract PummelSettlement {
     // Private: an auto-generated public getter for the 18-field Session struct
     // triggers "stack too deep" under legacy codegen. Use getSession(sid) instead.
     mapping(bytes16 => Session) private sessions;
+    /// @notice Claimable points (settlement payouts, refunds, bonds) moved to `points` by withdraw().
     mapping(address => uint256) public credit;
+    /// @notice Spendable points balance. Escrow entries (open/join/challenge) are debited from here.
+    mapping(address => uint256) public points;
+    /// @notice Total points ever minted by the owner faucet; conservation anchor for invariants.
+    uint256 public totalMinted;
 
     // ------------------------------------------------------------------
     // Events
@@ -153,6 +166,7 @@ contract PummelSettlement {
     );
     event SessionCancelled(bytes16 indexed sid, address indexed to, uint128 refund);
     event Withdrawn(address indexed to, uint256 amount);
+    event PointsMinted(address indexed to, uint256 amount);
     event ValidatorsChanged(uint16 indexed valEpoch, address[4] validators);
     event TreasuryChanged(address treasury);
     event ArbiterChanged(address arbiter);
@@ -167,7 +181,8 @@ contract PummelSettlement {
     error NotArbiter();
     error BadState(uint8 state);
     error ZeroAddress();
-    error BadValue();
+    error BadAmount();
+    error InsufficientPoints();
     error BadDeadline();
     error BadSessionId();
     error BadPlayer();
@@ -189,12 +204,10 @@ contract PummelSettlement {
     error Overdraw();
     error PendingNotMature();
     error ChallengeClosed();
-    error BadBond();
     error BadEvidenceHash();
     error NotExpired();
     error Expired();
     error NoCredit();
-    error TransferFailed();
 
     // ------------------------------------------------------------------
     // Modifiers
@@ -259,6 +272,16 @@ contract PummelSettlement {
         emit SettleGraceChanged(grace);
     }
 
+    /// @notice Demo point faucet (owner-only). Points are non-transferable accounting units with
+    ///         no economic value; minting is the only way points enter circulation.
+    function mintPoints(address to, uint256 amount) external onlyOwner {
+        if (to == address(0)) revert ZeroAddress();
+        if (amount == 0) revert BadAmount();
+        points[to] += amount;
+        totalMinted += amount;
+        emit PointsMinted(to, amount);
+    }
+
     // ------------------------------------------------------------------
     // 4 business entry points
     // ------------------------------------------------------------------
@@ -273,8 +296,9 @@ contract PummelSettlement {
         uint128 prize,
         uint128 feeCreate,
         uint128 feeJoin
-    ) external payable {
+    ) external {
         _checkOpen(sid, player1, deadline, rewardBudget, prize, feeCreate);
+        points[msg.sender] -= uint256(rewardBudget) + uint256(prize) + uint256(feeCreate);
 
         bool joined_ = feeJoin == 0;
         Session storage sess = sessions[sid];
@@ -323,16 +347,18 @@ contract PummelSettlement {
         if (uint256(deadline) <= block.timestamp) revert BadDeadline();
         if (sessions[sid].state != State.None) revert SessionExists();
         if (validators[valEpoch][0] == address(0)) revert NoValidators();
-        if (msg.value != uint256(rewardBudget) + uint256(prize) + uint256(feeCreate)) {
-            revert BadValue();
+        if (points[msg.sender] < uint256(rewardBudget) + uint256(prize) + uint256(feeCreate)) {
+            revert InsufficientPoints();
         }
     }
 
-    function join(bytes16 sid) external payable {
+    function join(bytes16 sid) external {
         Session storage sess = sessions[sid];
         if (sess.state != State.Opened) revert BadState(uint8(sess.state));
         if (msg.sender != sess.player1) revert BadPlayer();
-        if (msg.value != uint256(sess.feeJoin)) revert BadValue();
+        uint256 fee = uint256(sess.feeJoin);
+        if (points[msg.sender] < fee) revert InsufficientPoints();
+        points[msg.sender] -= fee;
 
         sess.joined = true;
         sess.state = State.Active;
@@ -381,20 +407,22 @@ contract PummelSettlement {
         _execute(sid, sess, s, digest, sess.pendingValidSigs);
     }
 
-    function challenge(bytes16 sid, bytes32 evidenceHash) external payable {
+    function challenge(bytes16 sid, bytes32 evidenceHash) external {
         Session storage sess = sessions[sid];
         if (sess.state != State.Pending) revert BadState(uint8(sess.state));
         if (block.timestamp >= uint256(sess.pendingAt) + uint256(challengeWindow)) {
             revert ChallengeClosed();
         }
         if (evidenceHash == bytes32(0)) revert BadEvidenceHash();
-        if (msg.value != challengeBond) revert BadBond();
+        uint256 bond = challengeBond;
+        if (points[msg.sender] < bond) revert InsufficientPoints();
+        points[msg.sender] -= bond;
 
         sess.state = State.Disputed;
         sess.challenger = msg.sender;
-        sess.bond = msg.value;
+        sess.bond = bond;
         sess.evidenceHash = evidenceHash;
-        emit SessionChallenged(sid, msg.sender, evidenceHash, msg.value);
+        emit SessionChallenged(sid, msg.sender, evidenceHash, bond);
     }
 
     // ------------------------------------------------------------------
@@ -415,13 +443,13 @@ contract PummelSettlement {
         emit SessionCancelled(sid, sess.host, uint128(esc));
     }
 
-    /// @notice Pull payment. Credits are zeroed before the transfer (checks-effects-interactions).
+    /// @notice Claims credited points into the spendable point balance (credit -> points).
+    ///         No asset is transferred: the contract holds no ETH and no token.
     function withdraw() external {
         uint256 amount = credit[msg.sender];
         if (amount == 0) revert NoCredit();
         credit[msg.sender] = 0;
-        (bool ok, ) = payable(msg.sender).call{value: amount}("");
-        if (!ok) revert TransferFailed();
+        points[msg.sender] += amount;
         emit Withdrawn(msg.sender, amount);
     }
 

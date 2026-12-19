@@ -22,6 +22,9 @@ import {
   encodeSettleCalldata,
   encodeWithdrawCalldata,
   encodeChallengeCalldata,
+  encodeMintPointsCalldata,
+  encodePointsCalldata,
+  encodeTotalMintedCalldata,
   encodeResolveDisputeCalldata,
   encodeResolveFrozenCalldata,
   encodeSetValidatorsCalldata,
@@ -384,11 +387,12 @@ test('EvmRelayer.openSession: estimates gas, signs EIP-1559 locally, broadcasts,
   const est = client.calls[1].params[0];
   assert.equal(est.from, ADDR1);
   assert.equal(est.to, CONTRACT);
-  assert.equal(est.value, '0x' + (32010n).toString(16)); // rewardBudget + prize + feeCreate
+  // points-escrow contract: never carries ETH value; open escrows rewardBudget + prize + feeCreate points
+  assert.equal(est.value, '0x0');
   assert.equal(est.data, '0x' + bytesToHex(encodeOpenCalldata(params)));
   assert.deepEqual(client.calls[4].params, [ADDR1, 'pending']);
 
-  assert.equal(res.value, 32010n);
+  assert.equal(res.value, 0n);
   assert.equal(res.chainId, '31337');
   assert.equal(res.nonce, 5n);
   assert.equal(res.gasLimit, 100000n * 125n / 100n + 5000n); // estimate + 25% + 5000
@@ -406,13 +410,13 @@ test('EvmRelayer domain calls: join / settle / challenge / expire / withdraw / s
     return { client, relayer: new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 }) };
   };
 
-  // join: value == feeJoin
+  // join: value 0 (feeJoin is debited from player1's spendable points on-chain); data matches encoder
   {
     const { client, relayer } = mk();
-    const res = await relayer.joinSession({ sid: SID, feeJoin: 5n }, { pollMs: 1 });
-    assert.equal(res.value, 5n);
+    const res = await relayer.joinSession({ sid: SID }, { pollMs: 1 });
+    assert.equal(res.value, 0n);
     assert.equal(res.data, '0x' + bytesToHex(encodeJoinCalldata({ sid: SID })));
-    assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x5');
+    assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x0');
   }
   // settle: value 0, calldata == encodeSettleCalldata with 3 sigs
   {
@@ -426,13 +430,29 @@ test('EvmRelayer domain calls: join / settle / challenge / expire / withdraw / s
     assert.equal(hexToBytes(res.data).length, 996);
     assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x0');
   }
-  // challenge: value == bond; data matches encoder
+  // challenge: value 0 (bond is debited from the caller's spendable points on-chain); data matches encoder
   {
-    const { relayer } = mk();
+    const { client, relayer } = mk();
     const ev = '0x' + 'ee'.repeat(32);
-    const res = await relayer.challengeSession({ sid: SID, evidenceHash: ev, bond: 10n ** 16n }, { pollMs: 1 });
-    assert.equal(res.value, 10n ** 16n);
+    const res = await relayer.challengeSession({ sid: SID, evidenceHash: ev }, { pollMs: 1 });
+    assert.equal(res.value, 0n);
     assert.equal(res.data, '0x' + bytesToHex(encodeChallengeCalldata({ sid: SID, evidenceHash: ev })));
+    assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x0');
+  }
+  // mintPoints: owner-only faucet tx; points / totalMinted: view encoders
+  {
+    const { client, relayer } = mk();
+    const to = '0x' + 'ab'.repeat(20);
+    const mp = await relayer.mintPoints(to, 1234n, { pollMs: 1 });
+    assert.equal(mp.value, 0n);
+    assert.equal(mp.data, '0x' + bytesToHex(encodeMintPointsCalldata(to, 1234n)));
+    assert.equal(mp.data.slice(0, 10), SELECTORS.mintPoints);
+    assert.equal(client.calls.find((c) => c.method === 'eth_estimateGas').params[0].value, '0x0');
+    assert.equal(await relayer.getPoints(to), 0n); // MockClient returns 32 zero bytes
+    assert.equal(await relayer.getTotalMinted(), 0n);
+    const views = client.calls.filter((c) => c.method === 'eth_call').map((c) => c.params[0].data);
+    assert.ok(views.includes('0x' + bytesToHex(encodePointsCalldata(to))));
+    assert.ok(views.includes('0x' + bytesToHex(encodeTotalMintedCalldata())));
   }
   // expire / withdraw / admin calls: value 0 and expected selectors
   {
@@ -664,7 +684,12 @@ test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard art
   const code = extractArtifactBytecode(art);
   assert.match(code, /^0x[0-9a-f]+$/);
   assert.equal(code, art.bytecode);
-  assert.equal((code.length - 2) / 2, 11932);
+  assert.equal((code.length - 2) / 2, 12147);
+  assert.equal(art.abi.length, 80);
+  assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'mintPoints'));
+  assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'points'));
+  assert.ok(!art.abi.some((x) => x.type === 'receive' || x.type === 'fallback'), 'points-escrow contract has no ETH entry point');
+  assert.ok(art.abi.filter((x) => x.type === 'function').every((x) => x.stateMutability !== 'payable'), 'no payable functions');
   assert.deepEqual(art.abi.find((x) => x.type === 'function' && x.name === 'resolveDispute').inputs.map((i) => i.type),
     ['bytes16', 'bool', 'tuple']);
   assert.equal(extractArtifactBytecode({ bytecode: { object: '0x60AB' } }), '0x60ab');

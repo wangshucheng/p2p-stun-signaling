@@ -9,6 +9,9 @@ import {
   encodeJoinCalldata,
   encodeSettleCalldata,
   encodeChallengeCalldata,
+  encodeMintPointsCalldata,
+  encodePointsCalldata,
+  encodeTotalMintedCalldata,
   encodeExpireCalldata,
   encodeWithdrawCalldata,
   encodeResolveDisputeCalldata,
@@ -82,6 +85,13 @@ test('function selectors match the PummelSettlement ABI (viem cross-checked)', (
   assert.equal(SELECTORS.credit, '0xd5d44d80');
   assert.equal(SELECTORS.valEpoch, '0x6f537ce2');
   assert.equal(SELECTORS.validators, '0x59eee25e');
+  // points-escrow additions (owner faucet + views); mutability changed but selectors are unchanged for existing fns
+  assert.equal(SELECTORS.mintPoints, '0x72d1dc94');
+  assert.equal(SELECTORS.points, '0x358b8166');
+  assert.equal(SELECTORS.totalMinted, '0xa2309ff8');
+  assert.equal(FUNCTION_SIGNATURES.mintPoints, 'mintPoints(address,uint256)');
+  assert.equal(FUNCTION_SIGNATURES.points, 'points(address)');
+  assert.equal(FUNCTION_SIGNATURES.totalMinted, 'totalMinted()');
   assert.deepEqual(functionSelector('withdraw()'), hexToBytes('0x3ccfd60b'));
   assert.equal(FUNCTION_SIGNATURES.settle,
     'settle(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint64,uint8,uint8),bytes[])');
@@ -222,6 +232,18 @@ test('challenge / expire / withdraw / admin calldata', () => {
   assert.equal(sg.length, 36);
   assert.equal(selector(sg), SELECTORS.setSettleGrace);
   assert.equal(word(sg, 0), padLeft((60n).toString(16)));
+
+  // mint-points (owner demo faucet): selector + address word + amount word, numeric strings accepted
+  const mpAddr = '0xAbCdEf0123456789aBcDeF0123456789AbCdEf01';
+  const mp = encodeMintPointsCalldata(mpAddr, 123456n);
+  assert.equal(mp.length, 68);
+  assert.equal(selector(mp), SELECTORS.mintPoints);
+  assert.equal(word(mp, 0), '000000000000000000000000' + mpAddr.slice(2).toLowerCase());
+  assert.equal(word(mp, 1), padLeft((123456n).toString(16)));
+  assert.deepEqual(encodeMintPointsCalldata(mpAddr, '123456'), mp);
+  assert.throws(() => encodeMintPointsCalldata('0x1234', 1n), TypeError);
+  assert.throws(() => encodeMintPointsCalldata(mpAddr, -1n), RangeError);
+  assert.throws(() => encodeMintPointsCalldata(mpAddr, 1n << 256n), RangeError);
 });
 
 test('view calldata encoders', () => {
@@ -255,6 +277,14 @@ test('view calldata encoders', () => {
   assert.equal(bytesToHex(encodeChallengeWindowCalldata()), '861a1412');
   assert.equal(bytesToHex(encodeChallengeBondCalldata()), '52305151');
   assert.equal(bytesToHex(encodeSettleGraceCalldata()), '12ae6491');
+
+  // points-escrow views: points(address) and totalMinted()
+  const pts = encodePointsCalldata('0x' + 'cd'.repeat(20));
+  assert.equal(pts.length, 36);
+  assert.equal(selector(pts), SELECTORS.points);
+  assert.equal(bytesToHex(pts), '358b8166' + '000000000000000000000000' + 'cd'.repeat(20));
+  assert.equal(bytesToHex(encodeTotalMintedCalldata()), 'a2309ff8');
+  assert.throws(() => encodePointsCalldata('0x12'), TypeError);
 });
 
 // ---------------------------------------------------------------------------

@@ -1,19 +1,23 @@
 /**
- * EVM relayer core for PummelSettlement — zero-dependency (JSON-RPC over fetch + local EIP-1559 signing).
+ * EVM relayer core for PummelSettlement (points-escrow mode) — zero-dependency
+ * (JSON-RPC over fetch + local EIP-1559 signing).
  *
  * Implements the relayer flow of docs/evm-l2-settlement.md §13.2:
+ *   funding  : owner mints demo points to participants via mintPoints(to, amount)
  *   pre-game : open(sid, rulesHash, genesisHash, player1, deadline, rewardBudget, prize, feeCreate, feeJoin)
- *   join     : player1 joins with value == feeJoin → session becomes Active
+ *              debits rewardBudget + prize + feeCreate points from the host (no ETH is sent)
+ *   join     : player1 spends feeJoin points → session becomes Active
  *   post-game: build Settlement from the room-chain settlement payload → collect ≥3 validator
  *              signatures over settlementDigest → settle(sid, s, sigs)
- *   admin    : setValidators / setTreasury / setArbiter / setChallengeConfig / setSettleGrace /
- *              challenge / expire / withdraw
+ *   admin    : mintPoints / setValidators / setTreasury / setArbiter / setChallengeConfig /
+ *              setSettleGrace / challenge / expire / withdraw (credit -> spendable points)
  *   arbiter  : resolveDispute (challenge upheld → cancel, or rejected → execute) /
  *              resolveFrozen (AUDIT_FREEZE distribution)
  *   deploy   : an EvmRelayer built WITHOUT `contract` can deploySettlement(artifact, owner, arbiter, treasury)
  *
- * One EvmRelayer instance == one sending key (msg.sender). Use `withKey()` to act as another
- * account (host opens, player1 joins, owner registers validators, relayer submits settle).
+ * The contract custodies internal points only: it is non-payable, holds no ETH and has no
+ * ERC-20 surface. One EvmRelayer instance == one sending key (msg.sender). Use `withKey()` to
+ * act as another account (host opens, player1 joins, owner mints points, relayer submits settle).
  * Works in browsers too (fetch + globalThis) as long as a `fetchImpl` / client is provided.
  */
 import { bytesToHex, hexToBytes } from './bytes.js';
@@ -40,8 +44,11 @@ import {
   encodeSetArbiterCalldata,
   encodeSetChallengeConfigCalldata,
   encodeSetSettleGraceCalldata,
+  encodeMintPointsCalldata,
   encodeEscrowOfCalldata,
   encodeCreditCalldata,
+  encodePointsCalldata,
+  encodeTotalMintedCalldata,
   encodeValEpochCalldata,
   encodeValidatorsCalldata,
   encodeTreasuryCalldata,
@@ -193,7 +200,8 @@ export { descriptorToJson, descriptorFromJson } from './evm-descriptor.js';
 
 /**
  * Build the `open(...)` arguments from a descriptor + host config.
- * rewardBudget defaults to rewardPerEpoch * 120 * rewardScale; prize is scaled too.
+ * rewardBudget defaults to rewardPerEpoch * 120 * rewardScale (points); prize is scaled too.
+ * rewardScale defaults to 1n (1 ledger point == 1 on-chain point).
  * Give `deadline` (unix seconds) or `ttlSecs` (+ optional `nowSec`).
  */
 export function buildOpenParams({
@@ -252,7 +260,7 @@ export function buildOpenParams({
   };
 }
 
-/** msg.value required by open(): rewardBudget + prize + feeCreate. */
+/** Points required by open(): rewardBudget + prize + feeCreate (debited from the host's points). */
 export function openValue(params) {
   return toBigInt(params.rewardBudget, 'rewardBudget')
     + toBigInt(params.prize ?? 0n, 'prize')
@@ -481,11 +489,11 @@ export class EvmRelayer {
 
   async openSession(params, opts = {}) {
     const data = encodeOpenCalldata(params);
-    return this.send({ data, value: openValue(params), ...opts });
+    return this.send({ data, value: 0n, ...opts });
   }
 
-  async joinSession({ sid, feeJoin = EVM_FEE_JOIN }, opts = {}) {
-    return this.send({ data: encodeJoinCalldata({ sid }), value: toBigInt(feeJoin, 'feeJoin'), ...opts });
+  async joinSession({ sid } = {}, opts = {}) {
+    return this.send({ data: encodeJoinCalldata({ sid }), value: 0n, ...opts });
   }
 
   async settleSession({ sid, settlement, sigs }, opts = {}) {
@@ -535,10 +543,10 @@ export class EvmRelayer {
     return { settlement, digest, signers, sigs: finalSigs, ...tx };
   }
 
-  async challengeSession({ sid, evidenceHash, bond }, opts = {}) {
+  async challengeSession({ sid, evidenceHash }, opts = {}) {
     return this.send({
       data: encodeChallengeCalldata({ sid, evidenceHash }),
-      value: toBigInt(bond, 'bond'),
+      value: 0n,
       ...opts,
     });
   }
@@ -581,6 +589,11 @@ export class EvmRelayer {
     return this.send({ data: encodeSetSettleGraceCalldata(grace), value: 0n, ...opts });
   }
 
+  /** Owner-only demo faucet: mint points to an address (no ETH involved). */
+  async mintPoints(to, amount, opts = {}) {
+    return this.send({ data: encodeMintPointsCalldata(to, amount), value: 0n, ...opts });
+  }
+
   // ---- read-only helpers --------------------------------------------------
 
   async callView(data) {
@@ -594,6 +607,15 @@ export class EvmRelayer {
 
   async getCredit(address) {
     return decodeUintWord(await this.callView(encodeCreditCalldata(address)));
+  }
+
+  /** Spendable points balance (open/join/challenge debit from here; withdraw() credits here). */
+  async getPoints(address) {
+    return decodeUintWord(await this.callView(encodePointsCalldata(address)));
+  }
+
+  async getTotalMinted() {
+    return decodeUintWord(await this.callView(encodeTotalMintedCalldata()));
   }
 
   async getValEpoch() {

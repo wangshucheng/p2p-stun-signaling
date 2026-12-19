@@ -26,6 +26,7 @@ contract RejectingReceiver {
 }
 
 /// @notice Foundry tests for PummelSettlement (spec: docs/evm-l2-settlement.md).
+///         Points-escrow mode: the contract holds no ETH and escrows internal point balances.
 ///         Run: forge test --match-path "test/foundry/*" -vvv
 contract PummelSettlementTest {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -46,11 +47,14 @@ contract PummelSettlementTest {
     uint256 internal constant VK2 = 0xA003;
     uint256 internal constant VK3 = 0xA004;
 
-    uint128 internal constant REWARD_BUDGET = 3e16; // 0.03 ether
-    uint128 internal constant PRIZE = 2e16; // 0.02 ether
+    uint128 internal constant REWARD_BUDGET = 3e16; // points (demo magnitude)
+    uint128 internal constant PRIZE = 2e16; // points
     uint128 internal constant FEE_CREATE = 10;
     uint128 internal constant FEE_JOIN = 5;
-    uint256 internal constant BOND = 0.01 ether;
+    uint256 internal constant BOND = 1e16; // points
+    uint256 internal constant HOST_MINT = 100e18;
+    uint256 internal constant PLAYER1_MINT = 10e18;
+    uint256 internal constant CHALLENGER_MINT = 10e18;
     uint32 internal constant WINDOW = 3600;
 
     bytes16 internal constant SID = bytes16(keccak256("session-1"));
@@ -66,16 +70,17 @@ contract PummelSettlementTest {
         VAL[2] = vm.addr(VK2);
         VAL[3] = vm.addr(VK3);
 
-        vm.deal(HOST, 100 ether);
-        vm.deal(PLAYER1, 10 ether);
-        vm.deal(CHALLENGER, 10 ether);
-        vm.deal(RELAYER, 1 ether);
-
         vm.warp(1_700_000_000);
 
         app = new PummelSettlement(OWNER, ARBITER, TREASURY);
         vm.prank(OWNER);
         app.setValidators(VAL);
+        vm.prank(OWNER);
+        app.mintPoints(HOST, HOST_MINT);
+        vm.prank(OWNER);
+        app.mintPoints(PLAYER1, PLAYER1_MINT);
+        vm.prank(OWNER);
+        app.mintPoints(CHALLENGER, CHALLENGER_MINT);
     }
 
     // ------------------------------------------------------------------
@@ -104,7 +109,7 @@ contract PummelSettlementTest {
         uint128 fj
     ) internal {
         vm.prank(HOST);
-        app.open{value: uint256(rb) + uint256(prize) + uint256(fc)}(
+        app.open(
             sid,
             keccak256("rules"),
             keccak256("genesis"),
@@ -124,7 +129,7 @@ contract PummelSettlementTest {
 
     function _joinDefault(bytes16 sid) internal {
         vm.prank(PLAYER1);
-        app.join{value: FEE_JOIN}(sid);
+        app.join(sid);
     }
 
     function _defaultSettlement(bytes16 sid)
@@ -188,7 +193,7 @@ contract PummelSettlementTest {
     {
         (sid, st) = _pendingSetup();
         vm.prank(CHALLENGER);
-        app.challenge{value: BOND}(sid, keccak256("evidence"));
+        app.challenge(sid, keccak256("evidence"));
     }
 
     // ------------------------------------------------------------------
@@ -219,11 +224,12 @@ contract PummelSettlementTest {
         _eq(app.credit(PLAYER1), PRIZE);
         _eq(app.credit(HOST), 5e15);
 
-        uint256 p1Before = PLAYER1.balance;
+        uint256 p1PointsBefore = app.points(PLAYER1);
         vm.prank(PLAYER1);
         app.withdraw();
-        _eq(PLAYER1.balance - p1Before, PRIZE);
+        _eq(app.points(PLAYER1) - p1PointsBefore, PRIZE);
         _eq(app.credit(PLAYER1), 0);
+        _eq(address(app).balance, 0);
 
         vm.prank(PLAYER1);
         vm.expectRevert(PummelSettlement.NoCredit.selector);
@@ -282,10 +288,32 @@ contract PummelSettlementTest {
     // open / join guards
     // ------------------------------------------------------------------
 
-    function testOpenRevertsOnBadValue() public {
-        vm.prank(HOST);
-        vm.expectRevert(PummelSettlement.BadValue.selector);
-        app.open{value: 1}(
+    function testOpenRevertsOnInsufficientPoints() public {
+        // Points mode is non-payable: sending ETH to open() reverts.
+        (bool sent, ) = address(app).call{value: 1}(
+            abi.encodeCall(
+                PummelSettlement.open,
+                (
+                    SID,
+                    keccak256("rules"),
+                    keccak256("genesis"),
+                    PLAYER1,
+                    uint32(block.timestamp + 100),
+                    REWARD_BUDGET,
+                    PRIZE,
+                    FEE_CREATE,
+                    FEE_JOIN
+                )
+            )
+        );
+        _ok(!sent);
+        _eq(address(app).balance, 0);
+
+        // An address with zero spendable points cannot fund the escrow.
+        address broke = address(0xBEEF);
+        vm.prank(broke);
+        vm.expectRevert(PummelSettlement.InsufficientPoints.selector);
+        app.open(
             SID,
             keccak256("rules"),
             keccak256("genesis"),
@@ -302,7 +330,7 @@ contract PummelSettlementTest {
         _openDefault();
         vm.prank(HOST);
         vm.expectRevert(PummelSettlement.SessionExists.selector);
-        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+        app.open(
             SID,
             keccak256("rules"),
             keccak256("genesis"),
@@ -318,7 +346,7 @@ contract PummelSettlementTest {
     function testOpenRevertsOnBadPlayer() public {
         vm.prank(HOST);
         vm.expectRevert(PummelSettlement.BadPlayer.selector);
-        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+        app.open(
             SID,
             keccak256("rules"),
             keccak256("genesis"),
@@ -334,7 +362,7 @@ contract PummelSettlementTest {
     function testOpenRevertsOnExpiredDeadline() public {
         vm.prank(HOST);
         vm.expectRevert(PummelSettlement.BadDeadline.selector);
-        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+        app.open(
             SID,
             keccak256("rules"),
             keccak256("genesis"),
@@ -350,7 +378,7 @@ contract PummelSettlementTest {
     function testOpenRevertsOnZeroSessionId() public {
         vm.prank(HOST);
         vm.expectRevert(PummelSettlement.BadSessionId.selector);
-        app.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+        app.open(
             bytes16(0),
             keccak256("rules"),
             keccak256("genesis"),
@@ -367,7 +395,7 @@ contract PummelSettlementTest {
         PummelSettlement fresh = new PummelSettlement(OWNER, ARBITER, TREASURY);
         vm.prank(HOST);
         vm.expectRevert(PummelSettlement.NoValidators.selector);
-        fresh.open{value: uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE)}(
+        fresh.open(
             SID,
             keccak256("rules"),
             keccak256("genesis"),
@@ -384,14 +412,15 @@ contract PummelSettlementTest {
         bytes16 sid = _openDefault();
         vm.prank(HOST);
         vm.expectRevert(PummelSettlement.BadPlayer.selector);
-        app.join{value: FEE_JOIN}(sid);
+        app.join(sid);
     }
 
-    function testJoinRevertsOnBadValue() public {
-        bytes16 sid = _openDefault();
-        vm.prank(PLAYER1);
-        vm.expectRevert(PummelSettlement.BadValue.selector);
-        app.join{value: FEE_JOIN + 1}(sid);
+    function testJoinRevertsOnInsufficientPoints() public {
+        address broke = address(0xBEEF); // no points minted
+        _open(SID, broke, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        vm.prank(broke);
+        vm.expectRevert(PummelSettlement.InsufficientPoints.selector);
+        app.join(SID);
     }
 
     function testJoinRevertsWhenAlreadyActive() public {
@@ -404,7 +433,7 @@ contract PummelSettlementTest {
                 uint8(PummelSettlement.State.Active)
             )
         );
-        app.join{value: FEE_JOIN}(sid);
+        app.join(sid);
     }
 
     // ------------------------------------------------------------------
@@ -659,9 +688,11 @@ contract PummelSettlementTest {
 
         vm.prank(HOST);
         app.withdraw();
-        // escrow after join = open value (paid by host) + feeJoin (paid by player1);
-        // expire refunds the full escrow to host, so host ends +FEE_JOIN above its 100 ether float.
-        _eq(HOST.balance, 100 ether + uint256(FEE_JOIN));
+        // escrow after join = open cost (paid by host) + feeJoin (paid by player1);
+        // expire refunds the full escrow to host, so host ends +FEE_JOIN above its HOST_MINT float.
+        _eq(app.points(HOST), HOST_MINT + uint256(FEE_JOIN));
+        _eq(app.credit(HOST), 0);
+        _eq(address(app).balance, 0);
     }
 
     function testExpireRefundsHostOpened() public {
@@ -776,15 +807,15 @@ contract PummelSettlementTest {
 
         vm.prank(CHALLENGER);
         vm.expectRevert(PummelSettlement.ChallengeClosed.selector);
-        app.challenge{value: BOND}(sid, keccak256("evidence"));
+        app.challenge(sid, keccak256("evidence"));
     }
 
-    function testChallengeRevertsOnWrongBond() public {
+    function testChallengeRevertsOnInsufficientPoints() public {
         (bytes16 sid, ) = _pendingSetup();
-
-        vm.prank(CHALLENGER);
-        vm.expectRevert(PummelSettlement.BadBond.selector);
-        app.challenge{value: BOND - 1}(sid, keccak256("evidence"));
+        address broke = address(0xCAFE); // no points minted
+        vm.prank(broke);
+        vm.expectRevert(PummelSettlement.InsufficientPoints.selector);
+        app.challenge(sid, keccak256("evidence"));
     }
 
     function testChallengeRevertsOnZeroEvidence() public {
@@ -792,7 +823,7 @@ contract PummelSettlementTest {
 
         vm.prank(CHALLENGER);
         vm.expectRevert(PummelSettlement.BadEvidenceHash.selector);
-        app.challenge{value: BOND}(sid, bytes32(0));
+        app.challenge(sid, bytes32(0));
     }
 
     function testChallengeRevertsWhenNotPending() public {
@@ -806,7 +837,7 @@ contract PummelSettlementTest {
                 uint8(PummelSettlement.State.Active)
             )
         );
-        app.challenge{value: BOND}(sid, keccak256("evidence"));
+        app.challenge(sid, keccak256("evidence"));
     }
 
     function testChallengeOnlyOnce() public {
@@ -819,7 +850,7 @@ contract PummelSettlementTest {
                 uint8(PummelSettlement.State.Disputed)
             )
         );
-        app.challenge{value: BOND}(sid, keccak256("evidence-2"));
+        app.challenge(sid, keccak256("evidence-2"));
     }
 
     function testResolveDisputeOnlyArbiter() public {
@@ -1009,6 +1040,25 @@ contract PummelSettlementTest {
         vm.expectRevert(PummelSettlement.NotOwner.selector);
         app.setTreasury(HOST);
 
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.mintPoints(HOST, 1);
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.ZeroAddress.selector);
+        app.mintPoints(address(0), 1);
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.BadAmount.selector);
+        app.mintPoints(HOST, 0);
+
+        uint256 mintedBefore = app.totalMinted();
+        uint256 hostPointsBefore = app.points(HOST);
+        vm.prank(OWNER);
+        app.mintPoints(HOST, 1000);
+        _eq(app.totalMinted() - mintedBefore, 1000);
+        _eq(app.points(HOST) - hostPointsBefore, 1000);
+
         vm.prank(OWNER);
         vm.expectRevert(PummelSettlement.ZeroAddress.selector);
         app.setTreasury(address(0));
@@ -1057,8 +1107,11 @@ contract PummelSettlementTest {
     // ------------------------------------------------------------------
 
     function testWithdrawFailureKeepsCredit() public {
+        // Repurposed for points mode: withdraw() only moves credit -> points, so a contract
+        // that rejects ETH still succeeds and the contract itself never holds ETH.
         RejectingReceiver rr = new RejectingReceiver();
-        vm.deal(address(rr), 1 ether);
+        vm.prank(OWNER);
+        app.mintPoints(address(rr), 100e18);
 
         bytes16 sid = SID;
         _open(
@@ -1071,7 +1124,7 @@ contract PummelSettlementTest {
             FEE_JOIN
         );
         vm.prank(address(rr));
-        app.join{value: FEE_JOIN}(sid);
+        app.join(sid);
 
         PummelSettlement.Settlement memory st = _defaultSettlement(sid);
         bytes32 digest = app.settlementDigest(st);
@@ -1080,9 +1133,11 @@ contract PummelSettlementTest {
         app.settle(sid, st, sigs);
         _eq(app.credit(address(rr)), PRIZE);
 
-        vm.expectRevert(PummelSettlement.TransferFailed.selector);
         rr.callWithdraw(app);
-        _eq(app.credit(address(rr)), PRIZE);
+        _eq(app.credit(address(rr)), 0);
+        _eq(app.points(address(rr)), 100e18 - uint256(FEE_JOIN) + uint256(PRIZE));
+        _eq(address(rr).balance, 0);
+        _eq(address(app).balance, 0);
     }
 
     // ------------------------------------------------------------------
@@ -1173,15 +1228,17 @@ contract SettlementInvariantHandler {
         actors.push(PLAYER1);
         actors.push(TREASURY);
         actors.push(CHALLENGER);
-        vm.deal(HOST, 1000 ether);
-        vm.deal(PLAYER1, 1000 ether);
-        vm.deal(CHALLENGER, 1000 ether);
-        vm.deal(RELAYER, 100 ether);
         app = new PummelSettlement(OWNER, ARBITER, TREASURY);
         vm.prank(OWNER);
         app.setValidators(val);
         vm.prank(OWNER);
         app.setChallengeConfig(WINDOW, BOND);
+        vm.prank(OWNER);
+        app.mintPoints(HOST, 1000e18);
+        vm.prank(OWNER);
+        app.mintPoints(PLAYER1, 1000e18);
+        vm.prank(OWNER);
+        app.mintPoints(CHALLENGER, 1000e18);
     }
 
     function sessionCount() external view returns (uint256) {
@@ -1198,13 +1255,14 @@ contract SettlementInvariantHandler {
 
     function openNew(uint128 rb, uint128 prize, uint128 fc, uint128 fj) external {
         if (sids.length >= 6) return;
-        uint128 a = uint128(uint256(rb) % 0.01 ether);
-        uint128 b = uint128(uint256(prize) % 0.01 ether);
-        uint128 c = uint128(uint256(fc) % 0.01 ether);
-        uint128 d = uint128(uint256(fj) % 0.01 ether);
+        uint128 a = uint128(uint256(rb) % 1e16);
+        uint128 b = uint128(uint256(prize) % 1e16);
+        uint128 c = uint128(uint256(fc) % 1e16);
+        uint128 d = uint128(uint256(fj) % 1e16);
+        if (app.points(HOST) < uint256(a) + uint256(b) + uint256(c)) return;
         bytes16 sid = bytes16(uint128(sids.length + 1));
         vm.prank(HOST);
-        app.open{value: uint256(a) + uint256(b) + uint256(c)}(
+        app.open(
             sid, keccak256("rules"), keccak256("genesis"), PLAYER1, uint32(block.timestamp + 1 days), a, b, c, d
         );
         sids.push(sid);
@@ -1215,8 +1273,9 @@ contract SettlementInvariantHandler {
         bytes16 sid = sids[idx];
         PummelSettlement.Session memory s = app.getSession(sid);
         if (s.state != PummelSettlement.State.Opened) return;
+        if (app.points(PLAYER1) < s.feeJoin) return;
         vm.prank(PLAYER1);
-        app.join{value: s.feeJoin}(sid);
+        app.join(sid);
     }
 
     function expireAt(uint256 idx, uint32 dt) external {
@@ -1283,8 +1342,9 @@ contract SettlementInvariantHandler {
         if (s.state != PummelSettlement.State.Pending) return;
         if (block.timestamp >= uint256(s.pendingAt) + uint256(WINDOW)) return;
         uint256 bond = app.challengeBond();
+        if (app.points(CHALLENGER) < bond) return;
         vm.prank(CHALLENGER);
-        app.challenge{value: bond}(sid, keccak256("evidence"));
+        app.challenge(sid, keccak256("evidence"));
     }
 
     function finalizeAt(uint256 idx) external {
@@ -1327,7 +1387,8 @@ contract SettlementInvariantHandler {
     }
 }
 
-/// @notice Stateful invariant: contract ETH balance exactly backs all credits plus every locked escrow/bond.
+/// @notice Stateful invariants: (1) totalMinted == spendable points + credits + locked escrow/bonds
+///         across every tracked actor; (2) the contract holds no ETH at all.
 contract PummelSettlementInvariantTest {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
@@ -1347,9 +1408,12 @@ contract PummelSettlementInvariantTest {
         return _targets;
     }
 
-    function _creditSum() internal view returns (uint256 total) {
+    function _balancedSum() internal view returns (uint256 total) {
         uint256 n = handler.actorCount();
-        for (uint256 i; i < n; ++i) total += app.credit(handler.actorAt(i));
+        for (uint256 i; i < n; ++i) {
+            address who = handler.actorAt(i);
+            total += app.points(who) + app.credit(who);
+        }
     }
 
     function _lockedSum() internal view returns (uint256 locked) {
@@ -1367,12 +1431,11 @@ contract PummelSettlementInvariantTest {
         }
     }
 
-    function invariant_BalanceBacksCreditsAndEscrow() public view {
-        uint256 rhs = _creditSum() + _lockedSum();
-        require(address(app).balance == rhs, "solvency invariant broken");
+    function invariant_PointsBackCreditsAndEscrow() public view {
+        require(app.totalMinted() == _balancedSum() + _lockedSum(), "points conservation broken");
     }
 
     function invariant_NoOrphanValue() public view {
-        require(address(app).balance >= _creditSum(), "credits insolvent");
+        require(address(app).balance == 0, "points-mode contract must hold no ETH");
     }
 }

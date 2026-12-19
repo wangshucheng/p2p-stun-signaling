@@ -39,7 +39,7 @@
 
 ## Base Sepolia 彩排手册
 
-前置条件：外部提供**有资金的部署私钥**（不得使用仓库任何由 `roomId` 推导的 dev 密钥），且账户在 Base Sepolia 有足够 ETH；Foundry 仅本地彩排需要（`forge`/`anvil`）。
+前置条件：外部提供**有资金的部署私钥**（不得使用仓库任何由 `roomId` 推导的 dev 密钥），且账户在 Base Sepolia 有足够 ETH；Foundry 仅本地彩排需要（`forge`/`anvil`）。注意：`PummelSettlement`（积分托管版）本身**不持有 ETH、无 payable 入口**，只托管无经济价值的内部积分；这里的 ETH 仅用于支付部署与治理交易的 gas，部署后需由 owner 用 relayer CLI `mint-points` 给参与地址发演示积分才能 `open/join/challenge`。
 
 1. **只读预检（可随时跑，不签名不广播）**
 

@@ -78,7 +78,7 @@ export function loadEvmConfig() {
     timeoutRaw: get('--evm-timeout-ms', 'E2E_EVM_TIMEOUT_MS'),
   };
   cfg.relayerKey = cfg.relayerKey || cfg.hostKey;
-  cfg.rewardScale = cfg.rewardScaleRaw ? BigInt(cfg.rewardScaleRaw) : 1000000000000n;
+  cfg.rewardScale = cfg.rewardScaleRaw ? BigInt(cfg.rewardScaleRaw) : 1n;
   if (cfg.rewardScale < 1n) throw new Error('--evm-reward-scale must be >= 1');
   cfg.ttlSecs = cfg.ttlRaw ? Number(cfg.ttlRaw) : 3600;
   if (!Number.isFinite(cfg.ttlSecs) || !(cfg.ttlSecs > 0)) throw new Error('--evm-ttl-secs must be > 0');
@@ -170,17 +170,38 @@ export async function evmPreGame(evm, descriptor) {
   const player1CreditBefore = await host.getCredit(player1.address);
   const treasuryBefore = await host.getCredit(treasuryAddr);
 
+  // Points-escrow mode: open/join debit spendable points. The owner faucet mints enough demo
+  // points for the host and player1; without --evm-owner-key the accounts must be pre-funded.
+  if (owner) {
+    const mintHost = openValue(openParams) + 1000000n;
+    const mintPlayer1 = openParams.feeJoin + 1000000n;
+    await owner.mintPoints(host.address, mintHost, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
+    await owner.mintPoints(player1.address, mintPlayer1, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
+  }
+  const hostPoints = await host.getPoints(host.address);
+  const player1Points = await player1.getPoints(player1.address);
+  assert(hostPoints >= openValue(openParams),
+    `EVM host has ${hostPoints} spendable points >= open cost ${openValue(openParams)} (owner faucet mintPoints)`);
+  assert(player1Points >= openParams.feeJoin,
+    `EVM player1 has ${player1Points} spendable points >= feeJoin ${openParams.feeJoin}`);
+  const hostPointsBeforeOpen = hostPoints;
+  const player1PointsBeforeJoin = player1Points;
+
   const openTx = await host.openSession(openParams, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
   assert(receiptHasEvent(openTx.receipt, host.contract, TOPIC.SessionOpened),
-    `EVM host open(sid=${sid.slice(0, 8)}…, budget=${openParams.rewardBudget} wei, fees=${openParams.feeCreate}/${openParams.feeJoin}) emitted SessionOpened (tx ${openTx.hash.slice(0, 14)}…)`);
+    `EVM host open(sid=${sid.slice(0, 8)}…, budget=${openParams.rewardBudget} points, fees=${openParams.feeCreate}/${openParams.feeJoin}) emitted SessionOpened (tx ${openTx.hash.slice(0, 14)}…)`);
   let escrow = await host.getEscrow(sid);
-  assert(escrow === openValue(openParams), `EVM escrow after open = ${escrow} wei (rewardBudget + prize + feeCreate)`);
+  assert(escrow === openValue(openParams), `EVM escrow after open = ${escrow} points (rewardBudget + prize + feeCreate)`);
+  assert((await host.getPoints(host.address)) === hostPointsBeforeOpen - openValue(openParams),
+    `EVM host spendable points debited by ${openValue(openParams)} == open escrow`);
 
-  const joinTx = await player1.joinSession({ sid, feeJoin: openParams.feeJoin }, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
+  const joinTx = await player1.joinSession({ sid }, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
   assert(receiptHasEvent(joinTx.receipt, host.contract, TOPIC.SessionJoined),
     `EVM player1 join(${sid.slice(0, 8)}…) emitted SessionJoined (tx ${joinTx.hash.slice(0, 14)}…)`);
   escrow = await host.getEscrow(sid);
-  assert(escrow === openValue(openParams) + openParams.feeJoin, `EVM escrow after join = ${escrow} wei (session is Active)`);
+  assert(escrow === openValue(openParams) + openParams.feeJoin, `EVM escrow after join = ${escrow} points (session is Active)`);
+  assert((await player1.getPoints(player1.address)) === player1PointsBeforeJoin - openParams.feeJoin,
+    `EVM player1 spendable points debited by feeJoin ${openParams.feeJoin}`);
 
   return {
     descriptorJson, host, player1, relayer, chainId, valEpoch, validators, validatorKeys,
@@ -326,12 +347,16 @@ export async function evmPostGame(evm, state, payload, stateRootHex) {
   assert(!!rejectedErr,
     `EVM replay settle(sid) is rejected on-chain (${rejectedErr ? String(rejectedErr.message).slice(0, 72) : 'unexpectedly accepted'})`);
 
-  // Pull payment: host withdraws refund + any prior credit → credit zeroed.
-  assert(hostCreditAfter > 0n, `EVM host has withdrawable credit ${hostCreditAfter}`);
+  // Claim: withdraw() moves credit -> spendable points (no ETH/asset leaves the contract).
+  assert(hostCreditAfter > 0n, `EVM host has claimable credit ${hostCreditAfter} points`);
+  const hostPointsBeforeWithdraw = await host.getPoints(host.address);
   const withdrawTx = await host.withdraw({ timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
   assert(receiptHasEvent(withdrawTx.receipt, host.contract, TOPIC.Withdrawn),
     `EVM host withdraw() emitted Withdrawn (tx ${withdrawTx.hash.slice(0, 14)}…)`);
   assert((await host.getCredit(host.address)) === 0n, 'EVM host credit is 0 after withdraw');
+  const hostPointsAfterWithdraw = await host.getPoints(host.address);
+  assert(hostPointsAfterWithdraw - hostPointsBeforeWithdraw === hostCreditAfter,
+    `EVM host spendable points +${hostPointsAfterWithdraw - hostPointsBeforeWithdraw} == claimed credit ${hostCreditAfter}`);
 
   return {
     settlement,

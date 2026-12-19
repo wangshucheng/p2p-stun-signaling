@@ -10,7 +10,7 @@
 //        [--arbiter 0x..] [--treasury 0x..] \
 //        [--artifact contracts/PummelSettlement.artifact.json] \
 //        [--validators a,b,c,d | --descriptor d.json] \
-//        [--challenge-window secs --challenge-bond wei] [--settle-grace secs] [tx opts]
+//        [--challenge-window secs --challenge-bond points] [--settle-grace secs] [tx opts]
 //
 //   Base Sepolia preflight (read-only, needs only --from watch address or --key):
 //   node scripts/evm-deploy.mjs --network base-sepolia --preflight --from 0x.. --owner 0x..
@@ -94,7 +94,7 @@ const USAGE = `PummelSettlement deployment CLI (zero-dependency)
 
   node scripts/evm-deploy.mjs --rpc URL --key 0x<deployer> --owner 0x.. [--arbiter 0x..] [--treasury 0x..]
        [--artifact file.json] [--validators a,b,c,d | --descriptor d.json]
-       [--challenge-window secs --challenge-bond wei] [--settle-grace secs] [tx opts]
+       [--challenge-window secs --challenge-bond points] [--settle-grace secs] [tx opts]
 
   --network base-sepolia   preset RPC https://sepolia.base.org + chainId 84532
   --preflight              read-only dry run (no signing/broadcast): needs --from 0x.. or --key 0x..

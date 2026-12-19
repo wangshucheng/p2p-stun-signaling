@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// EVM settlement relayer CLI for PummelSettlement (docs/evm-l2-settlement.md §13.2).
+// EVM settlement relayer CLI for PummelSettlement (points-escrow mode;
+// docs/evm-l2-settlement.md §13.2). The contract custodies internal points only — it is
+// non-payable and holds no ETH, so no command below ever sends tx value.
 //
 // Zero runtime dependencies: JSON-RPC over global fetch, calldata + EIP-1559 transactions
 // signed locally with the pure-JS secp256k1 in src/chain/secp256k1.js, settlement digests
@@ -11,33 +13,36 @@
 //   # Offline: settlement tuple + digest (no tx sent)
 //   node scripts/evm-relayer.mjs digest --chain-id 84532 --contract 0x<contract> \
 //        --descriptor descriptor.json --settlement payload.json --state-root 0x<64hex> \
-//        [--prize wei] [--reward-scale N] [--fee-create N] [--fee-join N] [--reward-budget wei]
+//        [--prize points] [--reward-scale N] [--fee-create N] [--fee-join N] [--reward-budget points]
 //
 //   # Offline: digest + 65-byte validator signatures (65B r||s||v, low-s, v=27/28)
 //   node scripts/evm-relayer.mjs sign ...same as digest... --validator-key 0x<k1> --validator-key 0x<k2> ...
 //
 //   # Transactions (--dry-run → build + sign + estimate, print tx without broadcasting)
-//   node scripts/evm-relayer.mjs open    --rpc URL --contract 0x.. --key 0x.. --descriptor d.json \
-//        --player1 0x.. (--deadline unix | --ttl secs) [--reward-budget wei] [--prize wei]
+//   node scripts/evm-relayer.mjs mint-points --rpc URL --contract 0x.. --key 0x<owner> \
+//        --to 0x.. --amount points [--dry-run]
+//   node scripts/evm-relayer.mjs points  --rpc URL --contract 0x.. --key 0x.. [--to 0x..]
+//   node scripts/evm-relayer.mjs open    --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json \
+//        --player1 0x.. (--deadline unix | --ttl secs) [--reward-budget points] [--prize points]
 //        [--reward-scale N] [--fee-create N] [--fee-join N] [--dry-run]
-//   node scripts/evm-relayer.mjs join    --rpc URL --contract 0x.. --key 0x.. --sid <32hex> [--fee-join N]
+//   node scripts/evm-relayer.mjs join    --rpc URL --contract 0x.. --key 0x<player1> --sid <32hex>
 //   node scripts/evm-relayer.mjs settle  --rpc URL --contract 0x.. --key 0x.. --descriptor d.json \
-//        --settlement payload.json --state-root 0x<64hex> [--prize wei] [--reward-scale N]
+//        --settlement payload.json --state-root 0x<64hex> [--prize points] [--reward-scale N]
 //        [--fee-create N] [--fee-join N] [--validator-key 0x.. (repeatable) | --sigs 0x..,0x..,0x..]
 //   node scripts/evm-relayer.mjs challenge --rpc URL --contract 0x.. --key 0x.. --sid <32hex> \
-//        --evidence-hash 0x<64hex> --bond wei
+//        --evidence-hash 0x<64hex>   (bond is debited from the caller's points per challengeBond())
 //   node scripts/evm-relayer.mjs expire    --rpc URL --contract 0x.. --key 0x.. --sid <32hex>
 //   node scripts/evm-relayer.mjs resolve-dispute --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> \
 //        --uphold true|false --descriptor d.json --settlement payload.json --state-root 0x<64hex> [...]
 //   node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> \
-//        --rewards v0,v1,v2,v3 [--prize wei] [--winner 0|1|2]
-//   node scripts/evm-relayer.mjs withdraw  --rpc URL --contract 0x.. --key 0x..
+//        --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2]
+//   node scripts/evm-relayer.mjs withdraw  --rpc URL --contract 0x.. --key 0x..   (credit -> spendable points)
 //   node scripts/evm-relayer.mjs set-validators --rpc URL --contract 0x.. --key 0x<owner> \
 //        --validators 0x..,0x..,0x..,0x.. | --descriptor descriptor.json
 //   node scripts/evm-relayer.mjs set-treasury --rpc URL --contract 0x.. --key 0x<owner> --treasury 0x..
 //   node scripts/evm-relayer.mjs set-arbiter  --rpc URL --contract 0x.. --key 0x<owner> --arbiter 0x..
 //   node scripts/evm-relayer.mjs set-challenge-config --rpc URL --contract 0x.. --key 0x<owner> \
-//        --window secs --bond wei
+//        --window secs --bond points
 //   node scripts/evm-relayer.mjs set-settle-grace --rpc URL --contract 0x.. --key 0x<owner> --grace secs
 //   node scripts/evm-relayer.mjs info      --rpc URL --contract 0x.. --key 0x..  (owner/arbiter/treasury/params/validators; --key 仅用于构造 relayer，不发交易)
 //
@@ -53,12 +58,13 @@
 // Example (local anvil/ganache, chainId 31337):
 //   node scripts/evm-relayer.mjs set-validators --rpc http://127.0.0.1:8545 --contract 0x.. --key 0x<owner> \
 //        --validators 0x<v0>,0x<v1>,0x<v2>,0x<v3>
+//   node scripts/evm-relayer.mjs mint-points --rpc .. --contract 0x.. --key 0x<owner> --to 0x<host> --amount 1000000
 //   node scripts/evm-relayer.mjs open   --rpc .. --contract 0x.. --key 0x<host> \
-//        --descriptor descriptor.json --player1 0x<player1> --ttl 3600 --reward-scale 1000000000000
+//        --descriptor descriptor.json --player1 0x<player1> --ttl 3600
 //   node scripts/evm-relayer.mjs join   --rpc .. --contract 0x.. --key 0x<player1> --sid <32hex>
 //   node scripts/evm-relayer.mjs settle --rpc .. --contract 0x.. --key 0x<relayer> \
 //        --descriptor descriptor.json --settlement payload.json --state-root 0x.. \
-//        --reward-scale 1000000000000 --validator-key 0x<k0> --validator-key 0x<k1> --validator-key 0x<k2>
+//        --validator-key 0x<k0> --validator-key 0x<k1> --validator-key 0x<k2>
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -110,6 +116,8 @@ const OPTIONS = {
   winner: { type: 'string' },
   treasury: { type: 'string' },
   arbiter: { type: 'string' },
+  to: { type: 'string' },
+  amount: { type: 'string' },
   'validator-key': { type: 'string', multiple: true },
   sigs: { type: 'string' },
   'gas-limit': { type: 'string' },
@@ -211,33 +219,36 @@ function commonSettlementContract(values) {
   return { chainId, contract };
 }
 
-const USAGE = `PummelSettlement EVM relayer CLI (zero-dependency)
+const USAGE = `PummelSettlement EVM relayer CLI (zero-dependency, points-escrow mode — no ETH value is ever sent)
 
 Commands:
   address        --key 0x..                                     print the sending address
   digest         --chain-id N --contract 0x.. --descriptor d.json --settlement p.json
-                 --state-root 0x.. [--prize wei] [--reward-scale N] [--fee-create N]
-                 [--fee-join N] [--reward-budget wei]           print settlement tuple + digest
+                 --state-root 0x.. [--prize points] [--reward-scale N] [--fee-create N]
+                 [--fee-join N] [--reward-budget points]        print settlement tuple + digest
   sign           ...same as digest... --validator-key 0x.. ...  digest + validator signatures
-  open           --rpc URL --contract 0x.. --key 0x.. --descriptor d.json --player1 0x..
-                 (--deadline unix | --ttl secs) [--reward-budget wei] [--prize wei]
+  mint-points    --rpc URL --contract 0x.. --key 0x<owner> --to 0x.. --amount points [tx opts]
+                                                                 owner-only demo point faucet
+  points         --rpc URL --contract 0x.. --key 0x.. [--to 0x..] spendable points / credit / totalMinted
+  open           --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json --player1 0x..
+                 (--deadline unix | --ttl secs) [--reward-budget points] [--prize points]
                  [--reward-scale N] [--fee-create N] [--fee-join N] [tx opts]
-  join           --rpc URL --contract 0x.. --key 0x.. --sid <32hex> [--fee-join N] [tx opts]
+  join           --rpc URL --contract 0x.. --key 0x<player1> --sid <32hex> [tx opts]
   settle         --rpc URL --contract 0x.. --key 0x.. --descriptor d.json --settlement p.json
-                 --state-root 0x.. [--prize wei] [--reward-scale N] [--fee-create N]
+                 --state-root 0x.. [--prize points] [--reward-scale N] [--fee-create N]
                  [--fee-join N] [--validator-key 0x.. ...] [--sigs 0x..,0x..,0x..] [tx opts]
-  challenge      --rpc URL --contract 0x.. --key 0x.. --sid <32hex> --evidence-hash 0x..
-                 --bond wei [tx opts]
+  challenge      --rpc URL --contract 0x.. --key 0x.. --sid <32hex> --evidence-hash 0x.. [tx opts]
+                 (bond is debited from the caller's points per challengeBond())
   expire         --rpc URL --contract 0x.. --key 0x.. --sid <32hex> [tx opts]
   resolve-dispute --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> --uphold true|false
                  --descriptor d.json --settlement p.json --state-root 0x.. [settlement opts] [tx opts]
   resolve-frozen --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex>
-                 --rewards v0,v1,v2,v3 [--prize wei] [--winner 0|1|2] [tx opts]
-  withdraw       --rpc URL --contract 0x.. --key 0x.. [tx opts]
+                 --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2] [tx opts]
+  withdraw       --rpc URL --contract 0x.. --key 0x..           credit -> spendable points [tx opts]
   set-validators --rpc URL --contract 0x.. --key 0x.. (--validators a,b,c,d | --descriptor d.json) [tx opts]
   set-treasury   --rpc URL --contract 0x.. --key 0x<owner> --treasury 0x.. [tx opts]
   set-arbiter    --rpc URL --contract 0x.. --key 0x<owner> --arbiter 0x.. [tx opts]
-  set-challenge-config --rpc URL --contract 0x.. --key 0x.. --window secs --bond wei [tx opts]
+  set-challenge-config --rpc URL --contract 0x.. --key 0x.. --window secs --bond points [tx opts]
   set-settle-grace     --rpc URL --contract 0x.. --key 0x.. --grace secs [tx opts]
   info           --rpc URL --contract 0x.. --key 0x..            owner/arbiter/treasury/params/validators
 
@@ -269,6 +280,7 @@ async function main() {
         out.contract = relayer.contract;
         out.chainId = chainId.toString();
         out.credit = (await relayer.getCredit(relayer.address)).toString();
+        out.points = (await relayer.getPoints(relayer.address)).toString();
       }
       jsonOut(out);
       return;
@@ -309,16 +321,36 @@ async function main() {
       });
       const relayer = makeRelayer(values);
       const tx = await relayer.openSession(openParams, txOpts(values));
-      jsonOut({ params: openParams, value: openValue(openParams), tx });
+      jsonOut({ params: openParams, pointsRequired: openValue(openParams), tx });
+      return;
+    }
+
+    case 'mint-points': {
+      const relayer = makeRelayer(values);
+      const to = normalizeAddress(requireOpt(values, 'to'));
+      const amount = toBigInt(requireOpt(values, 'amount'), '--amount');
+      const tx = await relayer.mintPoints(to, amount, txOpts(values));
+      jsonOut({ to, amount, tx });
+      return;
+    }
+
+    case 'points': {
+      const relayer = makeRelayer(values);
+      const who = values.to !== undefined ? normalizeAddress(values.to) : relayer.address;
+      jsonOut({
+        address: who,
+        points: (await relayer.getPoints(who)).toString(),
+        credit: (await relayer.getCredit(who)).toString(),
+        totalMinted: (await relayer.getTotalMinted()).toString(),
+      });
       return;
     }
 
     case 'join': {
       const relayer = makeRelayer(values);
-      const args = { sid: requireOpt(values, 'sid') };
-      if (values['fee-join'] !== undefined) args.feeJoin = toBigInt(values['fee-join'], '--fee-join');
-      const tx = await relayer.joinSession(args, txOpts(values));
-      jsonOut({ sid: args.sid, tx });
+      const sid = requireOpt(values, 'sid');
+      const tx = await relayer.joinSession({ sid }, txOpts(values));
+      jsonOut({ sid, tx });
       return;
     }
 
@@ -343,7 +375,6 @@ async function main() {
       const tx = await relayer.challengeSession({
         sid: requireOpt(values, 'sid'),
         evidenceHash: normalizeHex(requireOpt(values, 'evidence-hash')),
-        bond: toBigInt(requireOpt(values, 'bond'), '--bond'),
       }, txOpts(values));
       jsonOut(tx);
       return;

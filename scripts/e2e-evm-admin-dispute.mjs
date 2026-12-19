@@ -1,15 +1,18 @@
-// Repo-owned local EVM verification harness (anvil, zero npm deps) for deploy/governance/dispute:
+// Repo-owned local EVM verification harness (anvil, zero npm deps) for deploy/governance/dispute,
+// points-escrow mode (PummelSettlement holds no ETH; escrow/payouts are internal points):
 //   anvil HTTP (chainId 31337) + zero-dependency CLIs (scripts/evm-deploy.mjs, scripts/evm-relayer.mjs)
 //   + EvmRelayer / evm-tx / evm-settlement modules.
 //
 // Scenarios
 //   S0  CLI deploy (default artifact, cwd outside repo) with validators/challengeConfig/settleGrace
-//       → info CLI → set-arbiter / set-treasury CLI → unauthorized set-arbiter rejected
+//       → info CLI → mint-points CLI faucet + points CLI → set-arbiter / set-treasury CLI
+//       → unauthorized set-arbiter / mint-points rejected
 //   S1  two-phase settle: Pending → early finalize rejected → mature → empty-sigs finalize → payouts
 //   S2  Pending → challenge → resolveDispute(uphold=false) via CLI (bond forfeited to host)
-//   S3  Pending → challenge → resolveDispute(uphold=true) → Cancelled + withdrawals (balance delta)
+//   S3  Pending → challenge → resolveDispute(uphold=true) → Cancelled + withdraws (credit -> points)
 //   S4  settle(result=1) → Frozen → negative checks → resolveFrozen via CLI → payouts
 //   S5  open (Opened, no join) → early expire rejected → advance → expire → full refund credit
+//   S6  idempotent deploy record resume + totalMinted points-conservation check
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -112,6 +115,7 @@ const TOPIC = {
   ValidatorsChanged: topic('ValidatorsChanged(uint16,address[4])'),
   ChallengeConfigChanged: topic('ChallengeConfigChanged(uint32,uint256)'),
   SettleGraceChanged: topic('SettleGraceChanged(uint32)'),
+  PointsMinted: topic('PointsMinted(address,uint256)'),
 };
 function hasEvent(receipt, topic0, contractAddr = null) {
   const logs = (receipt && receipt.logs) || [];
@@ -142,7 +146,7 @@ for (const addr of [...Object.values(ADDR).flat(), ADDR.validator[0], ADDR.valid
 // S0 — deploy CLI + info CLI + governance CLI
 // ===========================================================================
 console.log('\n[S0] deploy CLI + governance');
-const BOND = 1000000000000000n; // 0.001 ETH
+const BOND = 1000000000000000n; // 1e15 points (demo magnitude)
 const WINDOW = 10;
 const GRACE = 2;
 const deployArgs = [
@@ -237,6 +241,44 @@ const relayerR = mk(KEYS.relayer);
 const challengerR = mk(KEYS.challenger);
 const treasuryR = mk(KEYS.treasury);
 
+// ---------------------------------------------------------------------------
+// S0b — owner faucet mintPoints (CLI + relayer) and points CLI reads
+// ---------------------------------------------------------------------------
+console.log('[S0b] mint-points faucet + points CLI');
+const HOST_MINT = 1000000n;
+const P1_MINT = 1000000n;
+const CH_MINT = BOND * 4n + 1000000n;
+const mintHostRun = await runCli('scripts/evm-relayer.mjs', [
+  'mint-points', '--rpc', rpcUrl, '--contract', contract, '--key', KEYS.owner, '--to', ADDR.host, '--amount', String(HOST_MINT),
+]);
+if (mintHostRun.code !== 0) throw new Error('mint-points CLI failed: ' + mintHostRun.stderr + mintHostRun.stdout);
+const mintHostOut = JSON.parse(mintHostRun.stdout);
+eq(mintHostOut.to, ADDR.host, 'S0b mint-points CLI to');
+eq(mintHostOut.amount, String(HOST_MINT), 'S0b mint-points CLI amount');
+eq(mintHostOut.tx.receipt.status, '0x1', 'S0b mint-points CLI tx status');
+ok(hasEvent(mintHostOut.tx.receipt, TOPIC.PointsMinted, contract), 'S0b PointsMinted event');
+eq(await ownerR.getPoints(ADDR.host), HOST_MINT, 'S0b host spendable points after CLI mint');
+await ownerR.mintPoints(ADDR.player1, P1_MINT);
+await ownerR.mintPoints(ADDR.challenger, CH_MINT);
+eq(await ownerR.getPoints(ADDR.player1), P1_MINT, 'S0b player1 spendable points after mint');
+eq(await ownerR.getPoints(ADDR.challenger), CH_MINT, 'S0b challenger spendable points after mint');
+const totalMinted0 = HOST_MINT + P1_MINT + CH_MINT;
+eq(await ownerR.getTotalMinted(), totalMinted0, 'S0b totalMinted == sum of faucet mints');
+const pointsRun = await runCli('scripts/evm-relayer.mjs', [
+  'points', '--rpc', rpcUrl, '--contract', contract, '--key', KEYS.owner, '--to', ADDR.host,
+]);
+if (pointsRun.code !== 0) throw new Error('points CLI failed: ' + pointsRun.stderr);
+const pointsOut = JSON.parse(pointsRun.stdout);
+eq(pointsOut.address, ADDR.host, 'S0b points CLI address');
+eq(pointsOut.points, String(HOST_MINT), 'S0b points CLI spendable points');
+eq(pointsOut.credit, '0', 'S0b points CLI credit 0');
+eq(pointsOut.totalMinted, String(totalMinted0), 'S0b points CLI totalMinted');
+const badMintRun = await runCli('scripts/evm-relayer.mjs', [
+  'mint-points', '--rpc', rpcUrl, '--contract', contract, '--key', KEYS.host, '--to', ADDR.host, '--amount', '1',
+]);
+ok(badMintRun.code !== 0, 'S0b non-owner mint-points exits non-zero');
+ok(/revert|NotOwner/i.test(badMintRun.stderr), 'S0b non-owner mint-points revert message');
+
 async function readSession(sid) {
   const data = '0x' + bytesToHex(TX.encodeGetSessionCalldata({ sid }));
   const ret = String(await rpc('eth_call', [{ to: contract, data }, 'latest'])).replace(/^0x/, '');
@@ -283,7 +325,7 @@ async function openJoin(sid, { deadlineOffset = 3600, join = true, feeJoin = 5n 
     feeCreate: 10n,
     feeJoin,
   });
-  if (join && feeJoin > 0n) await player1R.joinSession({ sid, feeJoin });
+  if (join && feeJoin > 0n) await player1R.joinSession({ sid });
 }
 const TRACKED = [
   ['host', ADDR.host], ['player1', ADDR.player1], ['treasury', ADDR.treasury], ['challenger', ADDR.challenger],
@@ -405,7 +447,7 @@ const s2p = await readSession(sid2);
 eqNum(s2p.state, 3, 'S2 Pending');
 eq(s2p.pendingDigest, res2.digest, 'S2 pendingDigest matches');
 const evidence2 = '0x' + keccak256Hex(utf8('evidence-2'));
-const ch2 = await challengerR.challengeSession({ sid: sid2, evidenceHash: evidence2, bond: BOND });
+const ch2 = await challengerR.challengeSession({ sid: sid2, evidenceHash: evidence2 });
 eq(ch2.receipt.status, '0x1', 'S2 challenge status');
 ok(hasEvent(ch2.receipt, TOPIC.SessionChallenged, contract), 'S2 SessionChallenged event');
 const s2d = await readSession(sid2);
@@ -457,7 +499,7 @@ const signed3 = REL.signSettlement({ chainId: 31337, contract, settlement: set3,
 const snap3 = await snapCredits();
 await relayerR.settleSession({ sid: sid3, settlement: set3, sigs: signed3.sigs });
 eqNum((await readSession(sid3)).state, 3, 'S3 Pending');
-await challengerR.challengeSession({ sid: sid3, evidenceHash: '0x' + keccak256Hex(utf8('evidence-3')), bond: BOND });
+await challengerR.challengeSession({ sid: sid3, evidenceHash: '0x' + keccak256Hex(utf8('evidence-3')) });
 eqNum((await readSession(sid3)).state, 6, 'S3 Disputed');
 // negative: resolveDispute on a non-Disputed session is rejected
 await rejectsGas(arbiterR, TX.encodeResolveDisputeCalldata({ sid: sid1, uphold: false, settlement: set1 }), /revert|BadState/i, 'S3 resolveDispute on Settled rejected');
@@ -475,37 +517,30 @@ eq(snap3b.treasury - snap3.treasury, 0n, 'S3 treasury untouched');
 eq(snap3b.v0 - snap3.v0, 0n, 'S3 validator untouched');
 eq(snap3b.player1 - snap3.player1, 0n, 'S3 player1 untouched');
 
-// withdraw host credit: balance delta == credit - gas
+// withdraw host credit: credit -> spendable points (contract holds no ETH, nothing is transferred)
 {
   const hostCredit = await ownerR.getCredit(ADDR.host);
   ok(hostCredit > 0n, 'S3 host has credit to withdraw');
-  const balBefore = await balance(ADDR.host);
+  const pBefore = await ownerR.getPoints(ADDR.host);
+  const ethBefore = await balance(ADDR.host);
   const wd = await hostR.withdraw();
   gasLog.withdraw = wd.receipt.gasUsed;
   eq(wd.receipt.status, '0x1', 'S3 host withdraw status');
   ok(hasEvent(wd.receipt, TOPIC.Withdrawn, contract), 'S3 host Withdrawn event');
   eq(await ownerR.getCredit(ADDR.host), 0n, 'S3 host credit cleared');
-  const balAfter = await balance(ADDR.host);
-  if (wd.receipt.effectiveGasPrice) {
-    const gas = BigInt(wd.receipt.gasUsed) * BigInt(wd.receipt.effectiveGasPrice);
-    eq(balAfter - balBefore + gas, hostCredit, 'S3 host balance delta == credit - gas');
-  } else {
-    ok(balAfter > balBefore, 'S3 host balance increased');
-  }
+  const pAfter = await ownerR.getPoints(ADDR.host);
+  eq(pAfter - pBefore, hostCredit, 'S3 host points delta == claimed credit');
+  const ethAfter = await balance(ADDR.host);
+  ok(ethAfter < ethBefore, 'S3 host ETH balance only drops by gas (no ETH received)');
   // challenger withdraw
   const chCredit = await ownerR.getCredit(ADDR.challenger);
   eq(chCredit, BOND, 'S3 challenger credit == bond');
-  const chBefore = await balance(ADDR.challenger);
+  const chPBefore = await ownerR.getPoints(ADDR.challenger);
   const chWd = await challengerR.withdraw();
   eq(chWd.receipt.status, '0x1', 'S3 challenger withdraw status');
   eq(await ownerR.getCredit(ADDR.challenger), 0n, 'S3 challenger credit cleared');
-  const chAfter = await balance(ADDR.challenger);
-  if (chWd.receipt.effectiveGasPrice) {
-    const gas = BigInt(chWd.receipt.gasUsed) * BigInt(chWd.receipt.effectiveGasPrice);
-    eq(chAfter - chBefore + gas, BOND, 'S3 challenger balance delta == bond - gas');
-  } else {
-    ok(chAfter > chBefore, 'S3 challenger balance increased');
-  }
+  const chPAfter = await ownerR.getPoints(ADDR.challenger);
+  eq(chPAfter - chPBefore, BOND, 'S3 challenger points delta == bond');
   // double withdraw → NoCredit
   await rejectsGas(hostR, TX.encodeWithdrawCalldata(), /revert|NoCredit/i, 'S3 second withdraw rejected');
 }
@@ -602,6 +637,14 @@ eq(dep2.txs.setSettleGrace.skipped, true, 'S6 settle grace already-set skipped')
 eq(await rpc('eth_blockNumber', []), beforeResumeHead, 'S6 rerun sent zero transactions');
 const mismatch = await runCli('scripts/evm-deploy.mjs', ['--rpc', rpcUrl, '--key', KEYS.owner, '--owner', ADDR.owner, '--arbiter', ADDR.validator[1], '--record', recordPath], { cwd: HERE });
 ok(mismatch.code !== 0 && /owner|arbiter|--record/.test(mismatch.stderr), 'S6 record owner mismatch rejected');
+
+// Points conservation across every tracked account (all sessions are settled/cancelled by now).
+{
+  let accounted = 0n;
+  for (const [, addr] of TRACKED) accounted += await ownerR.getPoints(addr) + await ownerR.getCredit(addr);
+  eq(await ownerR.getTotalMinted(), accounted, 'S6 totalMinted == Σ tracked points + credit (conservation)');
+  eq(await balance(contract), 0n, 'S6 PummelSettlement contract holds 0 ETH');
+}
 
 // ===========================================================================
 console.log(`\n[harness] PASS — ${checks} assertions across S0..S6`);

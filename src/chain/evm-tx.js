@@ -104,10 +104,13 @@ export const FUNCTION_SIGNATURES = Object.freeze({
   setArbiter: 'setArbiter(address)',
   setChallengeConfig: 'setChallengeConfig(uint32,uint256)',
   setSettleGrace: 'setSettleGrace(uint32)',
+  mintPoints: 'mintPoints(address,uint256)',
   // read-only views
   escrowOf: 'escrowOf(bytes16)',
   getSession: 'getSession(bytes16)',
   credit: 'credit(address)',
+  points: 'points(address)',
+  totalMinted: 'totalMinted()',
   valEpoch: 'valEpoch()',
   validators: 'validators(uint16,uint256)',
   owner: 'owner()',
@@ -148,7 +151,7 @@ export function encodeOpenCalldata({
   );
 }
 
-/** join(bytes16 sid) — send with msg.value == feeJoin. */
+/** join(bytes16 sid) — non-payable; the contract debits feeJoin points from the caller's balance. */
 export function encodeJoinCalldata({ sid }) {
   return concatBytes(functionSelector(FUNCTION_SIGNATURES.join), rightPad32(fixedBytes(sid, 16, 'sid')));
 }
@@ -174,7 +177,7 @@ export function encodeSettleCalldata({ sid, settlement, sigs }) {
   );
 }
 
-/** challenge(bytes16 sid, bytes32 evidenceHash) — send with msg.value == challengeBond. */
+/** challenge(bytes16 sid, bytes32 evidenceHash) — non-payable; the contract debits challengeBond points. */
 export function encodeChallengeCalldata({ sid, evidenceHash }) {
   return concatBytes(
     functionSelector(FUNCTION_SIGNATURES.challenge),
@@ -250,6 +253,15 @@ export function encodeSetSettleGraceCalldata(grace) {
   return concatBytes(functionSelector(FUNCTION_SIGNATURES.setSettleGrace), word(toUint(grace, 'grace', 32)));
 }
 
+/** mintPoints(address to, uint256 amount) — owner-only demo point faucet. */
+export function encodeMintPointsCalldata(address, amount) {
+  return concatBytes(
+    functionSelector(FUNCTION_SIGNATURES.mintPoints),
+    addressWord(address),
+    word(toUint(amount, 'amount', 256)),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Read-only view calldata
 // ---------------------------------------------------------------------------
@@ -264,6 +276,14 @@ export function encodeGetSessionCalldata({ sid }) {
 
 export function encodeCreditCalldata(address) {
   return concatBytes(functionSelector(FUNCTION_SIGNATURES.credit), addressWord(address));
+}
+
+export function encodePointsCalldata(address) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.points), addressWord(address));
+}
+
+export function encodeTotalMintedCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.totalMinted);
 }
 
 export function encodeValEpochCalldata() {

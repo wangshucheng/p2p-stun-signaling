@@ -69,10 +69,14 @@ test('browser settlement bundle matches the canonical buildEvmSettlement + diges
   assert.deepEqual(bundle.settlement, expected);
   assert.equal(bundle.digest, '0x' + settlementDigestHex({ chainId: 84532, contract: CONTRACT, settlement: expected }));
   assert.equal(EVM_UI_DEFAULT_CHAIN_ID, 84532);
-  assert.equal(EVM_UI_DEFAULT_REWARD_SCALE, 10n ** 12n);
-  // absent rewardScale falls back to the UI default (1e12), matching the explicit bundle above
+  assert.equal(EVM_UI_DEFAULT_REWARD_SCALE, 1n); // points-escrow mode: 1 ledger point == 1 on-chain point
+  // absent rewardScale falls back to the UI default (1n), matching an explicit 1:1 bundle
   const defaultScale = buildBrowserSettlementBundle({ descriptor: d, payload, stateRoot, chainId: 84532, contract: CONTRACT });
-  assert.equal(defaultScale.digest, bundle.digest);
+  const unit = buildBrowserSettlementBundle({
+    descriptor: d, payload, stateRoot, chainId: 84532, contract: CONTRACT, rewardScale: '1',
+  });
+  assert.equal(defaultScale.digest, unit.digest);
+  assert.deepEqual(defaultScale.settlement.rewards, [250n, 0n, 0n, 100n]);
 });
 
 test('bundle builder validates inputs and keeps the 0x-prefixed contract address', () => {
@@ -138,7 +142,7 @@ test('settlementExportJson is bigint-safe and carries descriptor, digest and col
   assert.equal(obj.digest, bundle.digest);
   assert.equal(obj.stateRoot, stateRoot);
   assert.equal(obj.descriptor.sessionIdHex, d.sessionIdHex);
-  assert.deepEqual(obj.settlement.rewards, [(250n * 10n ** 12n).toString(), '0', '0', (100n * 10n ** 12n).toString()]);
+  assert.deepEqual(obj.settlement.rewards, ['250', '0', '0', '100']);
   assert.equal(obj.settlement.prize, '0');
   assert.equal(obj.settlement.totalFee, '15');
   assert.equal(obj.settlement.winner, 1);
@@ -172,6 +176,7 @@ test('browser allowlist + UI wiring expose the settlement signing panel safely',
   assert.match(chainUi, /settleKeyForMiner\(/);
   assert.match(chainUi, /signBrowserSettlement\(/);
   assert.match(chainUi, /settlementExportJson\(/);
+  assert.match(chainUi, /rewardScale: '1'/);
   assert.doesNotMatch(chainUi, /\.innerHTML\s*=/);
   const css = fs.readFileSync(path.join(ROOT, 'public/styles.css'), 'utf8');
   assert.match(css, /\.evm-settlement\s*\{/);

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// One-command local EVM E2E:
-//   anvil (Foundry) → fund deterministic test keys → deploy PummelSettlement with
-//   the zero-dependency EvmRelayer → run scripts/e2e-chain-duel.mjs --evm.
+// One-command local EVM E2E (points-escrow mode):
+//   anvil (Foundry) → fund deterministic test keys (gas only) → deploy PummelSettlement with
+//   the zero-dependency EvmRelayer → run scripts/e2e-chain-duel.mjs --evm (the stage mints
+//   demo points from the owner faucet before open/join).
 //
 // Requires `anvil` on PATH (or ANVIL_PATH / %TEMP%\foundry-bin / ~/.foundry/bin).
 // No npm dependencies. Used by CI after installing Foundry and locally as:
@@ -62,7 +63,6 @@ try {
     '--evm-host-key', KEYS.host,
     '--evm-player1-key', KEYS.player1,
     '--evm-relayer-key', KEYS.relayer,
-    '--evm-reward-scale', '1000000000000',
     '--evm-ttl-secs', '3600',
   ];
   const child = spawn(process.execPath, args, { cwd: ROOT, env: { ...process.env }, stdio: 'inherit' });

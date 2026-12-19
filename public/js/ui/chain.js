@@ -131,7 +131,7 @@ const EVM_FORM_KEY = 'pummel.evmSettlement.v1';
 const EVM_FORM_DEFAULTS = Object.freeze({
   chainId: '84532', // Base Sepolia
   contract: '',
-  rewardScale: '1000000000000', // 1e12 wei per off-chain reward unit
+  rewardScale: '1', // 1: 1 off-chain point == 1 on-chain point (points-escrow mode)
 });
 
 function loadEvmForm(app) {
@@ -339,7 +339,7 @@ export function chainSettlementEl(app) {
     h('div', { class: 'evm-note' }, '演示用途：签名钥由公开房间信息确定性推导，任何人可重算，切勿用于真实资金。'),
     h('div', { class: 'evm-grid' },
       h('label', { class: 'evm-field' }, h('span', {}, 'chainId'), chainInput),
-      h('label', { class: 'evm-field' }, h('span', {}, 'rewardScale'), scaleInput),
+      h('label', { class: 'evm-field' }, h('span', {}, 'rewardScale（积分倍率）'), scaleInput),
       h('label', { class: 'evm-field evm-field-wide' }, h('span', {}, '合约地址'), contractInput)
     ),
     metaEl,

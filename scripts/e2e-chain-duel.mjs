@@ -15,12 +15,13 @@
 //     settles the browser payload, and replays the second player payload
 //     idempotently to confirm the UI -> Node ledger loop end to end.
 //
-// With `--evm` it also settles the same browser duel through PummelSettlement on an
-// EVM chain (local anvil/ganache or Base Sepolia):
-//   pre-game : optional setValidators(descriptor miners[].settleAddress) → host open() → player1 join()
+// With `--evm` it also settles the same browser duel through PummelSettlement (points-escrow
+// mode: internal points, no ETH value) on an EVM chain (local anvil/ganache or Base Sepolia):
+//   pre-game : owner mintPoints demo faucet → optional setValidators → host open() → player1 join()
+//              (open/join debit spendable points; the contract never receives ETH)
 //   post-game: browser payload + stateRoot → 3-of-4 validator signatures → settle()
 //              → assert credits (validators/treasury/host/player1), SessionSettled event,
-//                escrow conservation, second settle rejected, host withdraw()
+//                escrow conservation, second settle rejected, host withdraw() (credit -> points)
 //
 // Usage:
 //   npm run e2e:chain
@@ -56,7 +57,7 @@ import { activateRoomLedgerSession, settleRoomLedgerSession } from '../src/chain
 import { decodeEndBlock, verifyEndBlock } from '../src/chain/protocol.js';
 import { bytesToHex, hexToBytes, utf8 } from '../src/chain/bytes.js';
 import { verifyBytes as pureVerifyBytes } from '../src/chain/keys-pure.js';
-import { EvmRelayer, buildOpenParams, descriptorToJson, descriptorFromJson, openValue } from '../src/chain/evm-relayer.js';
+import { EvmRelayer, buildOpenParams, descriptorToJson, descriptorFromJson } from '../src/chain/evm-relayer.js';
 import { buildEvmSettlement, keccak256Hex, settlementDigest } from '../src/chain/evm-settlement.js';
 import { encodeSettleCalldata } from '../src/chain/evm-tx.js';
 import { addressFromPrivateKey, verifyDigest } from '../src/chain/secp256k1.js';
