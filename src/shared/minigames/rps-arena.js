@@ -35,7 +35,9 @@ export function createSim({ players, seed }) {
   function resolveRound() {
     for (const p of list) {
       if (!p.locked) {
-        p.cursor = rng.int(0, 2);
+        // Humans who ran out the clock keep the move their cursor was showing;
+        // only bots (or stale bot seats) get a fresh random pick here.
+        if (p.isBot) p.cursor = rng.int(0, 2);
         p.move = MOVES[p.cursor];
         p.locked = true;
       }

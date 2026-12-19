@@ -68,6 +68,26 @@ test('mash-race: alternating input beats mashing the same key', () => {
   assert.equal(sim.ranking().length, 2);
 });
 
+test('rps-arena keeps a human cursor selection when pick timer expires without lock', () => {
+  const players = [{ id: 'a', isBot: false }, { id: 'b', isBot: true }, { id: 'c', isBot: false }];
+  const sim = createMinigame('rps-arena', { players, seed: 3 });
+  const none = { left: false, right: false, up: false, down: false, action: false };
+  // player a: rock -> left -> paper (cursor 2); player c: rock -> right -> scissors (cursor 1).
+  sim.step(1 / 60, { a: { ...none, left: true }, c: { ...none, right: true } });
+  sim.step(1 / 60, { a: none, c: none });
+  const picking = sim.snapshot();
+  assert.equal(picking.players.find((p) => p.id === 'a').cursor, 2);
+  assert.equal(picking.players.find((p) => p.id === 'c').cursor, 1);
+  let snap = picking;
+  for (let i = 0; i < 500 && snap.phase === 'pick'; i += 1) {
+    sim.step(1 / 60, { a: none, c: none });
+    snap = sim.snapshot();
+  }
+  assert.equal(snap.phase, 'reveal');
+  assert.equal(snap.players.find((p) => p.id === 'a').move, 'paper', 'paper cursor must not be randomized at timeout');
+  assert.equal(snap.players.find((p) => p.id === 'c').move, 'scissors');
+});
+
 test('rps-arena hides moves while picking and reveals them in reveal phase', () => {
   const players = [{ id: 'a', isBot: true }, { id: 'b', isBot: true }];
   const sim = createMinigame('rps-arena', { players, seed: 8 });
