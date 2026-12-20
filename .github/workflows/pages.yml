@@ -6,6 +6,7 @@ on:
     paths:
       - 'public/**'
       - 'src/shared/**'
+      - 'src/chain/**'
       - 'scripts/build-site.mjs'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
