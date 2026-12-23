@@ -31,6 +31,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { launchChromeCdp } from './lib/cdp-chrome.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -132,27 +134,17 @@ class Page {
   }
 }
 
-function startChrome(binary, cdpPort, profileDir) {
-  return spawn(binary, [
+function chromeArgs(cdpPort, profileDir) {
+  return [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--mute-audio', '--window-size=1280,900',
     '--autoplay-policy=no-user-gesture-required',
     `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*', `--user-data-dir=${profileDir}`,
     'about:blank',
-  ], { stdio: 'ignore' });
+  ];
 }
 
-async function connectFirstPage(cdpPort, name) {
-  await waitFor(async () => {
-    try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`); return r.ok; } catch { return false; }
-  }, { label: `${name} chrome cdp`, timeout: 15000 });
-  let target;
-  await waitFor(async () => {
-    try {
-      const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-      target = list.find((t) => t.type === 'page');
-      return !!target;
-    } catch { return false; }
-  }, { label: `${name} page target`, timeout: 10000 });
+// The CDP wait/relaunch lives in scripts/lib/cdp-chrome.mjs (30s deadline, one relaunch on timeout).
+async function connectFirstPage(target, name) {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('ws open failed')); });
   const page = new Page(name, ws);
@@ -214,12 +206,16 @@ async function main() {
     await waitFor(async () => { try { const r = await fetch(BASE + '/api/health'); return r.ok; } catch { return false; } }, { label: 'server health', timeout: 10000 });
     console.log(`[e2e-browser] server up on ${BASE} (browser: ${path.basename(browser)})`);
 
-    for (const [tag, cdp] of [['host', cdpHost], ['guest', cdpGuest]]) {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `p2p-e2e-${tag}-`));
-      profiles.push(dir);
-      chromes.push(startChrome(browser, cdp, dir));
-    }
-    const [host, guest] = await Promise.all([connectFirstPage(cdpHost, 'host'), connectFirstPage(cdpGuest, 'guest')]);
+    const launchSpecs = [['host', cdpHost], ['guest', cdpGuest]];
+    const launches = await Promise.all(launchSpecs.map(([name, cdp]) => launchChromeCdp({
+      binary: browser,
+      name,
+      cdpPort: cdp,
+      profilePrefix: `p2p-e2e-${name}-`,
+      chromeArgs,
+      register: ({ child, dir }) => { chromes.push(child); profiles.push(dir); },
+    })));
+    const [host, guest] = await Promise.all(launches.map((l, i) => connectFirstPage(l.target, launchSpecs[i][0])));
     pages.push(host, guest);
 
     // 1. host creates room

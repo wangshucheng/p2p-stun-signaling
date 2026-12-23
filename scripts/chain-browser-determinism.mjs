@@ -10,11 +10,11 @@
  */
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { CDP_READY_TIMEOUT_MS, launchChromeCdp } from './lib/cdp-chrome.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHAIN_DIR = path.join(ROOT, 'src', 'chain');
@@ -143,26 +143,25 @@ export async function runBrowserDeterminism({
   if (!browser) throw new Error('no local Chrome/Edge found (set CHROME_PATH)');
   const { server, port } = await startStaticServer();
   const cdpPort = await freePort();
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-chain-chrome-'));
-  const child = spawn(browser, [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--no-default-browser-check',
-    '--disable-background-networking', '--mute-audio', '--window-size=800,600',
-    `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*', `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ], { stdio: 'ignore' });
+  const chromes = [];
+  const profileDirs = [];
   let ws = null;
   try {
-    await waitFor(async () => {
-      try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`); return r.ok; } catch { return false; }
-    }, { label: 'chrome cdp', timeout: Math.min(15000, timeoutMs) });
-    let target = null;
-    await waitFor(async () => {
-      try {
-        const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-        target = list.find((t) => t.type === 'page');
-        return !!target;
-      } catch { return false; }
-    }, { label: 'chrome page target', timeout: 10000 });
+    // 30s CDP deadline + one relaunch on cold-start timeout (shared with the other browser E2E scripts).
+    const { target } = await launchChromeCdp({
+      binary: browser,
+      name: 'determinism',
+      cdpPort,
+      profilePrefix: 'p2p-chain-chrome-',
+      timeout: Math.min(CDP_READY_TIMEOUT_MS, timeoutMs),
+      chromeArgs: (debugPort, profileDir) => [
+        '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--no-default-browser-check',
+        '--disable-background-networking', '--mute-audio', '--window-size=800,600',
+        `--remote-debugging-port=${debugPort}`, '--remote-allow-origins=*', `--user-data-dir=${profileDir}`,
+        'about:blank',
+      ],
+      register: ({ child, dir }) => { chromes.push(child); profileDirs.push(dir); },
+    });
     ws = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('cdp websocket open failed')); });
     const page = new CdpPage(ws);
@@ -186,15 +185,16 @@ export async function runBrowserDeterminism({
     return result;
   } finally {
     try { if (ws) ws.close(); } catch { /* ignore */ }
-    try { child.kill(); } catch { /* ignore */ }
-    await new Promise((resolve) => {
+    for (const child of chromes) { try { child.kill(); } catch { /* ignore */ } }
+    await Promise.all(chromes.map((child) => new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(); } };
       child.once('exit', finish);
       setTimeout(finish, 1500);
-    });
+    })));
     await new Promise((resolve) => server.close(resolve));
-    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore locked temp profile */ }
+    for (const dir of profileDirs) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore locked temp profile */ } }
   }
 }
 
