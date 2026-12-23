@@ -36,7 +36,7 @@
 | `P2P_TOKEN_TTL_SEC` | `43200` | 令牌有效期（60–31536000） |
 | `P2P_TRUST_PROXY` | `false` | 在反向代理后设为 `1`/`true` |
 | `P2P_TRUST_PROXY_HOPS` | `1` | 信任 `X-Forwarded-For` 从右数第 N 项（1–10）为真实客户端 IP；对应实际代理层数，需与代理“追加写 XFF”的配置匹配 |
-| `P2P_CORS_ORIGINS` | 空 | 跨域前端来源，逗号分隔 |
+| `P2P_CORS_ORIGINS` | `https://wangshucheng.github.io`（`config/default.json`） | 跨域前端来源，逗号分隔；设置后**整体替换**默认列表 |
 | `P2P_CSP_CONNECT_SRC` | 空 | 追加 CSP connect-src，逗号分隔 |
 | `P2P_STUN_URLS` | 内置 3 个公共 STUN | 逗号分隔 |
 | `P2P_TURN_URLS` | 空 | 逗号分隔，如 `turn:turn.example.com:3478?transport=udp` |

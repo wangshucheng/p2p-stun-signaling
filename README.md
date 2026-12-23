@@ -222,7 +222,7 @@ npm run build:site -- --api https://api.example.com   # 生成可独立托管的
 | `P2P_TURN_URLS` / `P2P_TURN_SECRET` / `P2P_TURN_TTL_SEC` | coturn `turn:host:3478?transport=udp,` 等（逗号分隔）、共享密钥、凭证有效期 |
 | `P2P_TURN_USERNAME` / `P2P_TURN_CREDENTIAL` | 改用静态 TURN 凭证（未设置 secret 时生效） |
 | `P2P_STUN_URLS` | STUN 列表（逗号分隔） |
-| `P2P_CORS_ORIGINS` | 允许跨域的前端来源（逗号分隔，如 `https://game.example.com`） |
+| `P2P_CORS_ORIGINS` | 允许跨域的前端来源（逗号分隔，如 `https://game.example.com`；默认 `config/default.json` 仅含本项目 GitHub Pages 来源 `https://wangshucheng.github.io`，设置后整体替换默认列表） |
 | `P2P_CSP_CONNECT_SRC` | 追加到 CSP `connect-src` 的来源 |
 | `P2P_TRUST_PROXY=1` | 位于反向代理后时按 `X-Forwarded-For` 识别客户端 IP（只取从右数第 `trustedProxyHops` 项，默认 1，忽略客户端自带前缀） |
 | `P2P_TRUST_PROXY_HOPS` | 可信代理跳数（1–10，默认 1；nginx `$proxy_add_x_forwarded_for` 追加场景保持 1） |
