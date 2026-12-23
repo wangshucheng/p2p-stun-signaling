@@ -82,6 +82,27 @@ export class ApiClient {
     return this.request('GET', '/api/rooms/' + encodeURIComponent(roomId) + '/checkpoint');
   }
 
+  /** Create a server-issued identity (昵称#四位数字) + one-time secret / portable identity code. */
+  createIdentity(body) { return this.request('POST', '/api/identity', { body, token: null }); }
+  /** Restore an identity on another device from its identity code (contains playerId + secret). */
+  loginIdentity(body) { return this.request('POST', '/api/identity/login', { body, token: null }); }
+  /** Authenticated rename: keeps the #tag for the same nickname, allocates a new one otherwise. */
+  updateIdentity(body) { return this.request('PATCH', '/api/identity', { body, token: null }); }
+
+  /** Public ladder leaderboard (top players, totals and rule text). */
+  getLadder(limit) {
+    const q = limit ? `?limit=${encodeURIComponent(limit)}` : '';
+    return this.request('GET', '/api/ladder' + q, { token: null });
+  }
+  /** Public ladder profile for one playerId (zeroed unranked card when unknown). */
+  getLadderPlayer(playerId) {
+    return this.request('GET', '/api/ladder/player/' + encodeURIComponent(playerId), { token: null });
+  }
+  /** Host-only: report a finished online match; the champion earns ladder points (idempotent per matchId). */
+  reportLadderResult(roomId, body) {
+    return this.request('POST', '/api/rooms/' + encodeURIComponent(roomId) + '/ladder/report', { body });
+  }
+
   poll(since, waitMs, signal) {
     return this.request('GET', `/api/poll?since=${encodeURIComponent(since)}&wait=${encodeURIComponent(waitMs)}`, { signal });
   }

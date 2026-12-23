@@ -620,6 +620,38 @@ export function onPickItem(app, it) {
   s.act('useItem', { itemId: it.id });
 }
 
+/** Ladder settlement block for the winner overlay (online host/guest only). */
+function ladderResultBlock(app, st, mode) {
+  if (mode !== 'host' && mode !== 'guest') return null;
+  const res = app.ladderResult;
+  if (res && Array.isArray(res.results)) {
+    const peers = (app.lobby && app.lobby.peers) || [];
+    const rows = res.results.map((r) => {
+      const peer = peers.find((p) => p.playerId === r.playerId);
+      const seat = peer ? st.players.find((p) => p.id === peer.peerId) : null;
+      const name = seat ? seat.name : r.name;
+      const tier = r.tier || { icon: '🥉', name: '青铜' };
+      return h('div', { class: 'ladder-result-row' + (r.isWinner ? ' winner' : '') },
+        h('span', { class: 'lr-name' }, name + (r.isWinner ? ' 🏆' : '')),
+        h('span', { class: 'lr-delta' }, r.delta > 0 ? `+${r.delta}` : '+0'),
+        h('span', { class: 'lr-total' }, `${tier.icon} ${r.points} 分${r.rank ? ` · #${r.rank}` : ''}`)
+      );
+    });
+    const meRow = res.results.find((r) => r.playerId === app.me.playerId);
+    const title = meRow && meRow.isWinner ? `🏅 天梯积分 +${meRow.delta}` : '🏅 天梯积分结算';
+    return h('div', { class: 'ladder-result' },
+      h('div', { class: 'ladder-result-title' }, title),
+      ...rows
+    );
+  }
+  const rep = app._ladderReport;
+  if (mode === 'host' && rep) {
+    if (rep.status === 'pending') return h('div', { class: 'ladder-result pending muted small' }, '正在结算天梯积分…');
+    if (rep.status === 'error') return h('div', { class: 'ladder-result pending muted small' }, '天梯积分暂未结算');
+  }
+  return null;
+}
+
 export function renderOverlays(app) {
   const s = app.session;
   const els = app.partyEls;
@@ -658,6 +690,7 @@ export function renderOverlays(app) {
         h('div', { class: 'winner-trophy' }, '🏆'),
         h('h3', {}, `${wp ? wp.name : '冠军'} 获得最终胜利！`),
         h('p', { class: 'muted' }, wp ? `奖杯 ${wp.trophies} · 金币 ${wp.coins}` : ''),
+        ladderResultBlock(app, st, s.mode),
         h('div', { class: 'row gap center' }, btns)
       )
     );

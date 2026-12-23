@@ -18,6 +18,13 @@ export const DEFAULT_SETTINGS = {
   turnTimeoutMs: 30000,
 };
 
+/** Opaque per-game id used for ladder reporting idempotency (not derived from the game RNG). */
+function makeGameId() {
+  const t = Date.now().toString(36).slice(-6);
+  const r = Math.floor(Math.random() * 0x7fffffff).toString(36);
+  return ('g' + t + r).slice(0, 24);
+}
+
 /**
  * Host-authoritative Pummel-Party-style rules engine. Pure logic, no IO, no DOM.
  *
@@ -30,6 +37,7 @@ export class GameCore {
     this.rng = new RNG(this.seed);
     this.state = {
       phase: PHASE.LOBBY,
+      gameId: null,
       settings: { ...DEFAULT_SETTINGS, ...settings },
       board: null,
       players: [],
@@ -99,6 +107,7 @@ export class GameCore {
   startGame() {
     if (this.state.phase !== PHASE.LOBBY) throw new GameError('ALREADY_STARTED', 'game already started');
     if (this.state.players.length < 2) throw new GameError('NOT_ENOUGH_PLAYERS', 'need at least 2 players');
+    this.state.gameId = makeGameId();
     this.state.board = buildBoard(this.state.settings.boardId);
     this.state.phase = PHASE.PLAYING;
     this.state.currentSeat = 0;

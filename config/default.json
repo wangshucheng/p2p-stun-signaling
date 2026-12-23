@@ -42,7 +42,20 @@
     "poll": { "capacity": 600, "refillPerSec": 16 },
     "signal": { "capacity": 900, "refillPerSec": 20 },
     "ice": { "capacity": 120, "refillPerSec": 1 },
-    "checkpoint": { "capacity": 240, "refillPerSec": 4 }
+    "checkpoint": { "capacity": 240, "refillPerSec": 4 },
+    "ladder": { "capacity": 60, "refillPerSec": 0.5 }
+  },
+  "ladder": {
+    "enabled": true,
+    "file": "data/ladder.json",
+    "leaderboardLimit": 50,
+    "defaultLimit": 20,
+    "maxPlayers": 5000,
+    "maxMatches": 500
+  },
+  "identity": {
+    "file": "data/identities.json",
+    "maxIdentities": 100000
   },
   "ice": {
     "stunUrls": [

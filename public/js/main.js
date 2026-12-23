@@ -4,6 +4,8 @@ import { InputManager } from './game/input.js';
 import { OnlineHostSession, OnlineGuestSession } from './game/online-session.js';
 import { Sfx } from './game/sfx.js';
 import { pickRestoreSnapshot, buildHostMigrationState, chooseRestoreState } from '/shared/restore.js';
+import { LADDER_RULES } from '/shared/ladder.js';
+import { buildIdentityCode, formatDisplayName, normalizeIdentityName, parseIdentityCode } from '/shared/identity.js';
 import { h } from './ui/dom.js';
 import * as homeUi from './ui/home.js';
 import * as lobbyUi from './ui/lobby.js';
@@ -15,6 +17,7 @@ import { startAura } from './ui/aura.js';
 
 const LS_ID = 'pummel-p2p.playerId';
 const LS_NAME = 'pummel-p2p.name';
+const LS_IDENTITY = 'pummel-p2p.identity';
 const RESUME_KEY = 'pummel-p2p.session';
 /** Minimum gap between host checkpoint uploads (trailing-edge throttle; pagehide flushes immediately). */
 const CHECKPOINT_INTERVAL_MS = 800;
@@ -36,7 +39,7 @@ class App {
     this.input = new InputManager();
     this.api = new ApiClient();
     this.me = this._loadIdentity();
-    this.caps = { maxPeers: 8, nameMaxLen: 24, roomNameMaxLen: 40 };
+    this.caps = { maxPeers: 8, nameMaxLen: 24, roomNameMaxLen: 40, identityNameMax: 19 };
     this.screen = 'home';
     this.mesh = null;
     this.session = null;
@@ -55,6 +58,10 @@ class App {
     this._resumeReq = null;
     this._hostMigrateTimer = null;
     this._checkpoint = null;
+    // Ladder settlement for the finished online match: `ladderResult` holds the server result
+    // (winner +N, everyone's new totals); `_ladderReport` tracks the host's in-flight report.
+    this.ladderResult = null;
+    this._ladderReport = null;
     this.replay = null;
     // ?relay=1 forces all peer traffic over the server signaling relay (exercises the
     // TURN-less/symmetric-NAT fallback path without needing a real coturn instance).
@@ -90,26 +97,128 @@ class App {
     this._lastChainUiTs = 0;
   }
 
+  _loadStoredIdentity() {
+    try {
+      const raw = localStorage.getItem(LS_IDENTITY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== 'object') return null;
+      if (typeof obj.playerId !== 'string' || !/^[A-Za-z0-9_-]{6,48}$/.test(obj.playerId)) return null;
+      if (typeof obj.secret !== 'string' || !/^[A-Za-z0-9_-]{32,64}$/.test(obj.secret)) return null;
+      return obj;
+    } catch { /* storage may be unavailable or corrupt */ }
+    return null;
+  }
+
   _loadIdentity() {
-    let playerId = '';
-    let name = '';
+    let legacyId = '';
+    let savedName = '';
     try {
-      playerId = localStorage.getItem(LS_ID) || '';
-      name = localStorage.getItem(LS_NAME) || '';
+      legacyId = localStorage.getItem(LS_ID) || '';
+      savedName = localStorage.getItem(LS_NAME) || '';
     } catch { /* storage may be unavailable */ }
-    if (!/^[A-Za-z0-9_-]{6,48}$/.test(playerId)) playerId = randomPlayerId();
-    if (!name) name = '玩家' + Math.floor(100 + Math.random() * 900);
+    const stored = this._loadStoredIdentity();
+    if (stored) {
+      const name = normalizeIdentityName(stored.name) || normalizeIdentityName(savedName) || '玩家';
+      const serverName = typeof stored.serverName === 'string' ? stored.serverName : name;
+      const discriminator = typeof stored.discriminator === 'string' ? stored.discriminator : '';
+      return {
+        playerId: stored.playerId,
+        secret: stored.secret,
+        name,
+        serverName,
+        discriminator,
+        displayName: formatDisplayName(name, discriminator),
+        legacy: false,
+      };
+    }
+    // Legacy local identity: upgraded to / claimed as a server identity by ensureIdentity().
+    if (!/^[A-Za-z0-9_-]{6,48}$/.test(legacyId)) legacyId = randomPlayerId();
+    const name = normalizeIdentityName(savedName) || ('玩家' + Math.floor(100 + Math.random() * 900));
+    return { playerId: legacyId, secret: '', name, serverName: '', discriminator: '', displayName: name, legacy: true };
+  }
+
+  _persistIdentity() {
+    const me = this.me;
+    if (!me) return;
     try {
-      localStorage.setItem(LS_ID, playerId);
+      if (me.secret) {
+        localStorage.setItem(LS_IDENTITY, JSON.stringify({
+          playerId: me.playerId,
+          secret: me.secret,
+          name: me.name,
+          serverName: me.serverName || '',
+          discriminator: me.discriminator || '',
+        }));
+      }
+      localStorage.setItem(LS_ID, me.playerId);
+      localStorage.setItem(LS_NAME, me.name);
     } catch { /* ignore */ }
-    return { playerId, name: name.slice(0, 24) };
+  }
+
+  /** Adopt a server identity response and persist it (`secret` is the portable device-switch key). */
+  _applyIdentity(identity, secret) {
+    if (!identity || typeof identity.playerId !== 'string') return this.me;
+    const name = normalizeIdentityName(identity.name) || this.me.name || '玩家';
+    const discriminator = typeof identity.discriminator === 'string' ? identity.discriminator : '';
+    this.me = {
+      playerId: identity.playerId,
+      secret,
+      name,
+      serverName: name,
+      discriminator,
+      displayName: identity.displayName || formatDisplayName(name, discriminator),
+      legacy: false,
+    };
+    this._persistIdentity();
+    return this.me;
+  }
+
+  /** Ensure a server-issued identity exists and the nickname (and server #tag) is in sync. */
+  async ensureIdentity() {
+    if (!this.me.playerId || !this.me.secret) return this._createIdentity();
+    if (this.me.name !== this.me.serverName) {
+      try {
+        const data = await this.api.updateIdentity({ playerId: this.me.playerId, playerSecret: this.me.secret, name: this.me.name });
+        if (data && data.identity) this._applyIdentity(data.identity, this.me.secret);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'IDENTITY_MISMATCH')) {
+          this.toast('本地身份已失效，已重新分配新身份');
+          return this._createIdentity();
+        }
+        throw err;
+      }
+    }
+    return this.me;
+  }
+
+  async _createIdentity() {
+    const legacyId = this.me && !this.me.secret ? this.me.playerId : '';
+    const data = await this.api.createIdentity({ name: this.me.name, claimPlayerId: legacyId || undefined });
+    return this._applyIdentity(data.identity, data.playerSecret);
+  }
+
+  /** Switch devices: import an identity code (`p2p1.<playerId>.<secret>`) issued on another device. */
+  async importIdentity(code) {
+    const parsed = parseIdentityCode(String(code || ''));
+    if (!parsed) throw new ApiError(400, 'INVALID_IDENTITY_CODE', '身份码格式不正确，请检查后重试');
+    const data = await this.api.loginIdentity({ playerId: parsed.playerId, playerSecret: parsed.secret });
+    return this._applyIdentity(data.identity, parsed.secret);
+  }
+
+  identityCode() {
+    if (!this.me || !this.me.secret) return '';
+    try { return buildIdentityCode({ playerId: this.me.playerId, secret: this.me.secret }); } catch { return ''; }
   }
 
   _saveName(name) {
-    const clean = String(name || '').replace(/[<>]/g, '').trim().slice(0, this.caps.nameMaxLen || 24);
-    if (!clean) return this.me.name;
+    const clean = normalizeIdentityName(name) || this.me.name;
     this.me.name = clean;
+    // A changed nickname loses the old #tag immediately; ensureIdentity() fetches the new one.
+    const sameNick = this.me.serverName && clean.toLowerCase() === this.me.serverName.toLowerCase();
+    this.me.displayName = sameNick ? formatDisplayName(clean, this.me.discriminator || '') : clean;
     try { localStorage.setItem(LS_NAME, clean); } catch { /* ignore */ }
+    if (this.me.secret) this._persistIdentity();
     return clean;
   }
 
@@ -139,16 +248,22 @@ class App {
 
   _attachSession(session) {
     this.session = session;
+    this.ladderResult = null;
+    this._ladderReport = null;
     this._mgTickKey = '';
     this._lastTickSec = -1;
     session.on('update', () => {
       if (this.session === session && this.screen === 'party') this._renderPartyChrome();
       // Every authoritative state change (sync broadcast) also queues a throttled server checkpoint.
-      if (this.session === session && session.mode === 'host') this._queueCheckpoint();
+      if (this.session === session && session.mode === 'host') {
+        this._queueCheckpoint();
+        this._maybeReportLadder();
+      }
     });
     session.on('toast', (text) => this.toast(text));
     session.on('sfx', (events) => partyUi.playEventSfx(this, events));
     if (session.mode === 'host' && session.state) this._queueCheckpoint(0);
+    if (session.mode === 'host') this._maybeReportLadder();
   }
 
   _teardownSession() {
@@ -163,6 +278,8 @@ class App {
     }
     this.partyEls = null;
     this.replay = null;
+    this.ladderResult = null;
+    this._ladderReport = null;
   }
 
   _teardownMesh() {
@@ -356,6 +473,9 @@ class App {
       const cfg = await this.api.getConfig();
       this.caps = { ...this.caps, ...cfg };
     } catch { /* offline tolerant: defaults stand */ }
+    try {
+      await this.ensureIdentity();
+    } catch (err) { console.warn('identity bootstrap failed', err); }
     const resumed = await this._tryResume();
     if (!resumed) this.showHome();
   }
@@ -410,6 +530,71 @@ class App {
       this._clearResume();
       return false;
     }
+  }
+
+  /**
+   * Host-only, idempotent ladder settlement. Once the authoritative state is FINISHED, map the
+   * human seats (peerIds in state.players) to stable playerIds via the lobby roster and POST the
+   * result. matchId = `<roomId>-<state.gameId>` survives host reload / host migration, so the
+   * server awards points exactly once per game. Skipped when fewer than 2 humans are seated or
+   * the champion seat is a bot / takeover. The host then broadcasts the result to every guest.
+   */
+  _maybeReportLadder() {
+    const l = this.lobby;
+    const s = this.session;
+    if (!l || !s || s.mode !== 'host' || !this._isHost() || !this.api.token) return;
+    if (this.caps.ladderEnabled === false) return;
+    const st = s.state;
+    if (!st || st.phase !== 'finished' || !st.winnerId) return;
+    if (this._ladderReport && this._ladderReport.session === s) return;
+    const rep = { session: s, matchId: '', status: 'pending' };
+    this._ladderReport = rep;
+    const seated = new Map();
+    for (const p of l.peers || []) {
+      if ((p.role || 'player') !== 'spectator') seated.set(p.peerId, p.playerId);
+    }
+    if (!seated.has(l.peerId)) seated.set(l.peerId, this.me.playerId);
+    const humans = [];
+    const seen = new Set();
+    for (const p of st.players) {
+      if (p.isBot) continue;
+      const pid = seated.get(p.id);
+      if (!pid || seen.has(pid)) continue;
+      seen.add(pid);
+      humans.push(pid);
+    }
+    const winnerId = seated.get(st.winnerId);
+    if (humans.length < LADDER_RULES.minPlayers || !winnerId || !seen.has(winnerId)) {
+      rep.status = 'skipped';
+      if (this.session === s && this.screen === 'party') this._renderOverlays();
+      return;
+    }
+    const rawId = typeof st.gameId === 'string' && st.gameId
+      ? `${l.roomId}-${st.gameId}`
+      : `${l.roomId}-L${st.lastEventId || 0}R${st.round || 0}-${winnerId}`;
+    rep.matchId = rawId.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+    Promise.resolve(this.api.reportLadderResult(l.roomId, { matchId: rep.matchId, players: humans, winnerId }))
+      .then((data) => {
+        if (this._ladderReport !== rep) return;
+        rep.status = 'done';
+        this.ladderResult = data;
+        if (this.mesh && this.lobby === l) {
+          this.mesh.sendBroadcast({
+            k: 'ladderResult',
+            matchId: data.matchId,
+            winnerId: data.winnerId,
+            winPoints: data.winPoints,
+            results: data.results,
+          });
+        }
+        if (this.session === s && this.screen === 'party') this._renderOverlays();
+      })
+      .catch((err) => {
+        if (this._ladderReport !== rep) return;
+        rep.status = 'error';
+        rep.error = err instanceof ApiError ? (err.code || 'ERROR') : 'NETWORK';
+        if (this.session === s && this.screen === 'party') this._renderOverlays();
+      });
   }
 
   /**
@@ -487,7 +672,7 @@ class App {
       hostPeerId: data.hostPeerId,
       botCount: 0,
       settings: { boardId: 'town', trophiesToWin: 3, minigameEveryRounds: 1 },
-      name: this.me.name,
+      name: this.me.displayName || this.me.name,
     };
     // Both guests and hosts store a resume token for reload recovery (host also restores the
     // authoritative state from a guest snapshot via hostResume/resumeState).
@@ -658,6 +843,13 @@ class App {
         this.mesh.sendBroadcast(msg);
         this._pushChat(msg);
       }
+      return;
+    }
+    if (data.k === 'ladderResult') {
+      // Host-broadcast ladder settlement for the finished game (guests render it in the winner overlay).
+      if (!data || !Array.isArray(data.results)) return;
+      this.ladderResult = data;
+      if (this.screen === 'party') this._renderOverlays();
       return;
     }
     if (!this.session) {

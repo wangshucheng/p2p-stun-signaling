@@ -4,7 +4,7 @@
 
 ## 1. 认证
 
-- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join` 外，其余接口（含 `GET /api/session`、`GET /api/ice`、`GET /api/poll`、`POST /api/signal`、`PATCH /api/rooms/:id`、`POST /api/rooms/:id/kick`、`POST /api/leave`、`GET/PUT /api/rooms/:id/checkpoint`）需要 `Authorization: Bearer <token>`。
+- 除 `GET /api/health`、`GET /api/config`、`GET /api/rooms`、`GET /api/rooms/:id`、`POST /api/rooms`、`POST /api/rooms/:id/join`、`GET /api/ladder`、`GET /api/ladder/player/:playerId`、`POST /api/identity`、`POST /api/identity/login`、`PATCH /api/identity` 外，其余接口（含 `GET /api/session`、`GET /api/ice`、`GET /api/poll`、`POST /api/signal`、`PATCH /api/rooms/:id`、`POST /api/rooms/:id/kick`、`POST /api/leave`、`GET/PUT /api/rooms/:id/checkpoint`、`POST /api/rooms/:id/ladder/report`）需要 `Authorization: Bearer <token>`。
 - `POST /api/leave` 额外接受 `Content-Type: text/plain` 的 JSON 体并把 `token` 放在 body 中（便于 `navigator.sendBeacon`）。
 - 令牌格式：`v1.<base64url(payload)>.<base64url(hmacSha256(secret, "v1." + payloadB64))>`。
   - payload：`{sub: peerId, room: roomId, playerId, name, iat, exp}`（秒）。
@@ -15,11 +15,11 @@
 
 | 方法与路径 | 限流桶 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
-| `GET /api/health` | ip（按 IP） | — | `200 {ok, app:"pummel-p2p", version, uptimeSec, rooms, peers, players, spectators, activePolls, historyMessages, historyBytes, checkpoints, rateLimited}`（聚合计数，无身份信息；`activePolls` 为挂起中的长轮询数，`checkpoints` 为已保存检查点的房间数，`rateLimited` 为启动以来 429 次数） |
-| `GET /api/config` | ip（按 IP） | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes}` |
+| `GET /api/health` | ip（按 IP） | — | `200 {ok, app:"pummel-p2p", version, uptimeSec, rooms, peers, players, spectators, activePolls, historyMessages, historyBytes, checkpoints, ladderPlayers, ladderMatches, rateLimited}`（聚合计数，无身份信息；`activePolls` 为挂起中的长轮询数，`checkpoints` 为已保存检查点的房间数，`ladderPlayers`/`ladderMatches` 为天梯在册玩家数与已结算天梯对局数，`rateLimited` 为启动以来 429 次数） |
+| `GET /api/config` | ip（按 IP） | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes, ladderEnabled, identityNameMax}`（`identityNameMax` 为身份昵称最大字符数 19） |
 | `GET /api/rooms` | ip（按 IP） | — | `200 {ok, rooms: RoomSummary[], maxPeers}`（仅公开房间，按 `updatedAt` 降序，最多 `maxRoomsListed`） |
-| `POST /api/rooms` | ip + roomCreate（按 IP） | `{name, playerId, roomName?, password?, public?, maxPeers?}` | `201 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；响应同时 `Set-Cookie: p2p_cid=<签名身份>; HttpOnly; SameSite=Lax`（跨域白名单来源的请求为 `SameSite=None; Secure`）`; Path=/; Max-Age=30天`（HTTPS 时加 `Secure`） |
-| `POST /api/rooms/:id/join` | ip + join（按 IP） | `{name, playerId, password?, spectator?}` | `200 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；`spectator:true` 以观战身份加入（不占玩家座位，上限 `limits.maxSpectatorsPerRoom`） |
+| `POST /api/rooms` | ip + roomCreate（按 IP） | `{name, playerId, playerSecret?, roomName?, password?, public?, maxPeers?}` | `201 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；已注册 `playerId` 必须携带正确 `playerSecret`（否则 `401 IDENTITY_MISMATCH`），此时入座 `name` 由服务端取身份 `displayName`；响应同时 `Set-Cookie: p2p_cid=<签名身份>; HttpOnly; SameSite=Lax`（跨域白名单来源的请求为 `SameSite=None; Secure`）`; Path=/; Max-Age=30天`（HTTPS 时加 `Secure`） |
+| `POST /api/rooms/:id/join` | ip + join（按 IP） | `{name, playerId, playerSecret?, password?, spectator?}` | `200 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；已注册 `playerId` 必须携带正确 `playerSecret`（否则 `401 IDENTITY_MISMATCH`），入座 `name` 取身份 `displayName`；`spectator:true` 以观战身份加入（不占玩家座位，上限 `limits.maxSpectatorsPerRoom`） |
 | `GET /api/rooms/:id` | ip（按 IP） | — | `200 {ok, room, peers, hostPeerId}` |
 | `PATCH /api/rooms/:id` | ip（按 peer） | Bearer + `{name?, isPublic?, phase?}` | `200 {ok, room}`（仅房主，`403 NOT_HOST`） |
 | `POST /api/rooms/:id/kick` | ip（按 peer） | Bearer + `{peerId}` | `200 {ok}`（仅房主；按目标成员加入时记录的 `playerId` + 签名身份 cookie `cid` 封禁 `limits.banMs`，并按 `limits.banByIp` 决定是否叠加目标 IP：`auto`（默认）＝目标 IP 未被其他当前在房成员共享时叠加，`true` 始终叠加，`false` 不叠加；绝不使用踢人者自己的 IP） |
@@ -30,24 +30,52 @@
 | `POST /api/leave` | ip（按 peer） | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
 | `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
 | `GET /api/session` | ip（按 peer） | Bearer | `200 {ok, room, peerId, role, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
+| `GET /api/ladder?limit=` | ip（按 IP） | — | `200 {ok, players: LadderRow[], total, totalMatches, rules}`（公开；`limit` 缺省 `ladder.defaultLimit`，上限 `ladder.leaderboardLimit`；`players` 按 `points` 降序 → `wins` 降序 → `playerId` 升序，含 `rank`(1 起)/`playerId`/`name`/`points`/`wins`/`games`/`streak`/`bestStreak`/`tier`；`rules` 为 `{minPlayers, maxPlayers, winBase, winPerOpponent, lossPenalty, tiers[], text}`） |
+| `GET /api/ladder/player/:playerId` | ip（按 IP） | — | `200 {ok, player}`（公开；`player: {playerId, name, ranked, points, wins, games, streak, bestStreak, rank, tier}`，未知玩家返回零值卡片 `ranked:false, rank:null, tier:青铜`；`playerId` 非法格式 404） |
+| `POST /api/rooms/:id/ladder/report` | ip + ladder（按 peer） | Bearer + `{matchId, players: playerId[], winnerId}` | `200 {ok, duplicate, matchId, roomId, winnerId, winPoints, at, results[]}`（仅当前房主，`403 NOT_HOST`；见下「天梯」） |
+| `POST /api/identity` | ip（按 IP） | `{name?, claimPlayerId?}` | `201 {ok, identity:{playerId, name, discriminator, displayName}, playerSecret, identityCode}`（`playerSecret` 与 `identityCode` 仅此响应返回一次；见下「玩家身份」） |
+| `POST /api/identity/login` | ip（按 IP） | `{code}` 或 `{playerId, playerSecret}` | `200 {ok, identity}`；身份码/密钥无效 `401 IDENTITY_INVALID` |
+| `PATCH /api/identity` | ip（按 IP） | `{playerId, playerSecret, name?}` | `200 {ok, identity}`；密钥不匹配 `401 IDENTITY_MISMATCH`；清洗后空名 `400 INVALID_NAME`；缺 `name` 时仅校验并返回当前身份 |
 
 **校验规则**
 
-- `playerId`：`/^[A-Za-z0-9_-]{6,48}$/`，非法 `400 INVALID_PLAYER_ID`。
+- `playerId`：`/^[A-Za-z0-9_-]{6,48}$/`，非法 `400 INVALID_PLAYER_ID`。身份签发使用服务端生成的 `u-` + 18 位 hex；已注册的 `playerId` 在建/加房时必须携带匹配的 `playerSecret`，缺失或错误 `401 IDENTITY_MISMATCH`。
+- 身份昵称：去除 `#`、`＃`、`<`、`>` 与控制字符并 trim，最长 19 字符（`/api/config.identityNameMax`）；`POST /api/identity` 清洗后为空回退为 `玩家`，`PATCH /api/identity` 清洗后为空返回 `400 INVALID_NAME`。
 - `roomId`：服务端规范化为大写，`/^[A-Z0-9_-]{4,32}$/`；不存在 `404 ROOM_NOT_FOUND`。
 - 房间密码：每房随机 16 字节盐做 SHA-256，常量时间比较；错误 `403 BAD_PASSWORD`；被封禁 `403 BANNED`；玩家座位满 `409 ROOM_FULL`；观战位满 `409 SPECTATORS_FULL`。
 - `name` 清洗控制字符与 `<>`，按 `limits.nameMaxLen` 截断。
 - 请求体超过 `limits.maxBodyBytes` → `413 BODY_TOO_LARGE`；`Content-Type` 非 `application/json` → `415 UNSUPPORTED_MEDIA_TYPE`；非 JSON 对象 → `400 BAD_REQUEST`。
 - `POST /api/signal` 的 `data` 按 **UTF-8 字节**检查类型上限：`relay` 为 `limits.maxRelayBytes`（默认 32768），其余类型为 `limits.maxSignalBytes`（默认 16384）；超限 `413 DATA_TOO_LARGE`。
-- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房）与非法/缺失令牌的请求按**客户端 IP** 计桶；通过鉴权的 poll/signal/ice/checkpoint/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。
+- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶；通过鉴权的 poll/signal/ice/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。
 
 **RoomSummary**：`{id, name, phase, peers, spectators, totalPeers, maxPeers, maxSpectators, full, spectatorFull, hasPassword, createdAt, updatedAt}`（`peers` 为已占玩家座位数，`spectators` 为观战人数，均不含令牌、密码/盐/哈希、封禁表、peer IP、检查点）。
 
-**Peer（公开视图）**：`{peerId, name, playerId, role, isHost, joinedAt}`（`role: "player" | "spectator"`；`cid` 与 `ip` 仅服务端内部保存，不对外返回）。
+**Peer（公开视图）**：`{peerId, name, playerId, role, isHost, joinedAt}`（`role: "player" | "spectator"`；经身份认证入座的成员 `name` 为服务端签发的 `昵称#四位数字`；未注册且无密钥的旧式 `playerId` 兼容入座时 `name` 取请求体清洗后的昵称、不带标签；`cid` 与 `ip` 仅服务端内部保存，不对外返回）。
 
 **身份 cookie（p2p_cid）**：首次建/加房时服务端生成 16 位 hex 随机 id 并用令牌密钥签名（`<id>.<hmac>`），以 `HttpOnly; Path=/` 下发，30 天有效；同源请求为 `SameSite=Lax`（HTTPS 时加 `Secure`），请求带 `Origin` 且与 API 不同源（跨域部署）时为 `SameSite=None; Secure`（需 HTTPS 与 CORS 白名单来源，响应带 `Access-Control-Allow-Origin: <origin>` + `Access-Control-Allow-Credentials: true`，客户端 `fetch` 使用 `credentials:'include'`）。后续请求若携带且签名有效则复用，否则重新签发。它是踢人封禁的附加键（提高“清 localStorage 换 playerId”的骚扰成本），不参与鉴权。若浏览器第三方 cookie 策略拦截跨站 cookie，则该场景退化为仅按 `playerId`（及 `banByIp` 的 IP 键）封禁。
 
 **房主检查点（/api/rooms/:id/checkpoint）**：房主客户端在每次权威状态变化后（客户端 800ms 节流，`pagehide` 时以 `keepalive` 立即冲刷）上传最新 `state`；仅当前房主可 `PUT`/`GET`，内容保存在房间内存（不落盘），房主离开/超时触发 `host-changed` 时清空。用途：房主刷新恢复时作为权威锚点（`chooseRestoreState` 默认采用检查点，只有 ≥2 名不同访客提交相同快照且 `lastEventId` 严格更大时才用访客共识覆盖），也允许零访客（仅房主 + 机器人）时恢复。`PUT` 只校验对象与字节上限，不校验游戏语义——完整性由房主令牌保证，客户端恢复前仍会经 `isValidRestoreState` 再校验一次。
+
+**天梯（/api/ladder 与 /api/rooms/:id/ladder/report）**
+
+- 规则（`src/shared/ladder.js`，服务端计分与浏览器展示共用）：线上联机对局至少 2 名真人玩家开局才计入天梯；冠军获得 `winBase + winPerOpponent × (真人玩家数 − 1)` 积分（默认 `20 + 10 × (n − 1)`：2 人 30、3 人 40、4 人 50、8 人 90，上限 8 人封顶）；其余玩家 `delta: 0`（不扣分），但所有人 `games + 1`、败者 `streak` 清零、胜者 `wins + 1` / `streak + 1` / `points += winPoints` 并更新 `bestStreak`。段位由总积分派生：青铜 0 / 白银 100 / 黄金 300 / 钻石 600 / 王者 1000（`tier: {id, name, icon, min, next, toNext}`）。
+- 上报（`POST /api/rooms/:id/ladder/report`）：仅当前房主令牌（`403 NOT_HOST`；令牌房间与 URL 不一致 `403 FORBIDDEN`）；`matchId` 需匹配 `/^[A-Za-z0-9_.:-]{8,64}$/`（房主客户端用 `<roomId>-<state.gameId>`，`gameId` 由 `GameCore.startGame()` 生成并随快照保存，房主刷新/房主迁移后不变）；`players` 为 2–`maxPlayers` 个不重复的 `playerId`，每个都必须是该房间当前**在座非观战**成员的 `playerId`（否则 `400 PLAYER_NOT_IN_ROOM`；格式/数量/重复错误 `400 BAD_PLAYERS`）；`winnerId` 必须 ∈ `players`（否则 `400 BAD_WINNER`）；玩家显示名取房间内该成员当前昵称（已认证身份为服务端签发的 `昵称#四位数字`，改名后经 `LadderStore.rename` 同步）。
+- 幂等与冲突：同 `matchId` 且冠军与玩家集合一致的重报返回 `200 {duplicate: true, ...}` 与首次结算相同的结果快照，不重复加分、不增加 `totalMatches`；同 `matchId` 但改判冠军/换人 → `409 MATCH_CONFLICT`。
+- 存储：`LadderStore` 内存 Map + 可选单文件 JSON（`ladder.file`，默认 `data/ladder.json`；`''` 仅内存）。每次成功结算写临时文件后 `rename` 原子替换；文件损坏/版本不符时告警并从空开始；`maxPlayers` 超额时淘汰排名最低的非参战玩家，`maxMatches` 只保留最近 N 条幂等记录；重启后玩家积分与幂等记录一并恢复。
+- 禁用：`ladder.enabled=false`（或 `P2P_LADDER=0`）时三个接口均返回 `503 LADDER_DISABLED`，`/api/config.ladderEnabled=false`，客户端据此隐藏榜单并跳过上报。
+- 信任边界：对局结果由房主权威客户端给出（P2P 互信模型），服务器只做上述成员/格式/幂等校验，不能重演对局，因此该天梯用于休闲排名，不构成强防作弊竞技。
+
+**玩家身份与防冒用（/api/identity*）**
+
+- 目标：昵称允许重复（参考炉石传说用 `#四位数字` 区分，数字由服务端分配、用户不可自填）；身份由服务端签发并绑定密钥，只复制公开 `playerId` 不能冒用他人身份/天梯积分；支持用身份码跨设备登录。
+- 签发（`POST /api/identity`）：`IdentityStore.create` 生成 `playerId = u-<18 hex>`、32 字节随机 `playerSecret`（base64url）与对当前昵称唯一的 4 位 `discriminator`（`1000`–`9999`，按昵称规范化后去重分配；同昵称超过 9999 个返回 `503 IDENTITY_TAG_EXHAUSTED`，身份总量超过 `identity.maxIdentities` 返回 `503 IDENTITY_LIMIT`）。响应中的 `playerSecret` 与身份码 `identityCode` 只在创建时返回一次。
+- 身份码：`p2p1.<playerId>.<playerSecret>`（`src/shared/identity.js` 的 `buildIdentityCode`/`parseIdentityCode`；解析允许首尾空白，版本或格式不符返回 `null`）。`POST /api/identity/login` 接受 `{code}` 或 `{playerId, playerSecret}`，验证成功返回 `{ok, identity}`，否则 `401 IDENTITY_INVALID`；客户端据此在另一台设备恢复同一 `playerId`、昵称与 `#数字`，无需重新注册。
+- 显示名：`identity.displayName = 昵称#四位数字`（如 `小明#4821`）；`formatDisplayName` 仅接受字符串形态的 4 位区分码。房间 `peer.name`、棋盘/聊天/大厅、天梯 `name` 与 `LadderStore.rename` 统一使用该显示名。
+- 改名（`PATCH /api/identity`）：必须同时提交 `playerId` 与正确 `playerSecret`（否则 `401 IDENTITY_MISMATCH`）；清洗后为空 `400 INVALID_NAME`；规范化昵称未变则保留原 `#数字`，换成新昵称则按新昵称重新分配唯一 `#数字`；改名同步更新天梯中的显示名。
+- 房间入座校验（`resolvePeerIdentity`）：`POST /api/rooms` 与 `POST /api/rooms/:id/join` 可选携带 `playerSecret`。带 `playerSecret` 时必须在 `IdentityStore` 中认证成功，否则 `401 IDENTITY_MISMATCH`，入座 `name` 强制取服务端 `displayName`（忽略请求体自报昵称）；未带 `playerSecret` 但 `playerId` 已注册 → `401 IDENTITY_MISMATCH`；`playerId` 未注册且无密钥 → 兼容旧客户端/测试，按 `body.name` 清洗入座且不带 `#数字`（此路径无法获得任何已注册身份及其天梯记录）。
+- 旧本地 `playerId` 认领：`POST /api/identity` 可带 `claimPlayerId`（格式合法的旧 `playerId`）；仅当该 id 未被注册且 `LadderStore` 中无天梯记录时才沿用该 id，否则忽略认领并签发全新 `playerId`（已被注册的 id 不能被他人/换设备再次认领，需用身份码登录）。
+- 持久化：`IdentityStore` 落盘 `identity.file`（默认 `data/identities.json`，`P2P_IDENTITY_FILE` 可配，`''` 仅内存）；文件仅保存 `playerId`、昵称、`discriminator` 与 `secretHash = sha256(playerSecret)`（hex），不保存明文密钥；临时文件 + `rename` 原子替换，损坏/版本不符告警后从空开始。
+- 信任边界：`playerSecret` 是 256 位随机凭证，身份码即 bearer 凭证——泄露身份码（或明文 HTTP 传输被嗅探）即可登录该身份，当前无找回/挂失/多设备互踢机制；服务端只验证密钥哈希，不绑定设备指纹/IP；三个 `/api/identity*` 接口均按客户端 IP 限流。
 
 **会话恢复端点（GET /api/session）**
 
@@ -99,6 +127,7 @@
 | `resumeState` | 访客→房主 | `{nonce, state}` | 访客对 `hostResume` 的应答：回传当前 `OnlineGuestSession.state`（强制走 `relay` 防旧 DataChannel 吞噬）；房主去重（每个 `from` 仅保留最新一条，最多 16 条）后交 `pickRestoreSnapshot`：`isValidRestoreState` 结构+语义过滤 → 同一规范化 JSON 快照被最多不同访客提交者胜出 → 平票取 `lastEventId` 最大；最终由 `chooseRestoreState` 与服务器检查点比较（检查点优先，≥2 访客共识且 `lastEventId` 严格更大才覆盖） |
 | `chat` | 访客→房主 | `{text}` | 访客提交聊天；房主补全 `from/name` 后广播 |
 | `chat` | 房主→全员 | `{from, name, text}` | 聊天广播（同时回显给发送者的本地列表） |
+| `ladderResult` | 房主→全员 | `{matchId, winnerId, winPoints, results[]}` | 天梯结算结果广播：房主在 `POST /api/rooms/:id/ladder/report` 成功后发出，访客据此在胜利面板展示本局积分变化与新总分（与 HTTP 响应 `results` 同构，含 `tier`）；丢失不影响积分入账，首页天梯榜可随时查询最新结果 |
 | `error` | 房主→访客 | `{message}` | 操作被拒绝（非法回合、金币不足等） |
 
 `sync` 既用于状态变化后的全量广播，也用于定向补齐：访客刷新后通过 `GET /api/session` 恢复同一 `peerId` 并重建 DataChannel，向房主发 `hello`（DataChannel 尚未就绪时自动走 relay），房主调用 `resendSync(peerId)` 以 `{forceRelay: true}` 经信令 `relay` 定向回发当前快照，避免首包丢失。客户端收到 `sync` 时重建 `OnlineGuestSession` 状态；房主端在每个 DataChannel 新打开时也会主动 `resendSync()`。访客在加入房间后也会立即发一次 `hello`（大厅阶段房主尚无会话时忽略），因此**对局中途加入的观战者**、或错过 `peers` 变更的纯中继访客也能在第一时间拿到最新 `sync`。观战端只读不写：其 `state.players` 不包含自己的 `peerId`，UI 显示观战态且不发 `intent`/`mgInput`。
@@ -111,7 +140,7 @@
 
 房主离开迁移流程（无需新增协议消息）：服务端广播 `peer-left` + `host-changed` → 新 `hostPeerId` 对应的客户端用自己 `OnlineGuestSession.state` 调 `buildHostMigrationState(state, {departedHostId})`（`isValidRestoreState` 语义校验 + 旧房主座位 `isBot=true` / 名字加 `(托管)`）→ 以 `restoreState` 新建 `OnlineHostSession` 并立即广播 `sync` → 其余访客收到 `sync` 即继续对局（提示「新房主已接管」），3 秒内未收到则回大厅。新 `sync` 的 `state.players` 中旧房主的 `peerId` 保留为托管座位，重新加入的旧房主使用新 `peerId`，因此自然成为观战者。
 
-`state` 即 `GameCore.state` 的 JSON 深拷贝，包含：`phase`、`settings`、`board`、`players[]`、`currentSeat`、`round`、`turn{phase, itemUsed, extraRoll, extraRollUsed}`、`traps`、`pendingMinigame`、`minigame`、`minigameIndex`、`winnerId`、`lastEventId`。
+`state` 即 `GameCore.state` 的 JSON 深拷贝，包含：`phase`、`gameId`（每局随机生成，天梯上报幂等键；旧检查点可缺省）、`settings`、`board`、`players[]`、`currentSeat`、`round`、`turn{phase, itemUsed, extraRoll, extraRollUsed}`、`traps`、`pendingMinigame`、`minigame`、`minigameIndex`、`winnerId`、`lastEventId`。
 
 ## 5. 事件（events[]）
 

@@ -32,6 +32,7 @@ export function canonicalJson(value) {
 export function isValidRestoreState(st, hostId = null) {
   if (!isObj(st)) return false;
   if (st.phase !== PHASE.PLAYING && st.phase !== PHASE.FINISHED) return false;
+  if (st.gameId !== undefined && st.gameId !== null && (typeof st.gameId !== 'string' || !/^[A-Za-z0-9_-]{6,32}$/.test(st.gameId))) return false;
 
   // settings + board must match the deterministic board generator exactly
   const settings = st.settings;

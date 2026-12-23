@@ -71,6 +71,9 @@ export function applyEnv(cfg, env) {
   }
   if (has('P2P_LOG_LEVEL')) out.log.level = String(env.P2P_LOG_LEVEL);
   if (has('P2P_LOG_JSON')) out.log.json = toBool(env.P2P_LOG_JSON);
+  if (has('P2P_LADDER')) out.ladder.enabled = toBool(env.P2P_LADDER);
+  if (has('P2P_LADDER_FILE')) out.ladder.file = String(env.P2P_LADDER_FILE);
+  if (has('P2P_IDENTITY_FILE')) out.identity.file = String(env.P2P_IDENTITY_FILE);
   num('P2P_STUN_PORT', (v) => { out.stun.port = v; }, { min: 0, max: 65535 });
   if (has('P2P_STUN_HOST')) out.stun.host = String(env.P2P_STUN_HOST);
   num('P2P_STUN_FAMILY', (v) => { out.stun.family = v === 6 ? 6 : 4; }, { min: 4, max: 6 });
@@ -106,12 +109,23 @@ export function validateConfig(cfg) {
   toInt(l.sweepIntervalMs, 'limits.sweepIntervalMs', { min: 500, max: 600000 });
   toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
   if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
-  for (const name of ['ip', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint']) {
+  for (const name of ['ip', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder']) {
     const b = cfg.rateLimit[name];
     if (!b) fail(`rateLimit.${name} missing`);
     toInt(b.capacity, `rateLimit.${name}.capacity`, { min: 1 });
     if (!(Number(b.refillPerSec) > 0)) fail(`rateLimit.${name}.refillPerSec must be > 0`);
   }
+  const ld = cfg.ladder;
+  if (!ld || typeof ld !== 'object') fail('ladder section missing');
+  if (typeof ld.file !== 'string') fail('ladder.file must be a string');
+  toInt(ld.leaderboardLimit, 'ladder.leaderboardLimit', { min: 1, max: 500 });
+  toInt(ld.defaultLimit, 'ladder.defaultLimit', { min: 1, max: ld.leaderboardLimit });
+  toInt(ld.maxPlayers, 'ladder.maxPlayers', { min: 1, max: 1000000 });
+  toInt(ld.maxMatches, 'ladder.maxMatches', { min: 1, max: 100000 });
+  const idn = cfg.identity;
+  if (!idn || typeof idn !== 'object') fail('identity section missing');
+  if (typeof idn.file !== 'string') fail('identity.file must be a string');
+  toInt(idn.maxIdentities, 'identity.maxIdentities', { min: 1, max: 1000000 });
   if (!cfg.ice || !Array.isArray(cfg.ice.stunUrls)) fail('ice.stunUrls must be an array');
   if (!cfg.ice.turn || !Array.isArray(cfg.ice.turn.urls)) fail('ice.turn.urls must be an array');
   if (!cfg.stun) fail('stun section missing');

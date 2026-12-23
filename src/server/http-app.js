@@ -9,6 +9,10 @@ import { signToken, verifyToken, bearerFromHeader } from './auth.js';
 import { TokenBucketLimiter, buildLimiterConfig } from './rate-limit.js';
 import { buildIceServers, isTurnConfigured } from './turn.js';
 import { RoomManager, RoomError, normalizeRoomId, ROOM_ID_RE } from './rooms.js';
+import { LadderStore, parseLadderReport } from './ladder.js';
+import { IdentityStore } from './identity.js';
+import { LADDER_RULES, LADDER_TIERS, describeLadderRules } from '../shared/ladder.js';
+import { IDENTITY_NAME_MAX, IDENTITY_PLAYER_ID_RE, buildIdentityCode, normalizeIdentityName, parseIdentityCode } from '../shared/identity.js';
 import { BROWSER_CHAIN_FILES } from '../shared/browser-chain-files.js';
 
 export const APP_VERSION = '2.0.0';
@@ -77,6 +81,21 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   const sharedDir = resolveProjectPath(PROJECT_ROOT, config.server.sharedDir);
   const chainDir = resolveProjectPath(PROJECT_ROOT, config.server.chainDir || 'src/chain');
   const rooms = new RoomManager(config, { now, logger: log });
+  const ladderFile = config.ladder.file ? resolveProjectPath(PROJECT_ROOT, config.ladder.file) : '';
+  const ladder = config.ladder.enabled === false ? null : new LadderStore({
+    file: ladderFile,
+    now,
+    maxPlayers: config.ladder.maxPlayers,
+    maxMatches: config.ladder.maxMatches,
+    logger: log,
+  });
+  const identityFile = config.identity.file ? resolveProjectPath(PROJECT_ROOT, config.identity.file) : '';
+  const identities = new IdentityStore({
+    file: identityFile,
+    now,
+    maxIdentities: config.identity.maxIdentities,
+    logger: log,
+  });
   const limiter = new TokenBucketLimiter({ now });
   limiter.configure(buildLimiterConfig(config.rateLimit));
   const startedAt = now();
@@ -244,6 +263,86 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     return bearerFromHeader(req.headers.authorization) || (body && typeof body.token === 'string' ? body.token : null);
   }
 
+  /* ------------------------------ identity ------------------------------ */
+
+  /**
+   * Issue a new server identity: generated playerId, 256-bit secret (returned once), and a
+   * server-assigned 4-digit discriminator unique per nickname (`昵称#1234`). A legacy client
+   * may ask to keep an old local playerId via `claimPlayerId`, only while that id is unused
+   * and has no ladder record (ranked ids cannot be claimed without a credential).
+   */
+  async function handleIdentityCreate(req, res) {
+    if (!checkRate(req, res, 'ip')) return;
+    const body = await readJsonBody(req);
+    const name = normalizeIdentityName(body.name) || '玩家';
+    let claimId = null;
+    if (typeof body.claimPlayerId === 'string' && IDENTITY_PLAYER_ID_RE.test(body.claimPlayerId)) {
+      const taken = identities.has(body.claimPlayerId) || Boolean(ladder && ladder.players.has(body.claimPlayerId));
+      if (!taken) claimId = body.claimPlayerId;
+    }
+    const created = identities.create({ name, playerId: claimId });
+    log.info(`identity created ${created.identity.playerId} (${created.identity.displayName})${claimId ? ' [legacy claim]' : ''}`);
+    sendJson(req, res, 201, {
+      ok: true,
+      identity: created.identity,
+      playerSecret: created.playerSecret,
+      identityCode: buildIdentityCode({ playerId: created.identity.playerId, secret: created.playerSecret }),
+    });
+  }
+
+  /** Restore an identity on another device from its portable identity code (or playerId + secret). */
+  async function handleIdentityLogin(req, res) {
+    if (!checkRate(req, res, 'ip')) return;
+    const body = await readJsonBody(req);
+    let playerId = typeof body.playerId === 'string' ? body.playerId : '';
+    let secret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
+    if (typeof body.code === 'string') {
+      const parsed = parseIdentityCode(body.code);
+      if (parsed) { playerId = parsed.playerId; secret = parsed.secret; }
+    }
+    const rec = playerId && secret ? identities.authenticate(playerId, secret) : null;
+    if (!rec) throw new RoomError(401, 'IDENTITY_INVALID', 'identity code is invalid');
+    sendJson(req, res, 200, { ok: true, identity: identities.view(rec) });
+  }
+
+  /** Authenticated rename: keeps the discriminator for the same nickname, allocates a new one otherwise. */
+  async function handleIdentityUpdate(req, res) {
+    if (!checkRate(req, res, 'ip')) return;
+    const body = await readJsonBody(req);
+    const playerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rec = identities.authenticate(playerId, typeof body.playerSecret === 'string' ? body.playerSecret : '');
+    if (!rec) throw new RoomError(401, 'IDENTITY_MISMATCH', 'player identity could not be verified');
+    if (body.name === undefined) {
+      sendJson(req, res, 200, { ok: true, identity: identities.view(rec) });
+      return;
+    }
+    const name = normalizeIdentityName(body.name);
+    if (!name) throw new RoomError(400, 'INVALID_NAME', 'name must contain at least one visible character');
+    const updated = identities.setName(rec.playerId, name);
+    const view = identities.view(updated);
+    if (ladder) ladder.rename(updated.playerId, view.displayName);
+    sendJson(req, res, 200, { ok: true, identity: view });
+  }
+
+  /**
+   * Resolve the identity a room create/join should seat. A registered playerId MUST present its
+   * secret; an unknown legacy playerId without a secret still gets a plain untagged seat so old
+   * clients/tests keep working. A registered id can therefore never be impersonated by copying it.
+   */
+  function resolvePeerIdentity(body, fallbackName) {
+    const playerId = validatePlayerId(body.playerId);
+    const secret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
+    if (secret) {
+      const rec = identities.authenticate(playerId, secret);
+      if (!rec) throw new RoomError(401, 'IDENTITY_MISMATCH', 'player identity could not be verified');
+      return { playerId, name: identities.view(rec).displayName, identity: rec };
+    }
+    if (identities.has(playerId)) {
+      throw new RoomError(401, 'IDENTITY_MISMATCH', 'playerId is registered: playerSecret is required');
+    }
+    return { playerId, name: fallbackName, identity: null };
+  }
+
   /* ----------------------------- API handlers ----------------------------- */
 
   async function handleCreateRoom(req, res) {
@@ -251,13 +350,13 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     if (!checkRate(req, res, 'roomCreate')) return;
     const body = await readJsonBody(req);
     const hostName = validateName(body.name, { fallback: '房主' });
-    const playerId = validatePlayerId(body.playerId);
-    const roomName = validateName(body.roomName, { fallback: hostName + '的派对' });
+    const ident = resolvePeerIdentity(body, hostName);
+    const roomName = validateName(body.roomName, { fallback: ident.name + '的派对' });
     const password = typeof body.password === 'string' ? body.password.slice(0, 32) : '';
     const maxPeers = body.maxPeers === undefined ? undefined : Number(body.maxPeers);
     const cid = resolveCid(req, res);
     const { room, peer } = rooms.createRoom({
-      name: roomName, roomName, hostName, playerId,
+      name: roomName, roomName, hostName: ident.name, playerId: ident.playerId,
       isPublic: body.public !== false,
       password,
       maxPeers: maxPeers === undefined ? undefined : Math.floor(maxPeers),
@@ -283,12 +382,12 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     if (!checkRate(req, res, 'ip')) return;
     if (!checkRate(req, res, 'join')) return;
     const body = await readJsonBody(req);
-    const name = validateName(body.name, { fallback: '玩家' });
-    const playerId = validatePlayerId(body.playerId);
+    const fallbackName = validateName(body.name, { fallback: '玩家' });
+    const ident = resolvePeerIdentity(body, fallbackName);
     const password = typeof body.password === 'string' ? body.password : '';
     const spectator = body.spectator === true || body.spectator === 'true';
     const cid = resolveCid(req, res);
-    const { room, peer } = rooms.joinRoom(roomId, { name, playerId, password, spectator, ip: getIp(req), cid });
+    const { room, peer } = rooms.joinRoom(roomId, { name: ident.name, playerId: ident.playerId, password, spectator, ip: getIp(req), cid });
     const token = issueToken(room, peer);
     log.info(`peer joined room ${room.id}: ${peer.name} (${peer.peerId})`);
     sendJson(req, res, 200, {
@@ -416,6 +515,54 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     });
   }
 
+  /* ------------------------------- ladder ------------------------------- */
+
+  function handleLadderList(req, res, url) {
+    if (!checkRate(req, res, 'ip')) return;
+    if (!ladder) return sendError(req, res, 503, 'LADDER_DISABLED', 'ladder is disabled');
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const cap = Math.min(config.ladder.leaderboardLimit, config.ladder.defaultLimit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(Math.floor(rawLimit), config.ladder.leaderboardLimit)
+      : cap;
+    const board = ladder.leaderboard(limit);
+    sendJson(req, res, 200, {
+      ok: true,
+      players: board.players,
+      total: board.total,
+      totalMatches: board.totalMatches,
+      rules: {
+        ...LADDER_RULES,
+        tiers: LADDER_TIERS.map((t) => ({ id: t.id, name: t.name, icon: t.icon, min: t.min })),
+        text: describeLadderRules(),
+      },
+    });
+  }
+
+  function handleLadderPlayer(req, res, playerId) {
+    if (!checkRate(req, res, 'ip')) return;
+    if (!ladder) return sendError(req, res, 503, 'LADDER_DISABLED', 'ladder is disabled');
+    sendJson(req, res, 200, { ok: true, player: ladder.profile(playerId) });
+  }
+
+  /** Host submits the finished online match; winner earns ladder points, matchId makes it idempotent. */
+  async function handleLadderReport(req, res, roomId) {
+    const body = await readJsonBody(req);
+    const auth = authenticateForApi(req, res, { body });
+    if (!auth) return;
+    const { room, peer } = auth;
+    if (room.id !== normalizeRoomId(roomId)) throw new RoomError(403, 'FORBIDDEN', 'token is for another room');
+    const k = peerKey(peer);
+    if (!checkRate(req, res, 'ip', k)) return;
+    if (!checkRate(req, res, 'ladder', k)) return;
+    if (!ladder) throw new RoomError(503, 'LADDER_DISABLED', 'ladder is disabled');
+    if (room.hostPeerId !== peer.peerId) throw new RoomError(403, 'NOT_HOST', 'only the host can report a match result');
+    const report = parseLadderReport(body, room, { minPlayers: LADDER_RULES.minPlayers, maxPlayers: config.limits.maxPeersPerRoom });
+    const result = ladder.recordMatch({ matchId: report.matchId, roomId: room.id, players: report.players, winnerId: report.winnerId });
+    log.info(`ladder match ${room.id} winner=${result.winnerId} +${result.winPoints}${result.duplicate ? ' (duplicate)' : ''}`);
+    sendJson(req, res, 200, { ok: true, ...result });
+  }
+
   /* ------------------------------- static ------------------------------- */
 
   async function serveStatic(req, res, url) {
@@ -509,6 +656,8 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
             historyMessages: stats.historyMessages,
             historyBytes: stats.historyBytes,
             checkpoints: stats.checkpoints,
+            ladderPlayers: ladder ? ladder.size : 0,
+            ladderMatches: ladder ? ladder.matchCount : 0,
             rateLimited: rateLimitedTotal,
           });
         }
@@ -522,8 +671,13 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
             roomNameMaxLen: config.limits.roomNameMaxLen,
             maxWaitMs: config.limits.maxWaitMs,
             maxBodyBytes: config.limits.maxBodyBytes,
+            ladderEnabled: Boolean(ladder),
+            identityNameMax: IDENTITY_NAME_MAX,
           });
         }
+        if (route === '/api/identity' && req.method === 'POST') return await handleIdentityCreate(req, res);
+        if (route === '/api/identity' && req.method === 'PATCH') return await handleIdentityUpdate(req, res);
+        if (route === '/api/identity/login' && req.method === 'POST') return await handleIdentityLogin(req, res);
         if (route === '/api/rooms' && req.method === 'GET') {
           if (!checkRate(req, res, 'ip')) return;
           return sendJson(req, res, 200, { ok: true, rooms: rooms.listRooms(), maxPeers: config.limits.maxPeersPerRoom });
@@ -549,6 +703,12 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
           return sendJson(req, res, 200, { ok: true, room: rooms.roomSummary(room), peers: rooms.publicPeers(room), hostPeerId: room.hostPeerId });
         }
         if (m && req.method === 'PATCH') return await handlePatchRoom(req, res, m[1]);
+
+        if (route === '/api/ladder' && req.method === 'GET') return handleLadderList(req, res, url);
+        m = /^\/api\/ladder\/player\/([A-Za-z0-9_-]{6,48})$/.exec(route);
+        if (m && req.method === 'GET') return handleLadderPlayer(req, res, m[1]);
+        m = /^\/api\/rooms\/([A-Za-z0-9_-]{1,32})\/ladder\/report$/.exec(route);
+        if (m && req.method === 'POST') return await handleLadderReport(req, res, m[1]);
 
         if (route === '/api/signal' && req.method === 'POST') return await handleSignal(req, res);
         if (route === '/api/poll' && req.method === 'GET') return handlePoll(req, res, url);
@@ -602,7 +762,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     });
   }
 
-  return { server, rooms, limiter, config, close, log };
+  return { server, rooms, limiter, config, ladder, identities, close, log };
 }
 
 function logLevelDebug(log) {

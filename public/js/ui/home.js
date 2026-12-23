@@ -3,6 +3,7 @@ import { mountScreen, staggerIn } from './motion.js';
 import { LocalSession } from '../game/local-session.js';
 import { SCHEME_LABELS } from '../game/input.js';
 import { BOARD_IDS } from '/shared/constants.js';
+import { describeLadderRules } from '/shared/ladder.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 
@@ -16,7 +17,13 @@ export function showHome(app) {
   app.pendingTarget = null;
   app._setScreen('home');
 
-  const nick = h('input', { id: 'nick', maxlength: app.caps.nameMaxLen || 24, value: app.me.name, placeholder: '输入昵称' });
+  const nick = h('input', {
+    id: 'nick',
+    maxlength: app.caps.identityNameMax || 19,
+    value: app.me.name,
+    placeholder: '输入昵称',
+    oninput: () => { syncNick(); },
+  });
   const roomName = h('input', { id: 'room-name', maxlength: app.caps.roomNameMaxLen || 40, placeholder: '例如：周五派对' });
   const roomPass = h('input', { id: 'room-pass', type: 'password', maxlength: 32, placeholder: '留空则无密码' });
   const roomMax = h('select', { id: 'room-max' }, Array.from({ length: 7 }, (_, i) => {
@@ -30,15 +37,51 @@ export function showHome(app) {
   const boardSel = h('select', { id: 'local-board' }, BOARD_IDS.map((id) => h('option', { value: id }, BOARD_NAMES[id] || id)));
   const trophiesSel = h('select', { id: 'local-trophies' }, [2, 3, 4, 5].map((v) => h('option', { value: v, selected: v === 3 }, `${v} 座`)));
   const roomListBox = h('div', { id: 'room-list', class: 'room-list muted' }, '加载中…');
+  const ladderBox = h('div', { id: 'ladder-list', class: 'ladder-box muted' }, '加载中…');
 
-  const syncNick = () => app._saveName(nick.value);
+  const identityTag = h('span', { class: 'identity-tag', id: 'identity-tag' }, app.me.displayName || app.me.name);
+  const identityImport = h('div', { class: 'identity-import hidden', id: 'identity-import' },
+    h('input', { id: 'identity-code', placeholder: '粘贴另一台设备的身份码', autocomplete: 'off' }),
+    h('button', { class: 'btn small primary', id: 'btn-import-identity', type: 'button', onclick: () => importIdentity() }, '导入身份')
+  );
+  const updateIdentityTag = () => { identityTag.textContent = app.me.displayName || app.me.name || ''; };
+  const copyIdentity = async () => {
+    const code = app.identityCode();
+    if (!code) { app.toast('身份尚未初始化，请检查网络后重试'); return; }
+    try {
+      await navigator.clipboard.writeText(code);
+      app.toast('身份码已复制；请妥善保管，不要发给他人');
+    } catch {
+      app.toast('复制失败，请手动保存身份码：' + code);
+    }
+  };
+  const importIdentity = async () => {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById('identity-code'));
+    const code = input ? input.value.trim() : '';
+    if (!code) { app.toast('请粘贴身份码'); return; }
+    try {
+      await app.importIdentity(code);
+      nick.value = app.me.name;
+      updateIdentityTag();
+      if (input) input.value = '';
+      identityImport.classList.add('hidden');
+      app.toast(`已切换身份：${app.me.displayName || app.me.name}`);
+      loadLadder(app, ladderBox);
+    } catch (err) { app._apiError(err); }
+  };
+  const syncNick = () => { const n = app._saveName(nick.value); updateIdentityTag(); return n; };
 
   const join = async (spectator) => {
     const code = joinCode.value.trim().toUpperCase();
     if (!code) { app.toast('请输入房间码'); return; }
-    const name = syncNick();
     try {
-      const data = await app.api.joinRoom(code, { name, playerId: app.me.playerId, password: joinPass.value.trim(), spectator });
+      syncNick();
+      await app.ensureIdentity();
+      updateIdentityTag();
+      const data = await app.api.joinRoom(code, {
+        name: app.me.name, playerId: app.me.playerId, playerSecret: app.me.secret,
+        password: joinPass.value.trim(), spectator,
+      });
       app._onJoined(data);
     } catch (err) { app._apiError(err); }
   };
@@ -52,7 +95,14 @@ export function showHome(app) {
       h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🙋 你的昵称'),
         nick,
-        h('p', { class: 'muted small' }, '昵称与本地身份保存在浏览器中。线上房间通过信令服务器 + WebRTC 直连，无 TURN 时自动走信令中继。')
+        h('div', { class: 'identity-line' },
+          h('span', { class: 'muted small' }, '当前身份'),
+          identityTag,
+          h('button', { class: 'btn small', id: 'btn-copy-identity', type: 'button', onclick: () => copyIdentity() }, '复制身份码'),
+          h('button', { class: 'btn small', id: 'btn-switch-device', type: 'button', onclick: () => identityImport.classList.toggle('hidden') }, '切换设备')
+        ),
+        identityImport,
+        h('p', { class: 'muted small' }, '昵称可以重复：系统自动分配 #四位数字 区分，无需自己填写。换设备时复制身份码并在新设备导入，即可保留昵称、段位与积分；身份码相当于密码，请勿泄露。')
       ),
       h('section', { class: 'card', 'data-tilt': '1' },
         h('h2', {}, '🏠 创建房间'),
@@ -62,10 +112,12 @@ export function showHome(app) {
         h('button', {
           class: 'btn primary', id: 'btn-create',
           onclick: async () => {
-            const name = syncNick();
             try {
+              syncNick();
+              await app.ensureIdentity();
+              updateIdentityTag();
               const data = await app.api.createRoom({
-                name, playerId: app.me.playerId, roomName: roomName.value.trim(),
+                name: app.me.name, playerId: app.me.playerId, playerSecret: app.me.secret, roomName: roomName.value.trim(),
                 password: roomPass.value.trim(), maxPeers: Number(roomMax.value),
               });
               app._onJoined(data);
@@ -143,6 +195,14 @@ export function showHome(app) {
       ),
       roomListBox
     ),
+    h('section', { class: 'card ladder-card' },
+      h('div', { class: 'row between' },
+        h('h2', {}, '🏆 天梯排行榜'),
+        h('button', { class: 'btn small', onclick: () => loadLadder(app, ladderBox) }, '刷新')
+      ),
+      ladderBox,
+      h('p', { class: 'muted small ladder-rules' }, describeLadderRules())
+    ),
     h('footer', { class: 'home-foot muted small' }, 'Pummel Party like · 零依赖 Node 信令 + 独立 STUN + coturn TURN 支持 · v2.0')
   );
   mountScreen(app, screen);
@@ -150,6 +210,7 @@ export function showHome(app) {
   const hash = /#room=([A-Za-z0-9_-]+)/.exec(location.hash || '');
   if (hash) joinCode.value = hash[1].toUpperCase();
   loadRooms(app, roomListBox);
+  loadLadder(app, ladderBox);
 }
 
 export async function loadRooms(app, box) {
@@ -187,6 +248,68 @@ export async function loadRooms(app, box) {
   } catch (err) {
     box.replaceChildren(h('div', { class: 'muted' }, '无法获取房间列表：' + (err.message || err.code || '网络错误')));
   }
+}
+
+export async function loadLadder(app, box) {
+  if (!box) return;
+  if (app.caps && app.caps.ladderEnabled === false) {
+    box.replaceChildren(h('div', { class: 'muted' }, '天梯功能当前未启用'));
+    return;
+  }
+  box.replaceChildren(h('div', { class: 'muted' }, '加载中…'));
+  const [boardRes, meRes] = await Promise.allSettled([
+    app.api.getLadder(20),
+    app.api.getLadderPlayer(app.me.playerId),
+  ]);
+  const board = boardRes.status === 'fulfilled' ? boardRes.value : null;
+  const me = meRes.status === 'fulfilled' && meRes.value ? meRes.value.player : null;
+  if (!board && !me) {
+    const err = (boardRes.status === 'rejected' && boardRes.reason) || {};
+    box.replaceChildren(h('div', { class: 'muted' }, '无法获取天梯数据：' + (err.message || err.code || '网络错误')));
+    return;
+  }
+  const nodes = [];
+  if (me) {
+    const tier = me.tier || { icon: '🥉', name: '青铜' };
+    const bits = [];
+    if (me.ranked) {
+      bits.push(`第 ${me.rank} 名`, `${me.points} 分`, `${me.wins} 胜 / ${me.games} 局`);
+      if (me.streak >= 2) bits.push(`${me.streak} 连胜`);
+    } else {
+      bits.push('未上榜');
+    }
+    nodes.push(h('div', { class: 'ladder-me' + (me.ranked ? '' : ' unranked') },
+      h('span', { class: 'ladder-me-label' }, `我的天梯 · ${app.me.displayName || app.me.name}`),
+      h('span', { class: 'ladder-tier-chip' }, `${tier.icon} ${tier.name}`),
+      h('span', { class: 'ladder-me-stats' }, bits.join(' · ')),
+      me.ranked && tier.next
+        ? h('span', { class: 'muted small' }, `距 ${tier.next.icon} ${tier.next.name} 还差 ${tier.toNext} 分`)
+        : (me.ranked ? h('span', { class: 'muted small' }, '已达最高段位') : h('span', { class: 'muted small' }, '线上联机夺冠即可赢取积分'))
+    ));
+  }
+  const players = board && Array.isArray(board.players) ? board.players : [];
+  if (!players.length) {
+    nodes.push(h('div', { class: 'muted ladder-empty' }, '天梯虚位以待——还没有人赢取积分，快去线上联机拿个冠军吧！'));
+  } else {
+    const list = h('div', { class: 'ladder-list' });
+    for (const p of players) {
+      const tier = p.tier || { icon: '🥉', name: '青铜' };
+      const isMe = p.playerId === app.me.playerId;
+      list.appendChild(h('div', { class: 'ladder-row' + (isMe ? ' me' : '') + (p.rank <= 3 ? ' top' + p.rank : '') },
+        h('span', { class: 'ladder-rank' }, ['🥇', '🥈', '🥉'][p.rank - 1] || `#${p.rank}`),
+        h('span', { class: 'ladder-name' }, p.name + (isMe ? '（我）' : '')),
+        h('span', { class: 'ladder-tier-chip' }, `${tier.icon} ${tier.name}`),
+        h('span', { class: 'ladder-points' }, `${p.points} 分`),
+        h('span', { class: 'ladder-record muted small' }, `${p.wins} 胜 / ${p.games} 局`)
+      ));
+    }
+    nodes.push(list);
+    if (board && board.total > players.length) {
+      nodes.push(h('div', { class: 'muted small ladder-more' }, `共 ${board.total} 名玩家上榜 · 已结算 ${board.totalMatches} 场天梯对局（显示前 ${players.length} 名）`));
+    }
+  }
+  box.replaceChildren(...nodes);
+  staggerIn(box, '.ladder-row', { step: 30, max: 300 });
 }
 
 export function launchLocal(app) {

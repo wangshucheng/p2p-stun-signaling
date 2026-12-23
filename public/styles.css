@@ -126,6 +126,38 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .room-row .btn { margin-left: auto; }
 .home-foot { text-align: center; margin-top: 26px; }
 
+/* ---------- ladder (home) ---------- */
+.ladder-card { margin-top: 16px; }
+.ladder-box { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.ladder-me {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 12px;
+  background: linear-gradient(135deg, rgba(255, 209, 102, 0.14), rgba(255, 122, 156, 0.1));
+  border: 1px solid rgba(255, 209, 102, 0.35);
+}
+.ladder-me.unranked { background: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.1); }
+.ladder-me-label { font-weight: 700; }
+.ladder-me-stats { font-variant-numeric: tabular-nums; }
+.ladder-tier-chip {
+  display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; white-space: nowrap;
+  background: rgba(255, 209, 102, 0.14); color: var(--gold); border: 1px solid rgba(255, 209, 102, 0.35);
+}
+.ladder-list { display: flex; flex-direction: column; gap: 6px; }
+.ladder-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  border-radius: 11px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.07);
+  flex-wrap: wrap;
+}
+.ladder-row.top1 { background: rgba(255, 209, 102, 0.12); border-color: rgba(255, 209, 102, 0.35); }
+.ladder-row.me { box-shadow: inset 0 0 0 1px rgba(74, 168, 255, 0.55); }
+.ladder-rank { width: 36px; text-align: center; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ladder-name { flex: 1; min-width: 90px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ladder-points { font-weight: 800; color: var(--gold); font-variant-numeric: tabular-nums; min-width: 62px; text-align: right; }
+.ladder-record { white-space: nowrap; }
+.ladder-rules { margin: 10px 0 0; }
+.ladder-empty { padding: 6px 2px; }
+.ladder-more { margin-top: 2px; }
+
 /* ---------- lobby ---------- */
 .lobby { max-width: 1180px; margin: 0 auto; padding: 20px 18px 48px; }
 .lobby-head {
@@ -282,6 +314,22 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .result-row .reward { color: var(--gold); font-size: 13px; white-space: nowrap; }
 .winner-card .winner-trophy { font-size: 64px; line-height: 1; margin-bottom: 8px; animation: pulse 1.4s ease-in-out infinite; }
 .winner-card h3 { font-size: 22px; }
+/* ---------- ladder result (winner overlay) ---------- */
+.ladder-result {
+  margin: 10px 0 14px; padding: 10px 12px; border-radius: 12px; text-align: left;
+  background: rgba(255, 209, 102, 0.08); border: 1px solid rgba(255, 209, 102, 0.3);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ladder-result.pending { text-align: center; background: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.1); }
+.ladder-result-title { font-weight: 800; color: var(--gold); font-size: 14px; text-align: center; }
+.ladder-result-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05); font-size: 13px;
+}
+.ladder-result-row.winner { background: rgba(255, 209, 102, 0.14); }
+.ladder-result-row .lr-name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ladder-result-row .lr-delta { font-weight: 800; color: var(--gold); font-variant-numeric: tabular-nums; }
+.ladder-result-row .lr-total { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .action-panel {
   margin-top: 12px; padding: 14px 16px; border-radius: var(--radius);
@@ -814,3 +862,13 @@ html[data-fx="off"] .aura-fallback { display: none; }
   font-size: 10px; line-height: 1.35;
 }
 .evm-note { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.4; }
+
+/* ---- identity (昵称#四位数字 标签 / 身份码换设备) ---- */
+.identity-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0 6px; }
+.identity-tag {
+  font-weight: 700; padding: 2px 10px; border-radius: 999px; letter-spacing: 0.02em;
+  background: rgba(74, 168, 255, 0.16); border: 1px solid rgba(74, 168, 255, 0.4);
+  font-variant-numeric: tabular-nums;
+}
+.identity-import { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 0 8px; }
+.identity-import input { flex: 1 1 180px; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
