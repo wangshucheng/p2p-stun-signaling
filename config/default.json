@@ -9,7 +9,7 @@
     "trustedProxyHops": 1,
     "secret": "",
     "tokenTtlSec": 43200,
-    "cors": { "allowedOrigins": ["https://wangshucheng.github.io"] },
+    "cors": { "allowedOrigins": ["https://wangshucheng.github.io", "https://7yhxzikn4xk53.space.mcode.cn"] },
     "csp": { "connectSrc": [] }
   },
   "limits": {

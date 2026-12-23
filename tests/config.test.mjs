@@ -11,7 +11,7 @@ test('loadConfig loads and validates defaults', () => {
   assert.equal(cfg.limits.maxPeersPerRoom, 8);
   assert.ok(Array.isArray(cfg.ice.stunUrls) && cfg.ice.stunUrls.length > 0);
   assert.equal(cfg.rateLimit.enabled, true);
-  assert.deepEqual(cfg.server.cors.allowedOrigins, ['https://wangshucheng.github.io']);
+  assert.deepEqual(cfg.server.cors.allowedOrigins, ['https://wangshucheng.github.io', 'https://7yhxzikn4xk53.space.mcode.cn']);
 });
 
 test('deepMerge merges nested objects and replaces arrays', () => {
