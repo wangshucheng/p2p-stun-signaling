@@ -38,9 +38,32 @@ test('env overrides apply for ports, secrets, lists, TURN', () => {
   assert.deepEqual(cfg.ice.turn.urls, ['turn:relay.example:3478?transport=udp']);
   assert.equal(cfg.ice.turn.secret, 'turn-secret-123');
   assert.equal(cfg.ice.turn.ttlSec, 600);
-  assert.deepEqual(cfg.server.cors.allowedOrigins, ['https://a.example', 'https://b.example']);
+  assert.deepEqual(cfg.server.cors.allowedOrigins, [
+    'https://wangshucheng.github.io',
+    'https://7yhxzikn4xk53.space.mcode.cn',
+    'https://a.example',
+    'https://b.example',
+  ]);
   assert.equal(cfg.rateLimit.enabled, false);
   assert.equal(cfg.limits.maxPeersPerRoom, 4);
+});
+
+test('P2P_CORS_ORIGINS unions with the configured origins and never drops them', () => {
+  const base = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  // A stale env var naming only one origin must not remove the other default.
+  const cfg = applyEnv(base, { P2P_CORS_ORIGINS: 'https://wangshucheng.github.io' });
+  assert.ok(cfg.server.cors.allowedOrigins.includes('https://wangshucheng.github.io'));
+  assert.ok(cfg.server.cors.allowedOrigins.includes('https://7yhxzikn4xk53.space.mcode.cn'));
+  // Duplicates collapse, order is stable.
+  const dup = applyEnv(base, { P2P_CORS_ORIGINS: 'https://a.example,https://a.example' });
+  assert.deepEqual(dup.server.cors.allowedOrigins, [
+    'https://wangshucheng.github.io',
+    'https://7yhxzikn4xk53.space.mcode.cn',
+    'https://a.example',
+  ]);
+  // An empty value leaves the configured list untouched.
+  const empty = applyEnv(base, { P2P_CORS_ORIGINS: '' });
+  assert.deepEqual(empty.server.cors.allowedOrigins, base.server.cors.allowedOrigins);
 });
 
 test('local.json and P2P_CONFIG file are layered between defaults and env', () => {

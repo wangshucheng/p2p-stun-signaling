@@ -36,6 +36,19 @@ function toList(value) {
   return String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
 }
 
+/** Union of two origin lists, de-duplicated, first occurrence wins. */
+function unionList(base, extra) {
+  const out = [];
+  const seen = new Set();
+  for (const item of [...(base || []), ...(extra || [])]) {
+    const v = String(item || '').trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
 /** Apply P2P_* environment variable overrides to a raw config object (mutates a copy). */
 export function applyEnv(cfg, env) {
   const out = structuredClone(cfg);
@@ -48,7 +61,12 @@ export function applyEnv(cfg, env) {
   num('P2P_TOKEN_TTL_SEC', (v) => { out.server.tokenTtlSec = v; }, { min: 60, max: 31536000 });
   if (has('P2P_TRUST_PROXY')) out.server.trustProxy = toBool(env.P2P_TRUST_PROXY);
   num('P2P_TRUST_PROXY_HOPS', (v) => { out.server.trustedProxyHops = v; }, { min: 1, max: 10 });
-  if (has('P2P_CORS_ORIGINS')) out.server.cors.allowedOrigins = toList(env.P2P_CORS_ORIGINS);
+  if (has('P2P_CORS_ORIGINS')) {
+    // Union with the configured list instead of replacing it: the default
+    // origins are this project's own static hosts, and a stale env var on one
+    // deployment must not silently drop the other deployment's origin.
+    out.server.cors.allowedOrigins = unionList(out.server.cors.allowedOrigins, toList(env.P2P_CORS_ORIGINS));
+  }
   if (has('P2P_CSP_CONNECT_SRC')) out.server.csp.connectSrc = toList(env.P2P_CSP_CONNECT_SRC);
   if (has('P2P_STUN_URLS')) out.ice.stunUrls = toList(env.P2P_STUN_URLS);
   if (has('P2P_TURN_URLS')) out.ice.turn.urls = toList(env.P2P_TURN_URLS);

@@ -36,7 +36,7 @@
 | `P2P_TOKEN_TTL_SEC` | `43200` | 令牌有效期（60–31536000） |
 | `P2P_TRUST_PROXY` | `false` | 在反向代理后设为 `1`/`true` |
 | `P2P_TRUST_PROXY_HOPS` | `1` | 信任 `X-Forwarded-For` 从右数第 N 项（1–10）为真实客户端 IP；对应实际代理层数，需与代理“追加写 XFF”的配置匹配 |
-| `P2P_CORS_ORIGINS` | `https://wangshucheng.github.io, https://7yhxzikn4xk53.space.mcode.cn`（`config/default.json`） | 跨域前端来源，逗号分隔；设置后**整体替换**默认列表 |
+| `P2P_CORS_ORIGINS` | `https://wangshucheng.github.io, https://7yhxzikn4xk53.space.mcode.cn`（`config/default.json`） | 跨域前端来源，逗号分隔；设置后与配置里的列表**取并集**（追加、去重、保持顺序），不会移除默认来源 |
 | `P2P_CSP_CONNECT_SRC` | 空 | 追加 CSP connect-src，逗号分隔 |
 | `P2P_STUN_URLS` | 内置 3 个公共 STUN | 逗号分隔 |
 | `P2P_TURN_URLS` | 空 | 逗号分隔，如 `turn:turn.example.com:3478?transport=udp` |
@@ -99,7 +99,7 @@ node scripts/build-site.mjs --api https://api.example.com
 # 将 deploy-site/ 上传到任意静态托管（对象存储/CDN/Pages）
 ```
 
-信令服务器侧设置 `P2P_CORS_ORIGINS=https://game.example.com`（可多个逗号分隔）。`config.js` 也可以不重新打包而直接在静态站覆盖（它只是赋 `window.__P2P_CONFIG__`）。跨域部署必须使用 HTTPS：命中白名单的响应带 `Access-Control-Allow-Origin: <origin>` + `Access-Control-Allow-Credentials: true`，`p2p_cid` 以 `SameSite=None; Secure` 下发并由前端 `fetch` 以 `credentials:'include'` 携带；若浏览器禁用第三方 cookie，`p2p_cid` 会被丢弃，封禁退化为 `playerId`（及 `banByIp` 的 IP 键）。
+信令服务器侧设置 `P2P_CORS_ORIGINS=https://game.example.com`（可多个逗号分隔）即可追加来源；它与 `config/default.json` 的列表取并集，不会覆盖默认来源。`config.js` 也可以不重新打包而直接在静态站覆盖（它只是赋 `window.__P2P_CONFIG__`）。跨域部署必须使用 HTTPS：命中白名单的响应带 `Access-Control-Allow-Origin: <origin>` + `Access-Control-Allow-Credentials: true`，`p2p_cid` 以 `SameSite=None; Secure` 下发并由前端 `fetch` 以 `credentials:'include'` 携带；若浏览器禁用第三方 cookie，`p2p_cid` 会被丢弃，封禁退化为 `playerId`（及 `banByIp` 的 IP 键）。
 
 ## 6. Docker / docker-compose
 

@@ -19,7 +19,7 @@
 **证据复现命令**（本机 2026-12-19 实测，Node ≥ 22 + Foundry `forge`/`anvil`/`cast`）：
 
 ```bash
-npm test                                        # 463 项全过（54 个测试文件，34 个链测试文件 292 项）
+npm test                                        # 464 项全过（54 个测试文件，34 个链测试文件 292 项）
 npm run test:chain                              # 292 项（34 文件）
 forge test --match-path "test/foundry/*" -vv    # 64 项 = 62 个 test 函数（含 2 fuzz）+ 2 个状态机 invariant 函数
 npm run lint                                    # OK（189 files / 956 imports）
@@ -92,7 +92,7 @@ npm run evm:preflight:base-mainnet              # Base 主网只读预检（2026
 | 证据层 | 覆盖内容 | 结果 |
 | --- | --- | --- |
 | Foundry 单元/模糊/不变量（`test/foundry/PummelSettlement.t.sol`） | 正常/happy path、四签、open/join 校验、签名 quorum/重复/非验证者/low-s/长度、透支/坏费用/无 winner 奖品/坏 result/winner、重复结算、过期退款、挑战两阶段与争议裁决、冻结仲裁、验证者轮换快照、治理 setter、digest 绑定、withdraw、fuzz 守恒/透支、P0/P1 回归 9 项、2 个状态机 invariant | 62 test + 2 invariant = 64 项全过（forge 实跑 2026-12-19） |
-| node:test 链下单元/集成 | `tests/chain-evm-gate/relayer/settlement/tx/indexer/queue/points-bridge` 等：摘要编码、calldata、mock RPC、dryRun/revert/timeout、治理/仲裁/treasury Safe calldata（含 `--batch-only`）、`sync-record` 只读同步、主网拦截、门禁字段失配、索引对账、队列确认/重试、桥差额计划 | 合计 463 项全过（54 文件，34 链文件 / 292 链测试） |
+| node:test 链下单元/集成 | `tests/chain-evm-gate/relayer/settlement/tx/indexer/queue/points-bridge` 等：摘要编码、calldata、mock RPC、dryRun/revert/timeout、治理/仲裁/treasury Safe calldata（含 `--batch-only`）、`sync-record` 只读同步、主网拦截、门禁字段失配、索引对账、队列确认/重试、桥差额计划 | 合计 464 项全过（54 文件，34 链文件 / 292 链测试） |
 | 本地 E2E | `e2e:evm:admin-dispute`（部署 CLI、mint/points、治理、快照、Pending/challenge/resolveDispute 拆分退款、resolveFrozen、expire、withdraw、幂等续跑/漂移、积分守恒）180 断言；`e2e:chain:evm:local`（4 个真实 Chrome 页面走 `--evm` 结算与 dev-only 签名面板、settle/withdraw，106 断言） | 全过（2026-12-19 实跑，后者 settle gas 223,917） |
 | 主网门禁演练 | 本地 `anvil --chain-id 8453`：无 ack/缺 attestation/模板 attestation 均在广播前拒绝且 nonce 不变；完整门禁部署+治理成功、`mainnetGate` 哈希写入、幂等续跑；relayer/daemon 主网拦截；Safe calldata selector 对照 `cast sig` | 28 项断言全过（临时脚本，未入库；见 `docs/mainnet-readiness.md` §6.1） |
 | 只读真网预检 | Base Sepolia 与 Base 主网 `--preflight`（不签名不广播） | Base 主网 2026-12-19 `ready:true`：chainId 8453、dataBytes 12,603、gasEstimate 2,804,943、totalFee 38,686,722,985,150 wei |
