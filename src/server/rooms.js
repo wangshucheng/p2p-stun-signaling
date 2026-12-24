@@ -151,6 +151,8 @@ export class RoomManager {
       maxPeers: maxP,
       createdAt: now,
       updatedAt: now,
+      // Last time a ladder result was settled for this room (pacing anchor for ladder.minMatchMs).
+      lastLadderAt: 0,
       seq: 0,
       history: [],
       historyBytes: 0,
@@ -429,6 +431,20 @@ export class RoomManager {
     }
     items.sort((a, b) => b.updatedAt - a.updatedAt);
     return items.slice(0, this.config.limits.maxRoomsListed);
+  }
+
+  /**
+   * True when `playerId` is currently seated (player or spectator) in any live room. Used to
+   * refuse legacy-claim requests for an id that is in use right now (otherwise anyone who saw
+   * the id in a public room view could register it and lock the real player out).
+   */
+  isPlayerIdActive(playerId) {
+    for (const room of this.rooms.values()) {
+      for (const p of room.peers.values()) {
+        if (p.playerId === playerId) return true;
+      }
+    }
+    return false;
   }
 
   /** Aggregate, non-identifying counters for /api/health. */

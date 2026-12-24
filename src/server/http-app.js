@@ -11,8 +11,9 @@ import { buildIceServers, isTurnConfigured } from './turn.js';
 import { RoomManager, RoomError, normalizeRoomId, ROOM_ID_RE } from './rooms.js';
 import { LadderStore, parseLadderReport } from './ladder.js';
 import { IdentityStore } from './identity.js';
+import { normalizeIpKey } from './ip.js';
 import { LADDER_RULES, LADDER_TIERS, describeLadderRules } from '../shared/ladder.js';
-import { IDENTITY_NAME_MAX, IDENTITY_PLAYER_ID_RE, buildIdentityCode, normalizeIdentityName, parseIdentityCode } from '../shared/identity.js';
+import { IDENTITY_NAME_MAX, IDENTITY_PLAYER_ID_RE, buildIdentityCode, normalizeIdentityName, parseIdentityCode, stripInvisibleChars } from '../shared/identity.js';
 import { BROWSER_CHAIN_FILES } from '../shared/browser-chain-files.js';
 
 export const APP_VERSION = '2.0.0';
@@ -87,6 +88,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     now,
     maxPlayers: config.ladder.maxPlayers,
     maxMatches: config.ladder.maxMatches,
+    dailyPointCap: config.ladder.dailyPointCap,
     logger: log,
   });
   const identityFile = config.identity.file ? resolveProjectPath(PROJECT_ROOT, config.identity.file) : '';
@@ -119,6 +121,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   }
 
   function getIp(req) {
+    let raw = req.socket.remoteAddress || 'unknown';
     if (config.server.trustProxy) {
       const xff = req.headers['x-forwarded-for'];
       if (typeof xff === 'string' && xff.length) {
@@ -126,10 +129,19 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
         // from the right; entries further left are client-supplied and spoofable.
         const hops = Math.max(1, Number(config.server.trustedProxyHops) || 1);
         const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
-        if (parts.length) return parts[Math.max(0, parts.length - hops)];
+        if (parts.length) raw = parts[Math.max(0, parts.length - hops)];
       }
     }
-    return req.socket.remoteAddress || 'unknown';
+    // Canonical key: IPv4-mapped IPv6 folds to IPv4 and IPv6 aggregates to its /64, so rotating
+    // addresses inside one delegated prefix cannot mint fresh rate-limit / ban buckets.
+    return normalizeIpKey(raw);
+  }
+
+  /** True only when the request reached us over TLS (directly or via a trusted proxy). */
+  function isHttpsRequest(req) {
+    if (req.socket.encrypted) return true;
+    if (!config.server.trustProxy) return false;
+    return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
   }
 
   /** Stable, server-signed browser identity (HttpOnly cookie); used as an extra ban key. */
@@ -252,9 +264,14 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     return playerId;
   }
 
+  /**
+   * Free-form seat/room name for legacy (unregistered) callers. Strips `#`/`＃` and invisible
+   * format chars so an unregistered player can never forge the `昵称#四位数字` shape that is
+   * reserved for server-issued identities (registered seats use the server displayName).
+   */
   function validateName(name, { fallback = '玩家' } = {}) {
     const max = config.limits.nameMaxLen || NAME_MAX_DEFAULT;
-    let n = String(name === undefined || name === null ? '' : name).replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, max);
+    let n = stripInvisibleChars(name).normalize('NFC').replace(/[\u0000-\u001f\u007f<>#＃]/g, '').trim().slice(0, max);
     if (!n) n = fallback;
     return n;
   }
@@ -268,16 +285,21 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   /**
    * Issue a new server identity: generated playerId, 256-bit secret (returned once), and a
    * server-assigned 4-digit discriminator unique per nickname (`昵称#1234`). A legacy client
-   * may ask to keep an old local playerId via `claimPlayerId`, only while that id is unused
-   * and has no ladder record (ranked ids cannot be claimed without a credential).
+   * may ask to keep an old local playerId via `claimPlayerId`, only while that id is unused,
+   * has no ladder record, and is not currently seated in any live room: claiming an id that
+   * someone is using right now would lock that player out on their next join (pre-hijack).
+   * Otherwise the claim is ignored and a fresh playerId is issued.
    */
   async function handleIdentityCreate(req, res) {
     if (!checkRate(req, res, 'ip')) return;
+    if (!checkRate(req, res, 'identity')) return;
     const body = await readJsonBody(req);
     const name = normalizeIdentityName(body.name) || '玩家';
     let claimId = null;
     if (typeof body.claimPlayerId === 'string' && IDENTITY_PLAYER_ID_RE.test(body.claimPlayerId)) {
-      const taken = identities.has(body.claimPlayerId) || Boolean(ladder && ladder.players.has(body.claimPlayerId));
+      const taken = identities.has(body.claimPlayerId)
+        || Boolean(ladder && ladder.players.has(body.claimPlayerId))
+        || rooms.isPlayerIdActive(body.claimPlayerId);
       if (!taken) claimId = body.claimPlayerId;
     }
     const created = identities.create({ name, playerId: claimId });
@@ -293,6 +315,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   /** Restore an identity on another device from its portable identity code (or playerId + secret). */
   async function handleIdentityLogin(req, res) {
     if (!checkRate(req, res, 'ip')) return;
+    if (!checkRate(req, res, 'identity')) return;
     const body = await readJsonBody(req);
     let playerId = typeof body.playerId === 'string' ? body.playerId : '';
     let secret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
@@ -308,6 +331,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   /** Authenticated rename: keeps the discriminator for the same nickname, allocates a new one otherwise. */
   async function handleIdentityUpdate(req, res) {
     if (!checkRate(req, res, 'ip')) return;
+    if (!checkRate(req, res, 'identity')) return;
     const body = await readJsonBody(req);
     const playerId = typeof body.playerId === 'string' ? body.playerId : '';
     const rec = identities.authenticate(playerId, typeof body.playerSecret === 'string' ? body.playerSecret : '');
@@ -533,8 +557,9 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       totalMatches: board.totalMatches,
       rules: {
         ...LADDER_RULES,
+        dailyPointCap: ladder.dailyPointCap,
         tiers: LADDER_TIERS.map((t) => ({ id: t.id, name: t.name, icon: t.icon, min: t.min })),
-        text: describeLadderRules(),
+        text: describeLadderRules({ dailyPointCap: ladder.dailyPointCap }),
       },
     });
   }
@@ -558,7 +583,21 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     if (!ladder) throw new RoomError(503, 'LADDER_DISABLED', 'ladder is disabled');
     if (room.hostPeerId !== peer.peerId) throw new RoomError(403, 'NOT_HOST', 'only the host can report a match result');
     const report = parseLadderReport(body, room, { minPlayers: LADDER_RULES.minPlayers, maxPlayers: config.limits.maxPeersPerRoom });
+    // A new match result must respect a per-room pacing window (`ladder.minMatchMs`): the room
+    // must be old enough for a real match to have been played, and two new results cannot be
+    // settled back-to-back on the same room. Idempotent duplicates skip the window.
+    if (!ladder.hasMatch(report.matchId)) {
+      const minMatchMs = Math.max(0, Number(config.ladder.minMatchMs) || 0);
+      if (minMatchMs > 0) {
+        const anchor = Math.max(room.createdAt || 0, room.lastLadderAt || 0);
+        const readyAt = anchor + minMatchMs;
+        if (anchor > 0 && now() < readyAt) {
+          throw new RoomError(409, 'MATCH_TOO_SOON', `match result reported too soon; retry in ${Math.ceil((readyAt - now()) / 1000)}s`);
+        }
+      }
+    }
     const result = ladder.recordMatch({ matchId: report.matchId, roomId: room.id, players: report.players, winnerId: report.winnerId });
+    if (!result.duplicate) room.lastLadderAt = now();
     log.info(`ladder match ${room.id} winner=${result.winnerId} +${result.winPoints}${result.duplicate ? ' (duplicate)' : ''}`);
     sendJson(req, res, 200, { ok: true, ...result });
   }
@@ -621,6 +660,8 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Referrer-Policy', 'no-referrer');
       res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+      // HSTS only on responses that actually travelled over TLS (proxies terminate TLS upstream).
+      if (isHttpsRequest(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
       if (res.originAllowed) {
         res.setHeader('Access-Control-Allow-Origin', res.originAllowed);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -630,7 +671,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       }
       if (config.server.securityHeaders !== false) {
         const connect = ["'self'", ...(config.server.csp.connectSrc || [])].join(' ');
-        res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ${connect}; frame-ancestors 'none'; base-uri 'none'`);
+        res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ${connect}; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`);
       }
 
       if (req.method === 'OPTIONS') {
@@ -750,16 +791,27 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     }
   });
 
+  // Slowloris / slow-body hardening: bounded header and whole-request time, short idle keep-alive.
+  // Long-poll waits are responses (max 8s), not request upload time, so 30s never cuts them off.
+  server.headersTimeout = 10000;
+  server.requestTimeout = 30000;
+  server.keepAliveTimeout = 5000;
+  server.maxHeadersCount = 100;
+
   rooms.startSweeper();
 
   function close() {
-    return new Promise((resolve) => {
-      rooms.close();
-      limiter.close();
-      server.close(() => resolve());
-      // Do not wait forever for keep-alive / long-poll sockets.
-      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-    });
+    return Promise.all([
+      identities.flush(),
+      ladder ? ladder.flush() : Promise.resolve(),
+      new Promise((resolve) => {
+        rooms.close();
+        limiter.close();
+        server.close(() => resolve());
+        // Do not wait forever for keep-alive / long-poll sockets.
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      }),
+    ]).then(() => undefined);
   }
 
   return { server, rooms, limiter, config, ladder, identities, close, log };

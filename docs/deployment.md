@@ -53,6 +53,8 @@
 | `P2P_MAX_CHECKPOINT_BYTES` | `49152` | 房主检查点 `state` JSON 字节上限（1024–262144，且不得大于 `P2P_MAX_BODY_BYTES`）；超限上传返回 `413 CHECKPOINT_TOO_LARGE` |
 | `P2P_MAX_SPECTATORS` | `4` | 单房间观战位上限（0–32），不占玩家座位 |
 | `P2P_BAN_BY_IP` | `auto` | 踢人封禁叠加目标 IP 的策略：`auto` 仅当目标 IP 未被其他当前在房成员共享时记录（同 NAT 不误伤、独立 IP 难受骚扰者换号绕过）；`1`/`true` 始终叠加（同 NAT 必误伤）；`0`/`false` 关闭（仅 `playerId` + 签名 cookie） |
+| `P2P_LADDER_DAILY_POINT_CAP` | `500` | 天梯单名玩家每 UTC 日可获得的积分上限（0–1000000，`0` 关闭）；达到上限后胜场/连胜照记但不再加分；也可在 `config/local.json` 设 `ladder.dailyPointCap` |
+| `P2P_LADDER_MIN_MATCH_MS` | `60000` | 天梯上报节拍（0–3600000 ms，`0` 关闭）：首局要求房间已创建 ≥ 该时长、同房两次新结算间隔 ≥ 该时长，否则 `409 MATCH_TOO_SOON`；也可设 `ladder.minMatchMs` |
 | `P2P_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error`/`silent` |
 | `P2P_LOG_JSON` | `false` | `1` 输出 JSON 行日志 |
 | `P2P_STUN_HOST` / `P2P_STUN_PORT` / `P2P_STUN_FAMILY` / `P2P_STUN_RATE` | `0.0.0.0` / `3478` / `4` / `50` | 独立 STUN 服务参数（family 4 或 6） |
@@ -75,7 +77,8 @@ curl -s http://127.0.0.1:8000/api/health
 
 - `proxy_read_timeout 60s;`（大于 `limits.maxWaitMs`，默认 8s 即可）
 - `proxy_buffering off;`（长轮询响应立即透传）
-- `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 并设置 `P2P_TRUST_PROXY=1`（服务端取 XFF 从右数第 `P2P_TRUST_PROXY_HOPS=1` 项；前面还有 CDN/负载均衡时把 `P2P_TRUST_PROXY_HOPS` 调为实际代理层数，避免取到客户端可伪造的最左项）
+- `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 并设置 `P2P_TRUST_PROXY=1`（服务端取 XFF 从右数第 `P2P_TRUST_PROXY_HOPS=1` 项；前面还有 CDN/负载均衡时把 `P2P_TRUST_PROXY_HOPS` 调为实际代理层数，避免取到客户端可伪造的最左项）。同时加 `proxy_set_header X-Forwarded-Proto $scheme;`——服务端据此下发 HSTS（`Strict-Transport-Security`）与 `Secure` cookie。客户端 IP 会经 `normalizeIpKey` 归一化：IPv4-mapped IPv6 折回 IPv4、IPv6 聚合到 `/64`。
+- 服务端已限制慢请求：`headersTimeout` 10s、`requestTimeout` 30s、`keepAliveTimeout` 5s、`maxHeadersCount` 100；反向代理侧建议同样设置 `client_header_timeout`/`client_body_timeout`（如 10s/30s）并在上游启用 HTTP/1.1 keep-alive 复用。
 - 若信令与前端不同源，给信令域名配好 CORS 白名单并让前端 `config.js` 的 `apiBase` 指向信令域名。
 
 ## 4. coturn（TURN 中继）
@@ -126,7 +129,12 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 | --- | --- |
 | 启动报 `EACCES` 绑定端口失败 | Windows 保留端口段或 1024 以下端口无权限，换高端口（如 `P2P_PORT=18765`）或授权 |
 | 客户端 401 `UNAUTHORIZED` | 服务端 `P2P_SECRET` 是否改变；令牌 TTL 是否过期；时钟是否偏差 |
-| 客户端 429 | 已鉴权路由（poll/signal/ice/checkpoint 等）按每个 `peer:<peerId>` 独立计桶，同 NAT 多成员不再共享配额；未鉴权路由（health/rooms 列表/建加房）与非法令牌仍按出口 IP 限流。客户端会按 `Retry-After` 自动退避重试；`GET /api/health` 看 `rateLimited` 是否持续增长；按需调大 `rateLimit.*`（默认 `poll` 600/16 每秒、`signal` 900/20 每秒、`checkpoint` 240/4 每秒为纯中继 10Hz `mgsync` 与检查点节流留的余量） |
+| 客户端 429 | 已鉴权路由（poll/signal/ice/checkpoint 等）按每个 `peer:<peerId>` 独立计桶，同 NAT 多成员不再共享配额；未鉴权路由（health/rooms 列表/建加房/identity/ladder 读取）与非法令牌仍按出口 IP 限流（IPv6 按 `/64` 聚合）。客户端会按 `Retry-After` 自动退避重试；`GET /api/health` 看 `rateLimited` 是否持续增长；按需调大 `rateLimit.*`（默认 `poll` 600/16 每秒、`signal` 900/20 每秒、`checkpoint` 240/4 每秒为纯中继 10Hz `mgsync` 与检查点节流留的余量；`identity` 20 突发 / 0.08 次/秒补充，大 NAT 出口签发身份集中失败时调大） |
+| 身份签发 429 / 家庭多设备「切换设备」失败 | `POST/PATCH /api/identity*` 除 `ip` 桶外还消耗 `rateLimit.identity`（默认容量 20、0.08 次/秒补充，约每 12.5 秒回 1 个）。家庭/网吧共用出口一次性给很多新设备签发时可临时调大 `rateLimit.identity.capacity`，或让新设备改用「复制身份码 → 切换设备导入」复用已有身份 |
+| 天梯上报 `409 MATCH_TOO_SOON` | 新结算受 `ladder.minMatchMs`（默认 60s）节拍限制：房间刚建（或同房上一局刚结算）不足 60s。正常打完一局通常远超 60s；测试/内网可设 `P2P_LADDER_MIN_MATCH_MS=0` 关闭。同一 `matchId` 的重报不受影响（返回 `duplicate: true`） |
+| 天梯上报 `400 INVALID_MATCH_ID` | `matchId` 必须以 `<房间码>-` 开头（客户端生成 `<roomId>-<state.gameId>`）；跨房/手填 id 会被拒 |
+| 天梯涨分变慢 / 赢了一局 `+0` | 触达 `ladder.dailyPointCap`（默认 500/UTC 日）；达到上限后胜场仍累计但不再加分，次日 UTC 重置。可用 `P2P_LADDER_DAILY_POINT_CAP` 调整，`0` 关闭 |
+| 响应缺少 `Strict-Transport-Security` | 仅当请求经 TLS 到达才下发：直连 HTTPS 需 `req.socket.encrypted`；反代后需 `P2P_TRUST_PROXY=1` 且代理传入 `X-Forwarded-Proto: https` |
 | 客户端 `PEER_GONE` | 45s 无轮询/无 `/api/session` 被清理（休眠/断网/直接关闭标签）或房间被踢；对局中访客/房主刷新页面会自动恢复；房主离开/超时后由新房主（优先有座位玩家，其次观战者）用最新快照接管对局，旧房主座位转成 `(托管)` 机器人，其余访客 3 秒内收到新 `sync` 即继续；只有无人可接管时才回大厅 |
 | 房主离开后其他访客停在“等待新房主接管” | 新房主客户端没有有效快照（例如其页面后台休眠）或网络中断；3 秒超时后会回大厅提示，重新加入并重开一局即可 |
 | 房主刷新后回到大厅并提示“未找到可恢复的对局快照” | 服务器没有该房间检查点（例如房主会话尚未完成任何一次上传，或房间已触发过 `host-changed` 被清空）且当前无有效访客应答；仅房主 + 机器人时正常情况下应凭检查点恢复，若仍失败请检查 `/api/health` 的 `checkpoints` 与 `PUT /api/rooms/:id/checkpoint` 是否返回 403/413 |

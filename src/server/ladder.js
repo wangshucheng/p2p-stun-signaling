@@ -1,17 +1,25 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import { RoomError } from './rooms.js';
+import { createJsonPersister } from './json-persist.js';
 import { LADDER_RULES, compareLadderEntries, computeWinPoints, ladderTier } from '../shared/ladder.js';
+import { stripInvisibleChars } from '../shared/identity.js';
 
 export const LADDER_FILE_VERSION = 1;
 /** matchId accepted on ladder reports (built by the host from `<roomId>-<state.gameId>`). */
 export const MATCH_ID_RE = /^[A-Za-z0-9_.:-]{8,64}$/;
 export const LADDER_PLAYER_ID_RE = /^[A-Za-z0-9_-]{6,48}$/;
+/** Default per-player daily points cap (UTC day); 0 disables the cap. */
+export const DEFAULT_DAILY_POINT_CAP = 500;
+const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function utcDayKey(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
 
 const NAME_MAX = 24;
 
 function sanitizeName(name) {
-  const clean = String(name === undefined || name === null ? '' : name).replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, NAME_MAX);
+  const clean = stripInvisibleChars(name).normalize('NFC').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, NAME_MAX);
   return clean || '玩家';
 }
 
@@ -21,17 +29,24 @@ function cleanInt(v) {
 
 /**
  * Validate a host-submitted match result against the live room before it is recorded:
+ *  - `matchId` must be bound to this room (`<roomId>-...`, built by the host as
+ *    `<roomId>-<state.gameId>`), so a result can neither be replayed into another room nor
+ *    pre-claimed for one;
  *  - `players` are playerIds (not peerIds) of seated peers still present in the room;
  *  - at least `minPlayers` (>=2) humans, at most `maxPlayers`;
  *  - `winnerId` is one of the reported players.
  * The server cannot re-simulate the host-authoritative P2P match, so the reporting host
- * token + room membership + idempotent matchId are the trust boundary (P2P trust model).
+ * token + room binding + membership + idempotent matchId are the trust boundary (P2P trust
+ * model); time/cooldown and per-player daily-point caps live in the HTTP handler + store.
  */
 export function parseLadderReport(body, room, { minPlayers = LADDER_RULES.minPlayers, maxPlayers = LADDER_RULES.maxPlayers } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RoomError(400, 'BAD_REQUEST', 'report body must be an object');
   const matchId = body.matchId;
   if (typeof matchId !== 'string' || !MATCH_ID_RE.test(matchId)) {
     throw new RoomError(400, 'INVALID_MATCH_ID', 'matchId must be 8-64 chars of A-Z a-z 0-9 _ - . :');
+  }
+  if (!matchId.startsWith(room.id + '-')) {
+    throw new RoomError(400, 'INVALID_MATCH_ID', 'matchId must start with the room id (<roomId>-<gameId>)');
   }
   if (!Array.isArray(body.players)) throw new RoomError(400, 'BAD_PLAYERS', 'players must be an array of playerIds');
   const lo = Math.max(LADDER_RULES.minPlayers, Math.floor(Number(minPlayers) || LADDER_RULES.minPlayers));
@@ -65,21 +80,36 @@ export function parseLadderReport(body, room, { minPlayers = LADDER_RULES.minPla
  * `file` is set; `file: ''` keeps everything in memory (tests / ephemeral deployments).
  */
 export class LadderStore {
-  constructor({ file = '', now = () => Date.now(), maxPlayers = 5000, maxMatches = 500, logger = null } = {}) {
-    this.file = file ? path.resolve(file) : '';
+  constructor({ file = '', now = () => Date.now(), maxPlayers = 5000, maxMatches = 500, dailyPointCap = DEFAULT_DAILY_POINT_CAP, logger = null } = {}) {
+    this.file = file ? String(file) : '';
     this.now = now;
     this.maxPlayers = Math.max(1, Math.floor(Number(maxPlayers) || 5000));
     this.maxMatches = Math.max(1, Math.floor(Number(maxMatches) || 500));
+    this.dailyPointCap = Math.max(0, Math.floor(Number(dailyPointCap) || 0));
     this.logger = logger;
     this.players = new Map();
     this.matches = new Map();
     this.totalMatches = 0;
+    this.persister = createJsonPersister({
+      file: this.file,
+      snapshot: () => this._serialize(),
+      label: 'ladder store',
+      logger,
+    });
     this._load();
   }
 
   get size() { return this.players.size; }
 
   get matchCount() { return this.totalMatches; }
+
+  /** Number of snapshot writes performed so far (coalescing diagnostics). */
+  get persistWrites() { return this.persister.writes; }
+
+  /** Await pending snapshot writes. */
+  flush() { return this.persister.flush(); }
+
+  hasMatch(matchId) { return this.matches.has(matchId); }
 
   _load() {
     if (!this.file || !fs.existsSync(this.file)) return;
@@ -96,6 +126,8 @@ export class LadderStore {
           games: cleanInt(p.games),
           streak: cleanInt(p.streak),
           bestStreak: cleanInt(p.bestStreak),
+          dayKey: typeof p.dayKey === 'string' && DAY_KEY_RE.test(p.dayKey) ? p.dayKey : '',
+          dayPoints: cleanInt(p.dayPoints),
           createdAt: cleanInt(p.createdAt),
           updatedAt: cleanInt(p.updatedAt),
         };
@@ -152,15 +184,7 @@ export class LadderStore {
   }
 
   _persist() {
-    if (!this.file) return;
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this._serialize()), 'utf8');
-      fs.renameSync(tmp, this.file);
-    } catch (err) {
-      if (this.logger) this.logger.warn(`ladder store: persist failed (${this.file}): ${err && err.message ? err.message : err}`);
-    }
+    this.persister.persist();
   }
 
   _sorted() {
@@ -219,21 +243,34 @@ export class LadderStore {
       if (existing.winnerId !== winnerId || !samePlayers) throw new RoomError(409, 'MATCH_CONFLICT', 'matchId was already reported with a different result');
       return { ...this._present(existing), duplicate: true };
     }
-    const winPoints = computeWinPoints(norm.length);
+    const baseWinPoints = computeWinPoints(norm.length);
     const now = this.now();
+    const dayKey = utcDayKey(now);
+    let winPoints = baseWinPoints;
     for (const p of norm) {
       let e = this.players.get(p.playerId);
       if (!e) {
         if (this.players.size >= this.maxPlayers) this._evictOne(seen);
-        e = { playerId: p.playerId, name: p.name, points: 0, wins: 0, games: 0, streak: 0, bestStreak: 0, createdAt: now, updatedAt: now };
+        e = {
+          playerId: p.playerId, name: p.name, points: 0, wins: 0, games: 0, streak: 0, bestStreak: 0,
+          dayKey: '', dayPoints: 0, createdAt: now, updatedAt: now,
+        };
         this.players.set(p.playerId, e);
       }
       e.name = p.name;
       e.games += 1;
       e.updatedAt = now;
       if (p.playerId === winnerId) {
+        // Per-player daily cap (UTC day) bounds single-account farming; wins/streak still count.
+        let awarded = baseWinPoints;
+        if (this.dailyPointCap > 0) {
+          if (e.dayKey !== dayKey) { e.dayKey = dayKey; e.dayPoints = 0; }
+          awarded = Math.max(0, Math.min(baseWinPoints, this.dailyPointCap - e.dayPoints));
+          e.dayPoints += awarded;
+        }
+        winPoints = awarded;
         e.wins += 1;
-        e.points += winPoints;
+        e.points += awarded;
         e.streak += 1;
         if (e.streak > e.bestStreak) e.bestStreak = e.streak;
       } else {

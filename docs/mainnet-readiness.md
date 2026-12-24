@@ -52,7 +52,7 @@
 
 | 阶段 | 内容 | 验收标准 | 状态（2026-12-19） |
 | --- | --- | --- | --- |
-| 0 | 合约加固、本地 E2E、预检工具、主网门禁、Safe calldata 导出 | `npm test` 455 例全过；Foundry 64 项全过；本地 8453 门禁演练 28 项全过；只读 Base 主网预检 `ready:true` | **已完成（仅代码与只读预检）** |
+| 0 | 合约加固、本地 E2E、预检工具、主网门禁、Safe calldata 导出 | `npm test` 463 例全过；Foundry 64 项全过；本地 8453 门禁演练 28 项全过；只读 Base 主网预检 `ready:true` | **已完成（仅代码与只读预检）** |
 | 1 | 独立安全评审 | 评审方出具报告（记录 `independentReview.reviewer/reportSha256`）；待审材料见 `docs/audit-readiness-package.md` | 未开始（交付包已备） |
 | 2 | 外部审计 | 审计方出具报告并关闭高/中危项（记录 `audit.auditor/reportSha256/completedAt`）；若改代码必须重跑 artifact 并重审 | 未开始（审计交付包已备） |
 | 3 | 独立密钥管理 | 确定 owner（推荐 Safe 多签）与 deployer（仅 gas EOA）；明确签名人/阈值/恢复流程；写入 `keyManagement.custody`；操作手册见 `docs/safe-key-management.md` | 未开始（runbook 已备） |

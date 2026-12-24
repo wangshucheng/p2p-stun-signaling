@@ -92,7 +92,7 @@ test('identity helpers: Hearthstone-style #tag, nickname sanitizing and portable
   assert.throws(() => validateConfig(missing), /identity section missing/);
 });
 
-test('IdentityStore: server-generated ids/secrets, duplicate nicknames get unique #tags, rename, persistence and caps', () => {
+test('IdentityStore: server-generated ids/secrets, duplicate nicknames get unique #tags, rename, persistence and caps', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-identity-'));
   try {
     const file = path.join(dir, 'nested', 'identities.json');
@@ -121,6 +121,12 @@ test('IdentityStore: server-generated ids/secrets, duplicate nicknames get uniqu
     assert.equal(store.authenticate(made[0].identity.playerId, ''), null);
     assert.equal(store.authenticate('u-unknown', made[0].playerSecret), null);
     assert.equal(store.authenticate(made[0].identity.playerId, 'short'), null);
+
+    // Persistence is coalesced off the request path: 25 creates collapse into very few snapshot
+    // writes, and nothing is on disk until the scheduled writer runs (flush() awaits it).
+    assert.equal(fs.existsSync(file), false, 'persist is async, not a blocking write per create');
+    await store.flush();
+    assert.ok(store.persistWrites >= 1 && store.persistWrites < 25, `snapshot writes coalesced (${store.persistWrites})`);
 
     // Secret is returned once and never stored in clear text; only its sha256 hash is persisted.
     const rawText = fs.readFileSync(file, 'utf8');
@@ -152,6 +158,7 @@ test('IdentityStore: server-generated ids/secrets, duplicate nicknames get uniqu
     assert.notEqual(reclaimed.identity.playerId, 'legacy_player_01');
 
     // Persistence: a fresh store reloads identities and secrets still verify; tags remain stable.
+    await store.flush();
     const reloaded = new IdentityStore({ file });
     assert.equal(reloaded.size, store.size);
     const after = reloaded.authenticate(made[0].identity.playerId, made[0].playerSecret);
@@ -168,6 +175,7 @@ test('IdentityStore: server-generated ids/secrets, duplicate nicknames get uniqu
 
     // Corrupt or foreign-format files never crash startup: warn and start empty.
     const warnLog = { warns: [], info() {}, debug() {}, warn(m) { this.warns.push(m); }, error() {} };
+    await reloaded.flush();
     fs.writeFileSync(file, '{not json', 'utf8');
     const broken = new IdentityStore({ file, logger: warnLog });
     assert.equal(broken.size, 0);
@@ -310,7 +318,7 @@ test('anti-impersonation: registered playerId needs its secret; rooms seat the s
 });
 
 test('ladder + identity: settled matches store 昵称#数字 display names and rename keeps the leaderboard in sync', async (t) => {
-  const { base, close } = await boot();
+  const { base, close } = await boot({ ladder: { minMatchMs: 0 } });
   t.after(close);
 
   const same1 = await newIdentity(base, '同名');

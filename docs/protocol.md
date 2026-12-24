@@ -30,23 +30,23 @@
 | `POST /api/leave` | ip（按 peer） | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
 | `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
 | `GET /api/session` | ip（按 peer） | Bearer | `200 {ok, room, peerId, role, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
-| `GET /api/ladder?limit=` | ip（按 IP） | — | `200 {ok, players: LadderRow[], total, totalMatches, rules}`（公开；`limit` 缺省 `ladder.defaultLimit`，上限 `ladder.leaderboardLimit`；`players` 按 `points` 降序 → `wins` 降序 → `playerId` 升序，含 `rank`(1 起)/`playerId`/`name`/`points`/`wins`/`games`/`streak`/`bestStreak`/`tier`；`rules` 为 `{minPlayers, maxPlayers, winBase, winPerOpponent, lossPenalty, tiers[], text}`） |
+| `GET /api/ladder?limit=` | ip（按 IP） | — | `200 {ok, players: LadderRow[], total, totalMatches, rules}`（公开；`limit` 缺省 `ladder.defaultLimit`，上限 `ladder.leaderboardLimit`；`players` 按 `points` 降序 → `wins` 降序 → `playerId` 升序，含 `rank`(1 起)/`playerId`/`name`/`points`/`wins`/`games`/`streak`/`bestStreak`/`tier`；`rules` 为 `{minPlayers, maxPlayers, winBase, winPerOpponent, lossPenalty, dailyPointCap, tiers[], text}`，`dailyPointCap` 取服务端 `ladder.dailyPointCap`） |
 | `GET /api/ladder/player/:playerId` | ip（按 IP） | — | `200 {ok, player}`（公开；`player: {playerId, name, ranked, points, wins, games, streak, bestStreak, rank, tier}`，未知玩家返回零值卡片 `ranked:false, rank:null, tier:青铜`；`playerId` 非法格式 404） |
-| `POST /api/rooms/:id/ladder/report` | ip + ladder（按 peer） | Bearer + `{matchId, players: playerId[], winnerId}` | `200 {ok, duplicate, matchId, roomId, winnerId, winPoints, at, results[]}`（仅当前房主，`403 NOT_HOST`；见下「天梯」） |
-| `POST /api/identity` | ip（按 IP） | `{name?, claimPlayerId?}` | `201 {ok, identity:{playerId, name, discriminator, displayName}, playerSecret, identityCode}`（`playerSecret` 与 `identityCode` 仅此响应返回一次；见下「玩家身份」） |
-| `POST /api/identity/login` | ip（按 IP） | `{code}` 或 `{playerId, playerSecret}` | `200 {ok, identity}`；身份码/密钥无效 `401 IDENTITY_INVALID` |
-| `PATCH /api/identity` | ip（按 IP） | `{playerId, playerSecret, name?}` | `200 {ok, identity}`；密钥不匹配 `401 IDENTITY_MISMATCH`；清洗后空名 `400 INVALID_NAME`；缺 `name` 时仅校验并返回当前身份 |
+| `POST /api/rooms/:id/ladder/report` | ip + ladder（按 peer） | Bearer + `{matchId, players: playerId[], winnerId}` | `200 {ok, duplicate, matchId, roomId, winnerId, winPoints, at, results[]}`（仅当前房主，`403 NOT_HOST`；`400 INVALID_MATCH_ID`/`409 MATCH_TOO_SOON`/`409 MATCH_CONFLICT`；见下「天梯」） |
+| `POST /api/identity` | ip + identity（按 IP） | `{name?, claimPlayerId?}` | `201 {ok, identity:{playerId, name, discriminator, displayName}, playerSecret, identityCode}`（`playerSecret` 与 `identityCode` 仅此响应返回一次；见下「玩家身份」） |
+| `POST /api/identity/login` | ip + identity（按 IP） | `{code}` 或 `{playerId, playerSecret}` | `200 {ok, identity}`；身份码/密钥无效 `401 IDENTITY_INVALID` |
+| `PATCH /api/identity` | ip + identity（按 IP） | `{playerId, playerSecret, name?}` | `200 {ok, identity}`；密钥不匹配 `401 IDENTITY_MISMATCH`；清洗后空名 `400 INVALID_NAME`；缺 `name` 时仅校验并返回当前身份 |
 
 **校验规则**
 
 - `playerId`：`/^[A-Za-z0-9_-]{6,48}$/`，非法 `400 INVALID_PLAYER_ID`。身份签发使用服务端生成的 `u-` + 18 位 hex；已注册的 `playerId` 在建/加房时必须携带匹配的 `playerSecret`，缺失或错误 `401 IDENTITY_MISMATCH`。
-- 身份昵称：去除 `#`、`＃`、`<`、`>` 与控制字符并 trim，最长 19 字符（`/api/config.identityNameMax`）；`POST /api/identity` 清洗后为空回退为 `玩家`，`PATCH /api/identity` 清洗后为空返回 `400 INVALID_NAME`。
+- 身份昵称：NFC 规范化后去除 `#`、`＃`、`<`、`>`、控制字符与不可见格式字符（零宽/双向控制 U+200B–200F、U+202A–202E、U+2060–2064、U+2066–2069、U+FEFF）并 trim，最长 19 字符（`/api/config.identityNameMax`）；`POST /api/identity` 清洗后为空回退为 `玩家`，`PATCH /api/identity` 清洗后为空返回 `400 INVALID_NAME`。
 - `roomId`：服务端规范化为大写，`/^[A-Z0-9_-]{4,32}$/`；不存在 `404 ROOM_NOT_FOUND`。
 - 房间密码：每房随机 16 字节盐做 SHA-256，常量时间比较；错误 `403 BAD_PASSWORD`；被封禁 `403 BANNED`；玩家座位满 `409 ROOM_FULL`；观战位满 `409 SPECTATORS_FULL`。
-- `name` 清洗控制字符与 `<>`，按 `limits.nameMaxLen` 截断。
+- `name` 清洗控制字符、`<>`、`#`/`＃` 与不可见格式字符后按 `limits.nameMaxLen` 截断（去掉 `#` 使未注册旧式玩家无法伪造服务端签发的 `昵称#四位数字` 形态）。
 - 请求体超过 `limits.maxBodyBytes` → `413 BODY_TOO_LARGE`；`Content-Type` 非 `application/json` → `415 UNSUPPORTED_MEDIA_TYPE`；非 JSON 对象 → `400 BAD_REQUEST`。
 - `POST /api/signal` 的 `data` 按 **UTF-8 字节**检查类型上限：`relay` 为 `limits.maxRelayBytes`（默认 32768），其余类型为 `limits.maxSignalBytes`（默认 16384）；超限 `413 DATA_TOO_LARGE`。
-- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶；通过鉴权的 poll/signal/ice/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。
+- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶（`/api/identity*` 额外消耗独立的 `identity` 桶：默认容量 20、0.08 次/秒补充，防止单 IP 刷爆身份容量或把全量写盘拖成 DoS）；通过鉴权的 poll/signal/ice/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。**IP 归一化**：限流键与封禁 `ip:` 键均经 `normalizeIpKey`——IPv4-mapped IPv6（`::ffff:a.b.c.d`）折回 IPv4，IPv6 聚合到其 `/64` 前缀（同一前缀内轮换地址不会得到新桶），并去掉 `%zone` 与方括号。
 
 **RoomSummary**：`{id, name, phase, peers, spectators, totalPeers, maxPeers, maxSpectators, full, spectatorFull, hasPassword, createdAt, updatedAt}`（`peers` 为已占玩家座位数，`spectators` 为观战人数，均不含令牌、密码/盐/哈希、封禁表、peer IP、检查点）。
 
@@ -58,12 +58,12 @@
 
 **天梯（/api/ladder 与 /api/rooms/:id/ladder/report）**
 
-- 规则（`src/shared/ladder.js`，服务端计分与浏览器展示共用）：线上联机对局至少 2 名真人玩家开局才计入天梯；冠军获得 `winBase + winPerOpponent × (真人玩家数 − 1)` 积分（默认 `20 + 10 × (n − 1)`：2 人 30、3 人 40、4 人 50、8 人 90，上限 8 人封顶）；其余玩家 `delta: 0`（不扣分），但所有人 `games + 1`、败者 `streak` 清零、胜者 `wins + 1` / `streak + 1` / `points += winPoints` 并更新 `bestStreak`。段位由总积分派生：青铜 0 / 白银 100 / 黄金 300 / 钻石 600 / 王者 1000（`tier: {id, name, icon, min, next, toNext}`）。
-- 上报（`POST /api/rooms/:id/ladder/report`）：仅当前房主令牌（`403 NOT_HOST`；令牌房间与 URL 不一致 `403 FORBIDDEN`）；`matchId` 需匹配 `/^[A-Za-z0-9_.:-]{8,64}$/`（房主客户端用 `<roomId>-<state.gameId>`，`gameId` 由 `GameCore.startGame()` 生成并随快照保存，房主刷新/房主迁移后不变）；`players` 为 2–`maxPlayers` 个不重复的 `playerId`，每个都必须是该房间当前**在座非观战**成员的 `playerId`（否则 `400 PLAYER_NOT_IN_ROOM`；格式/数量/重复错误 `400 BAD_PLAYERS`）；`winnerId` 必须 ∈ `players`（否则 `400 BAD_WINNER`）；玩家显示名取房间内该成员当前昵称（已认证身份为服务端签发的 `昵称#四位数字`，改名后经 `LadderStore.rename` 同步）。
+- 规则（`src/shared/ladder.js`，服务端计分与浏览器展示共用）：线上联机对局至少 2 名真人玩家开局才计入天梯；冠军获得 `winBase + winPerOpponent × (真人玩家数 − 1)` 积分（默认 `20 + 10 × (n − 1)`：2 人 30、3 人 40、4 人 50、8 人 90，上限 8 人封顶）；其余玩家 `delta: 0`（不扣分），但所有人 `games + 1`、败者 `streak` 清零、胜者 `wins + 1` / `streak + 1` / `points += winPoints` 并更新 `bestStreak`。**每日上限**：`ladder.dailyPointCap`（默认 500，`0` 关闭）按 UTC 日限制单名玩家可获得的积分——达到上限后继续获胜仍记 `wins`/`games`/`streak`，但本局 `winPoints`/`delta` 为 0，次日（UTC）重置并按当次 `min(应得, 剩余额度)` 发放。段位由总积分派生：青铜 0 / 白银 100 / 黄金 300 / 钻石 600 / 王者 1000（`tier: {id, name, icon, min, next, toNext}`）。
+- 上报（`POST /api/rooms/:id/ladder/report`）：仅当前房主令牌（`403 NOT_HOST`；令牌房间与 URL 不一致 `403 FORBIDDEN`）；`matchId` 需匹配 `/^[A-Za-z0-9_.:-]{8,64}$/` 且必须以 `<roomId>-` 开头（房主客户端用 `<roomId>-<state.gameId>`，`gameId` 由 `GameCore.startGame()` 生成并随快照保存，房主刷新/房主迁移后不变；跨房或预占的 id → `400 INVALID_MATCH_ID`）；`players` 为 2–`maxPlayers` 个不重复的 `playerId`，每个都必须是该房间当前**在座非观战**成员的 `playerId`（否则 `400 PLAYER_NOT_IN_ROOM`；格式/数量/重复错误 `400 BAD_PLAYERS`）；`winnerId` 必须 ∈ `players`（否则 `400 BAD_WINNER`）；玩家显示名取房间内该成员当前昵称（已认证身份为服务端签发的 `昵称#四位数字`，改名后经 `LadderStore.rename` 同步）。**上报节拍**：新 `matchId` 的结算受 `ladder.minMatchMs`（默认 60000ms，`0` 关闭）约束——该房首次结算要求房间已创建 ≥ 该时长，此后同房两次新结算间隔 ≥ 该时长，否则 `409 MATCH_TOO_SOON`（message 含建议重试秒数）；同一 `matchId` 的幂等重报/冲突判定不受节拍限制。
 - 幂等与冲突：同 `matchId` 且冠军与玩家集合一致的重报返回 `200 {duplicate: true, ...}` 与首次结算相同的结果快照，不重复加分、不增加 `totalMatches`；同 `matchId` 但改判冠军/换人 → `409 MATCH_CONFLICT`。
-- 存储：`LadderStore` 内存 Map + 可选单文件 JSON（`ladder.file`，默认 `data/ladder.json`；`''` 仅内存）。每次成功结算写临时文件后 `rename` 原子替换；文件损坏/版本不符时告警并从空开始；`maxPlayers` 超额时淘汰排名最低的非参战玩家，`maxMatches` 只保留最近 N 条幂等记录；重启后玩家积分与幂等记录一并恢复。
+- 存储：`LadderStore` 内存 Map + 可选单文件 JSON（`ladder.file`，默认 `data/ladder.json`；`''` 仅内存）。每次成功结算经 `json-persist.js` 标脏并合并异步写入（同一事件循环轮次内多次变更合并为一次全量快照，临时文件 + `rename` 原子替换，不阻塞请求事件循环；`close()`/`flush()` 会等待落盘）；文件损坏/版本不符时告警并从空开始；`maxPlayers` 超额时淘汰排名最低的非参战玩家，`maxMatches` 只保留最近 N 条幂等记录；重启后玩家积分、每日额度计数（`dayKey`/`dayPoints`）与幂等记录一并恢复。
 - 禁用：`ladder.enabled=false`（或 `P2P_LADDER=0`）时三个接口均返回 `503 LADDER_DISABLED`，`/api/config.ladderEnabled=false`，客户端据此隐藏榜单并跳过上报。
-- 信任边界：对局结果由房主权威客户端给出（P2P 互信模型），服务器只做上述成员/格式/幂等校验，不能重演对局，因此该天梯用于休闲排名，不构成强防作弊竞技。
+- 信任边界：对局结果由房主权威客户端给出（P2P 互信模型），服务器只做上述成员/格式/幂等/节拍/每日上限校验，不能重演对局，因此该天梯用于休闲排名，不构成强防作弊竞技；`minMatchMs` 与 `dailyPointCap` 用于抬高单号脚本刷分成本（无法阻止多号协作刷榜）。
 
 **玩家身份与防冒用（/api/identity*）**
 
@@ -73,9 +73,9 @@
 - 显示名：`identity.displayName = 昵称#四位数字`（如 `小明#4821`）；`formatDisplayName` 仅接受字符串形态的 4 位区分码。房间 `peer.name`、棋盘/聊天/大厅、天梯 `name` 与 `LadderStore.rename` 统一使用该显示名。
 - 改名（`PATCH /api/identity`）：必须同时提交 `playerId` 与正确 `playerSecret`（否则 `401 IDENTITY_MISMATCH`）；清洗后为空 `400 INVALID_NAME`；规范化昵称未变则保留原 `#数字`，换成新昵称则按新昵称重新分配唯一 `#数字`；改名同步更新天梯中的显示名。
 - 房间入座校验（`resolvePeerIdentity`）：`POST /api/rooms` 与 `POST /api/rooms/:id/join` 可选携带 `playerSecret`。带 `playerSecret` 时必须在 `IdentityStore` 中认证成功，否则 `401 IDENTITY_MISMATCH`，入座 `name` 强制取服务端 `displayName`（忽略请求体自报昵称）；未带 `playerSecret` 但 `playerId` 已注册 → `401 IDENTITY_MISMATCH`；`playerId` 未注册且无密钥 → 兼容旧客户端/测试，按 `body.name` 清洗入座且不带 `#数字`（此路径无法获得任何已注册身份及其天梯记录）。
-- 旧本地 `playerId` 认领：`POST /api/identity` 可带 `claimPlayerId`（格式合法的旧 `playerId`）；仅当该 id 未被注册且 `LadderStore` 中无天梯记录时才沿用该 id，否则忽略认领并签发全新 `playerId`（已被注册的 id 不能被他人/换设备再次认领，需用身份码登录）。
-- 持久化：`IdentityStore` 落盘 `identity.file`（默认 `data/identities.json`，`P2P_IDENTITY_FILE` 可配，`''` 仅内存）；文件仅保存 `playerId`、昵称、`discriminator` 与 `secretHash = sha256(playerSecret)`（hex），不保存明文密钥；临时文件 + `rename` 原子替换，损坏/版本不符告警后从空开始。
-- 信任边界：`playerSecret` 是 256 位随机凭证，身份码即 bearer 凭证——泄露身份码（或明文 HTTP 传输被嗅探）即可登录该身份，当前无找回/挂失/多设备互踢机制；服务端只验证密钥哈希，不绑定设备指纹/IP；三个 `/api/identity*` 接口均按客户端 IP 限流。
+- 旧本地 `playerId` 认领：`POST /api/identity` 可带 `claimPlayerId`（格式合法的旧 `playerId`）；仅当该 id 未被注册、`LadderStore` 中无天梯记录、且当前未坐在任何活跃房间（`rooms.isPlayerIdActive`，防止别人从公开房间视图看到 id 后抢注把在线玩家锁出）时才沿用该 id，否则忽略认领并签发全新 `playerId`（已被注册的 id 不能被他人/换设备再次认领，需用身份码登录）。
+- 持久化：`IdentityStore` 落盘 `identity.file`（默认 `data/identities.json`，`P2P_IDENTITY_FILE` 可配，`''` 仅内存）；文件仅保存 `playerId`、昵称、`discriminator` 与 `secretHash = sha256(playerSecret)`（hex），不保存明文密钥；经 `json-persist.js` 合并异步写入（同一轮次多次签发/改名合并为一次快照，临时文件 + `rename` 原子替换，不阻塞事件循环；`close()`/`flush()` 等待落盘，强杀进程最多丢最后一个未落盘窗口），损坏/版本不符告警后从空开始。
+- 信任边界：`playerSecret` 是 256 位随机凭证，身份码即 bearer 凭证——泄露身份码（或明文 HTTP 传输被嗅探）即可登录该身份，当前无找回/挂失/多设备互踢机制；服务端只验证密钥哈希，不绑定设备指纹/IP；三个 `/api/identity*` 接口均按客户端 IP 限流（`ip` + 独立的 `identity` 桶，默认 20 次突发、0.08 次/秒补充，防单 IP 刷爆 `identity.maxIdentities` 或放大写盘开销）。
 
 **会话恢复端点（GET /api/session）**
 

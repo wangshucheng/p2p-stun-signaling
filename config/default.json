@@ -37,6 +37,7 @@
   "rateLimit": {
     "enabled": true,
     "ip": { "capacity": 900, "refillPerSec": 15 },
+    "identity": { "capacity": 20, "refillPerSec": 0.08 },
     "roomCreate": { "capacity": 20, "refillPerSec": 0.2 },
     "join": { "capacity": 60, "refillPerSec": 1 },
     "poll": { "capacity": 600, "refillPerSec": 16 },
@@ -51,7 +52,9 @@
     "leaderboardLimit": 50,
     "defaultLimit": 20,
     "maxPlayers": 5000,
-    "maxMatches": 500
+    "maxMatches": 500,
+    "dailyPointCap": 500,
+    "minMatchMs": 60000
   },
   "identity": {
     "file": "data/identities.json",

@@ -220,7 +220,7 @@ test('LadderStore: winner earns points, losers earn 0, streaks/tiers/ranks, idem
   assert.equal(all.players[2].points, 0);
 });
 
-test('LadderStore: invalid payloads rejected, caps enforced, JSON file persists and reloads, corrupt file tolerated', () => {
+test('LadderStore: invalid payloads rejected, caps enforced, JSON file persists and reloads, corrupt file tolerated', async () => {
   const store = new LadderStore({ file: '' });
   const A = { playerId: 'player_aaa', name: '甲' };
   const B = { playerId: 'player_bbb', name: '乙' };
@@ -258,11 +258,15 @@ test('LadderStore: invalid payloads rejected, caps enforced, JSON file persists 
     const s1 = new LadderStore({ file, now: () => 1_700_000_000_000 });
     s1.recordMatch({ matchId: 'room-p-0001', roomId: 'ROOMP', players: [A, B], winnerId: A.playerId });
     s1.recordMatch({ matchId: 'room-p-0002', roomId: 'ROOMP', players: [A, B], winnerId: B.playerId });
-    assert.ok(fs.existsSync(file), 'ladder file written atomically on first match');
+    assert.equal(fs.existsSync(file), false, 'persist is async (coalesced), not a blocking write per match');
+    await s1.flush();
+    assert.ok(fs.existsSync(file), 'ladder file written atomically after flush');
+    assert.equal(s1.persistWrites, 1, 'two settlements in one turn collapse into one snapshot write');
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.equal(raw.version, 1);
     assert.equal(raw.players.length, 2);
     assert.equal(raw.totalMatches, 2);
+    assert.equal(raw.players.find((p) => p.playerId === A.playerId).dayPoints, 30, 'daily cap counter is persisted');
 
     const s2 = new LadderStore({ file });
     assert.equal(s2.size, 2);
@@ -291,6 +295,7 @@ test('LadderStore: invalid payloads rejected, caps enforced, JSON file persists 
 
 test('parseLadderReport validates roster, spectators, duplicates and winner against the live room', () => {
   const room = {
+    id: 'ROOM1',
     peers: new Map([
       ['peer-host-1', { peerId: 'peer-host-1', playerId: 'player_host_01', name: '房主', role: 'player' }],
       ['peer-guest-2', { peerId: 'peer-guest-2', playerId: 'player_guest_02', name: '访客', role: 'player' }],
@@ -311,6 +316,9 @@ test('parseLadderReport validates roster, spectators, duplicates and winner agai
   );
   bad(null, 'BAD_REQUEST');
   bad({ matchId: 'bad id!', players: ['player_host_01', 'player_guest_02'], winnerId: 'player_host_01' }, 'INVALID_MATCH_ID');
+  // matchId must be bound to this room: another room's (or a pre-claimed) id is rejected.
+  bad({ matchId: 'OTHER1-g1', players: ['player_host_01', 'player_guest_02'], winnerId: 'player_host_01' }, 'INVALID_MATCH_ID');
+  bad({ matchId: 'room1-g1', players: ['player_host_01', 'player_guest_02'], winnerId: 'player_host_01' }, 'INVALID_MATCH_ID');
   bad({ matchId: 'ROOM1-g1', players: 'player_host_01', winnerId: 'player_host_01' }, 'BAD_PLAYERS');
   bad({ matchId: 'ROOM1-g1', players: ['player_host_01'], winnerId: 'player_host_01' }, 'BAD_PLAYERS');
   bad({ matchId: 'ROOM1-g1', players: ['player_host_01', 'player_host_01'], winnerId: 'player_host_01' }, 'BAD_PLAYERS');
@@ -321,7 +329,9 @@ test('parseLadderReport validates roster, spectators, duplicates and winner agai
 });
 
 test('HTTP ladder API: public board/profile, host-only report, validation, idempotency and disabled mode', async (t) => {
-  const { base, close } = await boot({ ladder: { file: '' } });
+  // Pacing window disabled here so the API contract can be exercised without waiting a minute;
+  // the default window itself is covered in tests/hardening.test.mjs.
+  const { base, close } = await boot({ ladder: { file: '', minMatchMs: 0 } });
   t.after(close);
 
   let r = await call(base, 'GET', '/api/config');

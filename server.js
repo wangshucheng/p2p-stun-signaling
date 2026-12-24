@@ -24,12 +24,15 @@ export async function startServer(config = loadConfig()) {
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
   const config = loadConfig();
-  const { server, logger } = await startServer(config);
+  const { close, logger } = await startServer(config);
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
       logger.info(`received ${signal}, shutting down`);
-      try { server.close(); } catch { /* ignore */ }
-      setTimeout(() => process.exit(0), 300).unref();
+      // close() stops accepting connections and flushes pending identity/ladder snapshots;
+      // the unref'd timer guarantees exit even if a socket lingers.
+      const force = setTimeout(() => process.exit(0), 2000);
+      if (force.unref) force.unref();
+      close().finally(() => process.exit(0));
     });
   }
 }

@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { loadConfig, deepMerge, PROJECT_ROOT } from '../src/server/config.js';
 import { createApp, listen } from '../src/server/http-app.js';
 import { RoomManager } from '../src/server/rooms.js';
+import { IdentityStore } from '../src/server/identity.js';
+import { normalizeIpKey } from '../src/server/ip.js';
 import { silentLogger } from '../src/server/logger.js';
 
 const SECRET = 'test-secret-hardening-0123456789';
@@ -296,4 +301,235 @@ test('banByIp option bans the kicked peer IP without affecting other players', a
   // Another player on a different IP is unaffected.
   r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { headers: xff(4), body: { name: 'C', playerId: 'ipban_guest_c' } });
   assert.equal(r.status, 200);
+});
+
+test('IP keys: IPv4-mapped IPv6 folds to IPv4 and IPv6 aggregates to its /64 prefix', () => {
+  assert.equal(normalizeIpKey('203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeIpKey('::ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeIpKey('::FFFF:cb00:7107'), '203.0.113.7');
+  assert.equal(normalizeIpKey(' 2001:db8:1:2::1 '), '2001:0db8:0001:0002::/64');
+  assert.equal(normalizeIpKey('2001:db8:1:2:ffff:aaaa:bbbb:cccc'), '2001:0db8:0001:0002::/64');
+  assert.equal(normalizeIpKey('2001:DB8:1:2::9'), normalizeIpKey('2001:db8:1:2::1'));
+  assert.notEqual(normalizeIpKey('2001:db8:1:2::1'), normalizeIpKey('2001:db8:1:3::1'));
+  assert.equal(normalizeIpKey('[2001:db8::1%eth0]'), '2001:0db8:0000:0000::/64');
+  assert.equal(normalizeIpKey('fe80::1%eth0'), normalizeIpKey('fe80::2'));
+  assert.equal(normalizeIpKey(undefined), 'unknown');
+  assert.equal(normalizeIpKey(''), 'unknown');
+});
+
+test('IPv6 rate limiting: rotating addresses inside one /64 cannot mint fresh buckets', async (t) => {
+  const clock = { now: 30_000_000 };
+  const { base, close } = await boot({
+    server: { trustProxy: true, trustedProxyHops: 1 },
+    rateLimit: { enabled: true, ip: { capacity: 1000, refillPerSec: 100 }, identity: { capacity: 2, refillPerSec: 0.0001 } },
+    identity: { file: '' },
+  }, { clock });
+  t.after(close);
+  const create = (xff) => call(base, 'POST', '/api/identity', { headers: { 'X-Forwarded-For': xff }, body: { name: 'v6' } });
+  assert.equal((await create('2001:db8:aa:bb::1')).status, 201);
+  assert.equal((await create('2001:db8:aa:bb:1234:5678:9abc:def0')).status, 201, 'same /64 shares the identity bucket');
+  let r = await create('2001:db8:aa:bb::ffff');
+  assert.equal(r.status, 429, 'third address in the same /64 is rate limited');
+  assert.equal(r.data.error.code, 'RATE_LIMITED');
+  assert.equal((await create('2001:db8:aa:bc::1')).status, 201, 'a different /64 has its own bucket');
+  // IPv4-mapped IPv6 and plain IPv4 spellings share one key.
+  assert.equal((await create('::ffff:198.51.100.5')).status, 201);
+  assert.equal((await create('198.51.100.5')).status, 201);
+  assert.equal((await create('::ffff:198.51.100.5')).status, 429);
+});
+
+test('unregistered (legacy) seats cannot forge 昵称#数字 tags or hide invisible characters in names', async (t) => {
+  const { base, close } = await boot({ identity: { file: '' }, ladder: { file: '' } });
+  t.after(close);
+  let r = await call(base, 'POST', '/api/rooms', { body: { name: '小明#1234', playerId: 'spoof_host_001', roomName: '伪装' } });
+  assert.equal(r.status, 201);
+  assert.equal(r.data.peers[0].name, '小明1234', 'hashes are stripped from legacy names so tags cannot be spoofed');
+  assert.ok(!r.data.peers[0].name.includes('#'));
+  const roomId = r.data.room.id;
+  r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: '小\u200b明\u202e＃9999', playerId: 'spoof_guest_02' } });
+  assert.equal(r.status, 200);
+  const joined = r.data.peers.find((p) => p.playerId === 'spoof_guest_02');
+  assert.equal(joined.name, '小明9999', 'zero-width/bidi controls and fullwidth hash are removed');
+  // A registered identity still gets the server-issued tagged display name even if a name is supplied.
+  r = await call(base, 'POST', '/api/identity', { body: { name: '真小明' } });
+  const real = r.data;
+  r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: '假名#0000', playerId: real.identity.playerId, playerSecret: real.playerSecret } });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.peers.find((p) => p.playerId === real.identity.playerId).name, real.identity.displayName);
+});
+
+test('claimPlayerId refuses a legacy id that is currently seated in a live room (pre-hijack guard)', async (t) => {
+  const { base, close } = await boot({ identity: { file: '' }, ladder: { file: '' } });
+  t.after(close);
+  let r = await call(base, 'POST', '/api/rooms', { body: { name: '受害者', playerId: 'legacy_victim_01' } });
+  assert.equal(r.status, 201);
+  // The victim's playerId is public in the room view; an attacker tries to register it while in use.
+  r = await call(base, 'GET', `/api/rooms/${r.data.room.id}`);
+  assert.equal(r.data.peers[0].playerId, 'legacy_victim_01');
+  r = await call(base, 'POST', '/api/identity', { body: { name: '抢注者', claimPlayerId: 'legacy_victim_01' } });
+  assert.equal(r.status, 201);
+  assert.notEqual(r.data.identity.playerId, 'legacy_victim_01');
+  assert.match(r.data.identity.playerId, /^u-[a-f0-9]{18}$/);
+  // The victim is not locked out: the legacy id is still unregistered and usable.
+  r = await call(base, 'POST', '/api/rooms', { body: { name: '受害者', playerId: 'legacy_victim_01' } });
+  assert.equal(r.status, 201);
+});
+
+test('ladder pacing: new results need room age and per-room spacing; duplicates stay idempotent', async (t) => {
+  const clock = { now: 50_000_000 };
+  const { base, close } = await boot({
+    ladder: { file: '', minMatchMs: 60000 },
+    identity: { file: '' },
+  }, { clock });
+  t.after(close);
+  let r = await call(base, 'POST', '/api/rooms', { body: { name: 'H', playerId: 'pace_host_01', maxPeers: 4 } });
+  const roomId = r.data.room.id;
+  const hostToken = r.data.token;
+  r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'G', playerId: 'pace_guest_02' } });
+  assert.equal(r.status, 200);
+  const report = (suffix, winnerId) => call(base, 'POST', `/api/rooms/${roomId}/ladder/report`, {
+    token: hostToken,
+    body: { matchId: `${roomId}-${suffix}`, players: ['pace_host_01', 'pace_guest_02'], winnerId },
+  });
+
+  // A matchId from another room is rejected before any pacing check.
+  r = await call(base, 'POST', `/api/rooms/${roomId}/ladder/report`, {
+    token: hostToken,
+    body: { matchId: 'OTHER999-g1', players: ['pace_host_01', 'pace_guest_02'], winnerId: 'pace_guest_02' },
+  });
+  assert.equal(r.status, 400);
+  assert.equal(r.data.error.code, 'INVALID_MATCH_ID');
+
+  // Brand-new room: too soon for a real match to have finished.
+  r = await report('g1', 'pace_guest_02');
+  assert.equal(r.status, 409);
+  assert.equal(r.data.error.code, 'MATCH_TOO_SOON');
+  clock.now += 59_999;
+  r = await report('g1', 'pace_guest_02');
+  assert.equal(r.status, 409);
+  clock.now += 1;
+  r = await report('g1', 'pace_guest_02');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.winPoints, 30);
+
+  // Duplicate of the settled match is still answered (idempotent) even inside the cooldown.
+  r = await report('g1', 'pace_guest_02');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.duplicate, true);
+
+  // A second new result on the same room must wait another full window.
+  r = await report('g2', 'pace_host_01');
+  assert.equal(r.status, 409);
+  assert.equal(r.data.error.code, 'MATCH_TOO_SOON');
+  clock.now += 60_000;
+  r = await report('g2', 'pace_host_01');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.winPoints, 30);
+  r = await call(base, 'GET', '/api/ladder');
+  assert.equal(r.data.totalMatches, 2);
+});
+
+test('ladder daily point cap: extra wins still count as wins but award no points until the UTC day rolls over', async (t) => {
+  // 23:59 UTC: two minutes later it is the next UTC day (and well inside the 12h token TTL).
+  const clock = { now: Date.UTC(2027, 0, 15, 23, 59, 0) };
+  const { base, close } = await boot({
+    ladder: { file: '', minMatchMs: 0, dailyPointCap: 50 },
+    identity: { file: '' },
+  }, { clock });
+  t.after(close);
+  let r = await call(base, 'POST', '/api/rooms', { body: { name: 'H', playerId: 'cap_host_0001', maxPeers: 4 } });
+  const roomId = r.data.room.id;
+  const hostToken = r.data.token;
+  r = await call(base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'G', playerId: 'cap_guest_002' } });
+  assert.equal(r.status, 200);
+  const report = (suffix) => call(base, 'POST', `/api/rooms/${roomId}/ladder/report`, {
+    token: hostToken,
+    body: { matchId: `${roomId}-${suffix}`, players: ['cap_host_0001', 'cap_guest_002'], winnerId: 'cap_guest_002' },
+  });
+
+  r = await report('g1');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.winPoints, 30);
+  r = await report('g2');
+  assert.equal(r.data.winPoints, 20, 'second win only awards what is left of the 50-point daily cap');
+  assert.equal(r.data.results.find((x) => x.isWinner).points, 50);
+  r = await report('g3');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.winPoints, 0, 'capped wins award 0');
+  const capped = r.data.results.find((x) => x.isWinner);
+  assert.equal(capped.delta, 0);
+  assert.equal(capped.points, 50);
+  assert.equal(capped.wins, 3, 'wins still count');
+  assert.equal(capped.games, 3);
+
+  r = await call(base, 'GET', '/api/ladder');
+  assert.equal(r.data.rules.dailyPointCap, 50);
+  assert.match(r.data.rules.text, /每天（UTC）最多获得 50 积分/);
+
+  clock.now += 120_000; // past UTC midnight -> next UTC day
+  r = await report('g4');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.winPoints, 30, 'cap resets on the next UTC day');
+  assert.equal(r.data.results.find((x) => x.isWinner).points, 80);
+});
+
+test('HTTP hardening: HSTS only over TLS, stricter CSP, bounded server timeouts, close() flushes stores', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-hardening-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const idFile = path.join(dir, 'identities.json');
+  const ladderFile = path.join(dir, 'ladder.json');
+  const { app, base, close } = await boot({
+    server: { trustProxy: true, trustedProxyHops: 1 },
+    identity: { file: idFile },
+    ladder: { file: ladderFile },
+  });
+  assert.equal(app.server.headersTimeout, 10000);
+  assert.equal(app.server.requestTimeout, 30000);
+  assert.equal(app.server.keepAliveTimeout, 5000);
+  assert.equal(app.server.maxHeadersCount, 100);
+
+  let r = await call(base, 'GET', '/api/health', { headers: { 'X-Forwarded-Proto': 'https' } });
+  assert.match(r.headers.get('strict-transport-security') || '', /max-age=31536000; includeSubDomains/);
+  const csp = r.headers.get('content-security-policy') || '';
+  assert.match(csp, /object-src 'none'/);
+  assert.match(csp, /form-action 'none'/);
+  assert.match(csp, /default-src 'self'/);
+  // Without the proxy's HTTPS marker the response is plain HTTP: no HSTS header.
+  r = await call(base, 'GET', '/api/health');
+  assert.equal(r.headers.get('strict-transport-security'), null);
+
+  // A created identity is flushed by close() even if the scheduled writer had not run yet.
+  r = await call(base, 'POST', '/api/identity', { body: { name: '落盘' } });
+  assert.equal(r.status, 201);
+  await close();
+  const saved = JSON.parse(fs.readFileSync(idFile, 'utf8'));
+  assert.equal(saved.identities.length, 1);
+  assert.equal(saved.identities[0].playerId, r.data.identity.playerId);
+
+  // With trustProxy off, a client-supplied X-Forwarded-Proto must not trigger HSTS.
+  const direct = await boot();
+  t.after(direct.close);
+  r = await call(direct.base, 'GET', '/api/health', { headers: { 'X-Forwarded-Proto': 'https' } });
+  assert.equal(r.headers.get('strict-transport-security'), null);
+});
+
+test('persist coalescing: many creates in one turn produce one async snapshot write, never a sync write per request', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-persist-'));
+  try {
+    const file = path.join(dir, 'deep', 'identities.json');
+    const store = new IdentityStore({ file });
+    for (let i = 0; i < 40; i += 1) store.create({ name: '批量' });
+    assert.equal(fs.existsSync(file), false, 'create() does not block on a synchronous full-file write');
+    await store.flush();
+    assert.equal(store.persistWrites, 1, '40 mutations collapse into a single snapshot write');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).identities.length, 40);
+    // Later mutations schedule another write; flush() waits for it.
+    store.create({ name: '再来' });
+    await store.flush();
+    assert.equal(store.persistWrites, 2);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).identities.length, 41);
+    assert.equal(store.persister.pending, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

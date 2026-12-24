@@ -1,7 +1,7 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
 import { RoomError } from './rooms.js';
+import { createJsonPersister } from './json-persist.js';
 import {
   DISCRIMINATOR_MAX,
   DISCRIMINATOR_MIN,
@@ -35,20 +35,34 @@ function hashesEqual(aHex, bHex) {
  *   sha256(secret) and verifies it with a constant-time comparison;
  * - `discriminator` is a server-assigned 4-digit tag (`昵称#1234`), unique per normalized nickname,
  *   so duplicate nicknames stay distinguishable without users typing the digits;
- * - the whole record set persists to one JSON file (atomic temp+rename) when `file` is set, and
- *   `file: ''` keeps everything in memory for tests / ephemeral deployments.
+ * - the whole record set persists to one JSON file (coalesced async write + atomic
+ *   temp+rename via `createJsonPersister`) when `file` is set, and
+ *   `file: ''` keeps everything in memory for tests / ephemeral deployments;
+ * - `flush()` awaits pending writes (tests, graceful shutdown).
  */
 export class IdentityStore {
   constructor({ file = '', now = () => Date.now(), maxIdentities = DEFAULT_MAX_IDENTITIES, logger = null } = {}) {
-    this.file = file ? path.resolve(file) : '';
+    this.file = file ? String(file) : '';
     this.now = now;
     this.maxIdentities = Math.max(1, Math.floor(Number(maxIdentities) || DEFAULT_MAX_IDENTITIES));
     this.logger = logger;
     this.identities = new Map();
+    this.persister = createJsonPersister({
+      file: this.file,
+      snapshot: () => this._serialize(),
+      label: 'identity store',
+      logger,
+    });
     this._load();
   }
 
   get size() { return this.identities.size; }
+
+  /** Number of snapshot writes performed so far (coalescing diagnostics). */
+  get persistWrites() { return this.persister.writes; }
+
+  /** Await pending snapshot writes. */
+  flush() { return this.persister.flush(); }
 
   has(playerId) { return this.identities.has(playerId); }
 
@@ -103,15 +117,7 @@ export class IdentityStore {
   }
 
   _persist() {
-    if (!this.file) return;
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this._serialize()), 'utf8');
-      fs.renameSync(tmp, this.file);
-    } catch (err) {
-      if (this.logger) this.logger.warn(`identity store: persist failed (${this.file}): ${err && err.message ? err.message : err}`);
-    }
+    this.persister.persist();
   }
 
   _newPlayerId() {

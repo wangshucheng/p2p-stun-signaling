@@ -16,11 +16,20 @@ export const IDENTITY_PLAYER_ID_RE = /^[A-Za-z0-9_-]{6,48}$/;
 export const IDENTITY_SECRET_RE = /^[A-Za-z0-9_-]{32,64}$/;
 export const IDENTITY_CODE_PREFIX = 'p2p1';
 const IDENTITY_CODE_RE = /^p2p1\.([A-Za-z0-9_-]{6,48})\.([A-Za-z0-9_-]{32,64})$/;
+/** Zero-width, bidi and other invisible format characters: stripped so nicknames cannot be made to look identical. */
+export const INVISIBLE_CHARS_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 
-/** Strip control chars, angle brackets and `#` (so the tag suffix is unambiguous), trim, cap length. */
+/** Remove invisible/bidi format characters (visible characters are left untouched). */
+export function stripInvisibleChars(raw) {
+  return String(raw === undefined || raw === null ? '' : raw).replace(INVISIBLE_CHARS_RE, '');
+}
+
+/** Strip control chars, angle brackets, `#`, invisible format chars; NFC-normalize, trim, cap length. */
 export function normalizeIdentityName(raw) {
   return String(raw === undefined || raw === null ? '' : raw)
+    .normalize('NFC')
     .replace(/[\u0000-\u001f\u007f<>#＃]/g, '')
+    .replace(INVISIBLE_CHARS_RE, '')
     .trim()
     .slice(0, IDENTITY_NAME_MAX);
 }

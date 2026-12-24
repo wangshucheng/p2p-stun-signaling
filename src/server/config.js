@@ -73,6 +73,8 @@ export function applyEnv(cfg, env) {
   if (has('P2P_LOG_JSON')) out.log.json = toBool(env.P2P_LOG_JSON);
   if (has('P2P_LADDER')) out.ladder.enabled = toBool(env.P2P_LADDER);
   if (has('P2P_LADDER_FILE')) out.ladder.file = String(env.P2P_LADDER_FILE);
+  num('P2P_LADDER_DAILY_POINT_CAP', (v) => { out.ladder.dailyPointCap = v; }, { min: 0, max: 1000000 });
+  num('P2P_LADDER_MIN_MATCH_MS', (v) => { out.ladder.minMatchMs = v; }, { min: 0, max: 3600000 });
   if (has('P2P_IDENTITY_FILE')) out.identity.file = String(env.P2P_IDENTITY_FILE);
   num('P2P_STUN_PORT', (v) => { out.stun.port = v; }, { min: 0, max: 65535 });
   if (has('P2P_STUN_HOST')) out.stun.host = String(env.P2P_STUN_HOST);
@@ -109,7 +111,7 @@ export function validateConfig(cfg) {
   toInt(l.sweepIntervalMs, 'limits.sweepIntervalMs', { min: 500, max: 600000 });
   toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
   if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
-  for (const name of ['ip', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder']) {
+  for (const name of ['ip', 'identity', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder']) {
     const b = cfg.rateLimit[name];
     if (!b) fail(`rateLimit.${name} missing`);
     toInt(b.capacity, `rateLimit.${name}.capacity`, { min: 1 });
@@ -122,6 +124,8 @@ export function validateConfig(cfg) {
   toInt(ld.defaultLimit, 'ladder.defaultLimit', { min: 1, max: ld.leaderboardLimit });
   toInt(ld.maxPlayers, 'ladder.maxPlayers', { min: 1, max: 1000000 });
   toInt(ld.maxMatches, 'ladder.maxMatches', { min: 1, max: 100000 });
+  toInt(ld.dailyPointCap ?? 500, 'ladder.dailyPointCap', { min: 0, max: 1000000 });
+  toInt(ld.minMatchMs ?? 60000, 'ladder.minMatchMs', { min: 0, max: 3600000 });
   const idn = cfg.identity;
   if (!idn || typeof idn !== 'object') fail('identity section missing');
   if (typeof idn.file !== 'string') fail('identity.file must be a string');

@@ -6,6 +6,8 @@
  *  - Only online multiplayer games where >= 2 human players finished count.
  *  - The champion (winner) earns points: winBase + winPerOpponent * (humanPlayers - 1).
  *  - Everybody else earns 0 (no deduction); every participant still records a game.
+ *  - Per-player daily cap (UTC day, default 500): further wins that day still count as wins
+ *    but award 0 points; the server may override the cap via `ladder.dailyPointCap`.
  *  - Points never go negative; tiers are derived from the point total.
  */
 
@@ -15,6 +17,7 @@ export const LADDER_RULES = Object.freeze({
   winBase: 20,
   winPerOpponent: 10,
   lossPenalty: 0,
+  dailyPointCap: 500,
 });
 
 /** Points awarded to the winner of a match with `humanPlayers` human participants. */
@@ -66,8 +69,10 @@ export function compareLadderEntries(a, b) {
 }
 
 /** Human-readable rule summary shown on the home screen and returned by GET /api/ladder. */
-export function describeLadderRules() {
+export function describeLadderRules({ dailyPointCap = LADDER_RULES.dailyPointCap } = {}) {
   const r = LADDER_RULES;
-  return `线上联机至少 ${r.minPlayers} 名真人玩家开局才计入天梯；冠军获得 ${r.winBase} + ${r.winPerOpponent}×(真人玩家数−1) 积分`
+  const cap = Math.max(0, Math.floor(Number(dailyPointCap) || 0));
+  const base = `线上联机至少 ${r.minPlayers} 名真人玩家开局才计入天梯；冠军获得 ${r.winBase} + ${r.winPerOpponent}×(真人玩家数−1) 积分`
     + `（2 人 ${computeWinPoints(2)} 分、4 人 ${computeWinPoints(4)} 分、8 人 ${computeWinPoints(8)} 分），失败不扣分。`;
+  return cap > 0 ? `${base}每名玩家每天（UTC）最多获得 ${cap} 积分，达到上限后胜场仍计入但不加分。` : base;
 }
