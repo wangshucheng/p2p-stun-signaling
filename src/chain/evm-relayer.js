@@ -45,6 +45,11 @@ import {
   encodeSetArbiterCalldata,
   encodeSetChallengeConfigCalldata,
   encodeSetSettleGraceCalldata,
+  encodeSetDisputeTimeoutCalldata,
+  encodeTransferOwnershipCalldata,
+  encodeAcceptOwnershipCalldata,
+  encodeExpireFrozenCalldata,
+  encodeExpireDisputedCalldata,
   encodeMintPointsCalldata,
   encodeEscrowOfCalldata,
   encodeCreditCalldata,
@@ -58,6 +63,9 @@ import {
   encodeChallengeWindowCalldata,
   encodeChallengeBondCalldata,
   encodeSettleGraceCalldata,
+  encodePendingOwnerCalldata,
+  encodeDisputeTimeoutCalldata,
+  encodeMinDisputeTimeoutCalldata,
   encodeSettlementDeployData,
   computeCreateAddress,
   signEip1559Tx,
@@ -608,6 +616,26 @@ export class EvmRelayer {
     return this.send({ data: encodeMintPointsCalldata(to, amount), value: 0n, ...opts });
   }
 
+  async setDisputeTimeout({ timeout } = {}, opts = {}) {
+    return this.send({ data: encodeSetDisputeTimeoutCalldata(timeout), value: 0n, ...opts });
+  }
+
+  async transferOwnership(next, opts = {}) {
+    return this.send({ data: encodeTransferOwnershipCalldata(next), value: 0n, ...opts });
+  }
+
+  async acceptOwnership(opts = {}) {
+    return this.send({ data: encodeAcceptOwnershipCalldata(), value: 0n, ...opts });
+  }
+
+  async expireFrozenSession({ sid } = {}, opts = {}) {
+    return this.send({ data: encodeExpireFrozenCalldata({ sid }), value: 0n, ...opts });
+  }
+
+  async expireDisputedSession({ sid, settlement }, opts = {}) {
+    return this.send({ data: encodeExpireDisputedCalldata({ sid, settlement }), value: 0n, ...opts });
+  }
+
   // ---- read-only helpers --------------------------------------------------
 
   async callView(data) {
@@ -666,5 +694,18 @@ export class EvmRelayer {
 
   async getSettleGrace() {
     return Number(decodeUintWord(await this.callView(encodeSettleGraceCalldata())));
+  }
+
+  async getPendingOwner() {
+    const word = String(await this.callView(encodePendingOwnerCalldata())).replace(/^0x/, '').padStart(64, '0');
+    return '0x' + word.slice(-40).toLowerCase();
+  }
+
+  async getDisputeTimeout() {
+    return Number(decodeUintWord(await this.callView(encodeDisputeTimeoutCalldata())));
+  }
+
+  async getMinDisputeTimeout() {
+    return Number(decodeUintWord(await this.callView(encodeMinDisputeTimeoutCalldata())));
   }
 }

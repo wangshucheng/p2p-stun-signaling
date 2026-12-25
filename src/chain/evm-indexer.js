@@ -49,6 +49,10 @@ export const EVM_EVENT_SIGNATURES = {
   ArbiterChanged: 'ArbiterChanged(address)',
   ChallengeConfigChanged: 'ChallengeConfigChanged(uint32,uint256)',
   SettleGraceChanged: 'SettleGraceChanged(uint32)',
+  DisputeTimeoutChanged: 'DisputeTimeoutChanged(uint32)',
+  DisputeTimedOut: 'DisputeTimedOut(bytes16,bool,uint256)',
+  OwnershipTransferStarted: 'OwnershipTransferStarted(address,address)',
+  OwnershipTransferred: 'OwnershipTransferred(address,address)',
 };
 
 export const EVM_EVENT_TOPICS = Object.fromEntries(
@@ -165,6 +169,15 @@ function decodeLog(log) {
     case 'DisputeResolved':
       wordsToHex(words, 1);
       return { ...base, sid: topicSid(topics[1]), upheld: big(words[0]) !== 0n };
+    case 'DisputeTimedOut':
+      wordsToHex(words, 2);
+      return { ...base, sid: topicSid(topics[1]), wasDisputed: big(words[0]) !== 0n, bondReturned: big(words[1]) };
+    case 'DisputeTimeoutChanged':
+      wordsToHex(words, 1);
+      return { ...base, timeout: Number(big(words[0])) };
+    case 'OwnershipTransferStarted':
+    case 'OwnershipTransferred':
+      return { ...base, previousOwner: topicAddress(topics[1]), newOwner: topicAddress(topics[2]) };
     case 'FrozenResolved':
       wordsToHex(words, 7);
       return {
@@ -305,6 +318,8 @@ export class EvmEventIndexer {
         bond: '0',
         evidenceHash: null,
         disputeUpheld: null,
+        disputeTimedOut: false,
+        bondReturned: '0',
         frozenResolution: null,
         escrowLocked: false,
         refundedTotal: '0',
@@ -331,7 +346,8 @@ export class EvmEventIndexer {
     this.eventsProcessed += 1;
     const { event } = decoded;
     if (event === 'ValidatorsChanged' || event === 'TreasuryChanged' || event === 'ArbiterChanged'
-      || event === 'ChallengeConfigChanged' || event === 'SettleGraceChanged') {
+      || event === 'ChallengeConfigChanged' || event === 'SettleGraceChanged'
+      || event === 'DisputeTimeoutChanged' || event === 'OwnershipTransferStarted' || event === 'OwnershipTransferred') {
       if (event === 'ValidatorsChanged') {
         for (const v of decoded.validators) this.validatorsSeen.add(v.toLowerCase());
       } else if (event === 'TreasuryChanged') {
@@ -418,6 +434,13 @@ export class EvmEventIndexer {
         s.state = 'Cancelled';
         s.escrowLocked = false;
       }
+      return true;
+    }
+    if (event === 'DisputeTimedOut') {
+      const s = this._session(decoded.sid);
+      s.bond = '0';
+      s.disputeTimedOut = true;
+      s.bondReturned = decoded.bondReturned.toString();
       return true;
     }
     if (event === 'FrozenResolved') {

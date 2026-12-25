@@ -217,6 +217,122 @@ export function buildRoomChainSession({
 }
 
 /**
+ * Browser metronome ticker for MinerRuntime `tickerFactory(onTick, intervalMs)`.
+ *
+ * Uses a dedicated same-origin Web Worker timer (immune to hidden-window 1Hz
+ * setInterval alignment) to post tick messages; MinerRuntime.tick still executes
+ * on the main thread. Uses a monotonic clock (performance.now) by default and
+ * ignores backward clock jumps in burst coalescing. Coalesces stale burst messages
+ * after main-thread stalls, falls back to window/global setInterval on construction/
+ * CSP/postMessage failure, worker onerror, non-http(s) worker URLs, or a silent worker
+ * at startup (no first tick within watchdog window, or backward clock before first
+ * tick). Returned stop() is idempotent and cleans every timer/worker.
+ */
+const defaultMonotonicNow = () => (
+  globalThis.performance && typeof globalThis.performance.now === 'function'
+    ? globalThis.performance.now()
+    : Date.now()
+);
+
+export function createWorkerTicker(onTick, intervalMs = 100, {
+  WorkerCtor, workerUrl = null, now = defaultMonotonicNow, onFallback = null,
+} = {}) {
+  if (typeof onTick !== 'function') throw new TypeError('onTick must be a function');
+  if (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs) || intervalMs < 1) {
+    throw new RangeError('intervalMs must be a finite number >= 1');
+  }
+  let url = null;
+  try {
+    url = workerUrl
+      ? (workerUrl instanceof URL ? workerUrl : new URL(String(workerUrl)))
+      : new URL('../js/chain-ticker-worker.js', import.meta.url);
+  } catch { url = null; }
+  const WC = WorkerCtor === undefined ? (globalThis.Worker || null) : WorkerCtor;
+
+  const startInterval = () => {
+    const id = globalThis.setInterval(() => { onTick(); }, intervalMs);
+    if (id && typeof id.unref === 'function') id.unref();
+    return () => { try { globalThis.clearInterval(id); } catch { /* ignore */ } };
+  };
+  if (!WC || !url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return startInterval();
+
+  let worker = null;
+  let stopped = false;
+  let usingFallback = false;
+  let fallbackStop = null;
+  let lastFire = null;
+  let sawWorkerTick = false;
+  let watchdog = null;
+
+  const clearWatchdog = () => {
+    if (watchdog !== null) { try { globalThis.clearTimeout(watchdog); } catch { /* ignore */ } watchdog = null; }
+  };
+  const stopWorker = () => {
+    if (!worker) return;
+    const w = worker;
+    worker = null;
+    try { w.onmessage = null; w.onerror = null; w.onmessageerror = null; } catch { /* ignore */ }
+    try { w.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+    try { w.terminate(); } catch { /* ignore */ }
+  };
+  const switchToFallback = (reason) => {
+    if (stopped || usingFallback) return;
+    usingFallback = true;
+    clearWatchdog();
+    stopWorker();
+    fallbackStop = startInterval();
+    if (typeof onFallback === 'function') {
+      try { onFallback(reason || 'worker-unavailable'); } catch { /* isolate */ }
+    }
+  };
+  const handleTick = () => {
+    if (stopped || usingFallback) return;
+    sawWorkerTick = true;
+    clearWatchdog();
+    const t = now();
+    if (lastFire !== null && t >= lastFire && t - lastFire < intervalMs * 0.5) return;
+    lastFire = t;
+    onTick();
+  };
+  try {
+    worker = new WC(url);
+    worker.onmessage = (ev) => {
+      if (ev && ev.data && ev.data.type === 'tick') handleTick();
+    };
+    const onErr = (ev) => {
+      try { if (ev && typeof ev.preventDefault === 'function') ev.preventDefault(); } catch { /* ignore */ }
+      switchToFallback('worker-error');
+    };
+    worker.onerror = onErr;
+    worker.onmessageerror = onErr;
+    worker.postMessage({ type: 'start', intervalMs });
+    const watchdogMs = Math.max(1000, intervalMs * 10);
+    const startedAt = now();
+    const armWatchdog = () => {
+      if (stopped || usingFallback || sawWorkerTick) return;
+      watchdog = globalThis.setTimeout(() => {
+        watchdog = null;
+        if (stopped || usingFallback || sawWorkerTick) return;
+        const cur = now();
+        if (cur - startedAt >= watchdogMs || cur < startedAt) switchToFallback('worker-silent');
+        else armWatchdog();
+      }, watchdogMs);
+      if (watchdog && typeof watchdog.unref === 'function') watchdog.unref();
+    };
+    armWatchdog();
+  } catch {
+    switchToFallback('worker-exception');
+  }
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    clearWatchdog();
+    if (fallbackStop) { fallbackStop(); fallbackStop = null; }
+    stopWorker();
+  };
+}
+
+/**
  * Lifecycle glue that instantiates one browser MinerRuntime for the local peer
  * when it occupies one of the 4 deterministic room miner seats. It binds to a
  * live PartyMesh (via MeshChainTransport inside MinerRuntime), reconciles on
@@ -232,6 +348,7 @@ export class RoomChainSession extends RoomChainMessagingMixin {
     params = null,
     autoStart = true,
     autoTick = false,
+    workerTicker = true,
     tickIntervalMs = 100,
     reliable = true,
     autoMatch = false,
@@ -246,6 +363,7 @@ export class RoomChainSession extends RoomChainMessagingMixin {
     if (typeof localPeerId !== 'string' || localPeerId.length < 1) throw new TypeError('localPeerId must be a non-empty string');
     if (typeof autoStart !== 'boolean') throw new TypeError('autoStart must be a boolean');
     if (typeof autoTick !== 'boolean') throw new TypeError('autoTick must be a boolean');
+    if (typeof workerTicker !== 'boolean') throw new TypeError('workerTicker must be a boolean');
     if (typeof tickIntervalMs !== 'number' || !Number.isFinite(tickIntervalMs) || tickIntervalMs < 1) {
       throw new RangeError('tickIntervalMs must be a finite number >= 1');
     }
@@ -268,6 +386,7 @@ export class RoomChainSession extends RoomChainMessagingMixin {
       : params;
     this.autoStart = autoStart;
     this.autoTick = autoTick;
+    this.workerTicker = workerTicker;
     this.tickIntervalMs = tickIntervalMs;
     this.reliable = reliable;
     this.autoMatch = autoMatch;
@@ -466,6 +585,9 @@ export class RoomChainSession extends RoomChainMessagingMixin {
       this.localMinerId = minerId;
       const runtime = new MinerRuntime({
         ...this.runtimeOptions,
+        tickerFactory: this.runtimeOptions.tickerFactory !== undefined
+          ? this.runtimeOptions.tickerFactory
+          : (this.workerTicker ? createWorkerTicker : null),
         id: minerId,
         genesis: descriptor.genesis,
         keyPair: descriptor.keyPairForMiner(minerId),

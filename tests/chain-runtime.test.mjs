@@ -728,3 +728,79 @@ test('browser-safe chain runtime has no Node imports and build-site copies its f
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
+test('MinerRuntime tickerFactory drives autoTick, reports timerActive and stops cleanly on close', () => {
+  const sim = makeSim({ params: baseParams() });
+  const mesh = { sendTo: async () => true, subscribe: () => () => {} };
+  let captured = null;
+  let startedCount = 0;
+  let stopCount = 0;
+  let seenMs = 0;
+  const tickerFactory = (fn, ms) => {
+    startedCount += 1;
+    captured = fn;
+    seenMs = ms;
+    return () => { stopCount += 1; };
+  };
+  const rt = new MinerRuntime({
+    id: 0, genesis: sim.genesis, sign: sim.miners[0].signer.sign, verify: verifyBytes,
+    mesh, peerIds: ['mesh-0'], localPeerId: 'mesh-0', clock: () => 1000,
+    autoTick: true, tickIntervalMs: 75, tickerFactory,
+  });
+  assert.equal(rt.stats().timerActive, false);
+  assert.equal(rt.start(1000), true);
+  assert.equal(rt.start(1000), false);
+  assert.equal(startedCount, 1);
+  assert.equal(seenMs, 75);
+  assert.equal(rt.stats().timerActive, true);
+  const tickFn = captured;
+  tickFn(); tickFn(); tickFn();
+  assert.equal(rt.stats().timerTicks, 3);
+  assert.equal(rt.stats().timerErrors, 0);
+  rt.close();
+  assert.equal(stopCount, 1);
+  assert.equal(rt.stats().timerActive, false);
+  tickFn();
+  assert.equal(rt.stats().timerTicks, 3, 'saved callback after close is a no-op');
+});
+
+test('MinerRuntime validates tickerFactory and falls back to interval on factory throw or non-function return', async () => {
+  const sim = makeSim({ params: baseParams() });
+  const base = {
+    id: 0, genesis: sim.genesis, sign: sim.miners[0].signer.sign, verify: verifyBytes,
+    mesh: { sendTo: async () => true, subscribe: () => () => {} }, peerIds: ['mesh-0'], localPeerId: 'mesh-0',
+  };
+  assert.throws(() => new MinerRuntime({ ...base, tickerFactory: 123 }), /tickerFactory/);
+
+  for (const tickerFactory of [() => { throw new Error('worker unavailable'); }, () => undefined]) {
+    const rt = new MinerRuntime({
+      ...base, clock: () => Date.now(), autoTick: true, tickIntervalMs: 10, tickerFactory,
+    });
+    assert.doesNotThrow(() => rt.start());
+    await new Promise((r) => setTimeout(r, 55));
+    const t = rt.stats().timerTicks;
+    assert.ok(t >= 1, `fallback interval produced ticks (got ${t})`);
+    assert.equal(rt.stats().timerActive, true);
+    rt.close();
+    assert.equal(rt.stats().timerActive, false);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rt.stats().timerTicks, t, 'fallback interval cleared on close');
+  }
+});
+
+test('MinerRuntime custom ticker counts timerErrors when clock throws inside tick', () => {
+  const sim = makeSim({ params: baseParams() });
+  let bad = false;
+  let cb = null;
+  const rt = new MinerRuntime({
+    id: 0, genesis: sim.genesis, sign: sim.miners[0].signer.sign, verify: verifyBytes,
+    mesh: { sendTo: async () => true, subscribe: () => () => {} }, peerIds: ['mesh-0'], localPeerId: 'mesh-0',
+    clock: () => { if (bad) return NaN; return 1000; }, autoTick: true, tickIntervalMs: 50,
+    tickerFactory: (fn) => { cb = fn; return () => {}; },
+  });
+  rt.start(1000);
+  bad = true;
+  cb();
+  assert.equal(rt.stats().timerTicks, 1);
+  assert.equal(rt.stats().timerErrors, 1);
+  rt.close();
+});

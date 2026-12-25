@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
 
 import { EvmSettlementQueue } from '../src/chain/evm-settlement-queue.js';
 import { settlementDigestHex } from '../src/chain/evm-settlement.js';
@@ -317,4 +319,123 @@ test('queue: drain loops until confirmations resolve', async () => {
   const queue = new EvmSettlementQueue({ relayer, spoolDir: spool, confirmations: 1 });
   const out = await queue.drain({ pollMs: 1, timeoutMs: 500 });
   assert.equal(out.jobs.d, 'confirmed');
+});
+test('queue: supports expire-frozen and expire-disputed liveness job types and validates payloads', async () => {
+  const dir = tmpDir();
+  try {
+    const spool = path.join(dir, 'spool');
+    fs.mkdirSync(spool);
+    const { relayer } = makeRelayer({ head: 3 });
+    relayer.expireFrozenSession = (args, opts) => relayer._send('expire-frozen', args, opts);
+    relayer.expireDisputedSession = (args, opts) => relayer._send('expire-disputed', args, opts);
+    writeJob(spool, 'ef.json', { id: 'ef', type: 'expire-frozen', sid: SID });
+    writeJob(spool, 'ed.json', { id: 'ed', type: 'expire-disputed', sid: SID, settlement: SETTLEMENT });
+    writeJob(spool, 'bad-ed.json', { id: 'bad-ed', type: 'expire-disputed', sid: SID });
+
+    const queue = new EvmSettlementQueue({ relayer, spoolDir: spool, statePath: path.join(dir, 'state.json'), confirmations: 1 });
+    const out = await queue.processOnce();
+    assert.equal(out.jobs.ef, 'confirmed');
+    assert.equal(out.jobs.ed, 'confirmed');
+    assert.equal(out.jobs['bad-ed'], 'failed');
+    const efCall = relayer.sent.find((s) => s.kind === 'expire-frozen');
+    const edCall = relayer.sent.find((s) => s.kind === 'expire-disputed');
+    assert.deepEqual(efCall.args, { sid: SID });
+    assert.deepEqual(edCall.args, { sid: SID, settlement: SETTLEMENT });
+    assert.equal(relayer.sent.length, 2, 'invalid expire-disputed job never reaches relayer');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('queue constructor refuses validatorKeys on mainnet chainIds even before processOnce', () => {
+  const { relayer } = makeRelayer();
+  for (const cid of [1, 8453, 8453n, 42161]) {
+    relayer.chainId = cid;
+    assert.throws(() => new EvmSettlementQueue({ relayer, validatorKeys: KEYS }), /mainnet/i);
+    assert.doesNotThrow(() => new EvmSettlementQueue({ relayer, validatorKeys: [] }));
+  }
+  relayer.chainId = 31337n;
+  assert.doesNotThrow(() => new EvmSettlementQueue({ relayer, validatorKeys: KEYS }));
+});
+
+test('daemon CLI refuses --validator-key on mainnet and requires --allow-validator-keys elsewhere before reading spool', async () => {
+  let chainIdHex = '0x7a69';
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const call = JSON.parse(body);
+      let result = null;
+      if (call.method === 'eth_chainId') result = chainIdHex;
+      else if (call.method === 'eth_blockNumber') result = '0x10';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const rpcUrl = `http://127.0.0.1:${server.address().port}`;
+  const dir = tmpDir();
+  const gasEnv = '0x' + '12'.repeat(32);
+
+  const runDaemon = (extraArgs, spoolDir) => new Promise((resolve, reject) => {
+    const statePath = path.join(dir, `state-${Math.random().toString(16).slice(2)}.json`);
+    const child = spawn(process.execPath, [
+      'scripts/evm-relayer-daemon.mjs', '--rpc', rpcUrl, '--contract', CONTRACT,
+      '--key-env', 'P2P_TEST_DAEMON_GAS_KEY', '--spool', spoolDir, '--state', statePath,
+      '--once', '--interval-ms', '50', ...extraArgs,
+    ], {
+      cwd: path.resolve('.'),
+      env: { ...process.env, P2P_TEST_DAEMON_GAS_KEY: gasEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} reject(new Error('daemon timeout: ' + stderr + stdout)); }, 10000);
+    child.stdout.on('data', (c) => { stdout += c.toString(); });
+    child.stderr.on('data', (c) => { stderr += c.toString(); });
+    child.once('error', (err) => { clearTimeout(timer); reject(err); });
+    child.once('exit', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr, statePath }); });
+  });
+
+  const poisonSpool = path.join(dir, 'poison-spool');
+  const cleanSpool = path.join(dir, 'clean-spool');
+  fs.mkdirSync(poisonSpool);
+  fs.mkdirSync(cleanSpool);
+  fs.writeFileSync(path.join(poisonSpool, 'poison.json'), '{ not valid json', 'utf8');
+
+  try {
+    // 1. mainnet with --mainnet-ack still refuses validator keys
+    chainIdHex = '0x2105'; // 8453 Base mainnet
+    const m = await runDaemon(['--mainnet-ack', '--validator-key', KEYS[0]], poisonSpool);
+    assert.notEqual(m.code, 0, `mainnet daemon with validator key must exit non-zero: ${m.stdout} ${m.stderr}`);
+    assert.match(m.stderr, /refusing.*--validator-key.*mainnet/s);
+    assert.equal(m.stdout.trim(), '', 'refused before processing any spool jobs');
+    assert.equal(fs.existsSync(m.statePath), false);
+
+    // 2. non-mainnet refuses validator keys without --allow-validator-keys
+    chainIdHex = '0x7a69'; // 31337
+    const n = await runDaemon(['--validator-key', KEYS[0]], poisonSpool);
+    assert.equal(n.code, 1, `expected exit 1, got ${n.code}: ${n.stdout} ${n.stderr}`);
+    assert.match(n.stderr, /without explicit --allow-validator-keys/);
+    assert.equal(n.stdout.trim(), '', 'refused before reading poison spool file');
+
+    // 3. non-mainnet with explicit dev flag runs and warns on stderr
+    const okKeys = await runDaemon(['--validator-key', KEYS[0], '--allow-validator-keys'], cleanSpool);
+    assert.equal(okKeys.code, 0, okKeys.stderr);
+    assert.match(okKeys.stderr, /WARNING.*validator/i);
+    const line = okKeys.stdout.trim().split('\n').filter(Boolean).pop();
+    const summary = JSON.parse(line);
+    assert.equal(summary.picked, 0);
+    assert.equal(summary.validatorKeyCount, 1);
+
+    // 4. default pre-signed mode: no validator keys, no warnings
+    const okClean = await runDaemon([], cleanSpool);
+    assert.equal(okClean.code, 0, okClean.stderr);
+    assert.ok(!/WARNING.*validator/i.test(okClean.stderr));
+    assert.equal(JSON.parse(okClean.stdout.trim()).validatorKeyCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

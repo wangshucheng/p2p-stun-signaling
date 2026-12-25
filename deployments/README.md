@@ -69,7 +69,7 @@
    ```bash
    npm run e2e:evm:admin-dispute     # 起本地 anvil：部署、治理、open/join/settle/challenge/仲裁、幂等续跑
    npm run e2e:chain:evm:local       # 起本地 anvil：部署 + 4 浏览器 --evm 结算与签名面板
-   forge test --match-path "test/foundry/*" -vv   # 64 项：62 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数
+   forge test --match-path "test/foundry/*" -vv   # 74 项：72 个 test 函数含 fuzz + 2 个状态机守恒 invariant 函数
    ```
 
 3. **真实部署（已按彩排流程完成一次，2026-12-19；再次部署/新环境可复用本步骤）**
@@ -101,7 +101,7 @@
 
 ## Base 主网预置与门禁（当前未真实部署，红线保留）
 
-- 预置：`--network base-mainnet` 对应 RPC `https://mainnet.base.org`、chainId `8453`、浏览器 `https://basescan.org`；只读占位预检 `npm run evm:preflight:base-mainnet`（2026-12-19 实测 `ready:true`、`dataBytes: 12,603`、`gasEstimate: 2,804,943`、`totalFeeWei: 38,686,722,985,150`；只读不签名不广播）。
+- 预置：`--network base-mainnet` 对应 RPC `https://mainnet.base.org`、chainId `8453`、浏览器 `https://basescan.org`；只读占位预检 `npm run evm:preflight:base-mainnet`（2026-12-19 实测 `ready:true`、`dataBytes: 12,603`（旧字节码历史值；当前 artifact initcode 14,058 B、部署 calldata 14,154 B）、`gasEstimate: 2,804,943`、`totalFeeWei: 38,686,722,985,150`；只读不签名不广播）。
 - 硬门禁：主网（任何已知 mainnet chainId，含 Base 8453）非 `--dry-run` 广播前，`evm-deploy.mjs` 要求 **`--mainnet-ack` + `--record <path>` + 有效 `--attestation`（默认 `deployments/mainnet-attestation.json`）+ 有效 `--testnet-record`（默认 `deployments/base-sepolia.json`）**：attestation 必须声明外部审计完成（auditor/reportSha256/completedAt）、独立评审完成（reviewer/reportSha256）、独立密钥托管（custody）、`artifact.sourceSha256` 与当前 artifact 一致，且 `testnetRecordSha256` 等于 Base Sepolia 记录文件原始字节 sha256（记录须为 chainId 84532、非零 contract/txHash、deployedAt 非空）。任何一项缺失/false/失配都会在**广播第一笔交易前**以 `mainnet broadcast refused` 退出 1，不写记录。`EvmRelayer` 库层默认也拒绝主网链广播（`allowMainnet=false`，CLI 仅在 `--mainnet-ack` 时打开）；`evm-relayer-daemon.mjs` 在主网链缺 `--mainnet-ack` 时启动即拒绝。
 - 模板：`base-mainnet.example.json`（记录字段模板，含 `mainnetGate` 占位）与 `mainnet-attestation.example.json`（就绪声明模板，所有 `completed/independent` 为 `false`，原样使用必被门禁拒绝）。真实使用需按 `docs/mainnet-readiness.md` 阶段 1–3 先取得外部审计、独立评审、独立密钥管理；Base Sepolia 真实记录 `deployments/base-sepolia.json` 已落盘（2026-12-19，测试角色彩排），可计算文件 sha256 绑定；**禁止伪造审计结论或部署记录**。
 - Base 主网部署命令模板（阶段 1–3 未完成前不可执行）：
@@ -115,7 +115,7 @@
     --record deployments/base-mainnet.json
   ```
 
-- Safe 多签 owner：合约无 `transferOwnership`，主网用 Safe 必须部署时 `--owner <safe>`，deployer EOA 仅付 gas（不带治理标志）；治理用 `node scripts/evm-relayer.mjs governance-calldata <action> --network base-mainnet --contract <c> ...` 导出 calldata/`safeBatch`，在 Safe Transaction Builder 内执行。部署后核验同 Base Sepolia 第 4 步（`--network base-mainnet`，浏览器 `https://basescan.org`）。
+- Safe 多签 owner：合约支持两步 `transferOwnership`/`acceptOwnership`（向零地址转移可取消 pending），主网仍推荐部署时 `--owner <safe>`；若初始为 EOA 也可事后两步迁入 Safe（新 Safe 用 `governance-calldata accept-ownership` 导出接受 calldata）。**注意**：`deployments/base-sepolia.json` 是 2026-12-19 治理加固前旧字节码的部署记录，当前 `artifact.json` 已更新（sourceSha256 与字节码均不同），主网 attestation 前必须用当前 artifact 重新做 Base Sepolia 部署彩排并更新该记录，deployer EOA 仅付 gas（不带治理标志）；治理用 `node scripts/evm-relayer.mjs governance-calldata <action> --network base-mainnet --contract <c> ...` 导出 calldata/`safeBatch`，在 Safe Transaction Builder 内执行。部署后核验同 Base Sepolia 第 4 步（`--network base-mainnet`，浏览器 `https://basescan.org`）。
 - 本地演练与完整阶段清单见 `docs/mainnet-readiness.md`（2026-12-19：`anvil --chain-id 8453` 门禁演练 28 项断言全过，未向真实主网广播任何交易；Base Sepolia 真实测试网彩排记录已生成（测试角色，未审计/无主网资产）；外部审计、独立评审、独立密钥管理与真实主网部署私钥仍缺失）；交给外部审计/评审方的材料索引见 `docs/audit-readiness-package.md`，Safe 多签创建/治理/轮换/应急预案见 `docs/safe-key-management.md`。
 
 **风险声明**：合约尚未第三方审计、未在 Base 主网完成交易验证；Base Sepolia 已完成真实测试网部署、治理交易、Safe 2-of-3 治理彩排与对局结算彩排（testnet-only 测试角色，仅托管无经济价值内部积分，见 `deployments/base-sepolia.json` 与 `deployments/base-sepolia-rehearsal.json`；真实测试网未等待 3600s 挑战窗口走无争议 finalize 路径，该路径由本地 anvil 覆盖）；浏览器签名面板仅 dev-only（公开房间信息可推导测试钥），不得用于真实资金。真实主网部署/充值/对外托管前需完成外部审计、独立评审与独立密钥管理。真实主网广播当前被 `src/chain/evm-mainnet-gate.js` 门禁拒绝，即使有人伪造本地文件也不能替代外部审计与独立评审。

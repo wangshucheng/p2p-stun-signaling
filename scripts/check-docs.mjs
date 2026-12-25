@@ -2,9 +2,9 @@
 /**
  * Zero-dependency documentation consistency gate (`npm run docs:check`).
  *
- * Every number is derived live — nothing is hardcoded:
- *  - node:test totals: runs tests/*.test.mjs through node:test `run()` (needs Node >= 22,
- *    same as CI; takes ~45-70s) so loop-generated tests are counted exactly like `npm test`
+ * Test totals come from a fresh, matching all-green `.test-summary.json` written by
+ * `npm test` (so CI does not run the suite twice); when missing/stale it falls back to
+ * spawning `node --test` with the same summary reporter (identical CLI semantics).
  *  - Foundry cases: parsed from test/foundry/PummelSettlement.t.sol (`test*` + `invariant*`)
  *  - browser-chain allowlist: parsed from src/shared/browser-chain-files.js
  *  - test-file counts: read from tests/
@@ -17,8 +17,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
-import * as nodeTest from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import { readFreshTestSummary, childExitCode } from './lib/test-summary-report.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -50,36 +51,40 @@ const allTestFiles = fs.readdirSync(testDir).filter((f) => f.endsWith('.test.mjs
 const chainCountFiles = allTestFiles.filter((f) => /^chain-.*\.test\.mjs$/.test(f)).length;
 
 async function countNodeTestsLive() {
+  const tmpReport = path.join(os.tmpdir(), `p2p-test-summary-${process.pid}-${Date.now()}.json`);
+  const reporterUrl = pathToFileURL(path.join(ROOT, 'scripts', 'lib', 'test-summary-reporter.mjs')).href;
   const files = allTestFiles.map((f) => path.join(testDir, f));
-  const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
-  const stream = nodeTest.run({ files, concurrency: Math.max(4, cpus) });
-  const perFile = new Map();
-  const failed = [];
-  for await (const e of stream) {
-    const d = e && e.data;
-    if (!d || d.nesting !== 0) continue;
-    if (e.type === 'test:pass') perFile.set(d.file, (perFile.get(d.file) || 0) + 1);
-    else if (e.type === 'test:fail') {
-      const err = d.details && d.details.error;
-      const detail = err ? String(err.code || err.message || err).split('\n')[0] : '';
-      failed.push(`${path.basename(d.file || '?')} :: ${d.name}${detail ? ` [${detail}]` : ''}`);
-    }
+  let exitCode = 1;
+  let stderr = '';
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        '--test', `--test-reporter=${reporterUrl}`, `--test-reporter-destination=${tmpReport}`, ...files,
+      ], { cwd: ROOT, stdio: ['ignore', 'ignore', 'pipe'] });
+      child.stderr.on('data', (c) => { stderr += c.toString(); });
+      child.once('error', reject);
+      child.once('exit', (code, signal) => { exitCode = childExitCode(code, signal); resolve(); });
+    });
+    if (!fs.existsSync(tmpReport)) throw new Error(`node --test exited ${exitCode} without summary report: ${stderr.slice(-1000)}`);
+    const report = JSON.parse(fs.readFileSync(tmpReport, 'utf8'));
+    const failed = Array.isArray(report.failed) ? [...report.failed] : ['summary report failed list missing'];
+    if (exitCode !== 0 && failed.length === 0) failed.push(`node --test exited with code ${exitCode}`);
+    return { total: Number(report.total) || 0, chain: Number(report.chain) || 0, failed };
+  } finally {
+    try { fs.rmSync(tmpReport, { force: true }); } catch { /* best effort */ }
   }
-  let total = 0;
-  let chain = 0;
-  for (const [file, n] of perFile) {
-    total += n;
-    if (/^chain-.*\.test\.mjs$/.test(path.basename(file || ''))) chain += n;
-  }
-  return { total, chain, failed };
 }
 
 let liveTests = null;
-if (typeof nodeTest.run !== 'function') {
-  console.error('[docs:check] FAIL — node:test run() is unavailable; run docs:check with Node.js >= 22 (CI uses 22).');
-  process.exit(1);
+let testEvidenceSource = 'live';
+const summaryReportPath = process.env.P2P_TEST_REPORT ? path.resolve(process.env.P2P_TEST_REPORT) : path.join(ROOT, '.test-summary.json');
+const freshSummary = readFreshTestSummary({ reportPath: summaryReportPath, testFiles: allTestFiles.map((f) => path.join(testDir, f)) });
+if (freshSummary.ok) {
+  liveTests = { total: freshSummary.total, chain: freshSummary.chain, failed: [] };
+  testEvidenceSource = 'report';
+  console.log(`[docs:check] using fresh npm test summary report (${path.basename(summaryReportPath)}): ${liveTests.total} passed, chain ${liveTests.chain} (suite re-run skipped)`);
 } else {
-  console.log(`[docs:check] counting live node:test totals (${allTestFiles.length} files; runs the suite once, ~45-70s) ...`);
+  console.log(`[docs:check] no fresh summary report (${freshSummary.reason}); counting live node:test totals (${allTestFiles.length} files, ~45-70s) ...`);
   const startedAt = Date.now();
   liveTests = await countNodeTestsLive();
   console.log(`[docs:check] live node:test: ${liveTests.total} passed / ${liveTests.failed.length} failed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
@@ -225,8 +230,16 @@ check(readme.includes('docs/mainnet-readiness.md') && evmDoc.includes('mainnet-r
 check(evmDoc.includes('§13.8') && evmDoc.includes('governance-calldata') && readme.includes('governance-calldata'), 'mainnet gate + Safe calldata export documented');
 check(readme.includes('docs/audit-readiness-package.md') && readme.includes('docs/safe-key-management.md'), 'README links audit package + Safe key management runbook');
 check(read('docs/mainnet-readiness.md').includes('docs/audit-readiness-package.md') && read('docs/mainnet-readiness.md').includes('docs/safe-key-management.md'), 'mainnet readiness handbook links audit package + Safe runbook');
-check(read('docs/audit-readiness-package.md').includes('b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4'), 'audit package binds current artifact sourceSha256');
-check(read('docs/safe-key-management.md').includes('governance-calldata') && read('docs/safe-key-management.md').includes('transferOwnership'), 'Safe runbook covers governance-calldata + immutable owner');
+const artifactMeta = JSON.parse(read('contracts/PummelSettlement.artifact.json'));
+check(read('docs/audit-readiness-package.md').includes(artifactMeta.sourceSha256), 'audit package binds current artifact sourceSha256');
+const evmShaRefs = [...evmDoc.matchAll(/sourceSha256[^0-9a-f\n]{1,20}([0-9a-f]{64})/g)];
+check(
+  evmShaRefs.length >= 3 && evmShaRefs.every((m) => m[1] === artifactMeta.sourceSha256
+    || /旧字节码|此前版本|旧版|历史/.test(evmDoc.slice(Math.max(0, m.index - 60), m.index))),
+  'every sourceSha256 value in evm doc is either current artifact sha or explicitly labeled historical (no stale sha on current artifact)',
+);
+check(lockstepDoc.includes('冻结结算时不向矿工入账') && !lockstepDoc.includes('已确认 epoch 的奖励照发'), 'lockstep doc states FrozenAudit pays nothing at freeze settle');
+check(read('docs/safe-key-management.md').includes('governance-calldata') && read('docs/safe-key-management.md').includes('transferOwnership'), 'Safe runbook covers governance-calldata + two-step owner');
 check(read('docs/safe-key-management.md').includes('safe-calldata') && read('docs/safe-key-management.md').includes('sync-record'), 'Safe runbook documents safe-calldata + sync-record');
 check(evmDoc.includes('sync-record') && readme.includes('sync-record'), 'README + evm doc document sync-record');
 check(!deployReadme.includes('--key "$DEPLOYER_KEY"'), 'deployments README avoids argv/plain --key in Base Sepolia steps');
@@ -257,7 +270,6 @@ for (const field of ['contract', 'deployedAt', 'updatedAt', 'txHash', 'resumed',
   check(Object.prototype.hasOwnProperty.call(mainnetExample, field), `mainnet deployment example field ${field}`);
 }
 const attExample = JSON.parse(read('deployments/mainnet-attestation.example.json'));
-const artifactMeta = JSON.parse(read('contracts/PummelSettlement.artifact.json'));
 check(
   attExample.version === 1 && attExample.network === 'base-mainnet' && attExample.chainId === '8453',
   'mainnet attestation example version/network/chainId = base-mainnet/8453',
@@ -283,4 +295,4 @@ if (failures.length) {
   for (const f of failures) console.error('  - ' + f);
   process.exit(1);
 }
-console.log(`[docs:check] OK — ${checks.length} checks; allowlist=${moduleCount} modules; tests=${allTestFiles.length} files (${T.total} tests, ${chainCountFiles} chain files / ${T.chain} chain tests; live); foundry=${foundryTotal} (${foundryUnit}+${foundryInvariant}); docs=${docFiles.length}`);
+console.log(`[docs:check] OK — ${checks.length} checks; allowlist=${moduleCount} modules; tests=${allTestFiles.length} files (${T.total} tests, ${chainCountFiles} chain files / ${T.chain} chain tests; ${testEvidenceSource}); foundry=${foundryTotal} (${foundryUnit}+${foundryInvariant}); docs=${docFiles.length}`);

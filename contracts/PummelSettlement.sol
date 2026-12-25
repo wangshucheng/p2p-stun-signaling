@@ -24,7 +24,16 @@ pragma solidity ^0.8.24;
  *
  * Utility / governance (outside the 4 business entries):
  *   mintPoints, expire, withdraw, setValidators, setTreasury, setArbiter, setChallengeConfig,
- *   setSettleGrace, resolveDispute, resolveFrozen
+ *   setSettleGrace, resolveDispute, resolveFrozen, setDisputeTimeout, expireFrozen,
+ *   expireDisputed, transferOwnership, acceptOwnership
+ *
+ * Liveness & ownership hygiene:
+ *   - two-step ownership transfer (transferOwnership + acceptOwnership; zero address cancels
+ *     pending handover and never bricks owner);
+ *   - Disputed / Frozen sessions cannot be locked forever by an unavailable arbiter: after
+ *     the session's open-time snapshot `disputeTimeoutSnap` (>= MIN_DISPUTE_TIMEOUT, default
+ *     7 days), anyone may call expireDisputed (executes the signed pending certificate and
+ *     returns the bond to the challenger) or expireFrozen (refunds escrow to host/player1).
  *
  * SECURITY: unaudited reference implementation. Off-chain lockstep chain keys
  * (Ed25519, publicly derivable dev keys) must NOT be reused here; validators sign
@@ -84,6 +93,10 @@ contract PummelSettlement {
         uint256 bond;
         uint256 challengeBondSnap; // challengeBond snapshot at open
         bytes32 evidenceHash;
+        // Appended at the end so indices 0..20 of getSession calldata/return stay unchanged.
+        uint32 disputeTimeoutSnap; // disputeTimeout snapshot at open
+        uint32 disputedAt;         // block.timestamp when Disputed was entered
+        uint32 frozenAt;           // block.timestamp when Frozen was entered
     }
 
     // ------------------------------------------------------------------
@@ -94,6 +107,7 @@ contract PummelSettlement {
     uint256 public constant VERSION = 3;
     uint256 public constant QUORUM = 3;
     uint256 public constant MAX_SIGS = 4;
+    uint32 public constant MIN_DISPUTE_TIMEOUT = 1 days;
 
     /// @dev secp256k1n / 2 (EIP-2 low-s bound).
     uint256 private constant SECP256K1N_HALF =
@@ -104,11 +118,13 @@ contract PummelSettlement {
     // ------------------------------------------------------------------
 
     address public owner;
+    address public pendingOwner;
     address public arbiter;
     address public treasury;
     uint32 public challengeWindow; // seconds; 0 = one-phase settle (immediate payout)
     uint256 public challengeBond;
     uint32 public settleGrace = 1 days;
+    uint32 public disputeTimeout = 7 days; // seconds before permissionless liveness fallback
 
     uint16 public valEpoch; // 0 = no validators registered yet
     mapping(uint16 => address[4]) public validators;
@@ -167,6 +183,7 @@ contract PummelSettlement {
         uint256 bond
     );
     event DisputeResolved(bytes16 indexed sid, bool upheld);
+    event DisputeTimedOut(bytes16 indexed sid, bool wasDisputed, uint256 bondReturned);
     event FrozenResolved(
         bytes16 indexed sid,
         bytes32 digest,
@@ -184,13 +201,18 @@ contract PummelSettlement {
     event ArbiterChanged(address arbiter);
     event ChallengeConfigChanged(uint32 window, uint256 bond);
     event SettleGraceChanged(uint32 grace);
+    event DisputeTimeoutChanged(uint32 timeout);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     // ------------------------------------------------------------------
     // Errors
     // ------------------------------------------------------------------
 
     error NotOwner();
+    error NotPendingOwner();
     error NotArbiter();
+    error BadTimeout();
     error BadState(uint8 state);
     error ZeroAddress();
     error BadAmount();
@@ -285,6 +307,28 @@ contract PummelSettlement {
         emit SettleGraceChanged(grace);
     }
 
+    function setDisputeTimeout(uint32 timeout) external onlyOwner {
+        if (timeout < MIN_DISPUTE_TIMEOUT) revert BadTimeout();
+        disputeTimeout = timeout;
+        emit DisputeTimeoutChanged(timeout);
+    }
+
+    /// @notice Starts a two-step ownership handover. `next` may be address(0) to cancel a
+    ///         pending transfer (never transfers ownership to the zero address).
+    function transferOwnership(address next) external onlyOwner {
+        pendingOwner = next;
+        emit OwnershipTransferStarted(msg.sender, next);
+    }
+
+    function acceptOwnership() external {
+        address next = pendingOwner;
+        if (next == address(0) || msg.sender != next) revert NotPendingOwner();
+        address prev = owner;
+        pendingOwner = address(0);
+        owner = next;
+        emit OwnershipTransferred(prev, next);
+    }
+
     /// @notice Demo point faucet (owner-only). Points are non-transferable accounting units with
     ///         no economic value; minting is the only way points enter circulation.
     function mintPoints(address to, uint256 amount) external onlyOwner {
@@ -329,6 +373,7 @@ contract PummelSettlement {
         sess.challengeWindowSnap = challengeWindow;
         sess.settleGraceSnap = settleGrace;
         sess.challengeBondSnap = challengeBond;
+        sess.disputeTimeoutSnap = disputeTimeout;
         sess.valEpoch = valEpoch;
         sess.state = joined_ ? State.Active : State.Opened;
         sess.joined = joined_;
@@ -401,6 +446,7 @@ contract PummelSettlement {
                 // certificate so the frozen session's settlement data stays recoverable on-chain.
                 sess.state = State.Frozen;
                 sess.pendingDigest = digest;
+                sess.frozenAt = uint32(block.timestamp);
                 emit SessionFrozen(sid, digest, s);
                 return;
             }
@@ -440,6 +486,7 @@ contract PummelSettlement {
         sess.state = State.Disputed;
         sess.challenger = msg.sender;
         sess.bond = bond;
+        sess.disputedAt = uint32(block.timestamp);
         sess.evidenceHash = evidenceHash;
         emit SessionChallenged(sid, msg.sender, evidenceHash, bond);
     }
@@ -473,6 +520,34 @@ contract PummelSettlement {
             credit[sess.player1] += p1Refund;
             emit SessionCancelled(sid, sess.player1, p1Refund);
         }
+    }
+
+    /// @notice Permissionless liveness fallback for an arbiter-abandoned Frozen session.
+    function expireFrozen(bytes16 sid) external {
+        Session storage sess = sessions[sid];
+        if (sess.state != State.Frozen) revert BadState(uint8(sess.state));
+        if (block.timestamp < uint256(sess.frozenAt) + uint256(sess.disputeTimeoutSnap)) revert NotExpired();
+
+        sess.state = State.Cancelled;
+        _refundEscrow(sid, sess);
+        emit DisputeTimedOut(sid, false, 0);
+    }
+
+    /// @notice Permissionless liveness fallback for an arbiter-abandoned Disputed session.
+    ///      Executes the original quorum-signed pending certificate (digest-bound) and
+    ///      refunds the challenge bond to the challenger rather than forfeiting it.
+    function expireDisputed(bytes16 sid, Settlement calldata s) external {
+        Session storage sess = sessions[sid];
+        if (sess.state != State.Disputed) revert BadState(uint8(sess.state));
+        if (block.timestamp < uint256(sess.disputedAt) + uint256(sess.disputeTimeoutSnap)) revert NotExpired();
+        bytes32 digest = _digest(s);
+        if (digest != sess.pendingDigest) revert PendingDigestMismatch();
+
+        uint256 heldBond = sess.bond;
+        sess.bond = 0;
+        if (heldBond > 0) credit[sess.challenger] += heldBond;
+        _execute(sid, sess, s, digest, sess.pendingValidSigs);
+        emit DisputeTimedOut(sid, true, heldBond);
     }
 
     /// @notice Claims credited points into the spendable point balance (credit -> points).

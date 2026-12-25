@@ -438,3 +438,88 @@ test('indexer: constructor validation and decodeLog unknown/truncated', () => {
   assert.equal(decodeLog({ topics: [`0x${'ff'.repeat(32)}`], data: '0x' }), null);
   assert.throws(() => decodeLog(log('Withdrawn', { topics: [addrTopic(HOST)], data: '0x' + w(1) + w(2) })), /expected 1 data words/);
 });
+test('indexer: DisputeTimedOut liveness events and ownership/timeout-config events reconcile cleanly', async () => {
+  const VALS = ['0x' + 'e1'.repeat(20), '0x' + 'e2'.repeat(20), '0x' + 'e3'.repeat(20), '0x' + 'e4'.repeat(20)];
+  const OWNER_A = '0x' + '91'.repeat(20);
+  const OWNER_B = '0x' + '92'.repeat(20);
+
+  const settleWords = (over = {}) => ({
+    result: 0, winner: 1, lastEpoch: 9,
+    prize: SETTLEMENT.prize, rewards: SETTLEMENT.rewards, totalFee: SETTLEMENT.totalFee, validSigs: 3, ...over,
+  });
+  const sessionSettledLog = (o = {}) => {
+    const s = settleWords(o);
+    return log('SessionSettled', {
+      topics: [sidTopic],
+      data: data(DIGEST, w(s.result), w(s.winner), w(s.lastEpoch), b32('11'), b32('22'), b32('33'),
+        w(s.prize), ...s.rewards.map(w), w(s.totalFee), w(s.validSigs)),
+    });
+  };
+  const baseViews = (totalMinted, pts, crd, esc = 1065n) => ({
+    getTotalMinted: async () => totalMinted,
+    getEscrow: async () => esc,
+    getTreasury: async () => TREASURY,
+    getPoints: async (a) => pts[String(a).toLowerCase()] ?? 0n,
+    getCredit: async (a) => crd[String(a).toLowerCase()] ?? 0n,
+  });
+
+  // Case 1: Disputed -> expireDisputed timeout executes pending settlement and returns bond to challenger.
+  const ix = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
+  ix.applyLog(makeOpened());
+  ix.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix.applyLog(log('PointsMinted', { topics: [addrTopic(HOST)], data: data(w(5000)) }));
+  ix.applyLog(log('PointsMinted', { topics: [addrTopic(PLAYER1)], data: data(w(100)) }));
+  ix.applyLog(log('PointsMinted', { topics: [addrTopic(CHALLENGER)], data: data(w(500)) }));
+  ix.applyLog({ address: CONTRACT, topics: [EVM_EVENT_TOPICS.ValidatorsChanged, topicHex(1)], data: data(...VALS.map((v) => aword(v))), blockNumber: '0x1', logIndex: '0x1', transactionHash: `0x${b32('44')}` });
+  ix.applyLog(log('DisputeTimeoutChanged', { data: data(w(86400)) }));
+  ix.applyLog(log('OwnershipTransferStarted', { topics: [EVM_EVENT_TOPICS.OwnershipTransferStarted, addrTopic(OWNER_A), addrTopic(OWNER_B)], data: '0x' }));
+  ix.applyLog(log('OwnershipTransferred', { topics: [EVM_EVENT_TOPICS.OwnershipTransferred, addrTopic(OWNER_A), addrTopic(OWNER_B)], data: '0x' }));
+  ix.applyLog(log('SettlementProposed', { topics: [sidTopic], data: data(DIGEST, w(1_700_000_000), ...SETTLEMENT_WORDS) }));
+  ix.applyLog(log('SessionChallenged', { topics: [sidTopic, addrTopic(CHALLENGER)], data: data(b32('99'), w(77)) }));
+
+  const pre = ix.sessions.get(`0x${SID}`);
+  assert.equal(pre.state, 'Disputed');
+  ix.applyLog(sessionSettledLog());
+  ix.applyLog(log('DisputeTimedOut', { topics: [sidTopic], data: data(w(1), w(77)) }));
+
+  const s = ix.sessions.get(`0x${SID}`);
+  assert.equal(s.state, 'Settled');
+  assert.equal(s.escrowLocked, false);
+  assert.equal(s.bond, '0');
+  assert.equal(s.disputeTimedOut, true);
+  assert.equal(s.bondReturned, '77');
+  assert.equal(ix.unknownLogs, 0, 'all new governance/dispute events decoded as known events');
+
+  // Points: host 3940, player1 95, challenger 423. Credits: validators 10/20/30/40, treasury 15,
+  // player1 prize 7, host refund 943, challenger returned bond 77 -> sum = 5600 = totalMinted.
+  const pts1 = { [HOST]: 3940n, [PLAYER1]: 95n, [CHALLENGER]: 423n };
+  const crd1 = { [VALS[0]]: 10n, [VALS[1]]: 20n, [VALS[2]]: 30n, [VALS[3]]: 40n, [TREASURY]: 15n, [PLAYER1]: 7n, [HOST]: 943n, [CHALLENGER]: 77n };
+  let r = await ix.reconcile(baseViews(5600n, pts1, crd1));
+  assert.equal(r.ok, true, r.issues.join('; '));
+  assert.deepEqual(r.totals, { totalMinted: '5600', spendable: '5600', lockedEscrow: '0', disputedBonds: '0' });
+
+  // If challenger bond were not credited back, conservation check catches it.
+  r = await ix.reconcile(baseViews(5600n, pts1, { ...crd1, [CHALLENGER]: 0n }));
+  assert.equal(r.ok, false);
+
+  // Case 2: Frozen -> expireFrozen timeout cancels and refunds escrow via SessionCancelled.
+  const ix2 = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
+  ix2.applyLog(makeOpened());
+  ix2.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix2.applyLog(log('PointsMinted', { topics: [addrTopic(HOST)], data: data(w(5000)) }));
+  ix2.applyLog(log('PointsMinted', { topics: [addrTopic(PLAYER1)], data: data(w(100)) }));
+  ix2.applyLog(log('SessionFrozen', { topics: [sidTopic], data: data(DIGEST, ...SETTLEMENT_WORDS) }));
+  ix2.applyLog(log('SessionCancelled', { topics: [sidTopic, addrTopic(HOST)], data: data(w(1060)) }));
+  ix2.applyLog(log('SessionCancelled', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix2.applyLog(log('DisputeTimedOut', { topics: [sidTopic], data: data(w(0), w(0)) }));
+
+  const s2 = ix2.sessions.get(`0x${SID}`);
+  assert.equal(s2.state, 'Cancelled');
+  assert.equal(s2.disputeTimedOut, true);
+  assert.equal(s2.bondReturned, '0');
+  assert.equal(ix2.unknownLogs, 0);
+
+  r = await ix2.reconcile(baseViews(5100n, { [HOST]: 3940n, [PLAYER1]: 95n }, { [HOST]: 1060n, [PLAYER1]: 5n }));
+  assert.equal(r.ok, true, r.issues.join('; '));
+  assert.deepEqual(r.totals, { totalMinted: '5100', spendable: '5100', lockedEscrow: '0', disputedBonds: '0' });
+});

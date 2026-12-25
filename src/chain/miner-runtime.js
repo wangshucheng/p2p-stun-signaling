@@ -66,6 +66,7 @@ export class MinerRuntime {
       autoTick = false,
       tickIntervalMs = 50,
       replayPeerUpOnStart = true,
+      tickerFactory = null,
     } = options;
 
     if (!mesh || typeof mesh.sendTo !== 'function') throw new TypeError('mesh.sendTo is required');
@@ -80,6 +81,9 @@ export class MinerRuntime {
       throw new RangeError('tickIntervalMs must be a finite number >= 1');
     }
     if (typeof replayPeerUpOnStart !== 'boolean') throw new TypeError('replayPeerUpOnStart must be a boolean');
+    if (tickerFactory !== null && tickerFactory !== undefined && typeof tickerFactory !== 'function') {
+      throw new TypeError('tickerFactory must be a function or null');
+    }
     if (!isPlainObject(nodeOptions)) throw new TypeError('nodeOptions must be an object');
     if (!isPlainObject(transportOptions)) throw new TypeError('transportOptions must be an object');
 
@@ -102,6 +106,8 @@ export class MinerRuntime {
     this.autoTick = autoTick;
     this.tickIntervalMs = tickIntervalMs;
     this.replayPeerUpOnStart = replayPeerUpOnStart;
+    this.tickerFactory = tickerFactory || null;
+    this._tickerStop = null;
     this.started = false;
     this.closed = false;
     this.sendCalls = 0;
@@ -308,8 +314,8 @@ export class MinerRuntime {
   }
 
   _startTimer() {
-    if (this._timer !== null || this.closed || !this.autoTick) return;
-    this._timer = globalThis.setInterval(() => {
+    if (this._timer !== null || this._tickerStop !== null || this.closed || !this.autoTick) return;
+    const onTimer = () => {
       if (this.closed) return;
       this.timerTicks += 1;
       try {
@@ -317,14 +323,29 @@ export class MinerRuntime {
       } catch {
         this.timerErrors += 1;
       }
-    }, this.tickIntervalMs);
+    };
+    if (this.tickerFactory) {
+      let stop = null;
+      try { stop = this.tickerFactory(onTimer, this.tickIntervalMs); } catch { stop = null; }
+      if (typeof stop === 'function') {
+        this._tickerStop = stop;
+        return;
+      }
+    }
+    this._timer = globalThis.setInterval(onTimer, this.tickIntervalMs);
     if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
   }
 
   _stopTimer() {
-    if (this._timer === null) return;
-    try { globalThis.clearInterval(this._timer); } catch { /* ignore */ }
-    this._timer = null;
+    if (this._tickerStop !== null) {
+      const stop = this._tickerStop;
+      this._tickerStop = null;
+      try { stop(); } catch { /* ignore */ }
+    }
+    if (this._timer !== null) {
+      try { globalThis.clearInterval(this._timer); } catch { /* ignore */ }
+      this._timer = null;
+    }
   }
 
   /** Start the consensus node at `now` (defaults to clock()). Returns false if already started. */
@@ -384,7 +405,7 @@ export class MinerRuntime {
       closed: this.closed,
       autoTick: this.autoTick,
       tickIntervalMs: this.tickIntervalMs,
-      timerActive: this._timer !== null,
+      timerActive: this._timer !== null || this._tickerStop !== null,
       timerTicks: this.timerTicks,
       timerErrors: this.timerErrors,
       sendCalls: this.sendCalls,

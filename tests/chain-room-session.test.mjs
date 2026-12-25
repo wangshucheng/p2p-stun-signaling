@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ROOM_CHAIN_MINERS,
   RoomChainSession,
+  createWorkerTicker,
   buildRoomChainSession,
   roomChainSettleKey,
   roomChainSeed,
@@ -519,4 +520,238 @@ test('page main flow and lobby/party UI wire the lazy RoomChainSession status', 
   assert.ok(!BROWSER_CHAIN_FILES.includes('simulation.js'));
   const buildSite = fs.readFileSync(path.join(ROOT, 'scripts/build-site.mjs'), 'utf8');
   assert.match(buildSite, /shared\|chain/);
+});
+class FakeTickerWorker {
+  static instances = [];
+  constructor(url) {
+    this.url = url;
+    this.messages = [];
+    this.terminated = false;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onmessageerror = null;
+    FakeTickerWorker.instances.push(this);
+  }
+  postMessage(d) { this.messages.push(d); }
+  terminate() { this.terminated = true; }
+  emitTick() { if (this.onmessage) this.onmessage({ data: { type: 'tick' } }); }
+}
+
+test('createWorkerTicker uses Worker metronome, coalesces bursts and stops idempotently', () => {
+  FakeTickerWorker.instances = [];
+  const clock = { t: 1000 };
+  let ticks = 0;
+  const stop = createWorkerTicker(() => { ticks += 1; }, 100, {
+    WorkerCtor: FakeTickerWorker,
+    workerUrl: 'https://example.test/js/chain-ticker-worker.js',
+    now: () => clock.t,
+  });
+  assert.equal(FakeTickerWorker.instances.length, 1);
+  const w = FakeTickerWorker.instances[0];
+  assert.deepEqual(w.messages[0], { type: 'start', intervalMs: 100 });
+
+  clock.t = 1000; w.emitTick();
+  assert.equal(ticks, 1);
+  clock.t = 1010; w.emitTick(); w.emitTick(); // burst backlog after main-thread stall
+  assert.equal(ticks, 1, 'burst messages closer than half interval are coalesced');
+  clock.t = 1060; w.emitTick();
+  assert.equal(ticks, 2);
+
+  stop();
+  stop();
+  assert.equal(w.terminated, true);
+  assert.equal(w.messages.filter((m) => m.type === 'stop').length, 1);
+  clock.t = 2000; w.emitTick();
+  assert.equal(ticks, 2, 'no tick delivered after stop');
+});
+
+test('createWorkerTicker falls back to interval on construction failure, runtime error or non-http URL', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (cond, label) => {
+    const deadline = Date.now() + 2500;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error('timeout waiting for ' + label);
+      await sleep(15);
+    }
+  };
+
+  // 1. constructor throws
+  class ThrowingWorker { constructor() { throw new Error('blocked by CSP'); } }
+  let ticks = 0;
+  let stop = createWorkerTicker(() => { ticks += 1; }, 15, { WorkerCtor: ThrowingWorker, workerUrl: 'https://example.test/w.js' });
+  await waitFor(() => ticks >= 2, 'construction failure interval ticks');
+  stop();
+  await sleep(30);
+  const afterStop = ticks;
+  await sleep(30);
+  assert.equal(ticks, afterStop, 'fallback interval stopped cleanly');
+
+  // 2. runtime onerror after start -> switches to fallback once
+  FakeTickerWorker.instances = [];
+  ticks = 0;
+  let fallbacks = 0;
+  stop = createWorkerTicker(() => { ticks += 1; }, 15, {
+    WorkerCtor: FakeTickerWorker, workerUrl: 'https://example.test/w.js', onFallback: () => { fallbacks += 1; },
+  });
+  const w = FakeTickerWorker.instances[0];
+  w.emitTick();
+  assert.equal(ticks, 1);
+  const savedOnError = w.onerror;
+  savedOnError({ preventDefault() {} });
+  savedOnError({ preventDefault() {} }); // duplicate error event must not spawn second interval
+  assert.equal(w.terminated, true);
+  assert.equal(fallbacks, 1);
+  await waitFor(() => ticks >= 3, 'runtime error fallback interval ticks');
+  stop();
+  await sleep(30);
+  const frozen = ticks;
+  await sleep(30);
+  assert.equal(ticks, frozen, 'single fallback interval cleaned on stop');
+
+  // 3. non-http URL never constructs a worker
+  FakeTickerWorker.instances = [];
+  ticks = 0;
+  stop = createWorkerTicker(() => { ticks += 1; }, 15, {
+    WorkerCtor: FakeTickerWorker, workerUrl: new URL('file:///tmp/chain-ticker-worker.js'),
+  });
+  assert.equal(FakeTickerWorker.instances.length, 0);
+  await waitFor(() => ticks >= 2, 'non-http URL interval ticks');
+  stop();
+
+  // 4. no Worker available at all (Node default)
+  ticks = 0;
+  stop = createWorkerTicker(() => { ticks += 1; }, 15, { WorkerCtor: null });
+  await waitFor(() => ticks >= 2, 'no-Worker interval ticks');
+  stop();
+});
+
+test('RoomChainSession defaults to workerTicker metronome and honors workerTicker:false / explicit tickerFactory', () => {
+  assert.throws(() => new RoomChainSession({
+    mesh: new FakeMesh('p0'), roomId: 'wt-room', localPeerId: 'p0', peers: [], workerTicker: 'yes',
+  }), /workerTicker/);
+
+  const peers = ['p0', 'p1', 'p2', 'p3'].map((peerId) => ({ peerId }));
+  const def = new RoomChainSession({ mesh: new FakeMesh('p0'), roomId: 'wt-room', localPeerId: 'p0', peers, autoTick: true });
+  assert.equal(typeof def.runtime.tickerFactory, 'function');
+  assert.equal(def.runtime.stats().timerActive, true);
+  const defRt = def.runtime;
+  def.close();
+  assert.equal(defRt.stats().timerActive, false);
+
+  const off = new RoomChainSession({ mesh: new FakeMesh('p0'), roomId: 'wt-room', localPeerId: 'p0', peers, autoTick: true, workerTicker: false });
+  assert.equal(off.runtime.tickerFactory, null);
+  off.close();
+
+  const custom = () => () => {};
+  const customSession = new RoomChainSession({
+    mesh: new FakeMesh('p0'), roomId: 'wt-room', localPeerId: 'p0', peers, autoTick: true,
+    runtimeOptions: { tickerFactory: custom },
+  });
+  assert.equal(customSession.runtime.tickerFactory, custom);
+  customSession.close();
+});
+
+test('createWorkerTicker resists custom clock backward jumps for tick coalescing', () => {
+  FakeTickerWorker.instances = [];
+  const clock = { t: 10000 };
+  let ticks = 0;
+  const stop = createWorkerTicker(() => { ticks += 1; }, 100, {
+    WorkerCtor: FakeTickerWorker, workerUrl: 'https://example.test/w.js', now: () => clock.t,
+  });
+  const w = FakeTickerWorker.instances[0];
+  w.emitTick();
+  assert.equal(ticks, 1);
+  clock.t = 5000; w.emitTick(); // clock jumps backward 5s: must NOT suppress ticks
+  assert.equal(ticks, 2, 'backward clock jump still delivers tick and re-bases coalescer');
+  clock.t = 5010; w.emitTick(); // forward burst 10ms after new base: still coalesced
+  assert.equal(ticks, 2, 'forward burst after backward re-base is still coalesced');
+  clock.t = 5060; w.emitTick();
+  assert.equal(ticks, 3);
+  stop();
+});
+
+test('createWorkerTicker default clock is monotonic (Date.now backward jump does not suppress ticks)', () => {
+  FakeTickerWorker.instances = [];
+  const origPerfNow = performance.now;
+  const origDateNow = Date.now;
+  let mono = 1000;
+  try {
+    performance.now = () => mono;
+    Date.now = () => 5_000_000 - mono * 1000;
+    let ticks = 0;
+    const stop = createWorkerTicker(() => { ticks += 1; }, 100, {
+      WorkerCtor: FakeTickerWorker, workerUrl: 'https://example.test/w.js',
+    });
+    const w = FakeTickerWorker.instances[0];
+    w.emitTick(); // mono 1000, wall clock T0
+    mono = 1100; // monotonic +100ms while Date.now jumped back by 100s
+    w.emitTick();
+    assert.equal(ticks, 2, 'default ticker clock follows monotonic performance.now, not wall-clock Date.now');
+    stop();
+  } finally {
+    performance.now = origPerfNow;
+    Date.now = origDateNow;
+  }
+});
+
+test('createWorkerTicker silent-worker watchdog still falls back when clock jumps backward', async () => {
+  FakeTickerWorker.instances = [];
+  const clock = { t: 10000 };
+  let fallbacks = 0;
+  let lastReason = null;
+  let ticks = 0;
+  const stop = createWorkerTicker(() => { ticks += 1; }, 100, {
+    WorkerCtor: FakeTickerWorker, workerUrl: 'https://example.test/w.js',
+    now: () => clock.t, onFallback: (r) => { fallbacks += 1; lastReason = r; },
+  });
+  setTimeout(() => { clock.t = 5000; }, 40); // clock jumps backward before 1s silent watchdog fires
+  const deadline = Date.now() + 2600;
+  while (fallbacks === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 30));
+  assert.equal(fallbacks, 1, 'silent-worker watchdog must not spin forever on backward clock');
+  assert.equal(typeof lastReason, 'string');
+  const t2 = Date.now() + 2000;
+  while (ticks === 0 && Date.now() < t2) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(ticks >= 1, 'interval fallback ticks after watchdog fallback');
+  stop();
+});
+
+test('createWorkerTicker reports sync worker construction failures via onFallback and worker accepts ms>=1', async () => {
+  let calls = 0;
+  const reasons = [];
+  let ticks = 0;
+  class ThrowingWorker { constructor() { throw new Error('CSP blocked'); } }
+  const stop = createWorkerTicker(() => { ticks += 1; }, 20, {
+    WorkerCtor: ThrowingWorker, workerUrl: 'https://example.test/w.js', onFallback: (r) => { calls += 1; reasons.push(r); },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls, 1, 'constructor failure invokes onFallback exactly once via shared fallback path');
+  assert.equal(typeof reasons[0], 'string');
+  assert.ok(ticks >= 1);
+  stop();
+
+  // Direct unit check on public/js/chain-ticker-worker.js with stubbed worker globals.
+  const prevSelf = globalThis.self;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  let capturedMs = null;
+  let tickFn = null;
+  const posted = [];
+  const fakeSelf = { onmessage: null, postMessage: (m) => posted.push(m), close() {} };
+  try {
+    globalThis.self = fakeSelf;
+    globalThis.setInterval = (fn, ms) => { tickFn = fn; capturedMs = ms; return 777; };
+    globalThis.clearInterval = () => {};
+    await import('../public/js/chain-ticker-worker.js?unit-test=' + Date.now());
+    fakeSelf.onmessage({ data: { type: 'start', intervalMs: 5 } });
+    assert.equal(capturedMs, 5, 'worker script accepts intervalMs >= 1 (5ms not silently ignored)');
+    tickFn();
+    assert.deepEqual(posted, [{ type: 'tick' }]);
+    capturedMs = null;
+    fakeSelf.onmessage({ data: { type: 'start', intervalMs: 0 } });
+    assert.equal(capturedMs, null, 'non-positive interval still rejected');
+  } finally {
+    if (prevSelf === undefined) delete globalThis.self; else globalThis.self = prevSelf;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+  }
 });

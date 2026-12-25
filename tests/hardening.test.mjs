@@ -533,3 +533,92 @@ test('persist coalescing: many creates in one turn produce one async snapshot wr
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+test('health reports persistenceOk and store error codes without leaking paths, and clears on recovery', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-health-persist-'));
+  const blocker = path.join(dir, 'blocker');
+  fs.writeFileSync(blocker, 'not-a-directory', 'utf8');
+  const { app, base, close } = await boot({
+    identity: { file: path.join(blocker, 'identities.json') },
+    ladder: { file: path.join(blocker, 'ladder.json') },
+  });
+  t.after(async () => { await close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  let h = await call(base, 'GET', '/api/health');
+  assert.equal(h.status, 200);
+  assert.equal(h.data.persistenceOk, true);
+  assert.equal(h.data.persistence.identity.persistent, true);
+  assert.equal(h.data.persistence.ladder.persistent, true);
+  assert.equal(h.data.persistence.identity.lastErrorCode, null);
+
+  const created = await call(base, 'POST', '/api/identity', { body: { name: 'PersistProbe' } });
+  assert.equal(created.status, 201);
+  app.ladder.persister.persist();
+  await app.identities.flush();
+  await app.ladder.flush();
+
+  h = await call(base, 'GET', '/api/health');
+  assert.equal(h.data.persistenceOk, false, 'failed disk writes degrade persistenceOk on health');
+  assert.equal(typeof h.data.persistence.identity.lastErrorCode, 'string');
+  assert.ok(h.data.persistence.identity.lastErrorCode.length > 0);
+  assert.equal(typeof h.data.persistence.ladder.lastErrorCode, 'string');
+  assert.ok(!JSON.stringify(h.data.persistence).includes(dir), 'health must not leak absolute filesystem paths');
+
+  fs.rmSync(blocker, { force: true });
+  const created2 = await call(base, 'POST', '/api/identity', { body: { name: 'PersistProbe2' } });
+  assert.equal(created2.status, 201);
+  app.ladder.persister.persist();
+  await app.identities.flush();
+  await app.ladder.flush();
+
+  h = await call(base, 'GET', '/api/health');
+  assert.equal(h.data.persistenceOk, true, 'next successful write clears lastErrorCode');
+  assert.equal(h.data.persistence.identity.lastErrorCode, null);
+  assert.equal(h.data.persistence.ladder.lastErrorCode, null);
+  assert.ok(fs.existsSync(path.join(blocker, 'identities.json')), 'snapshot file actually written after recovery');
+});
+
+test('health treats explicitly memory-only stores as persistent:false with persistenceOk true', async (t) => {
+  const { base, close } = await boot({ identity: { file: '' }, ladder: { file: '' } });
+  t.after(close);
+  const h = await call(base, 'GET', '/api/health');
+  assert.equal(h.status, 200);
+  assert.equal(h.data.persistenceOk, true);
+  assert.equal(h.data.persistence.identity.persistent, false);
+  assert.equal(h.data.persistence.ladder.persistent, false);
+  assert.equal(h.data.persistence.identity.lastErrorCode, null);
+});
+
+test('server startup warns when TURN urls set without usable secret (>=8 chars) or static credentials', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-turn-warn-'));
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: PROJECT_ROOT,
+    env: {
+      ...process.env,
+      P2P_HOST: '127.0.0.1', P2P_PORT: '0', P2P_SECRET: 'turn-warn-test-secret-123456',
+      P2P_TURN_URLS: 'turn:127.0.0.1:3478', P2P_TURN_SECRET: 'abc', // < 8 chars -> ignored by buildIceServers
+      P2P_IDENTITY_FILE: path.join(dir, 'id.json'), P2P_LADDER_FILE: path.join(dir, 'lad.json'),
+      P2P_LOG_LEVEL: 'info',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d.toString(); });
+  child.stderr.on('data', (d) => { out += d.toString(); });
+  try {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (/listening on/i.test(out) && /TURN urls are configured without a usable credential/i.test(out)) break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.match(out, /listening on/i, 'server started');
+    assert.match(out, /TURN urls are configured without a usable credential/i, 'startup warns TURN will not be advertised when secret < 8 and no static creds');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const tm = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 2500);
+      child.once('exit', () => { clearTimeout(tm); resolve(); });
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

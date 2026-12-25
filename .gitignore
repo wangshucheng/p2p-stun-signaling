@@ -4,6 +4,7 @@ deploy-site/
 config/local.json
 config/prod.json
 *.log
+.test-summary.json
 .env
 # Foundry build artifacts
 contracts/out/

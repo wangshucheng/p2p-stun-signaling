@@ -104,6 +104,11 @@ export const FUNCTION_SIGNATURES = Object.freeze({
   setArbiter: 'setArbiter(address)',
   setChallengeConfig: 'setChallengeConfig(uint32,uint256)',
   setSettleGrace: 'setSettleGrace(uint32)',
+  setDisputeTimeout: 'setDisputeTimeout(uint32)',
+  transferOwnership: 'transferOwnership(address)',
+  acceptOwnership: 'acceptOwnership()',
+  expireFrozen: 'expireFrozen(bytes16)',
+  expireDisputed: `expireDisputed(bytes16,${SETTLEMENT_TUPLE_TYPE})`,
   mintPoints: 'mintPoints(address,uint256)',
   // read-only views
   escrowOf: 'escrowOf(bytes16)',
@@ -119,6 +124,9 @@ export const FUNCTION_SIGNATURES = Object.freeze({
   challengeWindow: 'challengeWindow()',
   challengeBond: 'challengeBond()',
   settleGrace: 'settleGrace()',
+  pendingOwner: 'pendingOwner()',
+  disputeTimeout: 'disputeTimeout()',
+  MIN_DISPUTE_TIMEOUT: 'MIN_DISPUTE_TIMEOUT()',
 });
 
 export const SELECTORS = Object.freeze(Object.fromEntries(
@@ -192,6 +200,31 @@ export function encodeExpireCalldata({ sid }) {
 
 export function encodeWithdrawCalldata() {
   return functionSelector(FUNCTION_SIGNATURES.withdraw);
+}
+
+export function encodeExpireFrozenCalldata({ sid }) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.expireFrozen), rightPad32(fixedBytes(sid, 16, 'sid')));
+}
+
+/** expireDisputed(bytes16 sid, Settlement s) — inline static tuple (4 + 32 + 13*32 = 452 bytes). */
+export function encodeExpireDisputedCalldata({ sid, settlement }) {
+  return concatBytes(
+    functionSelector(FUNCTION_SIGNATURES.expireDisputed),
+    rightPad32(fixedBytes(sid, 16, 'sid')),
+    encodeSettlement(settlement),
+  );
+}
+
+export function encodeTransferOwnershipCalldata(address) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.transferOwnership), addressWord(address));
+}
+
+export function encodeAcceptOwnershipCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.acceptOwnership);
+}
+
+export function encodeSetDisputeTimeoutCalldata(timeout) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.setDisputeTimeout), word(toUint(timeout, 'timeout', 32)));
 }
 
 /**
@@ -320,6 +353,18 @@ export function encodeChallengeBondCalldata() {
 
 export function encodeSettleGraceCalldata() {
   return functionSelector(FUNCTION_SIGNATURES.settleGrace);
+}
+
+export function encodePendingOwnerCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.pendingOwner);
+}
+
+export function encodeDisputeTimeoutCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.disputeTimeout);
+}
+
+export function encodeMinDisputeTimeoutCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.MIN_DISPUTE_TIMEOUT);
 }
 
 // ---------------------------------------------------------------------------

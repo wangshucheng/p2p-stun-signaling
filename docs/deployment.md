@@ -106,11 +106,17 @@ node scripts/build-site.mjs --api https://api.example.com
 ```bash
 docker build -t pummel-p2p .
 docker run -d -p 8000:8000 -e P2P_SECRET=$(openssl rand -hex 32) pummel-p2p
-# 或一并起 coturn（先在 .env 里设置 P2P_SECRET / TURN_SECRET / TURN_URLS）：
+# compose 默认只起 app（数据落在命名卷 p2p-data）；需要本机 coturn 时先在 .env 配 P2P_SECRET / TURN_SECRET / P2P_TURN_URLS：
 docker compose up -d
+docker compose --profile turn up -d
 ```
 
-`docker-compose.yml` 包含 `app`（信令+静态，健康检查 `/api/health`）与 `coturn`（network_mode: host 简化中继端口），TURN 共享密钥通过环境变量注入。
+`docker-compose.yml` 默认只启动 `app`（信令+静态，健康检查 `/api/health`），通过命名卷 `p2p-data` 挂载到 `/app/data` 持久化 `identities.json` 与 `ladder.json`（镜像内已预建 `node` 属主的 `/app/data` 目录，匿名卷/命名卷初始化会继承该属主）。
+
+TURN（`coturn` 服务）放在 `turn` profile 下，默认不启动；`network_mode: host` **仅在 Linux 宿主机生效**（Windows/macOS Docker Desktop 不支持）。启用步骤：
+1. 在 `.env` 中设置高强度 `TURN_SECRET`（`coturn` 以 `:?` 强制要求，不再提供弱默认口令，且**必须 ≥ 8 字符**——`turn.js` 只在 secret ≥ 8 字符时才签发临时凭证，建议 `openssl rand -hex 32`；若 `P2P_TURN_URLS` 非空但凭证不满足条件，服务端启动会打 WARN 且不会向客户端下发 TURN）与**客户端公网可达**的 `P2P_TURN_URLS`（例如 `turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp`；**切勿填 `127.0.0.1`**——该地址会下发给玩家浏览器，指向玩家自己的电脑）。若已在别处运行 TURN，只需在 `.env` 配置 `P2P_TURN_URLS` 与 `TURN_SECRET`，无需启动 compose 的 `coturn` 服务。
+2. 运行 `docker compose --profile turn up -d`（不带 `--profile turn` 的 `docker compose up -d` 只起 `app`，`P2P_TURN_URLS` 为空时仅用 STUN + 信令中继回退）。
+3. 运维可通过 `GET /api/health` 的 `persistenceOk` 与 `persistence.identity` / `persistence.ladder`（`persistent`、`pending`、`writes`、`lastErrorCode`）监控身份与天梯落盘状态：落盘失败时接口返回 `persistenceOk:false` 与错误码（不泄露宿主机绝对路径），但 HTTP 仍为 200（容器健康检查只做存活探测，避免瞬时 IO 抖动引发重启循环）；恢复写盘成功后 `lastErrorCode` 自动清零、`persistenceOk` 回到 `true`。
 
 ## 7. 独立 STUN 服务
 
@@ -160,9 +166,9 @@ npm run e2e:postgres          # 可选：真实 PostgreSQL 16 端到端验证（
 curl -s $BASE/api/health      # 观察 rooms/peers/players/spectators/activePolls/historyMessages/historyBytes/checkpoints/rateLimited
 ```
 
-可选类型检查（需本机有 `tsc`，如 `npm i -g typescript`）：`npm run typecheck`（`tsc -p jsconfig.json`，`checkJs` 严格度设为 `false`，用于 IDE 提示与接口契约校验，不阻塞 CI）。
+类型检查（CI 门禁已启用）：`npm run typecheck`（`tsc -p jsconfig.json`，`checkJs` 严格度设为 `false`）。CI 使用固定包版本的 `npm exec --yes --package=typescript@5.9.3 -- tsc -p jsconfig.json` 执行，不依赖 runner 预装的全局 `tsc`；本地可直接用全局 `tsc` 或同一 `npm exec` 命令。
 
-以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、`npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`、`npm run e2e:motion`（使用 runner 自带 Chrome 的无头 CDP）。另提供可选 `postgres-e2e` job：每天 `18:30 UTC`（北京时间次日 02:30）由 `schedule` 自动运行，或在手动 `workflow_dispatch` 勾选 `run_postgres_e2e` 时运行；`schedule` 事件下 `test` 与跨 OS 确定性矩阵通过 `if: github.event_name != 'schedule'` 跳过，仅执行该 job。该 job 于 `ubuntu-latest` 运行，先用 `docker pull postgres:16-alpine` 预拉镜像（确保 Docker 可用且脚本不会因缺 Docker 打印 `SKIP` 假绿），再执行 `npm run e2e:postgres`（`P2P_PG_E2E_IMAGE=postgres:16-alpine`、`P2P_PG_E2E_TIMEOUT_MS=90000`）；外部 PostgreSQL 模式仍只在本地/自有环境通过 `P2P_PG_E2E_*` 使用。链浏览器 E2E 独立为 `.github/workflows/chain-e2e.yml`：push 到 `main` 且触及 `src/chain/**`、`src/shared/**`、`public/**`、`scripts/e2e-chain-duel.mjs`、`server.js`、`package.json` 等路径，以及命中同样路径的 PR、每日 `19:00 UTC` 定时与手动 `workflow_dispatch` 时，在 `ubuntu-latest` + Node 22 上依次运行 `npm run e2e:chain` 与 `npm run e2e:chain:cross-input`（4 浏览器无头 CDP 真实链上对局与跨端真实输入）。
+以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、固定版本 TypeScript `typecheck`、`npm test`（同时写 `.test-summary.json`）、`npm run docs:check`（复用该报告秒级完成，不重复跑测试）、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`、`npm run e2e:motion`（使用 runner 自带 Chrome 的无头 CDP）。另提供可选 `postgres-e2e` job：每天 `18:30 UTC`（北京时间次日 02:30）由 `schedule` 自动运行，或在手动 `workflow_dispatch` 勾选 `run_postgres_e2e` 时运行；`schedule` 事件下 `test` 与跨 OS 确定性矩阵通过 `if: github.event_name != 'schedule'` 跳过，仅执行该 job。该 job 于 `ubuntu-latest` 运行，先用 `docker pull postgres:16-alpine` 预拉镜像（确保 Docker 可用且脚本不会因缺 Docker 打印 `SKIP` 假绿），再执行 `npm run e2e:postgres`（`P2P_PG_E2E_IMAGE=postgres:16-alpine`、`P2P_PG_E2E_TIMEOUT_MS=90000`）；外部 PostgreSQL 模式仍只在本地/自有环境通过 `P2P_PG_E2E_*` 使用。链浏览器 E2E 独立为 `.github/workflows/chain-e2e.yml`：push 到 `main` 且触及 `src/chain/**`、`src/shared/**`、`public/**`、`scripts/e2e-chain-duel.mjs`、`server.js`、`package.json` 等路径，以及命中同样路径的 PR、每日 `19:00 UTC` 定时与手动 `workflow_dispatch` 时，在 `ubuntu-latest` + Node 22 上依次运行 `npm run e2e:chain` 与 `npm run e2e:chain:cross-input`（4 浏览器无头 CDP 真实链上对局与跨端真实输入）。
 
 排障提示：若怀疑是网络/中继路径问题，可在客户端 URL 后加 `?relay=1` 强制该端跳过 DataChannel 全程走信令 relay，对比是否恢复即可区分 NAT/ICE 问题与业务逻辑问题；`window.__p2pApp.mesh.stats()` 可查看 `links/open/relayTx/relayRx`。
 

@@ -686,6 +686,15 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
         if (route === '/api/health' && req.method === 'GET') {
           if (!checkRate(req, res, 'ip')) return;
           const stats = rooms.stats();
+          const storeHealth = (store) => (store && store.persister ? {
+            persistent: Boolean(store.file),
+            pending: Boolean(store.persister.pending),
+            writes: Number(store.persister.writes || 0),
+            lastErrorCode: store.persister.lastErrorCode || null,
+          } : null);
+          const persistIdentity = storeHealth(identities);
+          const persistLadder = storeHealth(ladder);
+          const persistenceOk = [persistIdentity, persistLadder].every((s) => !s || s.lastErrorCode === null);
           return sendJson(req, res, 200, {
             ok: true, app: 'pummel-p2p', version: APP_VERSION,
             uptimeSec: Math.round((now() - startedAt) / 1000),
@@ -700,6 +709,8 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
             ladderPlayers: ladder ? ladder.size : 0,
             ladderMatches: ladder ? ladder.matchCount : 0,
             rateLimited: rateLimitedTotal,
+            persistenceOk,
+            persistence: { identity: persistIdentity, ladder: persistLadder },
           });
         }
         if (route === '/api/config' && req.method === 'GET') {

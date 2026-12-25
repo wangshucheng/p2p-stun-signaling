@@ -2,7 +2,7 @@
   "version": 1,
   "network": "base-mainnet",
   "chainId": "8453",
-  "artifactSourceSha256": "b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4",
+  "artifactSourceSha256": "f706a5595ab92a170b5a3de1507e05d053071c0d8ec94f1632cf51e8a99d0b43",
   "testnetRecordSha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "audit": {
     "completed": false,

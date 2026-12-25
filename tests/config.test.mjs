@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { loadConfig, applyEnv, deepMerge, validateConfig, PROJECT_ROOT } from '../src/server/config.js';
+import { buildSummaryReport, readFreshTestSummary, childExitCode } from '../scripts/lib/test-summary-report.mjs';
 
 test('loadConfig loads and validates defaults', () => {
   const cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
@@ -86,4 +87,79 @@ test('validateConfig rejects invalid values', () => {
   const cfg2 = loadConfig({ env: {}, cwd: PROJECT_ROOT });
   cfg2.rateLimit.join.capacity = 0;
   assert.throws(() => validateConfig(cfg2), /rateLimit\.join\.capacity/);
+});
+test('test-summary report builder and freshness gate accept fresh all-green report and reject stale/failed/mismatched ones', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-test-report-'));
+  try {
+    const f1 = path.join(dir, 'alpha.test.mjs');
+    const f2 = path.join(dir, 'chain-beta.test.mjs');
+    fs.writeFileSync(f1, '// alpha');
+    fs.writeFileSync(f2, '// chain-beta');
+    const nowMs = Date.now();
+    const reportPath = path.join(dir, '.test-summary.json');
+    const rep = buildSummaryReport({
+      perFile: new Map([[f1, 3], [f2, 2]]),
+      failed: [],
+      durationMs: 1234,
+      now: () => nowMs,
+    });
+    assert.equal(rep.total, 5);
+    assert.equal(rep.chain, 2);
+    assert.deepEqual(rep.files, ['alpha.test.mjs', 'chain-beta.test.mjs']);
+    fs.writeFileSync(reportPath, JSON.stringify(rep));
+    const future = nowMs + 1000;
+    const ok = readFreshTestSummary({ reportPath, testFiles: [f2, f1], sourceFiles: [], now: () => future });
+    assert.deepEqual(ok, { ok: true, total: 5, chain: 2 });
+
+    // missing file
+    assert.equal(readFreshTestSummary({ reportPath: path.join(dir, 'nope.json'), sourceFiles: [], testFiles: [f1, f2], now: () => future }).ok, false);
+    // failures present
+    fs.writeFileSync(reportPath, JSON.stringify({ ...rep, failed: ['alpha.test.mjs :: boom'] }));
+    assert.equal(readFreshTestSummary({ reportPath, sourceFiles: [], testFiles: [f1, f2], now: () => future }).ok, false);
+    // expired age
+    fs.writeFileSync(reportPath, JSON.stringify(rep));
+    assert.equal(readFreshTestSummary({ reportPath, sourceFiles: [], testFiles: [f1, f2], now: () => nowMs + 31 * 60 * 1000 }).ok, false);
+    // test file set changed (new file added)
+    assert.equal(readFreshTestSummary({ reportPath, sourceFiles: [], testFiles: [f1, f2, path.join(dir, 'gamma.test.mjs')], now: () => future }).ok, false);
+    // a test file modified after report finished
+    fs.writeFileSync(reportPath, JSON.stringify(rep));
+    fs.utimesSync(f1, new Date(future + 60_000), new Date(future + 60_000));
+    assert.equal(readFreshTestSummary({ reportPath, sourceFiles: [], testFiles: [f1, f2], now: () => future }).ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('summary report tracks source file mtimes, skipped count, and signal-safe child exit codes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-src-report-'));
+  try {
+    const t1 = path.join(dir, 'alpha.test.mjs');
+    const s1 = path.join(dir, 'sim-source.js');
+    fs.writeFileSync(t1, '// t');
+    fs.writeFileSync(s1, 'export const v = 1;');
+    const nowMs = Date.now();
+    const rep = buildSummaryReport({
+      perFile: new Map([[t1, 2]]), failed: [], skipped: 1, sourceFiles: [s1], now: () => nowMs,
+    });
+    assert.equal(rep.skipped, 1);
+    assert.equal(typeof rep.sourceMaxMtimeMs, 'number');
+    assert.ok(rep.sourceMaxMtimeMs > 0);
+
+    const reportPath = path.join(dir, '.test-summary.json');
+    fs.writeFileSync(reportPath, JSON.stringify(rep));
+    assert.equal(readFreshTestSummary({ reportPath, testFiles: [t1], sourceFiles: [s1], now: () => nowMs + 1000 }).ok, true);
+
+    fs.writeFileSync(s1, 'export const v = 2;');
+    fs.utimesSync(s1, new Date(nowMs + 60_000), new Date(nowMs + 60_000));
+    const stale = readFreshTestSummary({ reportPath, testFiles: [t1], sourceFiles: [s1], now: () => nowMs + 1000 });
+    assert.equal(stale.ok, false, 'source file modified after test run invalidates cached summary');
+    assert.match(stale.reason, /source/i);
+
+    assert.equal(childExitCode(0, null), 0);
+    assert.equal(childExitCode(null, 'SIGKILL'), 1);
+    assert.equal(childExitCode(0, 'SIGTERM'), 1);
+    assert.equal(childExitCode(2, null), 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

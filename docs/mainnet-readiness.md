@@ -1,5 +1,7 @@
 # 主网前置手册（Mainnet Readiness）
 
+> **2026-12-25 字节码更新与测试网证据对应关系**：2026-12-19 Base Sepolia 彩排（`deployments/base-sepolia.json` 的 `0x96ece69da4acede3cb17cb10e2d37350d59a2061` 及 Safe-owned 彩排合约 `0x20e83b1ef22d91493d7233c71e6d8da1f47198aa`）对应**治理/活性加固前的旧字节码**（initcode 12,507 B，sourceSha256 `b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4`）。当前源码新增两步 owner 迁移、`disputeTimeout`（快照）与 `expireFrozen`/`expireDisputed` 超时兜底，当前 artifact 为 initcode 14,058 B / runtime 13,723 B / sourceSha256 `f706a5595ab92a170b5a3de1507e05d053071c0d8ec94f1632cf51e8a99d0b43`。主网门禁的 `testnetRecordSha256` 只绑定记录文件哈希、**不自动比对测试网链上 bytecode 是否等于当前 artifact 字节码**，因此**在任何主网 attestation 之前，必须人工确保用当前 artifact 重新完成一次 Base Sepolia 部署与治理/结算彩排并更新 `deployments/base-sepolia.json`**（否则测试网证据对应的不是待上主网的代码；重部署用 `--force-redeploy` 新地址，不要试图把旧记录改哈希冒充）。
+
 > **当前状态（2026-12-19）**：合约未经过第三方审计、未配置独立密钥管理、未在 Base 主网部署；**Base Sepolia 真实测试网彩排记录 `deployments/base-sepolia.json` 已生成**（测试角色/EOA owner，仅无经济价值积分）；同日在 Base Sepolia 完成了 Safe 2-of-3 治理彩排（测试 Safe `0xb47d9d8080452a2204555b4aa2d928c9981bad4c` → Safe-owned 测试合约 `0x20e83b1ef22d91493d7233c71e6d8da1f47198aa`，`governance-calldata` → Safe 执行 → `info`/`sync-record`）以及对局结算彩排（两局 `mint-points → open → join → settle 提案 → challenge → resolveDispute → withdraw`，含驳回与支持两条裁定路径，积分守恒、合约 ETH 余额 0），证据日志见 `deployments/base-sepolia-rehearsal.json`（不含私钥；真实测试网未等待 3600s 挑战窗口走无争议 finalize 路径，该路径由本地 anvil 覆盖）；**没有在主网广播过任何交易**。`docs/positioning.md` §5 红线「未审计即不接真资产」保持不变。本文只记录主网前的工程门禁、清单与操作模板，不构成任何上线、审计结论或可用性声明。真实主网广播被代码级门禁拒绝，直到下文全部前置条件以可核验文件形式落地。
 
 ## 1. 红线与定位
@@ -14,7 +16,7 @@
 | --- | --- | --- |
 | 库层 | `src/chain/evm-relayer.js` | `EvmRelayer` 构造参数 `allowMainnet` 默认 `false`。`send()` 在 `!dryRun` 且解析出的 chainId 属于已知主网（`1, 10, 56, 137, 324, 8453, 42161, 59144, 534352, 81457`）且未显式开启时，**在估气/签名/广播之前抛出** `refusing to broadcast a transaction on mainnet chainId <id> ...`。`dryRun:true` 只本地签名，不拦截。`withKey()` 透传/可覆盖 `allowMainnet`。 |
 | 部署 CLI 层 | `scripts/evm-deploy.mjs` | 新增 `--network base-mainnet` 预置（RPC `https://mainnet.base.org`，chainId `8453`，浏览器 `https://basescan.org`）。非 `--dry-run` 且 RPC 解析出的 chainId 为主网时，在任何广播之前调用 `src/chain/evm-mainnet-gate.js` 的 `checkMainnetGate()`；任何一项不满足即 `mainnet broadcast refused` 退出 1，不写记录、不发交易。 |
-| 运维 CLI 层 | `scripts/evm-relayer.mjs`、`scripts/evm-relayer-daemon.mjs`、`scripts/evm-points-bridge.mjs` | 均支持 `--key-env VAR` / `--key-file PATH` 避免私钥进 argv。relayer/daemon/points-bridge 的主网广播都需要显式 `--mainnet-ack`；daemon 在启动时、读取任何任务前即拒绝未带 `--mainnet-ack` 的主网 chainId。 |
+| 运维 CLI 层 | `scripts/evm-relayer.mjs`、`scripts/evm-relayer-daemon.mjs`、`scripts/evm-points-bridge.mjs` | 均支持 `--key-env VAR` / `--key-file PATH` 避免私钥进 argv（`sign` 另支持 `--validator-key-env` 传验证者钥）。relayer/daemon/points-bridge 的主网广播都需要显式 `--mainnet-ack`；daemon 在启动时、读取任何任务前即拒绝未带 `--mainnet-ack` 的主网 chainId；**主网 daemon 即使带 `--mainnet-ack` 也拒绝任何 `--validator-key`**（必须预收 `sigs` 提交），非主网 daemon 带 `--validator-key` 也需显式 `--allow-validator-keys`（dev-only 并打 stderr WARNING）。 |
 | 文档/CI 层 | `scripts/check-docs.mjs` | 校验主网模板文件存在、schema、无密钥字段，以及 README / 本手册中被引用的 `npm run` 脚本存在。 |
 
 ### 2.1 `--mainnet-ack` 之外还必须满足的四项（`checkMainnetGate`）
@@ -32,13 +34,15 @@
 
 `deployments/mainnet-attestation.example.json` 中所有 `completed/independent` 均为 `false`；把它原样拷到默认路径也只会得到列出全部缺失项的拒绝信息（见 §6.2 本地演练 (c)）。**门禁模块不验证外部审计报告内容真伪，只绑定报告哈希与声明字段；报告真实有效性依赖人工尽职调查与独立评审流程。**
 
+> 预收签名与 daemon 密钥隔离全链路验证：本地 anvil 运行 `npm run e2e:evm:presigned`（75 断言：4 把随机独立验证者钥、3 个独立 `sign --validator-key-env` 子进程签名、只持 gas 钥的 daemon 完成预收 `settle` 及 `expire-disputed`/`expire-frozen` 超时活性任务、两步 owner 交接与 `sync-record`、各阶段 indexer `reconcile` 守恒且 `unknownLogs=0`）。已纳入 CI `evm-contract-and-e2e`。
+
 ## 3. 关键信任模型与已识别风险（批判性清单）
 
 这些是主网前必须向参与方与审计方明确披露的结构性事实，不是待办里的装饰项：
 
 | 风险 | 事实 | 主网影响 / 缓解 |
 | --- | --- | --- |
-| 永久 owner | 合约 `owner` 构造时设定，**没有 `transferOwnership` / `renounceOwnership`**；也没有 upgrade / pause。 | 部署后无法迁移或废弃 owner。若主网用 Safe 多签作 owner，必须在构造部署时就把 `--owner` 设为 Safe 地址；若部署后才发现 owner 是单 EOA，唯一补救是 `--force-redeploy` 新地址并迁移（旧地址记录作废）。 |
+| owner 迁移与治理权力 | 合约支持两步 `transferOwnership` → `acceptOwnership`（向零地址转移取消 pending，不会转给 0 地址烧死 owner）；仍无 `renounceOwnership`、upgrade、pause、timelock。 | 主网仍推荐构造部署时直接把 `--owner` 设为 Safe。若初始是 EOA 或需轮换 Safe owner，可经两步迁移：当前 owner 执行 `transfer-ownership` calldata，新 owner（Safe）执行 `accept-ownership` calldata。迁移本身不削弱 `mintPoints`/验证者轮换等权力，仍需多签策略约束。 |
 | owner 权力集中 | owner 可无限 `mintPoints`、轮换 4 个 validators、改 arbiter/treasury、改 challengeWindow/challengeBond/settleGrace。 | owner 私钥泄露 = 积分总量与仲裁角色全部失守；外部审计/评审必须覆盖该治理模型；建议 Safe 多签 + 明确签名人政策，并在 `attestation.keyManagement.custody` 中写清。 |
 | PoA 验证者 | settle 证书由 owner 指定的 4 个 validator 地址按合约阈值验签；客户端侧依赖 `settleAddress` 配置。 | validator 私钥运维与轮换是运营责任；4 个地址不要都放在同一台机器/同一人手上；客户端配置与链上 `getValidator` 不一致会导致 settle 失败。 |
 | points 无经济价值 | 积分不可赎回、合约无 payable；但主网 gas 为真实 ETH；`challenge` 需要扣 caller 的 points（非 ETH）。 | 先算清主网部署 + 治理 + 运维的 gas 预算（§5 实测部署估算约 0.0000387 ETH @ 当时费率，L1 费会波动）；若无真实用户需求，留在 Base Sepolia 即可。 |
@@ -56,9 +60,9 @@
 | 1 | 独立安全评审 | 评审方出具报告（记录 `independentReview.reviewer/reportSha256`）；待审材料见 `docs/audit-readiness-package.md` | 未开始（交付包已备） |
 | 2 | 外部审计 | 审计方出具报告并关闭高/中危项（记录 `audit.auditor/reportSha256/completedAt`）；若改代码必须重跑 artifact 并重审 | 未开始（审计交付包已备） |
 | 3 | 独立密钥管理 | 确定 owner（推荐 Safe 多签）与 deployer（仅 gas EOA）；明确签名人/阈值/恢复流程；写入 `keyManagement.custody`；操作手册见 `docs/safe-key-management.md` | 未开始（runbook 已备） |
-| 4 | Base Sepolia 真实部署 | 用有资金测试网私钥执行 `--network base-sepolia --key-env ... --record deployments/base-sepolia.json`；`evm-relayer info` 核验角色/参数；BaseScan 可查；记录提交入库 | **已完成（2026-12-19 彩排）**：contract `0x96ece69da4acede3cb17cb10e2d37350d59a2061`、部署 tx `0x312e5be9...240c1d`；owner/arbiter/treasury/4 validator 为 Base Sepolia 测试角色（owner 为 EOA，非主网 Safe），治理三项已上链（`valEpoch=1`），`info`/`sync-record --dry-run` 一致，runtime bytecode 12,179 B 与 artifact 一致。同日完成：① Safe 2-of-3 彩排（测试 Safe `0xb47d9d80...bad4c` 拥有测试合约 `0x20e83b1e...198aa`，三笔 `governance-calldata` 经 Safe `execTransaction` 执行并由 `info`/`sync-record` 核对）；② 对局结算彩排（两局 `mint-points/open/join/settle 提案/challenge/resolveDispute/withdraw`，含驳回与支持路径，积分守恒、合约 ETH 余额 0）。证据见 `deployments/base-sepolia-rehearsal.json`；真实测试网未等待 3600s 走无争议 finalize（本地 anvil 已覆盖）。 |
+| 4 | Base Sepolia 真实部署 | 用有资金测试网私钥执行 `--network base-sepolia --key-env ... --record deployments/base-sepolia.json`；`evm-relayer info` 核验角色/参数；BaseScan 可查；记录提交入库 | **已完成（2026-12-19 彩排）**：contract `0x96ece69da4acede3cb17cb10e2d37350d59a2061`、部署 tx `0x312e5be9...240c1d`；owner/arbiter/treasury/4 validator 为 Base Sepolia 测试角色（owner 为 EOA，非主网 Safe），治理三项已上链（`valEpoch=1`），`info`/`sync-record --dry-run` 一致，runtime bytecode 12,179 B 与当时旧版 artifact（initcode 12,507 B）一致（当前新 artifact 为 13,723 B，待重新测试网彩排）。同日完成：① Safe 2-of-3 彩排（测试 Safe `0xb47d9d80...bad4c` 拥有测试合约 `0x20e83b1e...198aa`，三笔 `governance-calldata` 经 Safe `execTransaction` 执行并由 `info`/`sync-record` 核对）；② 对局结算彩排（两局 `mint-points/open/join/settle 提案/challenge/resolveDispute/withdraw`，含驳回与支持路径，积分守恒、合约 ETH 余额 0）。证据见 `deployments/base-sepolia-rehearsal.json`；真实测试网未等待 3600s 走无争议 finalize（本地 anvil 已覆盖）。 |
 | 5 | 填写主网前置声明（readiness attestation） + 只读主网预检 + 主网部署 | `deployments/mainnet-attestation.json` 全字段真实且 `testnetRecordSha256` 匹配；`npm run evm:preflight:base-mainnet` 按真实参数复核；按 §6 模板执行并写 `deployments/base-mainnet.json` | 门禁与预检就绪；**真实广播阻塞于阶段 1–3（外部审计、独立评审、独立密钥管理）** |
-| 6 | 部署后核验与运维 | `evm-relayer info` 对账；relayer daemon 用 `--mainnet-ack`；indexer `--reconcile` 归零；points-bridge 或 Safe `mint-points`；gas 余额与 spool/state 监控；事故预案 | 仅本地演练覆盖（`--once` 启动与空 spool） |
+| 6 | 部署后核验与运维 | `evm-relayer info` 对账；relayer daemon 用 `--mainnet-ack` + 纯 gas `--key-env`（预收签名，禁 `--validator-key`）；indexer `--reconcile` 归零；points-bridge 或 Safe `mint-points`；gas 余额与 spool/state 监控；事故预案 | 仅本地演练覆盖（`--once` 启动与空 spool） |
 
 ## 5. 只读 Base 主网预检（已实测）
 
@@ -70,7 +74,9 @@ node scripts/evm-deploy.mjs --network base-mainnet --preflight \
   --owner 0x1111111111111111111111111111111111111111
 ```
 
-2026-12-19 实测输出（`--preflight` 只读：不发交易、不签名、不需要 `--mainnet-ack`；`0x…dEaD` 只是一个占位观察地址，切勿用于真实部署）：
+2026-12-19 实测输出（**治理加固前旧字节码** initcode 12,507 B 的历史快照；当前 artifact initcode 14,058 B、部署 calldata 14,154 B，本地 anvil 预检 gasEstimate=3,115,561；下表 `gasEstimate`/`dataBytes`/`gasLimit` 为旧版历史值，真网操作前必须重跑预检）。
+
+`--preflight` 只读：不发交易、不签名、不需要 `--mainnet-ack`；`0x…dEaD` 只是占位观察地址，切勿用于真实部署。实测字段如下：
 
 | 字段 | 值 |
 | --- | --- |
@@ -99,7 +105,7 @@ node scripts/evm-deploy.mjs --network base-mainnet --preflight \
 - (d) 完整门禁（`--mainnet-ack` + 临时 attestation + 临时 Base Sepolia 记录）+ `--key-env` + `--owner <acc0>` + `--validators/--challenge-window/--challenge-bond/--settle-grace` → 部署与治理交易成功；合约有 runtime code；记录写入 `mainnetGate.attestationSha256` / `mainnetGate.testnetRecordSha256` 且与文件 sha256 一致；`chainId` 记录为 `"8453"`。
 - (e) 同记录同参数重跑 → `resumed:true`，`txs.deploy.skipped:true`，三项治理均 `skipped:true, reason:'already-set'`。
 - (f) `evm-relayer.mjs address --key-file <file>` 正确派生地址；`evm-relayer.mjs withdraw --network base-mainnet --rpc http://127.0.0.1:19545 --contract <c> --key-file <file>` 未带 `--mainnet-ack` → 退出 1，报 `refusing to broadcast a transaction on mainnet chainId 8453`。
-- (g) `evm-relayer-daemon.mjs ... --chain-id 8453 --once` 未带 `--mainnet-ack` → 启动即拒绝；带 `--mainnet-ack` 且空 spool → `--once` 正常完成（`picked:0, pending:0`）。
+- (g) `evm-relayer-daemon.mjs ... --chain-id 8453 --once` 未带 `--mainnet-ack` → 启动即拒绝；带 `--mainnet-ack` 且空 spool → `--once` 正常完成（`picked:0, pending:0`）；带 `--mainnet-ack` 但同时带 `--validator-key` → 仍在读 spool 前拒绝（2026-12-25 代码强制）。
 - (h) 6 个 `governance-calldata` 动作的 selector 与 `cast sig` 一致：`setValidators(address[4])`=`0x58ceba76`、`setChallengeConfig(uint32,uint256)`=`0x9bb844b4`、`setSettleGrace(uint32)`=`0x7381164e`、`setTreasury(address)`=`0xf0f44260`、`setArbiter(address)`=`0x1c9c088a`、`mintPoints(address,uint256)`=`0x72d1dc94`。
 
 对应单测：`tests/chain-evm-mainnet-gate.test.mjs`（7 例：主网链表、sha256 向量、attestation 各字段拒绝、testnet record 校验、完整门禁、模板永不通过）、`tests/chain-evm-relayer.test.mjs` 新增主网广播拦截用例。临时演练脚本与日志不属于仓库产物。
@@ -142,7 +148,7 @@ unset DEPLOYER_KEY
 
 ### 6.4 Safe 多签 owner 治理（离线 calldata 导出）
 
-合约无 `transferOwnership`，所以主网选 Safe 多签时，`--owner` 必须在部署构造参数里直接是 Safe 地址。之后所有 owner-only 操作（以及 arbiter/treasury 为 Safe 时的 `withdraw`/`resolve-dispute`/`resolve-frozen`）都用 `evm-relayer.mjs governance-calldata`（别名 `safe-calldata`）离线生成（不需要私钥、不需要 RPC）：
+主网选 Safe 多签时推荐 `--owner` 在部署构造参数里直接是 Safe 地址；合约已支持两步 `transferOwnership`/`acceptOwnership`（向 `address(0)` 转移取消 pending），初始 owner 为 EOA 或需更换 Safe 时也可事后两步迁移（`governance-calldata transfer-ownership --to <newOwner>`，再由新 owner 执行 `governance-calldata accept-ownership`）。之后所有 owner-only 操作（以及 arbiter/treasury 为 Safe 时的 `withdraw`/`resolve-dispute`/`resolve-frozen`）都用 `evm-relayer.mjs governance-calldata`（别名 `safe-calldata`）离线生成（不需要私钥、不需要 RPC）：
 
 ```bash
 node scripts/evm-relayer.mjs governance-calldata set-validators --network base-mainnet \
@@ -151,6 +157,13 @@ node scripts/evm-relayer.mjs governance-calldata set-challenge-config --network 
   --contract <deployed-contract> --window 3600 --bond 1000000000000000
 node scripts/evm-relayer.mjs governance-calldata set-settle-grace --network base-mainnet \
   --contract <deployed-contract> --grace 600
+node scripts/evm-relayer.mjs governance-calldata set-dispute-timeout --network base-mainnet \
+  --contract <deployed-contract> --dispute-timeout 604800
+node scripts/evm-relayer.mjs governance-calldata transfer-ownership --network base-mainnet \
+  --contract <deployed-contract> --to <newSafe>
+# 以下由“新 owner（pendingOwner Safe）”作为一笔 Safe 交易执行，用于完成两步接收：
+node scripts/evm-relayer.mjs governance-calldata accept-ownership --network base-mainnet \
+  --contract <deployed-contract>
 node scripts/evm-relayer.mjs governance-calldata set-treasury --network base-mainnet \
   --contract <deployed-contract> --treasury <address>
 node scripts/evm-relayer.mjs governance-calldata set-arbiter --network base-mainnet \
@@ -166,7 +179,7 @@ node scripts/evm-relayer.mjs governance-calldata mint-points --network base-main
 1. `evm-relayer.mjs info --network base-mainnet --contract <c>`（无需私钥）核对 `owner/arbiter/treasury/validators/challengeWindow/challengeBond/settleGrace/valEpoch`；随后 `sync-record --record deployments/base-mainnet.json --dry-run` 核对差异、去掉 `--dry-run` 原子同步记录（保留 deployer/txHash/deployedAt/mainnetGate）；在 `https://basescan.org` 核对合约地址与 `txHash`、runtime bytecode 与 artifact 匹配。
 2. 运维三件套在主网的行为：
    - indexer（`npm run evm:index -- --reconcile ...`）只读：对账 `Σ PointsMinted == getTotalMinted`、逐会话承诺额 `escrowOf`、已知地址守恒；不需要私钥。
-   - relayer daemon（`npm run evm:daemon -- ...`）：必须 `--mainnet-ack` + `--key-env/--key-file`；relayer 私钥应只有 gas，不持有 owner 权限；spool 目录与 state 文件放持久化磁盘并限制权限；首轮可加 `--once` 核对。
+   - relayer daemon（`npm run evm:daemon -- ...`）：必须 `--mainnet-ack` + `--key-env/--key-file`；relayer 私钥应只有 gas，不持有 owner 权限；**主网严禁传 `--validator-key`（代码强制拒绝，即使带 `--mainnet-ack`）**，结算作业一律用 `sigs` 预收签名（各验证者在独立环境用 `evm-relayer.mjs sign --validator-key-env ...` 离线签名汇总）；spool 目录与 state 文件放持久化磁盘并限制权限；首轮可加 `--once` 核对。
    - points-bridge（`npm run evm:points-bridge -- apply ...`）：owner 为 EOA 时带 `--mainnet-ack` 执行；owner 为 Safe 时只用 `plan` 生成差额，再转成 Safe `mint-points` calldata。
 3. 监控/预案：relayer gas 余额告警、spool 积压与 `failed` 任务、challenge 窗口与 settleGrace 参数变更需公告、owner/validator 私钥泄露应急预案（因无 pause/upgrade，预案只能依赖轮换 owner 无法完成——若 owner 是 Safe 则可轮换 Safe owner 角色/新增 owner 地址；若 owner 是单 EOA 泄露则需新合约迁移，这是选择 Safe 的核心理由）。
 

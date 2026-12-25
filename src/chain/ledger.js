@@ -251,17 +251,21 @@ export class LedgerService extends LedgerArbitrationMixin {
       case 'settle': {
         const s = this.sessions.get(ev.sessionIdHex);
         if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
-        for (const r of ev.credits) {
-          const a = this.accounts.get(r.pubkey);
-          if (!a) throw new LedgerError('NO_ACCOUNT', `miner account ${r.pubkey} missing`);
-          a.balance += BigInt(r.amount);
-          a.reputation += 1;
-        }
-        // Parity with PummelSettlement._payout: on a final settle (normal/draw), the unspent
-        // reward budget returns to the host's balance and the session escrow is fully
-        // distributed (escrowRemaining => 0). An audit-freeze (result=1) never settles the
-        // economics: escrow stays locked for the arbitration flow (on-chain: resolveFrozen).
         const isFreeze = Number(ev.result) === 1;
+        if (!isFreeze) {
+          for (const r of ev.credits) {
+            const a = this.accounts.get(r.pubkey);
+            if (!a) throw new LedgerError('NO_ACCOUNT', `miner account ${r.pubkey} missing`);
+            a.balance += BigInt(r.amount);
+            a.reputation += 1;
+          }
+        }
+        // Parity with PummelSettlement (normal/draw -> _payout, result==1 -> Frozen / resolveFrozen):
+        // a final settle (normal/draw) pays miner rewards and returns the unspent budget to host,
+        // emptying escrowRemaining. An audit-freeze pays NOTHING at settle time: the full rewardBudget
+        // (escrowRemaining) stays locked and is allocated once by arbitration (openArbitration ->
+        // proposeArbitration -> finalizeArbitration), while ev.credits keeps the certificate's reward
+        // evidence for audit reference only.
         const refund = isFreeze ? 0n : s.escrowRemaining - BigInt(ev.totalReward);
         if (refund > 0n) {
           const host = this.accounts.get(s.hostPubkey);

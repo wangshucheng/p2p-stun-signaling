@@ -94,6 +94,10 @@ contract PummelSettlementTest {
         if (a != b) revert AssertFailed();
     }
 
+    function _eq(uint256 a, uint256 b, string memory _note) internal pure {
+        if (a != b) revert AssertFailed();
+    }
+
     function _ok(bool cond) internal pure {
         if (!cond) revert AssertFailed();
     }
@@ -1428,6 +1432,289 @@ contract PummelSettlementTest {
         _eq(resolved.data.length, 7 * 32);
         _ok(_word(resolved.data, 0) == digest);
     }
+
+    // ------------------------------------------------------------------
+    // Governance hardening: 2-step owner transfer + arbiter inactivity liveness
+    // ------------------------------------------------------------------
+
+    function _badStateData(uint8 st) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(PummelSettlement.BadState.selector, st);
+    }
+
+    function _frozenSetup()
+        internal
+        returns (bytes16 sid, PummelSettlement.Settlement memory st)
+    {
+        sid = bytes16(keccak256("session-frozen-timeout"));
+        _open(sid, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        _joinDefault(sid);
+        st = _defaultSettlement(sid);
+        st.result = 1;
+        st.prize = 0;
+        st.winner = 2;
+        bytes32 digest = app.settlementDigest(st);
+        vm.prank(RELAYER);
+        app.settle(sid, st, _sigs3(digest));
+    }
+
+    function testOwnershipDefaultsAndTwoStepTransfer() public {
+        _eq(app.owner() == OWNER ? 1 : 0, 1);
+        _ok(app.pendingOwner() == address(0));
+
+        vm.recordLogs();
+        vm.prank(OWNER);
+        app.transferOwnership(RELAYER);
+        _eq(app.owner() == OWNER ? 1 : 0, 1, "owner unchanged until accept");
+        _eq(app.pendingOwner() == RELAYER ? 1 : 0, 1);
+        Vm.Log memory started = _findLog(
+            vm.getRecordedLogs(),
+            keccak256("OwnershipTransferStarted(address,address)")
+        );
+        _eq(started.data.length, 0);
+        _eq(started.topics.length, 3);
+        _ok(started.topics[1] == bytes32(uint256(uint160(OWNER))));
+        _ok(started.topics[2] == bytes32(uint256(uint160(RELAYER))));
+
+        // pending owner cannot mint before accepting
+        vm.prank(RELAYER);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.mintPoints(HOST, 1);
+
+        // random third party cannot accept
+        vm.prank(PLAYER1);
+        vm.expectRevert(PummelSettlement.NotPendingOwner.selector);
+        app.acceptOwnership();
+
+        // old owner retains power until handover completes
+        vm.prank(OWNER);
+        app.mintPoints(HOST, 1);
+
+        vm.recordLogs();
+        vm.prank(RELAYER);
+        app.acceptOwnership();
+        _eq(app.owner() == RELAYER ? 1 : 0, 1);
+        _ok(app.pendingOwner() == address(0));
+        Vm.Log memory transferred = _findLog(vm.getRecordedLogs(), keccak256("OwnershipTransferred(address,address)"));
+        _eq(transferred.topics.length, 3);
+        _ok(transferred.topics[1] == bytes32(uint256(uint160(OWNER))));
+        _ok(transferred.topics[2] == bytes32(uint256(uint160(RELAYER))));
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.mintPoints(HOST, 1);
+        vm.prank(RELAYER);
+        app.mintPoints(HOST, 1);
+    }
+
+    function testTransferOwnershipOverwriteCancelAndAccess() public {
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.transferOwnership(HOST);
+
+        vm.prank(OWNER);
+        app.transferOwnership(HOST);
+        vm.prank(OWNER);
+        app.transferOwnership(PLAYER1); // overwrites pending
+        _eq(app.pendingOwner() == PLAYER1 ? 1 : 0, 1);
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NotPendingOwner.selector);
+        app.acceptOwnership();
+
+        // zero address cancels pending transfer (never bricks owner)
+        vm.prank(OWNER);
+        app.transferOwnership(address(0));
+        _ok(app.pendingOwner() == address(0));
+        vm.prank(PLAYER1);
+        vm.expectRevert(PummelSettlement.NotPendingOwner.selector);
+        app.acceptOwnership();
+        _eq(app.owner() == OWNER ? 1 : 0, 1);
+    }
+
+    function testFuzzTransferOwnership(address next) public {
+        if (next == address(0)) next = address(0xBEEF);
+        vm.prank(OWNER);
+        app.transferOwnership(next);
+        vm.prank(next);
+        app.acceptOwnership();
+        _eq(app.owner() == next ? 1 : 0, 1);
+        _ok(app.pendingOwner() == address(0));
+    }
+
+    function testSetDisputeTimeoutBoundsAndOpenSnapshot() public {
+        _eq(app.disputeTimeout(), 7 days);
+        _eq(app.MIN_DISPUTE_TIMEOUT(), 1 days);
+
+        vm.prank(HOST);
+        vm.expectRevert(PummelSettlement.NotOwner.selector);
+        app.setDisputeTimeout(2 days);
+
+        vm.prank(OWNER);
+        vm.expectRevert(PummelSettlement.BadTimeout.selector);
+        app.setDisputeTimeout(uint32(1 days - 1));
+
+        vm.prank(OWNER);
+        app.setDisputeTimeout(uint32(2 days));
+        _eq(app.disputeTimeout(), 2 days);
+
+        bytes16 sid1 = _openDefault();
+        _eq(app.getSession(sid1).disputeTimeoutSnap, 2 days);
+
+        vm.prank(OWNER);
+        app.setDisputeTimeout(uint32(5 days));
+        _eq(app.getSession(sid1).disputeTimeoutSnap, 2 days, "in-flight session snapshot unchanged");
+
+        bytes16 sid2 = bytes16(keccak256("session-timeout-snap-2"));
+        _open(sid2, PLAYER1, uint32(block.timestamp + 1 hours), REWARD_BUDGET, PRIZE, FEE_CREATE, FEE_JOIN);
+        _eq(app.getSession(sid2).disputeTimeoutSnap, 5 days);
+    }
+
+    function testExpireFrozenRejectsNonFrozenAndBeforeTimeout() public {
+        bytes16 activeSid = _openDefault();
+        _joinDefault(activeSid);
+        vm.expectRevert(_badStateData(uint8(PummelSettlement.State.Active)));
+        app.expireFrozen(activeSid);
+
+        vm.prank(OWNER);
+        app.setDisputeTimeout(uint32(2 days));
+        (bytes16 sid, ) = _frozenSetup();
+        _eq(_state(sid), uint8(PummelSettlement.State.Frozen));
+        uint32 frozenAt = app.getSession(sid).frozenAt;
+        _eq(frozenAt, uint32(block.timestamp));
+        _eq(app.getSession(sid).disputeTimeoutSnap, 2 days);
+
+        vm.warp(uint256(frozenAt) + 2 days - 1);
+        vm.expectRevert(PummelSettlement.NotExpired.selector);
+        app.expireFrozen(sid);
+    }
+
+    function testExpireFrozenTimeoutRefundsEscrowPermissionless() public {
+        vm.prank(OWNER);
+        app.setDisputeTimeout(uint32(1 days));
+        (bytes16 sid, ) = _frozenSetup();
+        uint256 totalMintedBefore = app.totalMinted();
+
+        vm.warp(uint256(app.getSession(sid).frozenAt) + 1 days);
+        vm.recordLogs();
+        vm.prank(RELAYER); // anyone (not owner, not arbiter) can trigger liveness refund
+        app.expireFrozen(sid);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Cancelled));
+        _eq(app.credit(VAL[0]), 0, "no miner reward paid on frozen timeout cancel");
+        _eq(app.credit(TREASURY), 0, "no fee paid out on frozen timeout cancel");
+        _eq(
+            app.credit(HOST),
+            uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE),
+            "host gets escrow minus player1 feeJoin"
+        );
+        _eq(app.credit(PLAYER1), uint256(FEE_JOIN), "active feeJoin returned to player1");
+        _eq(app.totalMinted(), totalMintedBefore, "no points minted or burned");
+
+        Vm.Log memory timedOut = _findLog(
+            vm.getRecordedLogs(),
+            keccak256("DisputeTimedOut(bytes16,bool,uint256)")
+        );
+        _eq(timedOut.data.length, 2 * 32);
+        _ok(_word(timedOut.data, 0) == bytes32(uint256(0)));
+        _ok(_word(timedOut.data, 1) == bytes32(uint256(0)));
+
+        // can be claimed into spendable points
+        uint256 hostPtsBefore = app.points(HOST);
+        vm.prank(HOST);
+        app.withdraw();
+        _eq(app.points(HOST) - hostPtsBefore, uint256(REWARD_BUDGET) + uint256(PRIZE) + uint256(FEE_CREATE));
+
+        vm.expectRevert(_badStateData(uint8(PummelSettlement.State.Cancelled)));
+        app.expireFrozen(sid);
+    }
+
+    function testExpireDisputedBeforeTimeoutAndDigestMismatchRevert() public {
+        uint32 minT = app.MIN_DISPUTE_TIMEOUT();
+        vm.prank(OWNER);
+        app.setDisputeTimeout(minT);
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _disputedSetup();
+        PummelSettlement.Session memory s = app.getSession(sid);
+        _eq(s.disputeTimeoutSnap, minT);
+        _eq(s.disputedAt, uint32(block.timestamp));
+
+        vm.warp(uint256(s.disputedAt) + uint256(minT) - 1);
+        vm.expectRevert(PummelSettlement.NotExpired.selector);
+        app.expireDisputed(sid, st);
+
+        vm.warp(uint256(s.disputedAt) + uint256(minT));
+        st.rewards[0] += 1; // wrong certificate
+        vm.expectRevert(PummelSettlement.PendingDigestMismatch.selector);
+        app.expireDisputed(sid, st);
+        _eq(_state(sid), uint8(PummelSettlement.State.Disputed));
+        _eq(app.getSession(sid).bond, BOND);
+    }
+
+    function testExpireDisputedTimeoutExecutesPendingAndReturnsBondToChallenger() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _disputedSetup();
+        uint256 p1BondPointsAfterChallenge = app.points(CHALLENGER);
+        uint256 totalMintedBefore = app.totalMinted();
+        PummelSettlement.Session memory s = app.getSession(sid);
+
+        vm.warp(uint256(s.disputedAt) + uint256(s.disputeTimeoutSnap));
+        vm.recordLogs();
+        vm.prank(RELAYER); // permissionless liveness path, not arbiter
+        app.expireDisputed(sid, st);
+
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+        _eq(app.getSession(sid).bond, 0);
+        _eq(app.credit(CHALLENGER), BOND, "bond returned to challenger, not forfeited to host on arbiter outage");
+        _eq(app.points(CHALLENGER), p1BondPointsAfterChallenge);
+
+        // certificate payouts unchanged from the 3-of-4 signed pending settlement
+        _eq(app.credit(VAL[0]), 1e16);
+        _eq(app.credit(VAL[1]), 1e16);
+        _eq(app.credit(VAL[2]), 5e15);
+        _eq(app.credit(VAL[3]), 0);
+        _eq(app.credit(TREASURY), 15);
+        _eq(app.credit(PLAYER1), PRIZE);
+        _eq(app.credit(HOST), 5e15, "host gets refund without challenge bond windfall");
+        _eq(app.totalMinted(), totalMintedBefore);
+
+        Vm.Log memory timedOut = _findLog(
+            vm.getRecordedLogs(),
+            keccak256("DisputeTimedOut(bytes16,bool,uint256)")
+        );
+        _eq(timedOut.data.length, 2 * 32);
+        _ok(_word(timedOut.data, 0) == bytes32(uint256(1)));
+        _ok(_word(timedOut.data, 1) == bytes32(BOND));
+
+        // bond claimable into points
+        vm.prank(CHALLENGER);
+        app.withdraw();
+        _eq(app.points(CHALLENGER), CHALLENGER_MINT);
+
+        // terminal state rejects all further settlement paths
+        vm.expectRevert(_badStateData(uint8(PummelSettlement.State.Settled)));
+        app.expireDisputed(sid, st);
+        vm.prank(ARBITER);
+        vm.expectRevert(_badStateData(uint8(PummelSettlement.State.Settled)));
+        app.resolveDispute(sid, false, st);
+        bytes[] memory empty = new bytes[](0);
+        vm.expectRevert(_badStateData(uint8(PummelSettlement.State.Settled)));
+        app.settle(sid, st, empty);
+    }
+
+    function testExpireDisputedRejectsNonDisputed() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _pendingSetup();
+        vm.expectRevert(_badStateData(uint8(PummelSettlement.State.Pending)));
+        app.expireDisputed(sid, st);
+    }
+
+    function testOwnershipRotationDoesNotBreakInFlightSettlement() public {
+        (bytes16 sid, PummelSettlement.Settlement memory st) = _pendingSetup();
+        vm.prank(OWNER);
+        app.transferOwnership(PLAYER1);
+        vm.prank(PLAYER1);
+        app.acceptOwnership();
+
+        vm.warp(uint256(app.getSession(sid).pendingAt) + WINDOW);
+        app.settle(sid, st, new bytes[](0));
+        _eq(_state(sid), uint8(PummelSettlement.State.Settled));
+    }
 }
 /// @notice Randomized action handler for the stateful solvency/conservation invariant.
 contract SettlementInvariantHandler {
@@ -1616,6 +1903,32 @@ contract SettlementInvariantHandler {
         uint128[4] memory rw;
         vm.prank(ARBITER);
         app.resolveFrozen(sid, rw, 0, 0);
+    }
+
+    function expireFrozenTimeoutAt(uint256 idx, uint32 dt) external {
+        if (idx >= sids.length) return;
+        vm.warp(uint256(block.timestamp) + uint256(dt % uint32(12 days)));
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Frozen) return;
+        if (block.timestamp < uint256(s.frozenAt) + uint256(s.disputeTimeoutSnap)) return;
+        app.expireFrozen(sid);
+    }
+
+    function expireDisputedTimeoutAt(uint256 idx, uint32 dt) external {
+        if (idx >= sids.length) return;
+        vm.warp(uint256(block.timestamp) + uint256(dt % uint32(12 days)));
+        bytes16 sid = sids[idx];
+        PummelSettlement.Session memory s = app.getSession(sid);
+        if (s.state != PummelSettlement.State.Disputed) return;
+        if (block.timestamp < uint256(s.disputedAt) + uint256(s.disputeTimeoutSnap)) return;
+        app.expireDisputed(sid, stored[sid]);
+    }
+
+    function configureDisputeTimeout(uint32 raw) external {
+        uint32 t = uint32(1 days) + uint32(uint256(raw) % uint256(14 days));
+        vm.prank(OWNER);
+        app.setDisputeTimeout(t);
     }
 
     function withdrawAs(uint256 actorIdx) external {

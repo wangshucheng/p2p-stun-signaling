@@ -13,7 +13,9 @@ import {
 } from '../src/chain/ledger-backup.js';
 import {
   END_RESULT, PROTOCOL_VERSION, signEndBlock, decodeEndBlock, verifyFeeRecord, signFeeRecord, computeRewardsRoot,
+  MSG, VOTE_SIZE,
 } from '../src/chain/protocol.js';
+import { aggregateRewards } from '../src/chain/consensus-config.js';
 import { createSimulation, deterministicKey } from '../src/chain/simulation.js';
 import { encodePlayAction, encodePlayerPayload } from '../src/chain/core.js';
 import {
@@ -21,7 +23,7 @@ import {
 } from '../src/chain/audit.js';
 import {
   makeLedgerBackedGame, settleGame, finishPlannedGame, baseParams, bytesToHex as hexOut,
-  submitEpochZeroLatency, nonceFor,
+  submitEpochZeroLatency, nonceFor, runEpochPlanned,
 } from './chain-helpers.mjs';
 
 function settleFrozenAudit(ledger, game) {
@@ -1135,5 +1137,226 @@ test('ledger WAL backup: self-contained manifest, digest/event replay verificati
     assert.throws(() => verifyLedgerBackup(wrongFormat), (e) => e.code === 'BACKUP_INVALID');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// FrozenAudit escrow conservation (non-zero accumulated miner rewards)
+// ---------------------------------------------------------------------------
+
+/** Economic value held by accounts (spendable + staked), ledger fees, and still-locked session pools. */
+function totalLedgerValue(ledger) {
+  let sum = BigInt(ledger.feesCollectedTotal || 0n) + BigInt(ledger.slashedTotal || 0n);
+  for (const a of ledger.accounts.values()) sum += BigInt(a.balance) + BigInt(a.staked);
+  for (const s of ledger.sessions.values()) {
+    if (s.status === 'active') sum += BigInt(s.escrowRemaining) + BigInt(s.feesCollected);
+    else if (s.status === 'settled' && Number(s.result) === END_RESULT.AUDIT_FREEZE) sum += BigInt(s.escrowRemaining);
+  }
+  return sum;
+}
+
+function minerBalances(ledger, minerKeys) {
+  return minerKeys.map((kp) => ledger.getAccount(kp.publicKey).balance);
+}
+
+/** Drive a real simulation to a genuine vote-blackout FrozenAudit with epoch 0 already rewarded. */
+function makeRealFrozenGame(options = {}) {
+  const game = makeLedgerBackedGame({
+    rewardBudget: 5000n,
+    params: baseParams({ k: 2, proposeTimeoutMs: 12, voteTimeoutMs: 12, maxView: 2 }),
+    ...options,
+  });
+  const sim = game.sim;
+  sim.start(0);
+  const e0 = runEpochPlanned(sim, sim.initialState);
+  if (sim.nodes[0].chain.length !== 1) throw new Error('expected epoch 0 to confirm before blackout');
+  sim.net.dropFn = (from, to, buf) => buf.length === VOTE_SIZE && buf[1] === MSG.VOTE;
+  runEpochPlanned(sim, e0.state);
+  let guard = 0;
+  while (!sim.nodes.every((n) => n.finished) && guard < 200) {
+    sim.advanceTo(sim.net.now + 5);
+    guard += 1;
+  }
+  if (guard >= 200) throw new Error('simulation did not freeze');
+  const node = sim.nodes[0];
+  const rewards = aggregateRewards(node.rewards);
+  return { game, sim, node, rewards, headers: node.chain.map((b) => b.headerBytes) };
+}
+
+test('real vote-blackout FrozenAudit with non-zero earned rewards locks full escrow, pays nothing before arbitration, and conserves supply', () => {
+  const { game, sim, node, rewards, headers } = makeRealFrozenGame();
+  const L = game.ledger;
+  const totalReward = rewards.reduce((a, r) => a + BigInt(r.amount), 0n);
+  assert.ok(totalReward > 0n, 'blackout scenario earned non-zero miner rewards in epoch 0');
+  const minersBefore = minerBalances(L, game.minerKeys);
+  const hostBefore = L.getAccount(game.p0.publicKey).balance;
+  const valueBefore = totalLedgerValue(L);
+
+  const res = L.settleSession(game.sessionId, { endBlock: node.endBlockFinal, rewards, headers });
+  assert.equal(res.ok, true);
+  assert.equal(res.duplicate, false);
+  assert.equal(res.settlement.result, END_RESULT.AUDIT_FREEZE);
+  assert.equal(res.settlement.totalReward, totalReward.toString(), 'certificate reward evidence preserved');
+  assert.equal(BigInt(res.settlement.credits.length), BigInt(rewards.length));
+
+  const sAfter = L.getSession(game.sessionId);
+  assert.equal(sAfter.status, 'settled');
+  assert.equal(sAfter.result, END_RESULT.AUDIT_FREEZE);
+  assert.equal(sAfter.escrowRemaining, '5000', 'entire rewardBudget stays locked for arbitration');
+  assert.equal(BigInt(sAfter.hostRefund || '0'), 0n, 'no host refund before arbitration');
+  assert.deepEqual(minerBalances(L, game.minerKeys), minersBefore, 'frozen audit pays zero miner balances at settle time');
+  assert.equal(L.getAccount(game.p0.publicKey).balance, hostBefore);
+  assert.equal(totalLedgerValue(L), valueBefore, 'supply conserved across freeze settlement');
+
+  const fourSigners = game.minerKeys.map((kp, i) => ({ id: i, sign: makeSigner(kp).sign }));
+  const reSigned = signEndBlock(decodeEndBlock(node.endBlockFinal), fourSigners);
+  const dup = L.settleSession(game.sessionId, { endBlock: reSigned, rewards, headers });
+  assert.equal(dup.duplicate, true);
+  assert.deepEqual(minerBalances(L, game.minerKeys), minersBefore, 'idempotent replay never re-credits or newly credits');
+  assert.equal(totalLedgerValue(L), valueBefore);
+
+  const hostHex = bytesToHex(game.p0.publicKey);
+  const m0Hex = bytesToHex(game.minerKeys[0].publicKey);
+  const m1Hex = bytesToHex(game.minerKeys[1].publicKey);
+  L.openArbitration(game.sessionId, { reason: 'vote_blackout', nowMs: 1000 });
+  L.proposeArbitration(game.sessionId, {
+    allocations: [
+      { pubkey: m1Hex, amount: '1500' },
+      { pubkey: hostHex, amount: '2500' },
+      { pubkey: m0Hex, amount: '1000' },
+    ],
+    resolution: 'split locked budget by offline audit ruling',
+    timelockMs: 5000,
+    nowMs: 1000,
+  });
+  assert.throws(() => L.finalizeArbitration(game.sessionId, { nowMs: 5999 }), (e) => e.code === 'TIMELOCK_ACTIVE');
+  assert.equal(totalLedgerValue(L), valueBefore);
+  const fin = L.finalizeArbitration(game.sessionId, { nowMs: 6000 });
+  assert.equal(fin.ok, true);
+  const sFin = L.getSession(game.sessionId);
+  assert.equal(sFin.escrowRemaining, '0');
+  assert.equal(L.getAccount(game.p0.publicKey).balance, hostBefore + 2500n);
+  assert.equal(L.getAccount(game.minerKeys[0].publicKey).balance, minersBefore[0] + 1000n);
+  assert.equal(L.getAccount(game.minerKeys[1].publicKey).balance, minersBefore[1] + 1500n);
+  assert.equal(totalLedgerValue(L), valueBefore, 'supply conserved after arbitration distributes locked escrow once');
+  assert.equal(sim.nodes.length, 4);
+});
+
+test('freeze settlement with non-zero rewards keeps conservation and payout semantics across WAL reload and signed backup restore', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-freeze-wal-'));
+  try {
+    const walPath = path.join(dir, 'ledger.wal.jsonl');
+    const { game, node, rewards, headers } = makeRealFrozenGame({ walPath });
+    const L = game.ledger;
+    const valueBefore = totalLedgerValue(L);
+    const minersBefore = minerBalances(L, game.minerKeys);
+
+    L.settleSession(game.sessionId, { endBlock: node.endBlockFinal, rewards, headers });
+    assert.equal(totalLedgerValue(L), valueBefore);
+
+    const reloadedPre = new LedgerService({ walPath });
+    assert.deepEqual(minerBalances(reloadedPre, game.minerKeys), minersBefore, 'WAL replay does not pay frozen credits to miners');
+    assert.equal(reloadedPre.getSession(game.sessionId).escrowRemaining, '5000');
+    assert.equal(totalLedgerValue(reloadedPre), valueBefore, 'WAL replay conserves supply before arbitration');
+
+    const hostHex = bytesToHex(game.p0.publicKey);
+    const m0Hex = bytesToHex(game.minerKeys[0].publicKey);
+    const alloc = [
+      { pubkey: m0Hex, amount: '2000' },
+      { pubkey: hostHex, amount: '3000' },
+    ];
+    L.openArbitration(game.sessionId, { reason: 'original_audit', nowMs: 100 });
+    L.proposeArbitration(game.sessionId, { allocations: alloc, resolution: 'r', timelockMs: 100, nowMs: 200 });
+    L.finalizeArbitration(game.sessionId, { nowMs: 300 });
+    assert.equal(totalLedgerValue(L), valueBefore);
+
+    const reloaded = new LedgerService({ walPath });
+    assert.deepEqual(minerBalances(reloaded, game.minerKeys), minerBalances(L, game.minerKeys));
+    assert.equal(reloaded.getAccount(game.p0.publicKey).balance, L.getAccount(game.p0.publicKey).balance);
+    assert.equal(totalLedgerValue(reloaded), valueBefore);
+
+    const backupPath = path.join(dir, 'backup.json');
+    createLedgerBackup({ walPath, outPath: backupPath, createdAt: '2026-12-25T00:00:00.000Z' });
+    const verified = verifyLedgerBackup(backupPath);
+    assert.equal(verified.ok, true);
+    const restoredWal = path.join(dir, 'restored.wal.jsonl');
+    restoreLedgerBackup({ backupPath, walPath: restoredWal });
+    const restored = new LedgerService({ walPath: restoredWal });
+    assert.deepEqual(minerBalances(restored, game.minerKeys), minerBalances(L, game.minerKeys));
+    assert.equal(restored.getAccount(game.p0.publicKey).balance, L.getAccount(game.p0.publicKey).balance);
+    assert.equal(totalLedgerValue(restored), valueBefore);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-session mixed normal/freeze+cancel flows on one ledger conserve total supply deterministically', () => {
+  const L = new LedgerService({ walPath: null });
+  const hostK = deterministicKey('multi', 'host');
+  const p1K = deterministicKey('multi', 'p1');
+  const mKs = [0, 1, 2, 3].map((i) => deterministicKey('multi', `m${i}`));
+  L.createAccount(hostK.publicKey, { balance: 1_000_000n });
+  L.createAccount(p1K.publicKey, { balance: 10_000n });
+  for (const kp of mKs) L.createAccount(kp.publicKey, { balance: 1000n, staked: 2000n });
+  const rulesHash = blake3(utf8('pummel-chain.rules.duel.v1'));
+  let seed = 0x12345678;
+  const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 0x100000000; };
+
+  for (let i = 0; i < 24; i += 1) {
+    const before = totalLedgerValue(L);
+    const sidHex = bytesToHex(blake3(utf8(`multi-session-${i}`)).slice(0, 16));
+    const params = baseParams({ k: 2 });
+    const sim = createSimulation({
+      sessionId: sidHex, seed: `s${i}`, dealSeed: `d${i}`, params,
+      feeCreate: 10n, feeJoin: 5n, escrowRef: `escrow-${i}`,
+      playerKeys: [{ privateKey: hostK.privateKey, publicKey: hostK.publicKey }, { privateKey: p1K.privateKey, publicKey: p1K.publicKey }],
+      minerKeys: mKs.map((kp) => ({ privateKey: kp.privateKey, publicKey: kp.publicKey })),
+      rulesHash,
+    });
+    const budget = 2000n + BigInt(Math.floor(rand() * 500) * 10);
+    L.requestSession({ hostPubkey: hostK.publicKey, rulesHash, rewardBudget: budget, feeCreate: 10n, feeJoin: 5n, escrowRef: `escrow-${i}`, sessionId: sidHex, nowMs: i * 1000 });
+    L.activateSession(sidHex, {
+      players: [0, 1].map((pid) => ({ playerId: pid, pubkey: sim.players[pid].publicKey, feeRecord: sim.feeRecords[pid] })),
+      miners: sim.miners.map((m) => ({ id: m.id, pubkey: m.publicKey })),
+      params: { ...sim.params, rewardPerEpoch: Number(sim.params.rewardPerEpoch) },
+      genesisHash: sim.genesisHash, initialStateRoot: sim.initialStateRoot, nowMs: i * 1000 + 1,
+    });
+    assert.equal(totalLedgerValue(L), before, `session ${i}: activation conserves supply`);
+
+    const mode = i % 3;
+    if (mode === 0) {
+      const fin = finishPlannedGame(sim);
+      L.settleSession(sidHex, { endBlock: fin.endBlock, rewards: fin.rewards, headers: fin.headers });
+      assert.equal(totalLedgerValue(L), before, `session ${i}: normal settle conserves supply`);
+      assert.equal(L.getSession(sidHex).escrowRemaining, '0');
+    } else if (mode === 1) {
+      sim.start(0);
+      const rw = [{ minerId: 0, epochs: 1, amount: '300' }];
+      const fields = {
+        version: PROTOCOL_VERSION, sessionId: hexToBytes(sidHex), lastEpoch: 0,
+        lastBlockHash: sim.genesisHash, rewardsRoot: computeRewardsRoot(rw),
+        totalFee: 15n, result: END_RESULT.AUDIT_FREEZE,
+      };
+      const signers = mKs.slice(0, 3).map((kp, id) => ({ id, sign: makeSigner(kp).sign }));
+      const eb = signEndBlock(fields, signers);
+      L.settleSession(sidHex, { endBlock: eb, rewards: rw, headers: [] });
+      assert.equal(totalLedgerValue(L), before, `session ${i}: freeze settle conserves supply`);
+      const m0Hex = bytesToHex(mKs[0].publicKey);
+      const m1Hex = bytesToHex(mKs[1].publicKey);
+      L.openArbitration(sidHex, { reason: 'audit', nowMs: i * 1000 + 2 });
+      const half = budget / 2n;
+      const rest = budget - half;
+      L.proposeArbitration(sidHex, {
+        allocations: [{ pubkey: m0Hex, amount: half.toString() }, { pubkey: m1Hex, amount: rest.toString() }],
+        resolution: 'split', timelockMs: 0, nowMs: i * 1000 + 3,
+      });
+      L.finalizeArbitration(sidHex, { nowMs: i * 1000 + 4 });
+      assert.equal(totalLedgerValue(L), before, `session ${i}: freeze arbitration conserves supply`);
+      assert.equal(L.getSession(sidHex).escrowRemaining, '0');
+    } else {
+      L.cancelSession(sidHex, { reason: 'abort', nowMs: i * 1000 + 5 });
+      assert.equal(totalLedgerValue(L), before, `session ${i}: cancel conserves supply`);
+      assert.equal(L.getSession(sidHex).escrowRemaining, '0');
+    }
   }
 });

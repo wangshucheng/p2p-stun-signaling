@@ -16,7 +16,8 @@
 //        [--prize points] [--reward-scale N] [--fee-create N] [--fee-join N] [--reward-budget points]
 //
 //   # Offline: digest + 65-byte validator signatures (65B r||s||v, low-s, v=27/28)
-//   node scripts/evm-relayer.mjs sign ...same as digest... --validator-key 0x<k1> --validator-key 0x<k2> ...
+//   node scripts/evm-relayer.mjs sign ...same as digest... --validator-key-env KEY1_ENV --validator-key-env KEY2_ENV
+//   (or --validator-key for dev only; --validator-key and --validator-key-env are mutually exclusive)
 //
 //   # Transactions (--dry-run → build + sign + estimate, print tx without broadcasting)
 //   node scripts/evm-relayer.mjs mint-points --rpc URL --contract 0x.. --key 0x<owner> \
@@ -116,6 +117,11 @@ import {
   encodeSetArbiterCalldata,
   encodeSetChallengeConfigCalldata,
   encodeSetSettleGraceCalldata,
+  encodeSetDisputeTimeoutCalldata,
+  encodeTransferOwnershipCalldata,
+  encodeAcceptOwnershipCalldata,
+  encodeExpireFrozenCalldata,
+  encodeExpireDisputedCalldata,
   encodeSetTreasuryCalldata,
   encodeSetValidatorsCalldata,
   encodeWithdrawCalldata,
@@ -156,6 +162,7 @@ const OPTIONS = {
   validators: { type: 'string' },
   window: { type: 'string' },
   grace: { type: 'string' },
+  'dispute-timeout': { type: 'string' },
   uphold: { type: 'string' },
   rewards: { type: 'string' },
   winner: { type: 'string' },
@@ -164,6 +171,7 @@ const OPTIONS = {
   to: { type: 'string' },
   amount: { type: 'string' },
   'validator-key': { type: 'string', multiple: true },
+  'validator-key-env': { type: 'string', multiple: true },
   sigs: { type: 'string' },
   'gas-limit': { type: 'string' },
   'max-fee': { type: 'string' },
@@ -327,7 +335,7 @@ Commands:
   digest         --chain-id N --contract 0x.. --descriptor d.json --settlement p.json
                  --state-root 0x.. [--prize points] [--reward-scale N] [--fee-create N]
                  [--fee-join N] [--reward-budget points]        print settlement tuple + digest
-  sign           ...same as digest... --validator-key 0x.. ...  digest + validator signatures
+  sign           ...same as digest... (--validator-key-env ENV ... | --validator-key 0x.. ...)  digest + validator signatures
   mint-points    --rpc URL --contract 0x.. --key 0x<owner> --to 0x.. --amount points [tx opts]
                                                                  owner-only demo point faucet
   points         --rpc URL --contract 0x.. --key 0x.. [--to 0x..] spendable points / credit / totalMinted
@@ -341,6 +349,10 @@ Commands:
   challenge      --rpc URL --contract 0x.. --key 0x.. --sid <32hex> --evidence-hash 0x.. [tx opts]
                  (bond is debited from the caller's points per challengeBond())
   expire         --rpc URL --contract 0x.. --key 0x.. --sid <32hex> [tx opts]
+  expire-frozen  --rpc URL --contract 0x.. --key 0x.. --sid <32hex> [tx opts] (permissionless after disputeTimeout)
+  expire-disputed --rpc URL --contract 0x.. --key 0x.. --sid <32hex> --descriptor d.json
+                 --settlement p.json --state-root 0x.. [settlement opts] [tx opts] (permissionless after disputeTimeout;
+                 executes pending certificate and returns bond to challenger)
   resolve-dispute --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> --uphold true|false
                  --descriptor d.json --settlement p.json --state-root 0x.. [settlement opts] [tx opts]
   resolve-frozen --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex>
@@ -351,6 +363,9 @@ Commands:
   set-arbiter    --rpc URL --contract 0x.. --key 0x<owner> --arbiter 0x.. [tx opts]
   set-challenge-config --rpc URL --contract 0x.. --key 0x.. --window secs --bond points [tx opts]
   set-settle-grace     --rpc URL --contract 0x.. --key 0x.. --grace secs [tx opts]
+  set-dispute-timeout  --rpc URL --contract 0x.. --key 0x<owner> --dispute-timeout secs (>= 86400) [tx opts]
+  transfer-ownership   --rpc URL --contract 0x.. --key 0x<owner> --to 0x<nextOwner|0x0 cancels> [tx opts]
+  accept-ownership     --rpc URL --contract 0x.. --key 0x<pendingOwner> [tx opts]
   info           --rpc URL --contract 0x..                     owner/arbiter/treasury/params/validators (read-only)
   sync-record    --record deployments/<network>.json [--rpc URL] [--dry-run]
                  read chain roles/params and atomically refresh the deployment record (no key needed;
@@ -362,6 +377,8 @@ Commands:
                    set-validators (--validators a,b,c,d | --descriptor d.json)
                  | set-challenge-config --window secs --bond points
                  | set-settle-grace --grace secs
+                 | set-dispute-timeout --dispute-timeout secs
+                 | transfer-ownership --to 0x.. | accept-ownership
                  | set-treasury --treasury 0x.. | set-arbiter --arbiter 0x..
                  | mint-points --to 0x.. --amount points
                  | withdraw
@@ -410,7 +427,7 @@ async function main() {
     case 'safe-calldata': {
       const action = positionals[1];
       if (!action) {
-        fail('usage: governance-calldata <set-validators|set-challenge-config|set-settle-grace|set-treasury|set-arbiter|mint-points|withdraw|resolve-dispute|resolve-frozen> [options]');
+        fail('usage: governance-calldata <set-validators|set-challenge-config|set-settle-grace|set-dispute-timeout|transfer-ownership|accept-ownership|set-treasury|set-arbiter|mint-points|withdraw|resolve-dispute|resolve-frozen> [options]');
       }
       let data;
       let summary;
@@ -444,6 +461,23 @@ async function main() {
           const grace = toBigInt(requireOpt(values, 'grace'), '--grace');
           data = encodeSetSettleGraceCalldata(grace);
           summary = { grace: grace.toString() };
+          break;
+        }
+        case 'set-dispute-timeout': {
+          const timeout = toBigInt(requireOpt(values, 'dispute-timeout'), '--dispute-timeout');
+          data = encodeSetDisputeTimeoutCalldata(timeout);
+          summary = { disputeTimeout: timeout.toString() };
+          break;
+        }
+        case 'transfer-ownership': {
+          const next = normalizeAddress(requireOpt(values, 'to'));
+          data = encodeTransferOwnershipCalldata(next);
+          summary = { next };
+          break;
+        }
+        case 'accept-ownership': {
+          data = encodeAcceptOwnershipCalldata();
+          summary = {};
           break;
         }
         case 'set-treasury': {
@@ -490,7 +524,7 @@ async function main() {
           break;
         }
         default:
-          fail(`unknown governance-calldata action ${action} (supported: set-validators, set-challenge-config, set-settle-grace, set-treasury, set-arbiter, mint-points, withdraw, resolve-dispute, resolve-frozen)`);
+          fail(`unknown governance-calldata action ${action} (supported: set-validators, set-challenge-config, set-settle-grace, set-dispute-timeout, transfer-ownership, accept-ownership, set-treasury, set-arbiter, mint-points, withdraw, resolve-dispute, resolve-frozen)`);
       }
       const net = resolveNetwork(values);
       let chainId = null;
@@ -528,8 +562,18 @@ async function main() {
 
     case 'sign': {
       const { chainId, contract } = commonSettlementContract(values);
-      const validatorKeys = values['validator-key'];
-      if (!validatorKeys || validatorKeys.length === 0) fail('missing required option --validator-key');
+      const inlineKeys = values['validator-key'] || [];
+      const keyEnvs = values['validator-key-env'] || [];
+      if (inlineKeys.length > 0 && keyEnvs.length > 0) fail('use only one of --validator-key / --validator-key-env (not both)');
+      const validatorKeys = [...inlineKeys];
+      for (const name of keyEnvs) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) fail(`invalid --validator-key-env variable name '${name}'`);
+        const raw = process.env[name];
+        const trimmed = typeof raw === 'string' ? raw.trim() : '';
+        if (!trimmed) fail(`--validator-key-env ${name} is unset or blank`);
+        validatorKeys.push(trimmed);
+      }
+      if (validatorKeys.length === 0) fail('missing required option --validator-key (or --validator-key-env)');
       const args = settlementArgs(values);
       const settlement = buildEvmSettlement(args);
       const signed = signSettlement({ chainId, contract, settlement, validatorKeys });
@@ -586,6 +630,9 @@ async function main() {
     }
 
     case 'settle': {
+      if (values['validator-key-env'] && values['validator-key-env'].length) {
+        fail('settle does not support --validator-key-env; sign offline with evm-relayer.mjs sign --validator-key-env and pass --sigs');
+      }
       const relayer = makeRelayer(values);
       const build = settlementArgs(values);
       const payload = build.settlement;
@@ -615,6 +662,22 @@ async function main() {
       const relayer = makeRelayer(values);
       const tx = await relayer.expireSession({ sid: requireOpt(values, 'sid') }, txOpts(values));
       jsonOut(tx);
+      return;
+    }
+
+    case 'expire-frozen': {
+      const relayer = makeRelayer(values);
+      const tx = await relayer.expireFrozenSession({ sid: requireOpt(values, 'sid') }, txOpts(values));
+      jsonOut(tx);
+      return;
+    }
+
+    case 'expire-disputed': {
+      const relayer = makeRelayer(values);
+      const sid = requireOpt(values, 'sid');
+      const settlement = buildEvmSettlement(settlementArgs(values));
+      const tx = await relayer.expireDisputedSession({ sid, settlement }, txOpts(values));
+      jsonOut({ sid, settlement, tx });
       return;
     }
 
@@ -687,6 +750,28 @@ async function main() {
       return;
     }
 
+    case 'set-dispute-timeout': {
+      const relayer = makeRelayer(values);
+      const tx = await relayer.setDisputeTimeout({ timeout: toBigInt(requireOpt(values, 'dispute-timeout'), '--dispute-timeout') }, txOpts(values));
+      jsonOut(tx);
+      return;
+    }
+
+    case 'transfer-ownership': {
+      const relayer = makeRelayer(values);
+      const next = normalizeAddress(requireOpt(values, 'to'));
+      const tx = await relayer.transferOwnership(next, txOpts(values));
+      jsonOut({ next, tx });
+      return;
+    }
+
+    case 'accept-ownership': {
+      const relayer = makeRelayer(values);
+      const tx = await relayer.acceptOwnership(txOpts(values));
+      jsonOut(tx);
+      return;
+    }
+
     case 'set-treasury': {
       const relayer = makeRelayer(values);
       const treasury = normalizeAddress(requireOpt(values, 'treasury'));
@@ -713,11 +798,13 @@ async function main() {
         contract: relayer.contract,
         chainId: chainId.toString(),
         owner: await relayer.getOwner(),
+        pendingOwner: await relayer.getPendingOwner(),
         arbiter: await relayer.getArbiter(),
         treasury: await relayer.getTreasury(),
         challengeWindow: await relayer.getChallengeWindow(),
         challengeBond: (await relayer.getChallengeBond()).toString(),
         settleGrace: await relayer.getSettleGrace(),
+        disputeTimeout: await relayer.getDisputeTimeout(),
         valEpoch,
         validators,
       });

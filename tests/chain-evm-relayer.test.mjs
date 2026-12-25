@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { spawnSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -715,8 +716,13 @@ test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard art
   const code = extractArtifactBytecode(art);
   assert.match(code, /^0x[0-9a-f]+$/);
   assert.equal(code, art.bytecode);
-  assert.equal((code.length - 2) / 2, 12507);
-  assert.equal(art.abi.length, 81);
+  assert.equal((code.length - 2) / 2, 14058);
+  assert.equal(art.abi.length, 95);
+  const solBytes = fs.readFileSync(new URL('../contracts/PummelSettlement.sol', import.meta.url));
+  assert.equal(art.sourceSha256, crypto.createHash('sha256').update(solBytes).digest('hex'), 'artifact sourceSha256 matches current .sol source bytes');
+  for (const name of ['transferOwnership', 'acceptOwnership', 'setDisputeTimeout', 'expireFrozen', 'expireDisputed']) {
+    assert.ok(art.abi.some((x) => x.type === 'function' && x.name === name), `ABI exposes ${name}`);
+  }
   assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'mintPoints'));
   assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'points'));
   assert.ok(!art.abi.some((x) => x.type === 'receive' || x.type === 'fallback'), 'points-escrow contract has no ETH entry point');
@@ -922,6 +928,247 @@ test('evm-relayer CLI sync-record refreshes roles/params from read-only RPC and 
     assert.notEqual(updated.updatedAt, initial.updatedAt);
   } finally {
     server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test('EvmRelayer encodes governance-hardening methods and reads new views via mock RPC', async () => {
+  const client = new MockClient();
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  const target = '0x1111111111111111111111111111111111111111';
+
+  const t = await relayer.transferOwnership(target, { pollMs: 1 });
+  assert.equal(t.data.slice(0, 10), SELECTORS.transferOwnership);
+  assert.equal(t.data.length, 2 + 36 * 2);
+
+  const a = await relayer.acceptOwnership({ pollMs: 1 });
+  assert.equal(a.data, SELECTORS.acceptOwnership);
+
+  const s = await relayer.setDisputeTimeout({ timeout: 86400 }, { pollMs: 1 });
+  assert.equal(s.data.slice(0, 10), SELECTORS.setDisputeTimeout);
+  assert.equal(s.data.length, 2 + 36 * 2);
+
+  const ef = await relayer.expireFrozenSession({ sid: SID }, { pollMs: 1 });
+  assert.equal(ef.data.slice(0, 10), SELECTORS.expireFrozen);
+
+  const st = sampleSettlement();
+  const ed = await relayer.expireDisputedSession({ sid: SID, settlement: st }, { pollMs: 1 });
+  assert.equal(ed.data.slice(0, 10), SELECTORS.expireDisputed);
+  assert.equal(ed.data.length, 2 + 452 * 2);
+
+  // Views via callView
+  const addrWord = (addr) => `0x${addr.slice(2).padStart(64, '0')}`;
+  const uintWord = (n) => `0x${BigInt(n).toString(16).padStart(64, '0')}`;
+  client.onCallView = (dataHex) => {
+    const data = String(dataHex).toLowerCase();
+    const sel = data.slice(0, 10);
+    if (sel === SELECTORS.pendingOwner) return addrWord(target);
+    if (sel === SELECTORS.disputeTimeout) return uintWord(86400);
+    if (sel === SELECTORS.MIN_DISPUTE_TIMEOUT) return uintWord(86400);
+    throw new Error('unexpected view selector ' + sel);
+  };
+  assert.equal(await relayer.getPendingOwner(), target.toLowerCase());
+  assert.equal(await relayer.getDisputeTimeout(), 86400);
+  assert.equal(await relayer.getMinDisputeTimeout(), 86400);
+});
+
+test('evm-relayer CLI exports governance-calldata and offline/direct dry-run calldata for new governance actions', () => {
+  const run = (args) => {
+    const res = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', ...args], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return JSON.parse(res.stdout);
+  };
+  const target = '0x1111111111111111111111111111111111111111';
+  const t = run(['governance-calldata', 'transfer-ownership', '--to', target, '--contract', CONTRACT, '--chain-id', '31337']);
+  assert.equal(t.selector, SELECTORS.transferOwnership);
+  assert.equal(t.next, target);
+  assert.deepEqual(t.safeBatch, [{ to: CONTRACT, value: '0', data: t.data }]);
+
+  const cancel = run(['safe-calldata', 'transfer-ownership', '--to', '0x0000000000000000000000000000000000000000', '--contract', CONTRACT]);
+  assert.equal(cancel.selector, SELECTORS.transferOwnership);
+  assert.equal(cancel.data, cancel.safeBatch[0].data);
+
+  const sdt = run(['governance-calldata', 'set-dispute-timeout', '--dispute-timeout', '86400', '--contract', CONTRACT]);
+  assert.equal(sdt.selector, SELECTORS.setDisputeTimeout);
+  assert.equal(sdt.disputeTimeout, '86400');
+  assert.equal(sdt.value, '0');
+
+  const ao = run(['governance-calldata', 'accept-ownership', '--contract', CONTRACT]);
+  assert.equal(ao.selector, SELECTORS.acceptOwnership);
+  assert.equal(ao.data, SELECTORS.acceptOwnership);
+  assert.deepEqual(ao.safeBatch, [{ to: CONTRACT, value: '0', data: ao.data }]);
+
+  // Direct permissionless CLI commands build the right calldata in --dry-run (no broadcast).
+  const dry = (args) => run([
+    ...args, '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337', '--contract', CONTRACT, '--key', KEY1,
+    '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+  ]);
+  const toCli = dry(['transfer-ownership', '--to', target]);
+  assert.equal(toCli.tx.data.slice(0, 10), SELECTORS.transferOwnership);
+  const aoCli = dry(['accept-ownership']);
+  assert.equal(aoCli.data, SELECTORS.acceptOwnership);
+  const sdtCli = dry(['set-dispute-timeout', '--dispute-timeout', '172800']);
+  assert.equal(sdtCli.data.slice(0, 10), SELECTORS.setDisputeTimeout);
+  const efCli = dry(['expire-frozen', '--sid', SID]);
+  assert.equal(efCli.data.slice(0, 10), SELECTORS.expireFrozen);
+
+  // expire-disputed needs the certificate fields; use descriptor + payload fixtures on disk
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-expiredisputed-cli-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    const payloadPath = path.join(dir, 'payload.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID,
+      rulesHash: 'aa'.repeat(32),
+      genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100,
+      miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+    const edCli = dry([
+      'expire-disputed', '--sid', SID, '--descriptor', descriptorPath,
+      '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+    ]);
+    assert.equal(edCli.tx.data.slice(0, 10), SELECTORS.expireDisputed);
+    assert.equal(edCli.tx.data.length, 2 + 452 * 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI info reports pendingOwner and disputeTimeout alongside existing fields', async () => {
+  const owner = '0x' + '11'.repeat(20);
+  const pending = '0x' + '77'.repeat(20);
+  const arbiter = '0x' + '22'.repeat(20);
+  const treasury = '0x' + '33'.repeat(20);
+  const validators = [1, 2, 3, 4].map((i) => '0x' + String(i).padStart(2, '0').repeat(20));
+  const addrWord = (addr) => '0x' + '0'.repeat(24) + addr.slice(2);
+  const uintWord = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const call = JSON.parse(body);
+      let result;
+      try {
+        if (call.method === 'eth_chainId') result = '0x7a69';
+        else if (call.method === 'eth_call') {
+          const sel = String(call.params[0].data).toLowerCase().slice(0, 10);
+          if (sel === SELECTORS.owner) result = addrWord(owner);
+          else if (sel === SELECTORS.pendingOwner) result = addrWord(pending);
+          else if (sel === SELECTORS.arbiter) result = addrWord(arbiter);
+          else if (sel === SELECTORS.treasury) result = addrWord(treasury);
+          else if (sel === SELECTORS.challengeWindow) result = uintWord(3600);
+          else if (sel === SELECTORS.challengeBond) result = uintWord(100);
+          else if (sel === SELECTORS.settleGrace) result = uintWord(600);
+          else if (sel === SELECTORS.disputeTimeout) result = uintWord(172800);
+          else if (sel === SELECTORS.valEpoch) result = uintWord(1);
+          else if (sel === SELECTORS.validators) result = addrWord(validators[Number(BigInt(call.params[0].data.slice(-64)))]);
+          else throw new Error('unexpected selector ' + sel);
+        } else throw new Error('unexpected RPC ' + call.method);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
+      } catch (err) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, error: { code: -32000, message: err.message } }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      'scripts/evm-relayer.mjs', 'info', '--rpc', `http://127.0.0.1:${port}`, '--contract', CONTRACT,
+    ], { encoding: 'utf8' });
+    const info = JSON.parse(stdout);
+    assert.equal(info.owner.toLowerCase(), owner);
+    assert.equal(info.pendingOwner.toLowerCase(), pending);
+    assert.equal(info.disputeTimeout, 172800);
+  } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('evm-relayer CLI sign supports --validator-key-env (keys stay out of argv, mutually exclusive with --validator-key)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-sign-env-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    const payloadPath = path.join(dir, 'payload.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID,
+      rulesHash: 'aa'.repeat(32),
+      genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100,
+      miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+    const baseArgs = [
+      'scripts/evm-relayer.mjs', 'sign', '--chain-id', '31337', '--contract', CONTRACT,
+      '--descriptor', descriptorPath, '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+    ];
+    const k1 = KEY1;
+    const k2 = '0x' + '22'.repeat(32);
+    const r1 = spawnSync(process.execPath, [...baseArgs, '--validator-key-env', 'TEST_SIGN_K1', '--validator-key-env', 'TEST_SIGN_K2'], {
+      encoding: 'utf8', env: { ...process.env, TEST_SIGN_K1: k1, TEST_SIGN_K2: k2 },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    const out = JSON.parse(r1.stdout);
+    assert.equal(out.sigs.length, 2);
+    assert.equal(out.signers[0].toLowerCase(), addressFromPrivateKey(k1).toLowerCase());
+    assert.equal(out.signers[1].toLowerCase(), addressFromPrivateKey(k2).toLowerCase());
+    assert.ok(!r1.args?.some?.((a) => String(a).includes(k1.slice(2))));
+
+    // mutual exclusion with --validator-key
+    const mix = spawnSync(process.execPath, [...baseArgs, '--validator-key', k1, '--validator-key-env', 'TEST_SIGN_K2'], {
+      encoding: 'utf8', env: { ...process.env, TEST_SIGN_K2: k2 },
+    });
+    assert.notEqual(mix.status, 0);
+    assert.match(mix.stderr, /only one of|mutually exclusive|not both|--validator-key/);
+
+    // missing env variable fails clearly
+    const miss = spawnSync(process.execPath, [...baseArgs, '--validator-key-env', 'TEST_SIGN_MISSING_VAR'], {
+      encoding: 'utf8', env: { ...process.env, TEST_SIGN_MISSING_VAR: '' },
+    });
+    assert.notEqual(miss.status, 0);
+    assert.match(miss.stderr, /TEST_SIGN_MISSING_VAR/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI settle rejects --validator-key-env with explicit offline-sign hint and sign trims env values', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-settle-env-'));
+  try {
+    const descriptorPath = path.join(dir, 'd.json');
+    const payloadPath = path.join(dir, 'p.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+
+    const s = spawnSync(process.execPath, [
+      'scripts/evm-relayer.mjs', 'settle', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath, '--settlement', payloadPath,
+      '--state-root', '66'.repeat(32), '--validator-key-env', 'SETTLE_VK',
+    ], { encoding: 'utf8', env: { ...process.env, SETTLE_VK: KEY1 } });
+    assert.notEqual(s.status, 0);
+    assert.match(s.stderr, /settle does not support --validator-key-env/);
+    assert.match(s.stderr, /sign/);
+
+    const baseSign = [
+      'scripts/evm-relayer.mjs', 'sign', '--chain-id', '31337', '--contract', CONTRACT,
+      '--descriptor', descriptorPath, '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+      '--validator-key-env', 'SIGN_WS_KEY',
+    ];
+    const wsOnly = spawnSync(process.execPath, baseSign, { encoding: 'utf8', env: { ...process.env, SIGN_WS_KEY: '   \t ' } });
+    assert.notEqual(wsOnly.status, 0);
+    assert.match(wsOnly.stderr, /SIGN_WS_KEY/);
+
+    const padded = spawnSync(process.execPath, baseSign, { encoding: 'utf8', env: { ...process.env, SIGN_WS_KEY: '  ' + KEY1 + '  ' } });
+    assert.equal(padded.status, 0, `trimmed env key should work: ${padded.stderr}`);
+    assert.equal(JSON.parse(padded.stdout).signers[0].toLowerCase(), addressFromPrivateKey(KEY1).toLowerCase());
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

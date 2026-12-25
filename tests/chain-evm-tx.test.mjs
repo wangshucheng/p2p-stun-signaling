@@ -32,6 +32,14 @@ import {
   encodeChallengeWindowCalldata,
   encodeChallengeBondCalldata,
   encodeSettleGraceCalldata,
+  encodeTransferOwnershipCalldata,
+  encodeAcceptOwnershipCalldata,
+  encodeSetDisputeTimeoutCalldata,
+  encodeExpireFrozenCalldata,
+  encodeExpireDisputedCalldata,
+  encodePendingOwnerCalldata,
+  encodeDisputeTimeoutCalldata,
+  encodeMinDisputeTimeoutCalldata,
   encodeSettlementDeployData,
   computeCreateAddress,
   rlpEncode,
@@ -64,6 +72,7 @@ const SIG_C = '0x' + 'cc'.repeat(65);
 const selector = (calldata) => '0x' + bytesToHex(calldata.slice(0, 4));
 const word = (calldata, index) => bytesToHex(calldata.slice(4 + index * 32, 4 + (index + 1) * 32));
 const padLeft = (hex, width = 64) => hex.padStart(width, '0');
+const awordHex = (a) => a.replace(/^0x/i, '').toLowerCase().padStart(64, '0');
 
 // ---------------------------------------------------------------------------
 // selectors
@@ -487,4 +496,47 @@ test('signEip1559Tx to=null signs a contract-creation tx (viem signTransaction b
   sig.set(bigTo32(tx.s), 32);
   sig[64] = 27 + tx.yParity;
   assert.equal(recoverAddress(tx.sighash, sig), addressFromPrivateKey(KEY1));
+});
+test('governance hardening selectors (cross-checked with cast sig) and calldata layouts', () => {
+  assert.equal(SELECTORS.transferOwnership, '0xf2fde38b');
+  assert.equal(SELECTORS.acceptOwnership, '0x79ba5097');
+  assert.equal(SELECTORS.setDisputeTimeout, '0xfece3968');
+  assert.equal(SELECTORS.expireFrozen, '0xcfd83e6f');
+  assert.equal(SELECTORS.expireDisputed, '0x41ab69c9');
+  assert.equal(SELECTORS.pendingOwner, '0xe30c3978');
+  assert.equal(SELECTORS.disputeTimeout, '0xc04c22a4');
+  assert.equal(SELECTORS.MIN_DISPUTE_TIMEOUT, '0xed827f24');
+  assert.equal(functionSelectorHex('expireDisputed(bytes16,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))'), '0x41ab69c9');
+
+  const to = '0x1111111111111111111111111111111111111111';
+  const t = encodeTransferOwnershipCalldata(to);
+  assert.equal(t.length, 36);
+  assert.equal(selector(t), SELECTORS.transferOwnership);
+  assert.equal(word(t, 0), awordHex(to));
+
+  const acc = encodeAcceptOwnershipCalldata();
+  assert.equal(acc.length, 4);
+  assert.equal(selector(acc), SELECTORS.acceptOwnership);
+
+  const sdt = encodeSetDisputeTimeoutCalldata(86400);
+  assert.equal(sdt.length, 36);
+  assert.equal(Number(BigInt('0x' + word(sdt, 0))), 86400);
+  assert.throws(() => encodeSetDisputeTimeoutCalldata(2 ** 32), RangeError);
+
+  const ef = encodeExpireFrozenCalldata({ sid: SID });
+  assert.equal(ef.length, 36);
+  assert.equal(selector(ef), SELECTORS.expireFrozen);
+  assert.equal(word(ef, 0), `${SID}${'0'.repeat(32)}`);
+
+  const ed = encodeExpireDisputedCalldata({ sid: SID, settlement: SAMPLE_SETTLEMENT });
+  assert.equal(ed.length, 4 + 32 + 13 * 32);
+  assert.equal(selector(ed), SELECTORS.expireDisputed);
+  assert.equal(word(ed, 0), `${SID}${'0'.repeat(32)}`);
+  const rd = encodeResolveDisputeCalldata({ sid: SID, uphold: true, settlement: SAMPLE_SETTLEMENT });
+  assert.equal(bytesToHex(ed.slice(36)), bytesToHex(rd.slice(68)), 'inline Settlement tuple matches resolveDispute tail');
+
+  assert.equal(encodePendingOwnerCalldata().length, 4);
+  assert.equal(selector(encodePendingOwnerCalldata()), SELECTORS.pendingOwner);
+  assert.equal(selector(encodeDisputeTimeoutCalldata()), SELECTORS.disputeTimeout);
+  assert.equal(selector(encodeMinDisputeTimeoutCalldata()), SELECTORS.MIN_DISPUTE_TIMEOUT);
 });

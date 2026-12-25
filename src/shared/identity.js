@@ -46,7 +46,10 @@ export function formatDisplayName(name, discriminator) {
   return DISCRIMINATOR_RE.test(disc) ? `${clean}#${disc}` : clean;
 }
 
-/** Portable identity code for switching devices (contains the secret). */
+/**
+ * Portable identity code for switching devices (contains the secret).
+ * @param {{playerId?: string, secret?: string}} [opts]
+ */
 export function buildIdentityCode({ playerId, secret } = {}) {
   if (typeof playerId !== 'string' || !IDENTITY_PLAYER_ID_RE.test(playerId)) throw new Error('buildIdentityCode: invalid playerId');
   if (typeof secret !== 'string' || !IDENTITY_SECRET_RE.test(secret)) throw new Error('buildIdentityCode: invalid secret');

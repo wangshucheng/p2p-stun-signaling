@@ -20,9 +20,11 @@ export function createJsonPersister({ file, snapshot, label = 'store', logger = 
   let inflight = null;
   let writes = 0;
   let lastError = null;
+  let lastErrorCode = null;
 
   function reportError(err) {
     lastError = err;
+    lastErrorCode = err && err.code ? String(err.code) : (err && err.name ? String(err.name) : 'ERROR');
     if (logger) logger.warn(`${label}: persist failed (${target}): ${err && err.message ? err.message : err}`);
   }
 
@@ -41,6 +43,7 @@ export function createJsonPersister({ file, snapshot, label = 'store', logger = 
       await fsp.rename(tmp, target);
       writes += 1;
       lastError = null;
+      lastErrorCode = null;
     } catch (err) {
       reportError(err);
     }
@@ -90,5 +93,6 @@ export function createJsonPersister({ file, snapshot, label = 'store', logger = 
     get pending() { return dirty || Boolean(inflight) || scheduled; },
     get writes() { return writes; },
     get lastError() { return lastError; },
+    get lastErrorCode() { return lastErrorCode; },
   };
 }
