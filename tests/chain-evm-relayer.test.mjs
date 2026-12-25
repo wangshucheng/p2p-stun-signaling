@@ -7,6 +7,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawnSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { sourceSha256OfBytes } from '../scripts/build-contract-artifact.mjs';
 import {
   JsonRpcClient,
   RpcError,
@@ -719,7 +720,9 @@ test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard art
   assert.equal((code.length - 2) / 2, 14058);
   assert.equal(art.abi.length, 95);
   const solBytes = fs.readFileSync(new URL('../contracts/PummelSettlement.sol', import.meta.url));
-  assert.equal(art.sourceSha256, crypto.createHash('sha256').update(solBytes).digest('hex'), 'artifact sourceSha256 matches current .sol source bytes');
+  assert.equal(art.sourceSha256, sourceSha256OfBytes(solBytes), 'artifact sourceSha256 matches current .sol source bytes');
+  const crlfBytes = Buffer.from(solBytes.toString('utf8').replace(/\r?\n/g, '\r\n'), 'utf8');
+  assert.equal(sourceSha256OfBytes(crlfBytes), art.sourceSha256, 'artifact sourceSha256 is invariant to CRLF checkout line endings');
   for (const name of ['transferOwnership', 'acceptOwnership', 'setDisputeTimeout', 'expireFrozen', 'expireDisputed']) {
     assert.ok(art.abi.some((x) => x.type === 'function' && x.name === name), `ABI exposes ${name}`);
   }

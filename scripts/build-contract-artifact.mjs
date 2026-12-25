@@ -3,7 +3,7 @@
 // Runs `forge build` (Foundry pinned via foundry.toml solc 0.8.24) and writes the
 // minimal zero-dependency artifact consumed by evm-relayer / evm-deploy / browser:
 //   contractName, source, compiler {name, version}, settings {optimizer, evmVersion},
-//   sourceSha256 (sha256 hex of contracts/PummelSettlement.sol bytes), abi, bytecode,
+//   sourceSha256 (sha256 hex of LF-normalized contracts/PummelSettlement.sol bytes), abi, bytecode,
 //   deployedBytecode.
 // Usage: npm run contract:artifact
 
@@ -38,6 +38,11 @@ function findForgeBinary() {
   throw new Error('forge binary not found; install Foundry or set FORGE_PATH');
 }
 
+export function sourceSha256OfBytes(bytes) {
+  const lfText = Buffer.from(bytes).toString('utf8').replace(/\r\n?/g, '\n');
+  return crypto.createHash('sha256').update(Buffer.from(lfText, 'utf8')).digest('hex');
+}
+
 export function buildContractArtifact({ forgeBin = findForgeBinary(), root = ROOT } = {}) {
   const res = spawnSync(forgeBin, ['build', '--force'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (res.status !== 0) {
@@ -52,7 +57,7 @@ export function buildContractArtifact({ forgeBin = findForgeBinary(), root = ROO
     source: SOL_REL,
     compiler: { name: 'solc', version: out.metadata.compiler.version },
     settings: { optimizer: { enabled: Boolean(optimizer.enabled), runs: Number(optimizer.runs) }, evmVersion },
-    sourceSha256: crypto.createHash('sha256').update(solBytes).digest('hex'),
+    sourceSha256: sourceSha256OfBytes(solBytes),
     abi: out.abi,
     bytecode: out.bytecode.object,
     deployedBytecode: out.deployedBytecode.object,
