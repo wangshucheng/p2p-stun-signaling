@@ -14,7 +14,7 @@ import { bytesToHex, hexToBytes, bytesEqual, ByteWriter } from './bytes.js';
 import { verifyBytes, keyPairFromSeed } from './keys.js';
 import {
   decodeEndBlock, encodeEndBlock, verifyEndBlock, computeRewardsRoot, headerHash, decodeBlockHeader,
-  PROTOCOL_VERSION, END_RESULT,
+  PROTOCOL_VERSION, END_RESULT, verifyFeeRecord, decodeFeeRecord,
 } from './protocol.js';
 import { LedgerArbitrationMixin } from './ledger-arbitration.js';
 import {
@@ -60,6 +60,11 @@ export class LedgerService extends LedgerArbitrationMixin {
     this.seq = 0;
     this.feesCollectedTotal = 0n;
     this.slashedTotal = 0n;
+    this.bankFunderPubkey = null;
+    this.accountBindings = new Map(); // playerId -> chainPubkeyHex
+    this.bindingOwners = new Map(); // chainPubkeyHex -> playerId
+    this.accountBindingMeta = new Map(); // playerId -> { chainPubkey, boundAtMs }
+    this.bankClaims = new Map(); // claimKey -> { playerId, amount, atMs }
     if (walPath) {
       fs.mkdirSync(path.dirname(path.resolve(walPath)), { recursive: true });
       if (fs.existsSync(walPath)) this._loadWal();
@@ -81,10 +86,12 @@ export class LedgerService extends LedgerArbitrationMixin {
 
   _commit(ev) {
     const event = { seq: this.seq + 1, ...ev };
+    // Write-ahead: the event must be durably appended before in-memory state moves, so memory
+    // can never be ahead of the WAL. _applyEvent on committed events never throws business errors.
+    if (this.walPath) fs.appendFileSync(this.walPath, JSON.stringify(event) + '\n');
     this._applyEvent(event);
     this.seq += 1;
     this.events.push(event);
-    if (this.walPath) fs.appendFileSync(this.walPath, JSON.stringify(event) + '\n');
     return event;
   }
 
@@ -181,8 +188,86 @@ export class LedgerService extends LedgerArbitrationMixin {
           refunds: [],
           refundedTotal: 0n,
           arbitration: null,
+          kind: ev.kind || 'duel',
+          funderPubkey: ev.funderPubkey || ev.hostPubkey,
+          stakePerPlayer: BigInt(ev.stakePerPlayer || 0),
+          playerPool: 0n,
+          playerPoolInitial: 0n,
+          seatPubkeys: ev.seatPubkeys || [],
+          seatIsBot: ev.seatIsBot || [],
+          seatCount: ev.seatCount || 2,
+          outcomeCommit: !!ev.outcomeCommit,
+          expectedFeeNonces: ev.expectedFeeNonces || [],
+          plannedPubkeys: ev.plannedPubkeys || [],
+          parentSessionId: ev.parentSessionId || null,
+          continuedToSessionId: null,
+          continuedAtMs: null,
+          prevMinerCredits: [],
+          rootActivatedAtMs: null,
+          winnerSeat: null,
+          poolPayouts: [],
+          meta: ev.meta || null,
+          pendingMinerKeys: {},
+          pendingFeeRecords: {},
+          feeRecordBytesList: [],
+          initialStateHex: null,
+          rootMatchId: ev.rootMatchId || ('chain-' + ev.sessionIdHex),
         });
         break;
+      case 'session_miner_key': {
+        const s = this.sessions.get(ev.sessionIdHex);
+        if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
+        if (!s.pendingMinerKeys) s.pendingMinerKeys = {};
+        s.pendingMinerKeys[String(ev.minerId)] = ev.pubkeyHex;
+        break;
+      }
+      case 'session_fee_submit': {
+        const s = this.sessions.get(ev.sessionIdHex);
+        if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
+        if (!s.pendingFeeRecords) s.pendingFeeRecords = {};
+        s.pendingFeeRecords[String(ev.pid)] = ev.feeRecordHex;
+        break;
+      }
+      case 'bank_meta_init':
+        this.bankFunderPubkey = ev.funderPubkey;
+        if (!this.accounts.has(ev.funderPubkey)) {
+          this.accounts.set(ev.funderPubkey, {
+            pubkey: ev.funderPubkey, balance: BigInt(ev.initialMint), staked: 0n, reputation: 0,
+          });
+        }
+        break;
+      case 'bank_transfer': {
+        const fromAcct = this.accounts.get(ev.fromPubkey);
+        const toAcct = this.accounts.get(ev.toPubkey);
+        if (!fromAcct || !toAcct) throw new LedgerError('NO_ACCOUNT', 'bank_transfer account missing in WAL');
+        fromAcct.balance -= BigInt(ev.amount);
+        toAcct.balance += BigInt(ev.amount);
+        if (ev.claimKey) {
+          this.bankClaims.set(ev.claimKey, { playerId: ev.playerId ?? null, amount: String(ev.amount), atMs: ev.atMs || 0 });
+        }
+        break;
+      }
+      case 'bank_account_bind': {
+        if (ev.previousPubkey && this.bindingOwners.get(ev.previousPubkey) === ev.playerId) {
+          this.bindingOwners.delete(ev.previousPubkey);
+        }
+        this.accountBindings.set(ev.playerId, ev.chainPubkey);
+        this.bindingOwners.set(ev.chainPubkey, ev.playerId);
+        this.accountBindingMeta.set(ev.playerId, { chainPubkey: ev.chainPubkey, boundAtMs: ev.boundAtMs });
+        if (ev.createAccountBalance !== null && ev.createAccountBalance !== undefined && !this.accounts.has(ev.chainPubkey)) {
+          this.accounts.set(ev.chainPubkey, {
+            pubkey: ev.chainPubkey, balance: BigInt(ev.createAccountBalance), staked: 0n, reputation: 0,
+          });
+        }
+        if (ev.welcomeTransfer) {
+          const f = this.accounts.get(ev.welcomeTransfer.fromPubkey);
+          const t = this.accounts.get(ev.welcomeTransfer.toPubkey);
+          if (!f || !t) throw new LedgerError('NO_ACCOUNT', 'welcome transfer account missing in WAL');
+          f.balance -= BigInt(ev.welcomeTransfer.amount);
+          t.balance += BigInt(ev.welcomeTransfer.amount);
+        }
+        break;
+      }
       case 'player_violation': {
         const s = this.sessions.get(ev.sessionIdHex);
         if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
@@ -197,6 +282,30 @@ export class LedgerService extends LedgerArbitrationMixin {
       case 'session_activate': {
         const s = this.sessions.get(ev.sessionIdHex);
         if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
+        if (s.kind === 'party') {
+          for (const d of ev.debits || []) {
+            const acct = this.accounts.get(d.pubkey);
+            if (!acct) throw new LedgerError('NO_ACCOUNT', `debit account ${d.pubkey} missing in WAL`);
+            acct.balance -= BigInt(d.amount);
+          }
+          s.status = 'active';
+          s.players = ev.players;
+          s.miners = ev.miners;
+          s.params = ev.params;
+          s.totalFee = BigInt(ev.totalFee);
+          s.playerPool = BigInt(ev.playerPool);
+          s.playerPoolInitial = s.playerPool;
+          s.feesCollected = BigInt(ev.feesCollectedAmount);
+          s.seatPubkeys = ev.seatPubkeys;
+          s.feeRecordBytesList = ev.feeRecordBytesList || [];
+          s.genesisHash = ev.genesisHash ? hexToBytes(ev.genesisHash) : null;
+          s.initialStateRoot = ev.initialStateRoot ? hexToBytes(ev.initialStateRoot) : null;
+          s.initialStateHex = ev.initialStateHex || (s.meta && s.meta.initialStateHex) || null;
+          s.activatedAtSeq = ev.seq;
+          s.activatedAtMs = ev.activatedAtMs ?? null;
+          s.rootActivatedAtMs = ev.activatedAtMs ?? null;
+          break;
+        }
         const host = this.accounts.get(s.hostPubkey);
         const hostPk = ev.players[0].pubkey;
         if (!host || host.pubkey !== hostPk) throw new LedgerError('BAD_HOST', 'host account mismatch in WAL');
@@ -228,6 +337,10 @@ export class LedgerService extends LedgerArbitrationMixin {
         s.status = 'cancelled';
         s.escrowRemaining = 0n;
         s.feesCollected = 0n;
+        s.playerPool = 0n;
+        if (s.kind === 'party') {
+          s.poolPayouts = refundList.map((r) => ({ pubkey: r.pubkey, amount: String(r.amount) }));
+        }
         s.refunds = refundList.map((r) => ({ pubkey: r.pubkey, amount: String(r.amount) }));
         s.refundedTotal = (s.refundedTotal || 0n) + BigInt(ev.refundedTotal || 0);
         s.cancelledAtSeq = ev.seq;
@@ -268,20 +381,29 @@ export class LedgerService extends LedgerArbitrationMixin {
         // evidence for audit reference only.
         const refund = isFreeze ? 0n : s.escrowRemaining - BigInt(ev.totalReward);
         if (refund > 0n) {
-          const host = this.accounts.get(s.hostPubkey);
-          if (!host) throw new LedgerError('NO_ACCOUNT', 'host account missing in WAL');
-          host.balance += refund;
+          const refundAcct = this.accounts.get(ev.minerBudgetRefundTo || s.hostPubkey);
+          if (!refundAcct) throw new LedgerError('NO_ACCOUNT', 'host account missing in WAL');
+          refundAcct.balance += refund;
           s.escrowRemaining = 0n;
         } else if (!isFreeze) {
           s.escrowRemaining = 0n;
         }
         s.hostRefund = refund;
+        const poolPayouts = Array.isArray(ev.poolPayouts) ? ev.poolPayouts : [];
+        for (const r of poolPayouts) {
+          const a = this.accounts.get(r.pubkey);
+          if (!a) throw new LedgerError('NO_ACCOUNT', `pool payout account ${r.pubkey} missing in WAL`);
+          a.balance += BigInt(r.amount);
+        }
+        s.playerPool = 0n;
+        s.poolPayouts = poolPayouts.map((r) => ({ pubkey: r.pubkey, amount: String(r.amount) }));
+        s.winnerSeat = ev.winnerSeat !== undefined ? ev.winnerSeat : null;
         s.status = 'settled';
         s.result = ev.result;
         s.settledEpoch = ev.lastEpoch;
         s.settledKey = ev.idempotencyKey;
-        s.feesCollected = BigInt(ev.totalFee);
-        this.feesCollectedTotal += BigInt(ev.totalFee);
+        s.feesCollected = BigInt(ev.platformFee !== undefined ? ev.platformFee : ev.totalFee);
+        this.feesCollectedTotal += s.feesCollected;
         this.settlements.set(ev.idempotencyKey, {
           idempotencyKey: ev.idempotencyKey,
           sessionIdHex: ev.sessionIdHex,
@@ -297,9 +419,14 @@ export class LedgerService extends LedgerArbitrationMixin {
           endBlockPreimage: ev.endBlockPreimage || null,
           headerCount: ev.headerCount,
           settledAtSeq: ev.seq,
+          winnerSeat: s.winnerSeat,
+          poolPayouts: s.poolPayouts,
         });
         break;
       }
+      case 'session_continue':
+        this._applySessionContinue(ev);
+        break;
       default:
         throw new LedgerError('WAL_CORRUPT', `unknown WAL event type ${ev.type}`);
     }
@@ -363,15 +490,61 @@ export class LedgerService extends LedgerArbitrationMixin {
   requestSession({
     hostPubkey, rulesHash, rewardBudget = 0n, feeCreate = 10n, feeJoin = 5n, escrowRef = '', nowMs = null,
     sessionId: requestedSessionId = null,
+    kind = 'duel', funderPubkey = null, stakePerPlayer = 0n, seatCount = null, seatIsBot = null,
+    expectedFeeNonces = null, plannedPubkeys = null, meta = null, rootMatchId = null,
   }) {
     const host = normPubkey(hostPubkey);
     if (!this.accounts.has(host)) throw new LedgerError('NO_ACCOUNT', 'host account does not exist');
     const rules = toBytes32(rulesHash, 'rulesHash');
     const budget = toAmount(rewardBudget, 'rewardBudget');
     const fc = toAmount(feeCreate, 'feeCreate');
-    const fj = toAmount(feeJoin, 'feeJoin');
+    let fj = toAmount(feeJoin, 'feeJoin');
+    const isParty = kind === 'party';
+    let funder = host;
+    let stake = 0n;
+    let n = 2;
+    let seatBots = [];
+    let nonces = [];
+    let planned = [];
     const h = this.accounts.get(host);
-    if (h.balance < budget + fc) throw new LedgerError('INSUFFICIENT_BALANCE', 'host cannot cover reward budget + create fee');
+    if (isParty) {
+      if (funderPubkey === null || funderPubkey === undefined) throw new LedgerError('BAD_FUNDER', 'funderPubkey required for party sessions');
+      funder = normPubkey(funderPubkey);
+      const f = this.accounts.get(funder);
+      if (!f) throw new LedgerError('NO_ACCOUNT', 'funder account does not exist');
+      stake = toAmount(stakePerPlayer, 'stakePerPlayer');
+      if (stake <= 0n) throw new LedgerError('BAD_AMOUNT', 'stakePerPlayer must be positive');
+      n = Number(seatCount);
+      if (!Number.isInteger(n) || n < 2 || n > 8) throw new LedgerError('BAD_SEATS', 'seatCount must be an integer 2..8');
+      if (!Array.isArray(plannedPubkeys)) throw new LedgerError('BAD_PLAYERS', 'plannedPubkeys required');
+      const R = plannedPubkeys.length;
+      if (!Number.isInteger(R) || R < 1 || R > 8 || R > n) throw new LedgerError('BAD_PLAYERS', 'plannedPubkeys length must be 1..8 and <= seatCount');
+      planned = plannedPubkeys.map((pk) => normPubkey(pk));
+      if (planned[0] !== host) throw new LedgerError('BAD_HOST', 'plannedPubkeys[0] must be the host pubkey');
+      if (new Set(planned).size !== R) throw new LedgerError('BAD_PLAYERS', 'plannedPubkeys must be distinct');
+      if (!Array.isArray(expectedFeeNonces) || expectedFeeNonces.length !== R) throw new LedgerError('BAD_FIELD', 'expectedFeeNonces length must equal plannedPubkeys');
+      nonces = expectedFeeNonces.map((x) => Number(x));
+      for (const x of nonces) {
+        if (!Number.isInteger(x) || x < 0 || x > 0xffffffff) throw new LedgerError('BAD_FIELD', 'expectedFeeNonces must be u32 integers');
+      }
+      if (!Array.isArray(seatIsBot) || seatIsBot.length !== n) throw new LedgerError('BAD_SEATS', 'seatIsBot length must equal seatCount');
+      seatBots = seatIsBot.map((b) => b === true);
+      for (let i = 0; i < n; i += 1) {
+        if (seatBots[i] !== (i >= R)) throw new LedgerError('BAD_SEATS', 'seatIsBot must be false for human seats then true for bots');
+      }
+      if (f.balance < budget) throw new LedgerError('INSUFFICIENT_BALANCE', 'funder cannot cover reward budget');
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new LedgerError('BAD_FIELD', 'party meta object required');
+      const slots = meta.minerSlots;
+      if (!Array.isArray(slots) || slots.length !== 4 || !slots.every((slot, i) => slot && Number(slot.id) === i)) {
+        throw new LedgerError('BAD_FIELD', 'meta.minerSlots must have ids 0..3');
+      }
+      fj = 0n;
+      // Party: the host only pre-pays their own stake + create fee; the miner budget is funded by
+      // the bank treasury (funderPubkey), never by the host's personal balance.
+      if (h.balance < stake + fc) throw new LedgerError('INSUFFICIENT_BALANCE', 'host cannot cover stake + create fee');
+    } else if (h.balance < budget + fc) {
+      throw new LedgerError('INSUFFICIENT_BALANCE', 'host cannot cover reward budget + create fee');
+    }
     let sessionId;
     if (requestedSessionId === null || requestedSessionId === undefined) {
       sessionId = new Uint8Array(crypto.randomBytes(16));
@@ -389,12 +562,161 @@ export class LedgerService extends LedgerArbitrationMixin {
     }
     const sessionIdHex = bytesToHex(sessionId);
     const createdMs = normalizeNowMs(nowMs);
-    this._commit({
+    const event = {
       type: 'session_request', sessionIdHex, hostPubkey: host, rulesHash: bytesToHex(rules),
       escrowRef: String(escrowRef || ''), rewardBudget: amountStr(budget), feeCreate: amountStr(fc), feeJoin: amountStr(fj),
       createdAtMs: createdMs,
-    });
+    };
+    if (isParty) {
+      const R = planned.length;
+      Object.assign(event, {
+        kind: 'party', funderPubkey: funder, stakePerPlayer: amountStr(stake), seatCount: n, seatIsBot: seatBots,
+        seatPubkeys: planned.concat(new Array(n - R).fill(null)), outcomeCommit: true,
+        expectedFeeNonces: nonces, plannedPubkeys: planned, meta: JSON.parse(JSON.stringify(meta)),
+        rootMatchId: rootMatchId || ('chain-' + sessionIdHex),
+      });
+    }
+    this._commit(event);
     return { ok: true, ...sessionView(this.sessions.get(sessionIdHex)) };
+  }
+
+  // ------------------------------------------------------------------
+  // ChainBank bank primitives: treasury meta, transfers, key bindings, pending party submissions
+  // ------------------------------------------------------------------
+
+  ensureBankMeta({ funderPubkey, initialMint = 0n } = {}) {
+    const pk = normPubkey(funderPubkey);
+    const mint = toAmount(initialMint, 'initialMint');
+    if (this.bankFunderPubkey) {
+      if (this.bankFunderPubkey !== pk) throw new LedgerError('TREASURY_KEY_MISMATCH', 'bank funder pubkey mismatch');
+      return { ok: true, created: false, funderPubkey: pk };
+    }
+    if (this.accounts.has(pk)) throw new LedgerError('ACCOUNT_EXISTS', 'bank funder account already exists');
+    this._commit({ type: 'bank_meta_init', funderPubkey: pk, initialMint: amountStr(mint) });
+    return { ok: true, created: true, funderPubkey: pk };
+  }
+
+  bankTransfer({ fromPubkey, toPubkey, amount, claimKey = null, playerId = null, reason = '' } = {}) {
+    const from = normPubkey(fromPubkey);
+    const to = normPubkey(toPubkey);
+    const amt = toAmount(amount, 'amount');
+    if (amt <= 0n) throw new LedgerError('BAD_AMOUNT', 'transfer amount must be positive');
+    const fa = this.accounts.get(from);
+    if (!fa) throw new LedgerError('NO_ACCOUNT', 'from account does not exist');
+    const ta = this.accounts.get(to);
+    if (!ta) throw new LedgerError('NO_ACCOUNT', 'to account does not exist');
+    const ck = claimKey === null || claimKey === undefined || claimKey === '' ? null : String(claimKey);
+    if (ck && this.bankClaims.has(ck)) return { ok: true, duplicate: true, from, to, amount: amountStr(amt) };
+    if (fa.balance < amt) throw new LedgerError('INSUFFICIENT_BALANCE', 'insufficient balance for bank transfer');
+    this._commit({
+      type: 'bank_transfer', fromPubkey: from, toPubkey: to, amount: amountStr(amt), claimKey: ck,
+      playerId: playerId === null || playerId === undefined ? null : String(playerId),
+      reason: String(reason || ''), atMs: Date.now(),
+    });
+    return { ok: true, duplicate: false, from, to, amount: amountStr(amt) };
+  }
+
+  bindAccountKey({
+    playerId, chainPubkey, nowMs = null, cooldownMs = 0, welcomeGrant = 0n, funderPubkey = null,
+  } = {}) {
+    const pid = String(playerId ?? '').trim();
+    if (!pid) throw new LedgerError('BAD_FIELD', 'playerId required');
+    const pk = normPubkey(chainPubkey);
+    const ts = normalizeNowMs(nowMs);
+    const cd = normalizeTtlMs(cooldownMs, 'cooldownMs');
+    const wg = toAmount(welcomeGrant, 'welcomeGrant');
+    const existing = this.accountBindings.get(pid) || null;
+    if (existing === pk) {
+      return { ok: true, duplicate: true, rebound: false, chainPubkey: pk, welcomeGranted: '0', account: cloneAccount(this.accounts.get(pk)) };
+    }
+    const owner = this.bindingOwners.get(pk);
+    if (owner && owner !== pid) throw new LedgerError('KEY_ALREADY_BOUND', 'chainPubkey already bound to another player');
+    if (existing) {
+      const meta = this.accountBindingMeta.get(pid) || { chainPubkey: existing, boundAtMs: 0 };
+      if (ts - Number(meta.boundAtMs || 0) < cd) {
+        throw new LedgerError('KEY_REBIND_BLOCKED', 'key rebind cooldown active');
+      }
+      for (const s of this.sessions.values()) {
+        if (s.status !== 'pending' && s.status !== 'active') continue;
+        const holds = (s.plannedPubkeys || []).includes(existing)
+          || (s.seatPubkeys || []).includes(existing)
+          || (s.players || []).some((p) => p && p.pubkey === existing)
+          || s.hostPubkey === existing
+          || s.funderPubkey === existing;
+        if (holds) throw new LedgerError('KEY_REBIND_BLOCKED', 'old key is locked by a pending or active session');
+      }
+    }
+    const accountExists = this.accounts.has(pk);
+    let welcomeTransfer = null;
+    let granted = 0n;
+    if (!accountExists && wg > 0n && funderPubkey !== null && funderPubkey !== undefined) {
+      const fpk = normPubkey(funderPubkey);
+      const f = this.accounts.get(fpk);
+      if (f && f.balance >= wg) {
+        welcomeTransfer = { fromPubkey: fpk, toPubkey: pk, amount: amountStr(wg) };
+        granted = wg;
+      }
+    }
+    this._commit({
+      type: 'bank_account_bind', playerId: pid, chainPubkey: pk, previousPubkey: existing,
+      boundAtMs: ts, createAccountBalance: accountExists ? null : '0', welcomeTransfer,
+    });
+    return {
+      ok: true, duplicate: false, rebound: !!existing, chainPubkey: pk,
+      welcomeGranted: granted.toString(), account: cloneAccount(this.accounts.get(pk)),
+    };
+  }
+
+  recordPendingMinerKey(sessionId, { minerId, pubkeyHex } = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
+    const s = this.sessions.get(sid);
+    if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
+    if (s.status !== 'pending') throw new LedgerError('BAD_STATUS', `session is ${s.status}`);
+    const mid = Number(minerId);
+    const slots = s.meta && Array.isArray(s.meta.minerSlots) ? s.meta.minerSlots : [];
+    if (!Number.isInteger(mid) || !slots.some((m) => m && Number(m.id) === mid)) {
+      throw new LedgerError('BAD_MINERS', 'minerId not in session minerSlots');
+    }
+    const pk = normPubkey(pubkeyHex);
+    if ((s.plannedPubkeys || []).includes(pk)) throw new LedgerError('BAD_MINERS', 'miner pubkey must differ from player pubkeys');
+    if (s.funderPubkey && pk === s.funderPubkey) throw new LedgerError('BAD_MINERS', 'miner pubkey must differ from funder');
+    const existing = (s.pendingMinerKeys || {})[String(mid)];
+    if (existing) {
+      if (existing === pk) return { ok: true, duplicate: true };
+      throw new LedgerError('MINER_KEY_LOCKED', 'miner key already locked for this slot');
+    }
+    for (const [k, v] of Object.entries(s.pendingMinerKeys || {})) {
+      if (v === pk) throw new LedgerError('MINER_KEY_LOCKED', `miner pubkey already used by slot ${k}`);
+    }
+    this._commit({ type: 'session_miner_key', sessionIdHex: sid, minerId: mid, pubkeyHex: pk });
+    return { ok: true, duplicate: false };
+  }
+
+  recordPendingFeeRecord(sessionId, { pid, feeRecordHex } = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
+    const s = this.sessions.get(sid);
+    if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
+    if (s.status !== 'pending') throw new LedgerError('BAD_STATUS', `session is ${s.status}`);
+    if (s.kind !== 'party') throw new LedgerError('BAD_FIELD', 'fee submit only applies to party sessions');
+    let raw = null;
+    if (typeof feeRecordHex === 'string') {
+      try { raw = hexToBytes(feeRecordHex); } catch { raw = null; }
+    } else if (feeRecordHex instanceof Uint8Array) {
+      raw = feeRecordHex;
+    }
+    if (!raw) throw new LedgerError('BAD_FEE_RECORD', 'feeRecordHex required');
+    let decoded;
+    try { decoded = decodeFeeRecord(raw); } catch (err) { throw new LedgerError('BAD_FEE_RECORD', err.message); }
+    const rec = { ...decoded, bytes: raw };
+    const { idx } = validatePartyFeeRecord(s, pid, rec);
+    const hex = bytesToHex(raw);
+    const existing = (s.pendingFeeRecords || {})[String(idx)];
+    if (existing) {
+      if (existing === hex) return { ok: true, duplicate: true };
+      throw new LedgerError('FEE_ALREADY_SUBMITTED', 'a different fee record was already submitted for this pid');
+    }
+    this._commit({ type: 'session_fee_submit', sessionIdHex: sid, pid: idx, feeRecordHex: hex });
+    return { ok: true, duplicate: false };
   }
 
   /**
@@ -402,12 +724,78 @@ export class LedgerService extends LedgerArbitrationMixin {
    * the host's reward budget into escrow, and records the 4 miners (id + pubkey).
    */
   activateSession(sessionId, {
-    players, miners, params, genesisHash = null, initialStateRoot = null, nowMs = null,
+    players, miners, params, genesisHash = null, initialStateRoot = null, nowMs = null, initialStateHex = null,
   }) {
     const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
     const s = this.sessions.get(sid);
     if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
     if (s.status !== 'pending') throw new LedgerError('BAD_STATUS', `session is ${s.status}`);
+    if (s.kind === 'party') {
+      const R = (s.plannedPubkeys || []).length;
+      const N = s.seatCount;
+      if (!Array.isArray(players) || players.length !== R) throw new LedgerError('BAD_PLAYERS', `exactly ${R} players required`);
+      const normalizedPlayers = [];
+      const feeRecordBytesList = [];
+      for (let i = 0; i < R; i += 1) {
+        const p = players[i];
+        if (!p || p.playerId !== i) throw new LedgerError('BAD_PLAYERS', `player slot ${i} required`);
+        const pk = normPubkey(p.pubkey);
+        if (pk !== s.plannedPubkeys[i]) throw new LedgerError('BAD_FEE_RECORD', `player ${i} pubkey differs from planned pubkey`);
+        const acct = this.accounts.get(pk);
+        if (!acct) throw new LedgerError('NO_ACCOUNT', `player ${i} account does not exist`);
+        if (pk === s.funderPubkey) throw new LedgerError('BAD_PLAYERS', 'player cannot use the treasury pubkey');
+        const rec = p.feeRecord;
+        const { expectedAmount } = validatePartyFeeRecord(s, i, rec);
+        if (acct.balance < expectedAmount) throw new LedgerError('INSUFFICIENT_BALANCE', `player ${i} cannot cover fee`);
+        normalizedPlayers.push({ playerId: i, pubkey: pk, feeNonce: rec.nonce, feeAmount: amountStr(expectedAmount) });
+        feeRecordBytesList.push(bytesToHex(rec.bytes));
+      }
+      if (new Set(normalizedPlayers.map((p) => p.pubkey)).size !== R) throw new LedgerError('BAD_PLAYERS', 'players must be distinct');
+      if (!Array.isArray(miners) || miners.length !== 4) throw new LedgerError('BAD_MINERS', 'exactly 4 miners required');
+      const ids = new Set();
+      const pks = new Set();
+      const normMiners = miners.map((m) => {
+        const id = Number(m.id);
+        if (!Number.isInteger(id) || id < 0 || id > 255 || ids.has(id)) throw new LedgerError('BAD_MINERS', 'miner ids must be distinct 0..255');
+        ids.add(id);
+        const pk = normPubkey(m.pubkey);
+        if (pks.has(pk)) throw new LedgerError('BAD_MINERS', 'duplicate miner pubkey');
+        if (normalizedPlayers.some((p) => p.pubkey === pk) || pk === s.funderPubkey) {
+          throw new LedgerError('BAD_MINERS', 'player or treasury cannot be a miner');
+        }
+        if (!this.accounts.get(pk)) throw new LedgerError('NO_ACCOUNT', `miner ${id} account missing`);
+        pks.add(pk);
+        return { id, pubkey: pk };
+      });
+      const funder = this.accounts.get(s.funderPubkey);
+      if (!funder) throw new LedgerError('NO_ACCOUNT', 'funder account missing');
+      if (funder.balance < s.rewardBudget) throw new LedgerError('INSUFFICIENT_BALANCE', 'funder cannot cover reward budget');
+      if (!params || params.commitReveal !== true || params.turnBased !== false) {
+        throw new LedgerError('BAD_PARAMS', 'party sessions require commitReveal=true and turnBased=false');
+      }
+      const gh = genesisHash ? toBytes32(genesisHash, 'genesisHash') : null;
+      const isr = initialStateRoot ? toBytes32(initialStateRoot, 'initialStateRoot') : null;
+      if (s.meta && s.meta.initialStateRootHex && bytesToHex(isr || new Uint8Array(0)) !== s.meta.initialStateRootHex.toLowerCase()) {
+        throw new LedgerError('INITIAL_STATE_ROOT_MISMATCH', 'initialStateRoot does not match session request');
+      }
+      const playerPool = s.stakePerPlayer * BigInt(R);
+      const totalFee = s.feeCreate + playerPool;
+      const debits = normalizedPlayers.map((p) => ({ pubkey: p.pubkey, amount: p.feeAmount }));
+      debits.push({ pubkey: s.funderPubkey, amount: s.rewardBudget.toString() });
+      const seatPubkeys = normalizedPlayers.map((p) => p.pubkey).concat(new Array(N - R).fill(null));
+      const activatedMs = normalizeNowMs(nowMs);
+      this._commit({
+        type: 'session_activate', sessionIdHex: sid, players: normalizedPlayers, miners: normMiners,
+        params: JSON.parse(JSON.stringify(params)),
+        genesisHash: gh ? bytesToHex(gh) : null,
+        initialStateRoot: isr ? bytesToHex(isr) : null,
+        activatedAtMs: activatedMs,
+        debits, totalFee: totalFee.toString(), playerPool: playerPool.toString(),
+        feesCollectedAmount: s.feeCreate.toString(), seatPubkeys, feeRecordBytesList,
+        initialStateHex: initialStateHex || (s.meta && s.meta.initialStateHex) || null,
+      });
+      return { ok: true, ...sessionView(this.sessions.get(sid)) };
+    }
     if (!Array.isArray(players) || players.length !== 2) throw new LedgerError('BAD_PLAYERS', 'exactly 2 players required');
     const normalizedPlayers = [];
     for (let i = 0; i < 2; i += 1) {
@@ -478,7 +866,8 @@ export class LedgerService extends LedgerArbitrationMixin {
     if (s.status === 'pending') throw new LedgerError('BAD_STATUS', 'session not active');
     if (s.status === 'cancelled') throw new LedgerError('BAD_STATUS', 'session is cancelled');
     const pid = Number(playerId);
-    if (pid !== 0 && pid !== 1) throw new LedgerError('BAD_PLAYERS', 'playerId must be 0 or 1');
+    const maxPid = s.kind === 'party' ? ((s.players && s.players.length) || (s.plannedPubkeys || []).length) : 2;
+    if (!Number.isInteger(pid) || pid < 0 || pid >= maxPid) throw new LedgerError('BAD_PLAYERS', `playerId must be in 0..${maxPid - 1}`);
     if (s.players.length && !s.players.some((p) => p.playerId === pid)) {
       throw new LedgerError('BAD_PLAYERS', `player ${pid} not in session`);
     }
@@ -529,15 +918,29 @@ export class LedgerService extends LedgerArbitrationMixin {
     const ts = normalizeNowMs(nowMs);
     const refunds = [];
     if (s.status === 'active') {
-      const hostPk = s.hostPubkey;
-      const p1Pk = s.players[1] && s.players[1].pubkey;
-      const host = this.accounts.get(hostPk);
-      const p1 = p1Pk ? this.accounts.get(p1Pk) : null;
-      if (!host) throw new LedgerError('NO_ACCOUNT', 'host account missing for refund');
-      if (!p1) throw new LedgerError('NO_ACCOUNT', 'player1 account missing for refund');
-      const hostRefund = s.escrowRemaining + s.feeCreate;
-      if (hostRefund > 0n) refunds.push({ pubkey: hostPk, amount: hostRefund.toString() });
-      if (s.feeJoin > 0n) refunds.push({ pubkey: p1Pk, amount: s.feeJoin.toString() });
+      if (s.kind === 'party') {
+        for (const pk of s.seatPubkeys || []) {
+          if (pk != null && s.stakePerPlayer > 0n) refunds.push({ pubkey: pk, amount: s.stakePerPlayer.toString() });
+        }
+        const hostPk = s.players[0] && s.players[0].pubkey;
+        if (s.feeCreate > 0n && hostPk) refunds.push({ pubkey: hostPk, amount: s.feeCreate.toString() });
+        const funderPk = s.funderPubkey || s.hostPubkey;
+        if (s.escrowRemaining > 0n) refunds.push({ pubkey: funderPk, amount: s.escrowRemaining.toString() });
+        const total = refunds.reduce((acc, r) => acc + BigInt(r.amount), 0n);
+        if (total !== s.playerPool + s.feeCreate + s.escrowRemaining) {
+          throw new LedgerError('BAD_REFUND_TOTAL', 'party cancel refunds do not cover escrow liabilities');
+        }
+      } else {
+        const hostPk = s.hostPubkey;
+        const p1Pk = s.players[1] && s.players[1].pubkey;
+        const host = this.accounts.get(hostPk);
+        const p1 = p1Pk ? this.accounts.get(p1Pk) : null;
+        if (!host) throw new LedgerError('NO_ACCOUNT', 'host account missing for refund');
+        if (!p1) throw new LedgerError('NO_ACCOUNT', 'player1 account missing for refund');
+        const hostRefund = s.escrowRemaining + s.feeCreate;
+        if (hostRefund > 0n) refunds.push({ pubkey: hostPk, amount: hostRefund.toString() });
+        if (s.feeJoin > 0n) refunds.push({ pubkey: p1Pk, amount: s.feeJoin.toString() });
+      }
     }
     const refundedTotal = refunds.reduce((acc, r) => acc + BigInt(r.amount), 0n);
     const cleanReason = String(reason ?? 'cancelled').trim().slice(0, 200) || 'cancelled';
@@ -549,6 +952,153 @@ export class LedgerService extends LedgerArbitrationMixin {
       ok: true, duplicate: false, seq: ev.seq, session: sessionView(s),
       refunds: (s.refunds || []).map((r) => ({ ...r })), refundedTotal: (s.refundedTotal || 0n).toString(),
     };
+  }
+
+  /**
+   * Continue (migrate) an active party session onto a brand-new chain/miner committee in ONE
+   * atomic `session_continue` WAL event: pays the old chain's actual block producers from the old
+   * escrow, refunds the unspent old miner budget to the treasury, closes the old session as
+   * `'continued'` with all liabilities zeroed, and opens the new active session carrying the full
+   * playerPool / platform-fee / seat mapping with zero re-charge to players. The caller (ChainBank)
+   * has already replayed the old chain prefix and computed the new genesis hash + state root.
+   */
+  continueSession(oldSessionId, {
+    newSessionId, newMiners, newParams, newGenesisHash, newInitialStateRoot, newInitialStateHex,
+    prevCredits, newRewardBudget, newMeta, nowMs = null,
+  } = {}) {
+    const oldSid = typeof oldSessionId === 'string' ? oldSessionId.toLowerCase() : bytesToHex(oldSessionId);
+    const s = this.sessions.get(oldSid);
+    if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
+    if (s.kind !== 'party') throw new LedgerError('BAD_KIND', 'only party sessions can continue');
+    if (s.status !== 'active') throw new LedgerError('BAD_STATUS', `session is ${s.status}`);
+    if (s.continuedToSessionId) throw new LedgerError('BAD_STATUS', 'session already continued');
+    let newSid;
+    if (newSessionId instanceof Uint8Array) {
+      if (newSessionId.length !== 16) throw new LedgerError('BAD_SESSION_ID', 'newSessionId must be 16 bytes');
+      newSid = bytesToHex(newSessionId);
+    } else {
+      if (typeof newSessionId !== 'string' || !/^[0-9a-fA-F]{32}$/.test(newSessionId)) throw new LedgerError('BAD_SESSION_ID', 'newSessionId must be 32 hex chars');
+      newSid = newSessionId.toLowerCase();
+    }
+    if (newSid === oldSid || this.sessions.has(newSid)) throw new LedgerError('SESSION_EXISTS', 'newSessionId already exists');
+    if (!Array.isArray(newMiners) || newMiners.length !== 4) throw new LedgerError('BAD_MINERS', 'exactly 4 new miners required');
+    const seenIds = new Set();
+    const seenPks = new Set();
+    const payerPks = new Set([...(s.plannedPubkeys || []), ...(s.players || []).map((p) => p.pubkey), s.funderPubkey].filter(Boolean));
+    const normNewMiners = newMiners.map((m) => {
+      const id = Number(m && m.id);
+      if (!Number.isInteger(id) || id < 0 || id > 3 || seenIds.has(id)) throw new LedgerError('BAD_MINERS', 'new miner ids must be 0,1,2,3');
+      seenIds.add(id);
+      const pk = normPubkey(m.pubkey);
+      if (seenPks.has(pk)) throw new LedgerError('BAD_MINERS', 'duplicate new miner pubkey');
+      if (payerPks.has(pk)) throw new LedgerError('BAD_MINERS', 'new miner pubkey overlaps player/treasury');
+      seenPks.add(pk);
+      return { id, pubkey: pk };
+    }).sort((a, b) => a.id - b.id);
+    for (let i = 0; i < 4; i += 1) if (!seenIds.has(i)) throw new LedgerError('BAD_MINERS', 'new miner ids must be 0,1,2,3');
+    if (!newParams || typeof newParams !== 'object' || newParams.commitReveal !== true || newParams.turnBased !== false) {
+      throw new LedgerError('BAD_PARAMS', 'newParams must be a party params object');
+    }
+    const oldMinerPks = new Set((s.miners || []).map((m) => m.pubkey));
+    if (!Array.isArray(prevCredits)) throw new LedgerError('BAD_CREDITS', 'prevCredits must be an array');
+    let totalRewardPrev = 0n;
+    const normCredits = prevCredits.map((c) => {
+      const pk = normPubkey(c && c.pubkey);
+      if (!oldMinerPks.has(pk)) throw new LedgerError('BAD_CREDITS', 'prevCredits pubkey is not an old miner');
+      let amt;
+      try { amt = BigInt(c.amount); } catch { throw new LedgerError('BAD_CREDITS', 'prevCredits amount must be an integer'); }
+      if (amt <= 0n) throw new LedgerError('BAD_CREDITS', 'prevCredits amount must be positive');
+      totalRewardPrev += amt;
+      const old = (s.miners || []).find((m) => m.pubkey === pk);
+      return { minerId: old.id, pubkey: pk, epochs: Number(c.epochs || 0), amount: amt.toString() };
+    }).sort((a, b) => a.minerId - b.minerId);
+    if (totalRewardPrev > s.escrowRemaining) throw new LedgerError('INSUFFICIENT_ESCROW', 'prevCredits exceed old escrow');
+    const oldMinerBudgetRefund = s.escrowRemaining - totalRewardPrev;
+    const newBudget = toAmount(newRewardBudget, 'newRewardBudget');
+    const funderPk = s.funderPubkey || s.hostPubkey;
+    const funder = this.accounts.get(funderPk);
+    if (!funder) throw new LedgerError('NO_ACCOUNT', 'funder account missing');
+    if (funder.balance + oldMinerBudgetRefund < newBudget) throw new LedgerError('INSUFFICIENT_BALANCE', 'funder cannot cover new reward budget');
+    const gh = toBytes32(newGenesisHash, 'newGenesisHash');
+    const isr = toBytes32(newInitialStateRoot, 'newInitialStateRoot');
+    if (!newMeta || typeof newMeta !== 'object' || Array.isArray(newMeta)) throw new LedgerError('BAD_FIELD', 'newMeta object required');
+    if (typeof newInitialStateHex !== 'string' || newInitialStateHex.length === 0) throw new LedgerError('BAD_FIELD', 'newInitialStateHex required');
+    const ts = normalizeNowMs(nowMs);
+    const P = s.playerPool;
+    const F = s.feesCollected;
+    const metaCopy = JSON.parse(JSON.stringify(newMeta));
+    const newSession = {
+      sessionIdHex: newSid, funderPubkey: funderPk, hostPubkey: s.hostPubkey, rulesHash: bytesToHex(s.rulesHash),
+      escrowRef: metaCopy.escrowRef || ('chain-bank:' + newSid), rewardBudget: newBudget.toString(),
+      feeCreate: s.feeCreate.toString(), feeJoin: '0', totalFee: (s.feeCreate + P).toString(), playerPool: P.toString(),
+      playerPoolInitial: P.toString(), feesCollected: F.toString(), stakePerPlayer: s.stakePerPlayer.toString(),
+      players: JSON.parse(JSON.stringify(s.players)), miners: JSON.parse(JSON.stringify(normNewMiners)),
+      params: JSON.parse(JSON.stringify(newParams)), genesisHash: bytesToHex(gh), initialStateRoot: bytesToHex(isr),
+      initialStateHex: newInitialStateHex, seatPubkeys: JSON.parse(JSON.stringify(s.seatPubkeys)),
+      seatIsBot: JSON.parse(JSON.stringify(s.seatIsBot)), seatCount: s.seatCount, outcomeCommit: true,
+      parentSessionId: oldSid, rootActivatedAtMs: s.rootActivatedAtMs ?? s.activatedAtMs,
+      rootMatchId: s.rootMatchId || ('chain-' + oldSid), createdAtMs: ts, activatedAtMs: ts, meta: metaCopy,
+      feeRecordBytesList: [...(s.feeRecordBytesList || [])], expectedFeeNonces: [...(s.expectedFeeNonces || [])],
+      plannedPubkeys: [...(s.plannedPubkeys || [])],
+    };
+    const ev = this._commit({
+      type: 'session_continue', sessionIdHex: oldSid, oldSessionIdHex: oldSid, newSessionIdHex: newSid, funderPubkey: funderPk,
+      continuedAtMs: ts, prevCredits: normCredits, totalRewardPrev: totalRewardPrev.toString(),
+      oldMinerBudgetRefund: oldMinerBudgetRefund.toString(), newRewardBudget: newBudget.toString(),
+      newMinerAccounts: normNewMiners.map((m) => m.pubkey).filter((pk) => !this.accounts.has(pk)),
+      newSession,
+    });
+    return {
+      ok: true, seq: ev.seq, oldSession: sessionView(this.sessions.get(oldSid)),
+      session: sessionView(this.sessions.get(newSid)), prevCredits: normCredits,
+    };
+  }
+
+  _applySessionContinue(ev) {
+    const sOld = this.sessions.get(ev.oldSessionIdHex);
+    if (!sOld) throw new LedgerError('NO_SESSION', 'session missing in WAL');
+    for (const c of ev.prevCredits || []) {
+      const a = this.accounts.get(c.pubkey);
+      if (!a) throw new LedgerError('NO_ACCOUNT', `prev credit account ${c.pubkey} missing in WAL`);
+      a.balance += BigInt(c.amount);
+    }
+    const funder = this.accounts.get(ev.funderPubkey);
+    if (!funder) throw new LedgerError('NO_ACCOUNT', 'funder account missing in WAL');
+    funder.balance += BigInt(ev.oldMinerBudgetRefund) - BigInt(ev.newRewardBudget);
+    for (const pk of ev.newMinerAccounts || []) {
+      if (!this.accounts.has(pk)) this.accounts.set(pk, { pubkey: pk, balance: 0n, staked: 0n, reputation: 0 });
+    }
+    const n = ev.newSession;
+    const ns = {
+      sessionId: hexToBytes(n.sessionIdHex), sessionIdHex: n.sessionIdHex, status: 'active',
+      hostPubkey: n.hostPubkey, rulesHash: hexToBytes(n.rulesHash), escrowRef: n.escrowRef,
+      rewardBudget: BigInt(n.rewardBudget), escrowRemaining: BigInt(n.rewardBudget),
+      feeCreate: BigInt(n.feeCreate), feeJoin: BigInt(n.feeJoin), totalFee: BigInt(n.totalFee),
+      feesCollected: BigInt(n.feesCollected), players: JSON.parse(JSON.stringify(n.players)),
+      miners: JSON.parse(JSON.stringify(n.miners)), params: JSON.parse(JSON.stringify(n.params)),
+      genesisHash: hexToBytes(n.genesisHash), initialStateRoot: hexToBytes(n.initialStateRoot),
+      result: null, settledEpoch: null, settledKey: null, playerViolations: [],
+      createdAtSeq: ev.seq, activatedAtSeq: ev.seq, createdAtMs: n.createdAtMs ?? null, activatedAtMs: n.activatedAtMs ?? null,
+      cancelledAtSeq: null, cancelledAtMs: null, cancelReason: null, refunds: [], refundedTotal: 0n, arbitration: null,
+      hostRefund: 0n, kind: 'party', funderPubkey: n.funderPubkey || ev.funderPubkey,
+      stakePerPlayer: BigInt(n.stakePerPlayer), playerPool: BigInt(n.playerPool), playerPoolInitial: BigInt(n.playerPoolInitial),
+      seatPubkeys: [...(n.seatPubkeys || [])], seatIsBot: [...(n.seatIsBot || [])], seatCount: n.seatCount,
+      outcomeCommit: !!n.outcomeCommit, expectedFeeNonces: [...(n.expectedFeeNonces || [])],
+      plannedPubkeys: [...(n.plannedPubkeys || [])], parentSessionId: n.parentSessionId || null,
+      continuedToSessionId: null, continuedAtMs: null, prevMinerCredits: [],
+      rootActivatedAtMs: n.rootActivatedAtMs ?? null, winnerSeat: null, poolPayouts: [],
+      meta: JSON.parse(JSON.stringify(n.meta)), pendingMinerKeys: {}, pendingFeeRecords: {},
+      feeRecordBytesList: [...(n.feeRecordBytesList || [])], initialStateHex: n.initialStateHex,
+      rootMatchId: n.rootMatchId,
+    };
+    this.sessions.set(ev.newSessionIdHex, ns);
+    sOld.status = 'continued';
+    sOld.escrowRemaining = 0n;
+    sOld.playerPool = 0n;
+    sOld.feesCollected = 0n;
+    sOld.continuedToSessionId = ev.newSessionIdHex;
+    sOld.continuedAtMs = ev.continuedAtMs;
+    sOld.prevMinerCredits = JSON.parse(JSON.stringify(ev.prevCredits || []));
   }
 
   /**
@@ -593,6 +1143,7 @@ export class LedgerService extends LedgerArbitrationMixin {
     const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
     const s = this.sessions.get(sid);
     if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
+    if (s.status === 'continued') throw new LedgerError('BAD_STATUS', 'session was continued onto a new chain');
     const raw = endBlock instanceof Uint8Array ? endBlock : null;
     const decoded = raw
       ? decodeEndBlock(raw)
@@ -657,6 +1208,32 @@ export class LedgerService extends LedgerArbitrationMixin {
     if (totalReward > s.escrowRemaining) throw new LedgerError('INSUFFICIENT_ESCROW', 'rewards exceed escrow balance');
     const root = computeRewardsRoot(rewardList.map((r) => ({ minerId: Number(r.minerId), epochs: Number(r.epochs || 0), amount: amountStr(r.amount || 0) })));
     if (!bytesEqual(root, decoded.rewardsRoot)) throw new LedgerError('REWARDS_ROOT_MISMATCH', 'rewards_root does not match payout list');
+    // Party-specific settlement rules (99B EndBlock with outcome commit + pool payout matrix).
+    let poolPayouts = [];
+    let platformFee = amountStr(totalFee);
+    let minerBudgetRefundTo = s.hostPubkey;
+    let winnerSeat = null;
+    if (s.kind === 'party') {
+      if (decoded.outcomeCommit !== true) {
+        throw new LedgerError('OUTCOME_COMMIT_REQUIRED', 'party session requires a 99-byte EndBlock carrying outcome commit + winnerSeat');
+      }
+      if (decoded.result === END_RESULT.NORMAL) {
+        if (!Number.isInteger(decoded.winnerSeat) || decoded.winnerSeat < 0 || decoded.winnerSeat >= s.seatCount) {
+          throw new LedgerError('BAD_WINNER_SEAT', `winnerSeat ${decoded.winnerSeat} out of range for ${s.seatCount} seats`);
+        }
+      }
+      const pool = s.playerPool;
+      if (decoded.result === END_RESULT.NORMAL && s.seatPubkeys[decoded.winnerSeat]) {
+        poolPayouts = [{ pubkey: s.seatPubkeys[decoded.winnerSeat], amount: pool.toString() }];
+      } else {
+        poolPayouts = s.seatPubkeys.filter((pk) => pk != null).map((pk) => ({ pubkey: pk, amount: s.stakePerPlayer.toString() }));
+      }
+      const payoutSum = poolPayouts.reduce((acc, r) => acc + BigInt(r.amount), 0n);
+      if (payoutSum !== pool) throw new LedgerError('BAD_POOL_PAYOUT', 'pool payouts must equal playerPool');
+      platformFee = s.feeCreate.toString();
+      minerBudgetRefundTo = s.funderPubkey || s.hostPubkey;
+      winnerSeat = decoded.winnerSeat === undefined ? null : decoded.winnerSeat;
+    }
     // Header chain continuity (prev_state_root -> new_state_root -> last_block_hash).
     const headerList = headers.map((h) => (h instanceof Uint8Array ? h : hexToBytes(h)));
     if (headerList.length === 0) {
@@ -697,6 +1274,8 @@ export class LedgerService extends LedgerArbitrationMixin {
       totalFee: amountStr(totalFee), totalReward: amountStr(totalReward), credits,
       endBlockHash: incomingHash, endBlockPreimage: bytesToHex(decoded.preimage),
       headerCount: headerList.length,
+      poolPayouts, playerPoolPayoutTotal: s.kind === 'party' ? s.playerPool.toString() : '0',
+      winnerSeat, platformFee, minerBudgetRefundTo,
     });
     return { ok: true, duplicate: false, settlement: this.settlements.get(idemKey) };
   }
@@ -756,4 +1335,31 @@ function buildFeePreimage(sessionId, playerId, kind, amount, nonce) {
   w.fixed(sessionId, 16, 'sessionId');
   w.u8(playerId).u8(kind).u64(amount).u32(nonce);
   return w.finish();
+}
+
+/**
+ * Pure party SessionFeeRecord validator shared by recordPendingFeeRecord and activateSession:
+ * pubkey must be the planned slot pubkey, kind 0 for the host seat (CREATE) / 1 otherwise (JOIN),
+ * amount must equal feeCreate + stakePerPlayer (seat 0) or stakePerPlayer, nonce must match the
+ * expected nonce, and the Ed25519 signature must verify over the session-bound preimage.
+ */
+function validatePartyFeeRecord(s, pid, rec) {
+  const idx = Number(pid);
+  const planned = s.plannedPubkeys || [];
+  if (!Number.isInteger(idx) || idx < 0 || idx >= planned.length) {
+    throw new LedgerError('BAD_FEE_RECORD', `pid ${pid} out of range`);
+  }
+  if (!rec || !rec.bytes || rec.bytes.length !== 109) throw new LedgerError('BAD_FEE_RECORD', 'feeRecord bytes required');
+  if (!(rec.pubkey instanceof Uint8Array) || bytesToHex(rec.pubkey) !== planned[idx]) {
+    throw new LedgerError('BAD_FEE_RECORD', `player ${idx} fee pubkey mismatch`);
+  }
+  const expectedKind = idx === 0 ? 0 : 1;
+  if (rec.kind !== expectedKind) throw new LedgerError('BAD_FEE_RECORD', `player ${idx} fee kind must be ${expectedKind}`);
+  const expectedAmount = idx === 0 ? s.feeCreate + s.stakePerPlayer : s.stakePerPlayer;
+  if (BigInt(rec.amount) !== expectedAmount) throw new LedgerError('BAD_FEE_RECORD', `player ${idx} fee amount mismatch`);
+  if (rec.nonce !== (s.expectedFeeNonces || [])[idx]) throw new LedgerError('BAD_FEE_RECORD', `player ${idx} fee nonce mismatch`);
+  if (!verifyFeeRecord(rec, s.sessionId, idx, (pub, pre, sig) => verifyBytes(pub, pre, sig))) {
+    throw new LedgerError('BAD_FEE_SIG', `player ${idx} fee record signature invalid`);
+  }
+  return { idx, expectedAmount };
 }

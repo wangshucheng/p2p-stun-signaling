@@ -150,3 +150,33 @@
 - 房主**离开或超时**（`host-changed`）会迁移权威状态：新房主客户端从 `_onHostChangedInParty` 取自己 `OnlineGuestSession.state`，经 `buildHostMigrationState(state, {departedHostId})` 校验并把旧房主座位转成机器人托管（`isBot=true`、名加 `(托管)`，新快照不做 `hostId` 在座要求，观战者转任房主也能主持），然后以 `restoreState` 新建 `OnlineHostSession` 并继续留在派对视图；`_attachSession` 会把迁移后的状态写入新检查点。其余访客保持派对视图等待新房主广播 `sync`（收到即继续并提示「新房主已接管」），3 秒内无接管才回大厅提示。房主**刷新**仍在 45s 宽限内凭原令牌恢复：优先服务器检查点，其次 ≥2 访客共识且更新时的快照（见上节）。
 - 房主刷新恢复的信任边界：正常路径下检查点由上一段房主会话自己写入、仅房主可读写，单个访客伪造的快照（哪怕 `lastEventId` 极大）无法覆盖它；访客快照只有在 ≥2 名不同成员提交同一份且严格更新时才可能替代检查点，且仍经 `isValidRestoreState` 结构 + 语义校验。残余边界仅剩：检查点因故不可用（例如极短时间窗内连续崩溃且未冲刷）且恰好只有 1 名访客应答时，回退到旧的单应答信任模型；这是休闲 P2P 互信范围内的取舍，不适用于强防作弊竞技。房主恢复失败时停留在房间大厅，不会卡死。
 - 访客刷新恢复只覆盖“页面刷新/短时间重连”：`peerId` 与令牌由服务端保留，但超过 `peerStaleMs`（45s）仍无 `/api/session` 或轮询到达的成员会被清理并触发托管。
+---
+
+## 7. 链原生统一派对架构（默认运行模式）
+
+> 2026-12-25 起，普通页面（无 URL 参数）不再是上面的“房主权威 `OnlineHostSession` + 被动同步”模型，而是 **链原生统一派对**：4 矿工 3-of-4 共识 + `PartyEngine` 直接执行棋盘与 9 个小游戏，`ChainBank` 在服务端自动派奖/记账。第 1–6 节保留为 `?chain=0` 回退模式的架构说明。
+
+### 7.1 分层
+
+| 层 | 模块 | 职责 |
+| --- | --- | --- |
+| 浏览器主线程 | `public/js/main.js`、`public/js/game/chain-party-session.js`、`public/js/ui/{home,lobby,party}.js` | 默认分发到 `ChainPartySession`；展示 `已确认 epoch / 本地预测帧 / 链延迟 / 独立矿工数 / 补位数` 徽标；采集本机玩家输入与本地小游戏渲染预测 overlay（60fps），收到已确认区块后以服务端同构 `PartyEngine` 重放状态根对齐 |
+| 浏览器 Chain Worker | `public/js/chain-party-worker.js`、`src/chain/party-worker-core.js`、`party-router.js`、`party-engine.js`、`party-payload.js` | 每个页面最多一个 module Worker；Worker 内为本页每个矿工（原生 peer 1 席或房主补位多席）建立独立 `MinerRuntime` + `MeshChainTransport` + `VirtualMinerMesh`，`endpointKey`（`m:<peer>:s<id>` / `m:<host>:local:<id>`，续链加 `:r<gen>`）在 `MinerBusRouter` 内唯一路由分片；玩家链私钥 seed 由主线程经 `postMessage` 只发给本页 Worker，签名在 Worker 内完成，**私钥不出 Worker**，广播/错误/统计中不回传密钥材料 |
+| 共识与执行内核 | `src/chain/consensus*.js`、`protocol.js`、`client.js`、`verify-cache.js`、`src/shared/game-core.js`、`src/shared/minigames/*.js`、`bot-policy.js` | N 玩家（`playerCount` 1..8）共识泛化；`PartyEngine` 以纯 JSON `PartyState`（11 字段：`v, seatMap, logicFrame, turnFrames, rngS, mgQueue, mgSim, maxEpochs, botDelayFrames, turnTimeoutFrames, core`）确定性执行，状态根为 canonical JSON 精确 IEEE-754 字节的 BLAKE3；每 epoch `k=24` 逻辑帧 commit-reveal 产出区块与 99B `EndBlock`（`outcomeCommit/winnerSeat`，与 95B Duel 证书按长度模 65 分流） |
+| 服务端 ChainBank | `src/server/chain-bank.js`、`http-app.js`、`config.js` | 房间内链会话协调（`session/request`、绑钥、`miner-key`、`submit-fee`、`activate`、`blocks`/`sync-blocks`、`settle`、`continue-prepare`/`continue`、`cancel`）、profile 白名单参数校验、独立重放校验、WAL 记账与天梯记录；定时 30s TTL sweep 与轻量房间消息广播 |
+| 持久化 | `data/chain-bank.wal.jsonl`、`data/chain-bank-treasury.json`、`data/identities.json`、`data/ladder.json` | `LedgerService` 事件溯源 JSONL WAL（追加写、重启重放）；金库 Ed25519 密钥文件与 WAL 的 `bankFunderPubkey` 绑定；`ChainBank` 启动时先回放 WAL 再恢复 `room → active session` 索引 |
+
+### 7.2 会话生命周期与白名单 profile
+
+- `ChainBank` 生成/校验 `sessionId`、`seed`、初始 `PartyState` 与params；角色至少 1 名真人、2–8 座位（bot 在后）。
+- 会话参数与 whitelist profile：`session/request` 仅接受 `online`（`wcMs=180, wrMs=180, proposeTimeoutMs=300, voteTimeoutMs=300, heartbeatTimeoutMs=1500`）与 `online-far`（`wcMs/wrMs=350, propose=600, vote=600, heartbeat=2500`）两档，公共参数 `k=24, maxView=3, commitReveal=true, turnBased=false, tExecMs=80, marginMs=30`，`rewardPerEpoch` 强制取服务端 `chainBank.rewardPerEpoch` 配置。`PARTY_PROFILES.local`（`wcMs/wrMs=300, propose=450, vote=450, heartbeat=2000, rewardPerEpoch=0`）仅用于非托管本地链原派对/确定性工具，`session/request` 传入 `local` 会返回 `400 BAD_PROFILE`，不入托管派奖。
+- 托管与结算：`session/request` 要求房主（座位 0）+ 其他在线非观战真人按 `playerId` 排序排座，真人至少 1 人、总座位 2..8（其余为 bot），且所有真人已绑链公钥；激活（4 个矿工公钥与全部真人手续费签名齐备）时一次性扣款：房主付 `stakePerPlayer + feeCreate`，其余真人各付 `stakePerPlayer` 构成 `playerPool = 真人数 × stakePerPlayer`，奖励预算 `rewardBudget = rewardPerEpoch × maxEpochs` 由银行金库（`funderPubkey`）出资；余额不足时激活失败。`settle` 校验 `EndBlock` 的 ≥3 矿工签名与 `totalFee`、逐块重放 `blocks`（`PartyEngine` 状态根与 `lastBlockHash` 一致）、终局结果与 `winnerSeat` 一致，随后原子入账：真人冠军得全部 `playerPool`；bot 夺冠或平局时 `playerPool` 按每名真人原质押退回；`feeCreate` 计入平台费用 `feesCollected`（不返还、不进奖池）；矿工奖励按提案计数 × `rewardPerEpoch` 并校验 `rewardsRoot`，未用完的奖励预算退回金库；`frozen` 冻结结算不向矿工入账、不派奖，奖励托管锁定待仲裁。
+- 续链：仅当前房主可触发。`continue-prepare` 验证已有连续前缀（未终局）并生成 `continuationGen+1` 的新矿工槽位；`continue` 以单条复合 WAL 事件把旧会话置 `continued`、按实际出块给旧矿工结清 `prevCredits`、未用旧奖励预算退回金库，金库再为新会话出资新 `rewardBudget`，并以当前已确认状态为新初态直接转 `active`，完整结转玩家 `playerPool`/平台费/座位映射（不重复扣款，同一 `rootMatchId` 家族，天梯幂等不双记）。
+- 取消与过期：`cancel` 仅可手动取消 `pending` 会话（尚未扣款），`active` 返回 `409 ACTIVE_CANCEL_DISABLED`；`_sweep` 每 30s 按 `pendingTtlMs`/`activeTtlMs` 过期清理，`active` 过期退还全部真人质押、房主 `feeCreate` 与未消耗奖励预算。
+- 防冒领：`register-key` 需 `playerSecret`（身份）与房间 Bearer token 双因子；`session/request` 校验绑定公钥与付费记录签名；`settle` 与 `ChainBank` 只信验签 EndBlock，结算全部走服务端重放，不信任客户端自报。
+
+### 7.3 与旧模式 / EVM 后端关系
+
+- `?chain=0`：显式回退第 1–6 节旧房主权威模式（含 `OnlineHostSession`/`OnlineGuestSession`、旧天梯上报、检查点恢复），用于对照与兼容。
+- `?chain=1`：旧 `DuelCore` 锁步链演示（`RoomChainSession` + `?chain=1&duel=1` 自动对局/`crossInput=1` 跨端输入/`evmSign=1` 签名面板），共用 `consensus*`/`protocol`/`transport`/`MinerRuntime` 与 `ChainClient`。
+- EVM 结算：链下 `ChainBank`（WAL 积分）与链上 `PummelSettlement` v4（`points/credit/totalMinted`）是**互斥后端**，同一局不双派；后者仅在演示/运维路径由 relayer/daemon/CLI 驱动，浏览器默认链原生派对不自动广播 EVM 交易。

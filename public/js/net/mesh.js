@@ -442,6 +442,11 @@ export class PartyMesh {
           this._offerToHost();
         }
         break;
+      case 'chain-bank':
+        // Server room-level ChainBank lifecycle notice (prepare/activated/continued/settled/...).
+        // Payload is lightweight; Session/App owns validation and dispatch.
+        this._emit('chain-bank', data || {});
+        break;
       case 'relay':
         this.relayRx += 1;
         this._emit('message', { from, data, via: 'relay' });

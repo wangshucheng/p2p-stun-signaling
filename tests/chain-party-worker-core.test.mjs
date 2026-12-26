@@ -1,0 +1,848 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PartyWorkerHost } from '../src/chain/party-worker-core.js';
+import { makeEndpointKey } from '../src/chain/party-router.js';
+import {
+  PARTY_RULES_HASH_HEX,
+  createInitialPartyState,
+  serializePartyState,
+  partyStateRoot,
+} from '../src/chain/party-engine.js';
+import {
+  signFeeRecord, encodeGenesisPreimage, decodeFeeRecord,
+} from '../src/chain/protocol.js';
+import { keyPairFromSeed, signBytes } from '../src/chain/keys-pure.js';
+import { blake3 } from '../src/chain/blake3.js';
+import { utf8, bytesToHex, hexToBytes } from '../src/chain/bytes.js';
+
+const T_PARAMS = Object.freeze({
+  k: 4,
+  wcMs: 100,
+  wrMs: 60,
+  maxView: 3,
+  rewardPerEpoch: 100,
+  proposeTimeoutMs: 180,
+  voteTimeoutMs: 160,
+  heartbeatTimeoutMs: 2000,
+  commitReveal: true,
+  turnBased: false,
+  tExecMs: 20,
+  marginMs: 20,
+});
+
+function makeSeed(label) {
+  return blake3(utf8(label));
+}
+
+function genesisFieldsFromJson(j) {
+  return {
+    sessionId: hexToBytes(j.sessionIdHex),
+    rulesHash: hexToBytes(j.rulesHashHex),
+    players: j.players.map((p) => {
+      const bytes = hexToBytes(p.feeRecordHex);
+      const decoded = decodeFeeRecord(bytes);
+      return { pubkey: hexToBytes(p.pubkeyHex), feeRecord: { ...decoded, bytes } };
+    }),
+    miners: j.miners.map((m) => ({ id: Number(m.id), pubkey: hexToBytes(m.pubkeyHex) })).sort((a, b) => a.id - b.id),
+    initialStateRoot: hexToBytes(j.initialStateRootHex),
+    seed: hexToBytes(j.seedHex),
+    params: j.params,
+    escrowRef: j.escrowRef,
+    initialState: hexToBytes(j.initialStateHex),
+  };
+}
+
+function buildGenesis({
+  sessionIdHex, params, roster, playerSeeds, minerPubById, seedLabel = 'worker-core:genesis-seed',
+  settings = {}, maxEpochs = 99999, escrowRef = 'escrow-worker-core-test',
+}) {
+  const sessionId = hexToBytes(sessionIdHex);
+  const ps = createInitialPartyState({
+    seed32: makeSeed(seedLabel), sessionIdHex, roster, rules: { settings, maxEpochs },
+  });
+  const players = playerSeeds.map((seed, pid) => {
+    const kp = keyPairFromSeed(seed);
+    const rec = signFeeRecord({
+      sessionId, pubkey: kp.publicKey, playerId: pid, kind: pid === 0 ? 0 : 1, amount: 0, nonce: pid + 1,
+    }, (m) => signBytes(seed, m));
+    return { pubkeyHex: bytesToHex(kp.publicKey), feeRecordHex: bytesToHex(rec.bytes) };
+  });
+  const miners = Object.keys(minerPubById).map(Number).sort((a, b) => a - b)
+    .map((id) => ({ id, pubkeyHex: minerPubById[id] }));
+  const genesis = {
+    sessionIdHex,
+    rulesHashHex: PARTY_RULES_HASH_HEX,
+    players,
+    miners,
+    initialStateRootHex: bytesToHex(partyStateRoot(ps)),
+    seedHex: bytesToHex(makeSeed(seedLabel)),
+    params,
+    escrowRef,
+    initialStateHex: bytesToHex(serializePartyState(ps)),
+  };
+  const preimage = encodeGenesisPreimage(genesisFieldsFromJson(genesis));
+  return {
+    genesis,
+    genesisHashHex: bytesToHex(blake3(preimage)),
+    genesisPreimageHex: bytesToHex(preimage),
+  };
+}
+
+function createCluster() {
+  const clock = { now: 100000 };
+  const hosts = new Map();
+  const outbox = new Map();
+  const attach = (peerId) => {
+    const msgs = [];
+    const host = new PartyWorkerHost({
+      postToMain: (m) => {
+        // Mirror Worker→main postMessage structured-clone constraints (e.g. no functions in snapshot).
+        if (m && m.t === 'update') structuredClone(m.snapshot);
+        msgs.push(m);
+        if (m.t === 'sendTo') {
+          const target = hosts.get(m.toPeerId);
+          if (target) queueMicrotask(() => target.handleMainMessage({ t: 'inChainEnvelope', fromPeerId: peerId, data: m.msg }));
+        } else if (m.t === 'sendMany') {
+          for (const to of m.toPeerIds || []) {
+            const target = hosts.get(to);
+            if (target) queueMicrotask(() => target.handleMainMessage({ t: 'inChainEnvelope', fromPeerId: peerId, data: m.msg }));
+          }
+        }
+      },
+      clock: () => clock.now,
+      autoLoop: false,
+    });
+    hosts.set(peerId, host);
+    outbox.set(peerId, msgs);
+    host.__testMessages = msgs;
+    return host;
+  };
+  return { clock, hosts, outbox, attach };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function minerKeysFrom(msgs) {
+  for (const m of msgs) if (m.t === 'minerKeys') return m.miners;
+  return null;
+}
+
+function lastSnapshot(host) {
+  const msgs = host.__testMessages;
+  if (!msgs) return null;
+  for (let i = msgs.length - 1; i >= 0; i -= 1) if (msgs[i].t === 'update') return msgs[i].snapshot;
+  return null;
+}
+
+/**
+ * Deterministic driver: sends `act` once per confirmed-turn key and continuous mask samples in minigame.
+ * @returns {boolean} true when a board act was sent
+ */
+function driveInputs(hosts, pidHostMap, R, state) {
+  const leader = hosts.get(pidHostMap[0]);
+  const cc = leader && leader.chainClient;
+  if (!cc || cc.confirmedEpoch < 0) return;
+  const core = cc.confirmedState.core;
+  if (!core || core.phase !== 'playing') return;
+  const seat = core.currentSeat;
+  const phase = core.turn && core.turn.phase;
+  if (phase === 'roll' && seat < R) {
+    const key = `${cc.confirmedEpoch}:${core.round}:${seat}:${phase}`;
+    if (state.lastActKey === key) return;
+    state.lastActKey = key;
+    hosts.get(pidHostMap[seat]).handleMainMessage({ t: 'act', pid: seat, op: 'roll', payload: {} });
+  } else if (phase === 'shop' && seat < R) {
+    const key = `${cc.confirmedEpoch}:${core.round}:${seat}:${phase}`;
+    if (state.lastActKey === key) return;
+    state.lastActKey = key;
+    hosts.get(pidHostMap[seat]).handleMainMessage({ t: 'act', pid: seat, op: 'shopBuy', payload: { itemId: null } });
+  } else if (phase === 'minigame') {
+    for (let pid = 0; pid < R; pid += 1) {
+      const host = hosts.get(pidHostMap[pid]);
+      if (!host || !host.players.has(pid)) continue;
+      const tick = Math.floor(cc.confirmedEpoch * 7 + (core.round || 0));
+      host.handleMainMessage({ t: 'maskSample', pid, mask: (17 + pid * 3 + tick) & 31 });
+    }
+  }
+}
+
+async function runCluster(cluster, { pidHostMap, R, until, maxIter = 900, clockRef = cluster.clock }) {
+  const state = { lastActKey: '' };
+  for (let i = 0; i < maxIter; i += 1) {
+    clockRef.now += 20;
+    driveInputs(cluster.hosts, pidHostMap, R, state);
+    for (const host of cluster.hosts.values()) host.pump(clockRef.now);
+    await flush();
+    if (until && until(cluster, i)) return i;
+  }
+  return maxIter;
+}
+
+function collectAllOutbound(cluster) {
+  const all = [];
+  for (const msgs of cluster.outbox.values()) all.push(...msgs);
+  return all;
+}
+
+function findKeyLeak(value, path = '$') {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const hit = findKeyLeak(value[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      if (/seed|privatekey/i.test(k)) return `${path}.${k}`;
+      const hit = findKeyLeak(v, `${path}.${k}`);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+test('online R=5: zero-miner player input reaches confirmed chain, roots converge, no secret leaks', { timeout: 180000 }, async () => {
+  const cluster = createCluster();
+  const peerIds = ['w0', 'w1', 'w2', 'w3', 'w4'];
+  for (const p of peerIds) cluster.attach(p);
+  const hosts = cluster.hosts;
+  const R = 5;
+  const sessionIdHex = '1a2b3c4d5e6f708192a3b4c5d6e7f809';
+  const memberPeerIds = peerIds.slice();
+
+  const playerSeeds = [];
+  const myPlayerSeeds = {};
+  for (let pid = 0; pid < R; pid += 1) {
+    const seed = makeSeed(`worker-core-A:player:${pid}`);
+    playerSeeds.push(seed);
+    myPlayerSeeds[pid] = bytesToHex(seed);
+  }
+
+  /** @type {Record<string, string>} */
+  const endpointMap = {};
+  /** @type {Record<string, string>} */
+  const endpointOwners = {};
+  for (let id = 0; id < 4; id += 1) {
+    const ep = makeEndpointKey({ ownerPeerId: `w${id}`, minerId: id, isFallback: false });
+    endpointMap[id] = ep;
+    endpointOwners[ep] = `w${id}`;
+  }
+
+  const roster = [];
+  for (let pid = 0; pid < R; pid += 1) roster.push({ id: `p${pid}`, name: `P${pid}` });
+  roster.push({ id: 'bot0', name: 'Bot', isBot: true });
+
+  for (let pid = 0; pid < R; pid += 1) {
+    const peer = `w${pid}`;
+    const host = hosts.get(peer);
+    host.__testMessages = cluster.outbox.get(peer);
+    host.handleMainMessage({
+      t: 'init',
+      sessionKind: 'online',
+      myPlayerSeeds: { [pid]: myPlayerSeeds[pid] },
+      myPids: [pid],
+      memberPeerIds,
+      myPeerId: peer,
+      params: T_PARAMS,
+    });
+    const slots = pid < 4 ? [{ id: pid, isFallback: false, endpointKey: endpointMap[pid] }] : [];
+    host.handleMainMessage({ t: 'assignMiners', slots, endpointOwners, endpointMap });
+  }
+  await flush();
+
+  /** @type {Record<number, string>} */
+  const minerPubById = {};
+  for (const p of peerIds) {
+    const keys = minerKeysFrom(cluster.outbox.get(p));
+    assert.ok(Array.isArray(keys), `${p} must post minerKeys`);
+    for (const k of keys) minerPubById[k.id] = k.pubkeyHex;
+  }
+  assert.deepEqual(Object.keys(minerPubById).map(Number).sort((a, b) => a - b), [0, 1, 2, 3]);
+  assert.equal(minerKeysFrom(cluster.outbox.get('w4')).length, 0);
+
+  const built = buildGenesis({
+    sessionIdHex, params: T_PARAMS, roster, playerSeeds, minerPubById, seedLabel: 'worker-core-A:genesis',
+  });
+
+  for (const p of peerIds) {
+    hosts.get(p).handleMainMessage({
+      t: 'setGenesisContext',
+      genesis: built.genesis,
+      genesisHashHex: built.genesisHashHex,
+      genesisPreimageHex: built.genesisPreimageHex,
+    });
+  }
+  await flush();
+  await flush();
+
+  for (const p of peerIds) {
+    const host = hosts.get(p);
+    const msgs = cluster.outbox.get(p);
+    assert.ok(msgs.some((m) => m.t === 'genesisStarted' && m.sessionIdHex === sessionIdHex), `${p} genesisStarted`);
+    assert.ok(host.chainClient, `${p} chainClient ready`);
+    assert.equal(host.chainClient.sessionId && bytesToHex(host.chainClient.sessionId), sessionIdHex);
+    assert.equal(msgs.some((m) => m.t === 'toast' && /校验失败/.test(m.text || '')), false, `${p} toast: ${JSON.stringify(msgs.filter((m) => m.t === 'toast'))}`);
+  }
+  assert.equal(hosts.get('w4').localMiners.slots.size, 0);
+  for (let i = 0; i < 4; i += 1) assert.equal(hosts.get(`w${i}`).localMiners.slots.size, 1);
+
+  const pidHostMap = { 0: 'w0', 1: 'w1', 2: 'w2', 3: 'w3', 4: 'w4' };
+  const targetEpoch = 11;
+  await runCluster(cluster, {
+    pidHostMap, R,
+    maxIter: 1500,
+    until: (c) => peerIds.every((p) => c.hosts.get(p).chainClient && c.hosts.get(p).chainClient.confirmedEpoch >= targetEpoch),
+  });
+
+  // Wait for everyone to converge on the same confirmed epoch.
+  const sameTip = () => {
+    const eps = peerIds.map((p) => hosts.get(p).chainClient.confirmedEpoch);
+    const roots = peerIds.map((p) => hosts.get(p).chainClient.getStateRoot());
+    return eps.every((e) => e === eps[0]) && new Set(roots).size === 1;
+  };
+  await runCluster(cluster, {
+    pidHostMap, R,
+    maxIter: 400,
+    until: () => peerIds.every((p) => hosts.get(p).chainClient.confirmedEpoch >= targetEpoch) && sameTip(),
+  });
+
+  for (const p of peerIds) {
+    const cc = hosts.get(p).chainClient;
+    assert.ok(cc.confirmedEpoch >= targetEpoch, `${p} confirmedEpoch=${cc.confirmedEpoch}`);
+    assert.equal(cc.anomaly, false, `${p} anomaly`);
+  }
+  const eps = peerIds.map((p) => hosts.get(p).chainClient.confirmedEpoch);
+  assert.equal(new Set(eps).size, 1, `confirmed epochs differ: ${eps.join(',')}`);
+  const roots = peerIds.map((p) => hosts.get(p).chainClient.getStateRoot());
+  assert.equal(new Set(roots).size, 1, `state roots differ: ${roots.join(',')}`);
+  assert.equal(hosts.get('w4').localMiners.slots.size, 0, 'w4 still hosts zero miners');
+
+  const w4Blocks = hosts.get('w4').chainClient.blocks;
+  assert.equal(w4Blocks.some((b) => b.payloads[4] && b.payloads[4].length > 0), true, 'w4 input must land in confirmed blocks');
+  assert.equal(hosts.get('w4').chainClient.blocks.length, hosts.get('w0').chainClient.blocks.length);
+
+  // Snapshot sanity for the pure player host.
+  const snap = lastSnapshot(hosts.get('w4'));
+  assert.ok(snap && typeof snap.confirmedRootHex === 'string');
+  assert.equal(snap.localMinerCount, 0);
+  assert.equal(snap.localIndependentMinerCount, 0);
+  assert.equal(snap.localFallbackMinerCount, 0);
+  assert.ok(snap.confirmedEpoch >= targetEpoch);
+  assert.equal(snap.confirmedNonEmptyPayloadCounts.length, R);
+  assert.ok(snap.confirmedNonEmptyPayloadCounts[4] > 0);
+  assert.ok(snap.recentBlocks.length > 0 && snap.recentBlocks.length <= 32);
+  assert.ok(typeof snap.recentBlocks[0].headerHex === 'string');
+  assert.equal(snap.recentBlocks[0].payloadsHex.length, R);
+
+  // Secret leak checks across all outbound messages from all hosts.
+  const allOutbound = collectAllOutbound(cluster);
+  assert.ok(allOutbound.length > 0);
+  const leakKey = findKeyLeak(allOutbound);
+  assert.equal(leakKey, null, `secret-looking key leaked at ${leakKey}`);
+  const joined = JSON.stringify(allOutbound);
+  for (let pid = 0; pid < R; pid += 1) {
+    assert.equal(joined.includes(myPlayerSeeds[pid]), false, `player ${pid} seed leaked`);
+  }
+  for (const p of peerIds) {
+    for (const seed of hosts.get(p).localMiners.seeds.values()) {
+      assert.equal(joined.includes(bytesToHex(seed)), false, `miner seed leaked on ${p}`);
+    }
+  }
+  for (const p of peerIds) {
+    const toasts = cluster.outbox.get(p).filter((m) => m.t === 'toast');
+    assert.deepEqual(toasts, [], `${p} unexpected toasts: ${JSON.stringify(toasts)}`);
+  }
+});
+
+test('host fallback miners (3 on host + 1 on guest) and local startLocal (4 local miners)', { timeout: 180000 }, async () => {
+  const cluster = createCluster();
+  const peerIds = ['h', 'g'];
+  for (const p of peerIds) cluster.attach(p);
+  const hosts = cluster.hosts;
+  const R = 2;
+  const sessionIdHex = '22222222222222222222222222222222';
+
+  const playerSeeds = [makeSeed('worker-core-B:player:0'), makeSeed('worker-core-B:player:1')];
+  const ep0 = makeEndpointKey({ ownerPeerId: 'h', minerId: 0, isFallback: false });
+  const ep1 = makeEndpointKey({ ownerPeerId: 'g', minerId: 1, isFallback: false });
+  const ep2 = makeEndpointKey({ ownerPeerId: 'h', minerId: 2, isFallback: true, hostPeerId: 'h' });
+  const ep3 = makeEndpointKey({ ownerPeerId: 'h', minerId: 3, isFallback: true, hostPeerId: 'h' });
+  const endpointMap = { 0: ep0, 1: ep1, 2: ep2, 3: ep3 };
+  const endpointOwners = { [ep0]: 'h', [ep1]: 'g', [ep2]: 'h', [ep3]: 'h' };
+
+  hosts.get('h').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(playerSeeds[0]) }, myPids: [0],
+    memberPeerIds: peerIds, myPeerId: 'h', params: T_PARAMS,
+  });
+  hosts.get('h').handleMainMessage({
+    t: 'assignMiners',
+    slots: [
+      { id: 0, isFallback: false, endpointKey: ep0 },
+      { id: 2, isFallback: true, endpointKey: ep2 },
+      { id: 3, isFallback: true, endpointKey: ep3 },
+    ],
+    endpointOwners, endpointMap,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeeds[1]) }, myPids: [1],
+    memberPeerIds: peerIds, myPeerId: 'g', params: T_PARAMS,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'assignMiners', slots: [{ id: 1, isFallback: false, endpointKey: ep1 }], endpointOwners, endpointMap,
+  });
+  await flush();
+
+  /** @type {Record<number, string>} */
+  const minerPubById = {};
+  for (const p of peerIds) {
+    for (const k of minerKeysFrom(cluster.outbox.get(p))) minerPubById[k.id] = k.pubkeyHex;
+  }
+  assert.equal(Object.keys(minerPubById).length, 4);
+
+  const roster = [
+    { id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }, { id: 'bot0', name: 'Bot', isBot: true },
+  ];
+  const built = buildGenesis({
+    sessionIdHex, params: T_PARAMS, roster, playerSeeds, minerPubById, seedLabel: 'worker-core-B:genesis',
+  });
+  for (const p of peerIds) {
+    hosts.get(p).handleMainMessage({
+      t: 'setGenesisContext', genesis: built.genesis,
+      genesisHashHex: built.genesisHashHex, genesisPreimageHex: built.genesisPreimageHex,
+    });
+  }
+  await flush();
+  await flush();
+
+  assert.equal(hosts.get('h').localMiners.slots.size, 3);
+  assert.equal(hosts.get('h').localMiners.independentCount, 1);
+  assert.equal(hosts.get('h').localMiners.fallbackCount, 2);
+  assert.equal(hosts.get('g').localMiners.slots.size, 1);
+
+  const pidHostMap = { 0: 'h', 1: 'g' };
+  await runCluster(cluster, {
+    pidHostMap, R, maxIter: 1200,
+    until: (c) => peerIds.every((p) => c.hosts.get(p).chainClient && c.hosts.get(p).chainClient.confirmedEpoch >= 4
+      && c.hosts.get(p).chainClient.getStateRoot() === c.hosts.get('h').chainClient.getStateRoot()),
+  });
+  const eh = hosts.get('h').chainClient.confirmedEpoch;
+  const eg = hosts.get('g').chainClient.confirmedEpoch;
+  assert.ok(eh >= 4 && eg >= 4, `epochs h=${eh} g=${eg}`);
+  assert.equal(hosts.get('h').chainClient.getStateRoot(), hosts.get('g').chainClient.getStateRoot());
+  const snapH = lastSnapshot(hosts.get('h'));
+  assert.equal(snapH.localMinerCount, 3);
+  assert.equal(snapH.localIndependentMinerCount, 1);
+  assert.equal(snapH.localFallbackMinerCount, 2);
+  // All four miners (3 on h + 1 on g) hold the same chain tip root.
+  const allRts = [...hosts.get('h').localMiners.runtimes.values(), ...hosts.get('g').localMiners.runtimes.values()];
+  assert.equal(allRts.length, 4);
+  const minerRoots = allRts.map((rt) => bytesToHex(rt.node.tipStateRoot));
+  assert.equal(new Set(minerRoots).size, 1);
+  const tips = allRts.map((rt) => rt.node.chain.length);
+  assert.ok(Math.min(...tips) >= 5, `miner chain heights ${tips.join(',')}`);
+
+  // ---- startLocal: one host owns all 4 local miners ----
+  const localCluster = createCluster();
+  const lh = localCluster.attach('lh');
+  const localSeeds = [makeSeed('worker-core-local:player:0'), makeSeed('worker-core-local:player:1')];
+  lh.handleMainMessage({
+    t: 'init', sessionKind: 'local',
+    myPlayerSeeds: { 0: bytesToHex(localSeeds[0]), 1: bytesToHex(localSeeds[1]) },
+    myPids: [0, 1], memberPeerIds: [], myPeerId: null, params: T_PARAMS,
+  });
+  const localEndpointMap = {};
+  const localSlots = [];
+  for (let id = 0; id < 4; id += 1) {
+    const ep = makeEndpointKey({ ownerPeerId: 'lh', minerId: id, isFallback: true, hostPeerId: 'lh' });
+    localEndpointMap[id] = ep;
+    localSlots.push({ id, isFallback: true, endpointKey: ep });
+  }
+  lh.handleMainMessage({
+    t: 'assignMiners', slots: localSlots,
+    endpointOwners: Object.fromEntries(localSlots.map((s) => [s.endpointKey, 'lh'])),
+    endpointMap: localEndpointMap,
+  });
+  await flush();
+  lh.handleMainMessage({
+    t: 'startLocal',
+    roster: [
+      { id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }, { id: 'bot0', name: 'Bot', isBot: true },
+    ],
+    settings: {},
+    maxEpochs: 99999,
+  });
+  await flush();
+  await flush();
+  assert.ok(lh.chainClient, 'local chainClient ready');
+  assert.equal(lh.localMiners.slots.size, 4);
+  assert.equal(lh.localMiners.independentCount, 0);
+  assert.equal(lh.localMiners.fallbackCount, 4);
+  const localToasts = localCluster.outbox.get('lh').filter((m) => m.t === 'toast');
+  assert.deepEqual(localToasts, [], `local toasts: ${JSON.stringify(localToasts)}`);
+  const localPidHostMap = { 0: 'lh', 1: 'lh' };
+  await runCluster(localCluster, {
+    pidHostMap: localPidHostMap, R: 2, maxIter: 1600,
+    until: (c) => {
+      const h = c.hosts.get('lh');
+      if (!h.chainClient || h.chainClient.confirmedEpoch < 3) return false;
+      const roots = [...h.localMiners.runtimes.values()].map((rt) => bytesToHex(rt.node.tipStateRoot));
+      return roots.length === 4 && new Set(roots).size === 1;
+    },
+  });
+  assert.ok(lh.chainClient.confirmedEpoch >= 3, `local confirmedEpoch=${lh.chainClient.confirmedEpoch}`);
+  const localSnap = lastSnapshot(lh);
+  assert.equal(localSnap.localMinerCount, 4);
+  const localRts = [...lh.localMiners.runtimes.values()];
+  assert.equal(localRts.length, 4);
+  const localMinerRoots = localRts.map((rt) => bytesToHex(rt.node.tipStateRoot));
+  assert.equal(new Set(localMinerRoots).size, 1);
+  assert.ok(Math.min(...localRts.map((rt) => rt.node.chain.length)) >= 4);
+  assert.equal(lh.chainClient.getStateRoot(), localMinerRoots[0]);
+  assert.equal(lh.localMiners.finalEndBlockHex(), null);
+});
+
+test('late pure player catches up via csyncReq/csyncRes + genesisHex; foreign sid messages ignored', { timeout: 180000 }, async () => {
+  const cluster = createCluster();
+  const peerIds = ['h', 'g'];
+  for (const p of peerIds) cluster.attach(p);
+  const hosts = cluster.hosts;
+  const R = 2;
+  const sessionIdHex = '33333333333333333333333333333333';
+
+  const playerSeeds = [makeSeed('worker-core-C:player:0'), makeSeed('worker-core-C:player:1')];
+  const ep0 = makeEndpointKey({ ownerPeerId: 'h', minerId: 0, isFallback: false });
+  const ep1 = makeEndpointKey({ ownerPeerId: 'g', minerId: 1, isFallback: false });
+  const ep2 = makeEndpointKey({ ownerPeerId: 'h', minerId: 2, isFallback: true, hostPeerId: 'h' });
+  const ep3 = makeEndpointKey({ ownerPeerId: 'g', minerId: 3, isFallback: true, hostPeerId: 'g' });
+  const endpointMap = { 0: ep0, 1: ep1, 2: ep2, 3: ep3 };
+  const endpointOwners = { [ep0]: 'h', [ep1]: 'g', [ep2]: 'h', [ep3]: 'g' };
+
+  hosts.get('h').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(playerSeeds[0]) }, myPids: [0],
+    memberPeerIds: peerIds, myPeerId: 'h', params: T_PARAMS,
+  });
+  hosts.get('h').handleMainMessage({
+    t: 'assignMiners',
+    slots: [
+      { id: 0, isFallback: false, endpointKey: ep0 },
+      { id: 2, isFallback: true, endpointKey: ep2 },
+    ],
+    endpointOwners, endpointMap,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeeds[1]) }, myPids: [1],
+    memberPeerIds: peerIds, myPeerId: 'g', params: T_PARAMS,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'assignMiners',
+    slots: [
+      { id: 1, isFallback: false, endpointKey: ep1 },
+      { id: 3, isFallback: true, endpointKey: ep3 },
+    ],
+    endpointOwners, endpointMap,
+  });
+  await flush();
+  /** @type {Record<number, string>} */
+  const minerPubById = {};
+  for (const p of peerIds) {
+    for (const k of minerKeysFrom(cluster.outbox.get(p))) minerPubById[k.id] = k.pubkeyHex;
+  }
+  const roster = [{ id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }, { id: 'bot0', name: 'Bot', isBot: true }];
+  const built = buildGenesis({
+    sessionIdHex, params: T_PARAMS, roster, playerSeeds, minerPubById, seedLabel: 'worker-core-C:genesis',
+  });
+  for (const p of peerIds) {
+    hosts.get(p).handleMainMessage({
+      t: 'setGenesisContext', genesis: built.genesis,
+      genesisHashHex: built.genesisHashHex, genesisPreimageHex: built.genesisPreimageHex,
+    });
+  }
+  await flush();
+  await flush();
+
+  const pidHostMap = { 0: 'h', 1: 'g' };
+  await runCluster(cluster, {
+    pidHostMap, R, maxIter: 1200,
+    until: (c) => peerIds.every((p) => c.hosts.get(p).chainClient && c.hosts.get(p).chainClient.confirmedEpoch >= 7
+      && c.hosts.get(p).chainClient.getStateRoot() === c.hosts.get('h').chainClient.getStateRoot()),
+  });
+  const hEpoch = hosts.get('h').chainClient.confirmedEpoch;
+  assert.ok(hEpoch >= 7, `pre-sync epoch=${hEpoch}`);
+
+  // Late pure player: no setGenesisContext / startWithGenesis, only init with expectedGenesisHashHex & empty myPids.
+  const lateId = 'late';
+  const late = cluster.attach(lateId);
+  late.handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: {}, myPids: [],
+    memberPeerIds: peerIds, myPeerId: lateId,
+    params: T_PARAMS, expectedGenesisHashHex: built.genesisHashHex,
+  });
+  await flush();
+  assert.equal(late.chainClient, null);
+
+  // Feed a future cblock (epoch >= 5) to force a gap -> csyncReq -> csyncRes.
+  const hBlocks = hosts.get('h').chainClient.blocks;
+  const highBlock = hBlocks[hBlocks.length - 1];
+  const highRec = {
+    epoch: highBlock.epoch,
+    view: highBlock.view || 0,
+    headerHex: bytesToHex(highBlock.headerBytes),
+    payloadsHex: highBlock.payloads.map((p) => bytesToHex(p)),
+    commitsHex: (highBlock.commits || []).map((c) => bytesToHex(c)),
+  };
+  late.handleMainMessage({
+    t: 'inChainEnvelope',
+    fromPeerId: 'h',
+    data: { __pc: 1, k: 'cblock', sid: sessionIdHex, rec: highRec },
+  });
+  for (let i = 0; i < 12 && (!late.chainClient || late.chainClient.confirmedEpoch < hEpoch); i += 1) {
+    await flush();
+  }
+  assert.ok(late.chainClient, 'late node created chainClient from csyncRes genesisHex');
+  assert.equal(bytesToHex(late.chainClient.sessionId), sessionIdHex);
+  assert.equal(late.localMiners.slots.size, 0, 'late node has no miners');
+  assert.ok(late.chainClient.confirmedEpoch >= hEpoch, `late epoch ${late.chainClient.confirmedEpoch} vs ${hEpoch}`);
+  assert.equal(late.chainClient.getStateRoot(), hosts.get('h').chainClient.getStateRoot());
+  assert.equal(late.chainClient.anomaly, false);
+
+  // Foreign sid isolation: cfrag / ptx / cblock with another sid must be ignored.
+  const rootBefore = late.chainClient.getStateRoot();
+  const epochBefore = late.chainClient.confirmedEpoch;
+  const hBefore = hosts.get('h').chainClient.confirmedEpoch;
+  const foreignSid = 'ffffffffffffffffffffffffffffffff';
+  let ptxSpy = 0;
+  const origHandle = hosts.get('h').localMiners.handleMessageBytes.bind(hosts.get('h').localMiners);
+  hosts.get('h').localMiners.handleMessageBytes = (...args) => { ptxSpy += 1; return origHandle(...args); };
+  let cfragSpy = 0;
+  const origDeliver = late.router.deliverRemoteEnvelope.bind(late.router);
+  late.router.deliverRemoteEnvelope = (...args) => { cfragSpy += 1; return origDeliver(...args); };
+  let lateCsync = 0;
+  const origSync = late._requestChainSync.bind(late);
+  late._requestChainSync = (...args) => { lateCsync += 1; return origSync(...args); };
+
+  hosts.get('h').handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: lateId,
+    data: { __pc: 1, k: 'ptx', sid: foreignSid, payloadHex: '00', fromPid: 0 },
+  });
+  late.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'h',
+    data: { __pc: 1, k: 'cfrag', sid: foreignSid, fromEp: ep0, toEp: ep1, env: { __m: 1, seq: 1 } },
+  });
+  late.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'h',
+    data: { __pc: 1, k: 'cblock', sid: foreignSid, rec: highRec },
+  });
+  await flush();
+  assert.equal(ptxSpy, 0, 'foreign ptx must not reach miner handleMessageBytes');
+  assert.equal(cfragSpy, 0, 'foreign cfrag must not reach router');
+  assert.equal(lateCsync, 0, 'foreign cblock must not trigger chain sync');
+  assert.equal(late.chainClient.getStateRoot(), rootBefore);
+  assert.equal(late.chainClient.confirmedEpoch, epochBefore);
+  assert.equal(hosts.get('h').chainClient.confirmedEpoch, hBefore);
+});
+
+test('prepareContinue keeps old chain running; switchChain adopts pre-reported keys and new chain converges', { timeout: 180000 }, async () => {
+  const cluster = createCluster();
+  const peerIds = ['h', 'g', 'p'];
+  for (const p of peerIds) cluster.attach(p);
+  const hosts = cluster.hosts;
+  const R = 2;
+  const oldSid = '44444444444444444444444444444444';
+  const newSid = '55555555555555555555555555555555';
+
+  const playerSeeds = [makeSeed('worker-core-D:player:0'), makeSeed('worker-core-D:player:1')];
+  const oldEps = {
+    0: makeEndpointKey({ ownerPeerId: 'h', minerId: 0, isFallback: false }),
+    1: makeEndpointKey({ ownerPeerId: 'g', minerId: 1, isFallback: false }),
+    2: makeEndpointKey({ ownerPeerId: 'h', minerId: 2, isFallback: true, hostPeerId: 'h' }),
+    3: makeEndpointKey({ ownerPeerId: 'g', minerId: 3, isFallback: true, hostPeerId: 'g' }),
+  };
+  const oldEndpointMap = { ...oldEps };
+  const oldEndpointOwners = { [oldEps[0]]: 'h', [oldEps[1]]: 'g', [oldEps[2]]: 'h', [oldEps[3]]: 'g' };
+
+  hosts.get('h').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(playerSeeds[0]) }, myPids: [0],
+    memberPeerIds: peerIds, myPeerId: 'h', params: T_PARAMS,
+  });
+  hosts.get('h').handleMainMessage({
+    t: 'assignMiners',
+    slots: [
+      { id: 0, isFallback: false, endpointKey: oldEps[0] },
+      { id: 2, isFallback: true, endpointKey: oldEps[2] },
+    ],
+    endpointOwners: oldEndpointOwners, endpointMap: oldEndpointMap,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeeds[1]) }, myPids: [1],
+    memberPeerIds: peerIds, myPeerId: 'g', params: T_PARAMS,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'assignMiners',
+    slots: [
+      { id: 1, isFallback: false, endpointKey: oldEps[1] },
+      { id: 3, isFallback: true, endpointKey: oldEps[3] },
+    ],
+    endpointOwners: oldEndpointOwners, endpointMap: oldEndpointMap,
+  });
+  hosts.get('p').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: {}, myPids: [],
+    memberPeerIds: peerIds, myPeerId: 'p', params: T_PARAMS,
+  });
+  hosts.get('p').handleMainMessage({
+    t: 'assignMiners', slots: [], endpointOwners: oldEndpointOwners, endpointMap: oldEndpointMap,
+  });
+  await flush();
+
+  /** @type {Record<number, string>} */
+  const oldMinerPub = {};
+  for (const peer of ['h', 'g']) {
+    for (const k of minerKeysFrom(cluster.outbox.get(peer))) oldMinerPub[k.id] = k.pubkeyHex;
+  }
+  assert.equal(Object.keys(oldMinerPub).length, 4);
+  const roster = [{ id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }, { id: 'bot0', name: 'Bot', isBot: true }];
+  const oldBuilt = buildGenesis({
+    sessionIdHex: oldSid, params: T_PARAMS, roster, playerSeeds, minerPubById: oldMinerPub, seedLabel: 'worker-core-D:old-genesis',
+  });
+  for (const peer of peerIds) {
+    hosts.get(peer).handleMainMessage({
+      t: 'setGenesisContext', genesis: oldBuilt.genesis,
+      genesisHashHex: oldBuilt.genesisHashHex, genesisPreimageHex: oldBuilt.genesisPreimageHex,
+    });
+  }
+  await flush();
+  await flush();
+  assert.ok(hosts.get('p').chainClient, 'pure player p has chainClient');
+
+  const pidHostMap = { 0: 'h', 1: 'g' };
+  await runCluster(cluster, {
+    pidHostMap, R, maxIter: 1200,
+    until: (c) => peerIds.every((peer) => c.hosts.get(peer).chainClient && c.hosts.get(peer).chainClient.confirmedEpoch >= 2
+      && c.hosts.get(peer).chainClient.getStateRoot() === c.hosts.get('h').chainClient.getStateRoot()),
+  });
+  const oldEpochBefore = hosts.get('h').chainClient.confirmedEpoch;
+  assert.ok(oldEpochBefore >= 2);
+
+  // ---- prepareContinue: new random keys, old chain must keep running untouched ----
+  const newEps = {
+    0: makeEndpointKey({ ownerPeerId: 'h', minerId: 0, isFallback: false, continuationGen: 1 }),
+    1: makeEndpointKey({ ownerPeerId: 'g', minerId: 1, isFallback: false, continuationGen: 1 }),
+    2: makeEndpointKey({ ownerPeerId: 'g', minerId: 2, isFallback: true, hostPeerId: 'g', continuationGen: 1 }),
+    3: makeEndpointKey({ ownerPeerId: 'h', minerId: 3, isFallback: true, hostPeerId: 'h', continuationGen: 1 }),
+  };
+  const newEndpointMap = { ...newEps };
+  const newEndpointOwners = { [newEps[0]]: 'h', [newEps[1]]: 'g', [newEps[2]]: 'g', [newEps[3]]: 'h' };
+  hosts.get('h').handleMainMessage({
+    t: 'prepareContinue', sessionIdHex: oldSid,
+    slots: [
+      { id: 0, isFallback: false, endpointKey: newEps[0] },
+      { id: 3, isFallback: true, endpointKey: newEps[3] },
+    ],
+    endpointOwners: newEndpointOwners, endpointMap: newEndpointMap,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'prepareContinue', sessionIdHex: oldSid,
+    slots: [
+      { id: 1, isFallback: false, endpointKey: newEps[1] },
+      { id: 2, isFallback: true, endpointKey: newEps[2] },
+    ],
+    endpointOwners: newEndpointOwners, endpointMap: newEndpointMap,
+  });
+  hosts.get('p').handleMainMessage({
+    t: 'prepareContinue', sessionIdHex: oldSid, slots: [],
+    endpointOwners: newEndpointOwners, endpointMap: newEndpointMap,
+  });
+  await flush();
+
+  /** @type {Record<number, string>} */
+  const newPubById = {};
+  for (const peer of peerIds) {
+    const msg = cluster.outbox.get(peer).filter((m) => m.t === 'continueMinerKeys').pop();
+    assert.ok(msg, `${peer} posts continueMinerKeys`);
+    if (peer === 'p') assert.equal(msg.miners.length, 0);
+    for (const k of msg.miners) {
+      assert.equal(k.pubkeyHex.length, 64);
+      assert.equal(k.pubkeyHex === oldMinerPub[k.id], false, 'continuation miner keys must be freshly generated');
+      newPubById[k.id] = k.pubkeyHex;
+    }
+  }
+  assert.equal(Object.keys(newPubById).length, 4);
+
+  // Old chain and old miners still alive right after prepareContinue.
+  for (const peer of ['h', 'g']) {
+    const host = hosts.get(peer);
+    assert.equal(host.chainClient.sessionId && bytesToHex(host.chainClient.sessionId), oldSid);
+    assert.equal(host.localMiners.started, true);
+    assert.equal(host.localMiners.runtimes.size, 2);
+    assert.equal(host.localMiners.slots.size, 2);
+  }
+  const oldRuntimesBefore = hosts.get('h').localMiners.runtimes.get(0);
+  const oldEpochMid = hosts.get('h').chainClient.confirmedEpoch;
+  await runCluster(cluster, {
+    pidHostMap, R, maxIter: 300,
+    until: (c) => c.hosts.get('h').chainClient.confirmedEpoch > oldEpochMid,
+  });
+  assert.ok(hosts.get('h').chainClient.confirmedEpoch > oldEpochMid, 'old chain still advances during prepareContinue');
+  assert.equal(hosts.get('h').localMiners.runtimes.get(0), oldRuntimesBefore, 'old miner runtime untouched');
+
+  // ---- switchChain: adopt prepared miners, new genesis signed with pre-reported keys ----
+  const newBuilt = buildGenesis({
+    sessionIdHex: newSid, params: T_PARAMS, roster, playerSeeds, minerPubById: newPubById, seedLabel: 'worker-core-D:new-genesis',
+  });
+  for (const peer of peerIds) {
+    hosts.get(peer).handleMainMessage({
+      t: 'switchChain',
+      sessionIdHex: newSid,
+      genesis: newBuilt.genesis,
+      genesisHashHex: newBuilt.genesisHashHex,
+      genesisPreimageHex: newBuilt.genesisPreimageHex,
+      endpointMap: newEndpointMap,
+      endpointOwners: newEndpointOwners,
+      myPeerId: peer,
+      memberPeerIds: peerIds,
+    });
+  }
+  await flush();
+  await flush();
+
+  for (const peer of peerIds) {
+    const host = hosts.get(peer);
+    const toasts = cluster.outbox.get(peer).filter((m) => m.t === 'toast');
+    assert.deepEqual(toasts, [], `${peer} switch toasts: ${JSON.stringify(toasts)}`);
+    assert.ok(host.chainClient, `${peer} new chainClient`);
+    assert.equal(bytesToHex(host.chainClient.sessionId), newSid, `${peer} switched session`);
+  }
+  assert.equal(bytesToHex(hosts.get('h').players.get(0).seed), bytesToHex(playerSeeds[0]), 'h keeps player seed 0');
+  assert.equal(bytesToHex(hosts.get('g').players.get(1).seed), bytesToHex(playerSeeds[1]), 'g keeps player seed 1');
+  assert.equal(hosts.get('h').localMiners.slots.size, 2);
+  assert.equal(hosts.get('g').localMiners.slots.size, 2);
+  assert.equal(hosts.get('p').localMiners.slots.size, 0);
+  for (const peer of ['h', 'g']) {
+    const host = hosts.get(peer);
+    for (const id of host.localMiners.slots.keys()) {
+      assert.equal(host.localMiners.pubkeys.get(id), newPubById[id], `miner ${id} on ${peer} must use pre-reported pubkey`);
+    }
+    const genMiners = host.genesisFields.miners;
+    for (const m of genMiners) {
+      assert.equal(bytesToHex(m.pubkey), newPubById[m.id], `genesis miner ${m.id} pubkey matches continueMinerKeys`);
+    }
+  }
+
+  await runCluster(cluster, {
+    pidHostMap, R, maxIter: 1500,
+    until: (c) => peerIds.every((peer) => c.hosts.get(peer).chainClient && c.hosts.get(peer).chainClient.confirmedEpoch >= 2
+      && c.hosts.get(peer).chainClient.getStateRoot() === c.hosts.get('h').chainClient.getStateRoot()),
+  });
+  for (const peer of peerIds) {
+    const host = hosts.get(peer);
+    assert.ok(host.chainClient.confirmedEpoch >= 2, `${peer} new epoch=${host.chainClient.confirmedEpoch}`);
+    assert.equal(host.chainClient.anomaly, false, `${peer} anomaly`);
+  }
+  const newRoots = peerIds.map((peer) => hosts.get(peer).chainClient.getStateRoot());
+  assert.equal(new Set(newRoots).size, 1, `new chain roots differ: ${newRoots.join(',')}`);
+  const newEpochs = peerIds.map((peer) => hosts.get(peer).chainClient.confirmedEpoch);
+  assert.ok(newEpochs.every((e) => e >= 2), `new epochs ${newEpochs.join(',')}`);
+  // New chain blocks are all from epoch 0 of the new session.
+  assert.equal(hosts.get('p').chainClient.blocks[0].epoch, 0);
+  assert.equal(bytesToHex(hosts.get('p').chainClient.sessionId), newSid);
+});

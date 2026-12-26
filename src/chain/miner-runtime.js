@@ -162,6 +162,7 @@ export class MinerRuntime {
       localPeerId,
       now: clock,
       onMessage: (bytes, fromId) => {
+        this.node.syncNow(this._clockNow());
         this.node.handleMessage(bytes, fromId);
       },
       onEvent: (type, payload) => {

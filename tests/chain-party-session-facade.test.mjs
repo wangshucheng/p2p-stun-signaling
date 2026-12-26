@@ -1,0 +1,519 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { registerHooks } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith('/shared/')) {
+      return {
+        url: pathToFileURL(path.join(ROOT, 'src/shared', specifier.slice('/shared/'.length))).href,
+        shortCircuit: true,
+      };
+    }
+    if (specifier.startsWith('/chain/')) {
+      return {
+        url: pathToFileURL(path.join(ROOT, 'src/chain', specifier.slice('/chain/'.length))).href,
+        shortCircuit: true,
+      };
+    }
+    return next(specifier, context);
+  },
+});
+
+const {
+  ChainPartySession,
+  shouldUseChainParty,
+  deriveChainSeedFromSecret,
+} = await import('../public/js/game/chain-party-session.js');
+const { REPLAY_MAX_FRAMES } = await import('/shared/replay.js');
+const { keyPairFromSeed } = await import('/chain/keys-pure.js');
+const { bytesToHex } = await import('/chain/bytes.js');
+
+class FakeWorker {
+  constructor() {
+    /** @type {any[]} */
+    this.sent = [];
+    /** @type {((ev: any) => void) | null} */
+    this.onmessage = null;
+    this.terminated = false;
+  }
+  postMessage(m) { this.sent.push(m); }
+  emitToMain(m) { if (this.onmessage) this.onmessage({ data: m }); }
+  terminate() { this.terminated = true; }
+}
+
+function memoryStorage(init = {}) {
+  const map = new Map(Object.entries(init));
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); },
+    removeItem(k) { map.delete(k); },
+    dump() { return Object.fromEntries(map); },
+  };
+}
+
+function flush(ms = 0) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function baseSnapshot(overrides = {}) {
+  return {
+    renderCoreState: null,
+    mg: null,
+    mgResult: null,
+    phaseLabel: 'playing',
+    epoch: 1,
+    confirmedEpoch: 0,
+    view: 0,
+    minerPhase: null,
+    isPredicted: false,
+    confirmedRootHex: 'aa'.repeat(32),
+    finished: false,
+    resultCode: null,
+    winnerId: null,
+    winnerSeat: 255,
+    localMinerCount: 4,
+    localIndependentMinerCount: 0,
+    localFallbackMinerCount: 4,
+    anomaly: false,
+    needsSync: false,
+    bankSettled: false,
+    logicFrame: 0,
+    confirmedNonEmptyPayloadCounts: [0, 0],
+    recentBlocks: [],
+    ...overrides,
+  };
+}
+
+test('shouldUseChainParty respects URL flags and storage disable switch', () => {
+  assert.equal(shouldUseChainParty({ search: '', storage: null }), true);
+  assert.equal(shouldUseChainParty({ search: '?chain=1', storage: null }), false);
+  assert.equal(shouldUseChainParty({ search: '?chain=1&duel=1', storage: null }), false);
+  assert.equal(shouldUseChainParty({ search: '?chain=0', storage: null }), false);
+  assert.equal(shouldUseChainParty({ search: '?fx=off', storage: null }), true);
+  const disabled = memoryStorage({ pummel_chain_disabled: '1' });
+  assert.equal(shouldUseChainParty({ search: '', storage: disabled }), false);
+  assert.equal(shouldUseChainParty({ search: '?chain=1', storage: disabled }), false);
+  const enabledStorage = memoryStorage({ pummel_chain_disabled: '0' });
+  assert.equal(shouldUseChainParty({ search: '?fx=off', storage: enabledStorage }), true);
+});
+
+test('deriveChainSeedFromSecret returns a stable 32-byte seed', () => {
+  const a = deriveChainSeedFromSecret('secret-one-abcdefghijklmnop');
+  const b = deriveChainSeedFromSecret('secret-one-abcdefghijklmnop');
+  const c = deriveChainSeedFromSecret('secret-two-abcdefghijklmnop');
+  assert.ok(a instanceof Uint8Array);
+  assert.equal(a.length, 32);
+  assert.equal(bytesToHex(a), bytesToHex(b));
+  assert.notEqual(bytesToHex(a), bytesToHex(c));
+});
+
+test('local ChainPartySession boots via fake Worker, maps UI surface and dismisses results', async () => {
+  const storage = memoryStorage();
+  const s = new ChainPartySession({
+    mode: 'local',
+    localCfg: { humans: ['甲', '乙'], bots: 1 },
+    settings: { trophiesToWin: 1 },
+    getInput: (scheme) => ({ left: scheme === 0, right: scheme === 1 }),
+    WorkerCtor: FakeWorker,
+    storage,
+    api: null,
+  });
+  assert.equal(s.isChainNative, true);
+  assert.equal(s.mode, 'local');
+  assert.equal(s.sourceMode, 'local');
+  assert.equal(s.state, null);
+  assert.equal(s.mg, null);
+  assert.equal(s.phaseLabel, 'playing');
+
+  const sent = s.worker.sent;
+  const init = sent.find((m) => m.t === 'init');
+  assert.ok(init, 'init message sent');
+  assert.equal(init.sessionKind, 'local');
+  assert.deepEqual(init.myPids, [0, 1]);
+  assert.equal(init.myPeerId, 'local');
+  assert.equal(init.memberPeerIds.length, 0);
+  assert.equal(typeof init.params.k, 'number');
+  assert.equal(typeof init.myPlayerSeeds['0'], 'string');
+  assert.equal(init.myPlayerSeeds['0'].length, 64);
+  assert.notEqual(init.myPlayerSeeds['0'], init.myPlayerSeeds['1']);
+
+  const assign = sent.find((m) => m.t === 'assignMiners');
+  assert.ok(assign);
+  assert.equal(assign.slots.length, 4);
+  assert.ok(assign.slots.every((slot) => slot.isFallback === true));
+  assert.equal(Object.keys(assign.endpointMap).length, 4);
+  assert.equal(Object.keys(assign.endpointOwners).length, 4);
+
+  const startLocal = sent.find((m) => m.t === 'startLocal');
+  assert.ok(startLocal);
+  assert.equal(startLocal.roster.length, 3);
+  assert.deepEqual(startLocal.roster.map((r) => r.id), ['h1', 'h2', 'bot:2']);
+  assert.deepEqual(startLocal.roster.map((r) => r.isBot), [false, false, true]);
+  assert.equal(startLocal.roster[0].name, '甲');
+  assert.equal(startLocal.roster[2].name, '机器人1');
+  assert.equal(startLocal.seedHex32.length, 64);
+  assert.match(storage.getItem('pummel_local_chain_root_v1') || '', /^[0-9a-f]{64}$/);
+
+  // controlledIds falls back to local humans before any snapshot, then follows the state seats.
+  assert.deepEqual([...s.controlledIds()].sort(), ['h1', 'h2']);
+  const st1 = {
+    phase: 'playing',
+    currentSeat: 1,
+    players: [
+      { id: 'h1', name: '甲', isBot: false },
+      { id: 'h2', name: '乙', isBot: false },
+      { id: 'bot:2', name: '机器人1', isBot: true },
+    ],
+    turn: { phase: 'roll' },
+  };
+
+  let updates = 0;
+  const unsub = s.on('update', () => { updates += 1; });
+  assert.equal(typeof unsub, 'function');
+
+  s.worker.emitToMain({
+    t: 'update',
+    snapshot: baseSnapshot({
+      renderCoreState: st1,
+      mg: { id: 'sumo', index: 0, meta: { name: '相扑' }, snapshot: { t: 1 } },
+    }),
+  });
+  assert.equal(updates, 1);
+  assert.equal(s.state, st1);
+  assert.equal(s.mg.id, 'sumo');
+  assert.equal(s.mg.meta.name, '相扑');
+  assert.deepEqual([...s.controlledIds()], ['h1', 'h2']);
+  assert.equal(s.replay.length, 1);
+  assert.equal(s.replay[0].label, 'epoch 0');
+
+  // Same confirmedEpoch does not append a duplicate replay frame.
+  s.worker.emitToMain({ t: 'update', snapshot: baseSnapshot({ renderCoreState: { ...st1 } }) });
+  assert.equal(s.replay.length, 1);
+
+  // act maps the current local human seat to its pid.
+  assert.equal(s.act('roll'), true);
+  let acts = s.worker.sent.filter((m) => m.t === 'act');
+  assert.equal(acts.length, 1);
+  assert.deepEqual(acts[acts.length - 1], { t: 'act', pid: 1, op: 'roll', payload: {} });
+
+  // Bot seat cannot act in local hot-seat.
+  s.worker.emitToMain({ t: 'update', snapshot: baseSnapshot({ renderCoreState: { ...st1, currentSeat: 2 } }) });
+  assert.equal(s.act('roll'), false);
+  assert.equal(s.worker.sent.filter((m) => m.t === 'act').length, 1);
+
+  // useItem validation via ITEM_ORDER.
+  s.worker.emitToMain({ t: 'update', snapshot: baseSnapshot({ renderCoreState: st1 }) });
+  assert.equal(s.act('useItem', { itemId: 'not-a-real-item' }), false);
+  assert.equal(s.act('useItem', { itemId: 'banana', targetId: 'h1' }), true);
+  acts = s.worker.sent.filter((m) => m.t === 'act');
+  assert.equal(acts[acts.length - 1].op, 'useItem');
+
+  // mgResult shows once, dismissResult clears it without posting to Worker, and
+  // repeated snapshots with the same result key stay dismissed.
+  const res1 = {
+    id: 'sumo', title: '相扑', icon: '🥊', ranking: ['h1', 'h2'],
+    rewards: [], finished: false, winnerId: null, epoch: 0,
+  };
+  s.worker.emitToMain({ t: 'update', snapshot: baseSnapshot({ renderCoreState: st1, mgResult: res1 }) });
+  assert.equal(s.mgResult, res1);
+  const actCountBeforeDismiss = s.worker.sent.filter((m) => m.t === 'act').length;
+  assert.equal(s.act('dismissResult'), true);
+  assert.equal(s.mgResult, null);
+  assert.equal(s.worker.sent.filter((m) => m.t === 'act').length, actCountBeforeDismiss);
+  s.worker.emitToMain({ t: 'update', snapshot: baseSnapshot({ renderCoreState: st1, mgResult: { ...res1 } }) });
+  assert.equal(s.mgResult, null);
+  const res2 = { ...res1, epoch: 1, ranking: ['h2', 'h1'] };
+  s.worker.emitToMain({ t: 'update', snapshot: baseSnapshot({ renderCoreState: st1, mgResult: res2 }) });
+  assert.equal(s.mgResult, res2);
+
+  // Events are forwarded to sfx listeners and worker toasts to toast listeners.
+  const sfx = [];
+  const toasts = [];
+  s.on('sfx', (evs) => sfx.push(evs));
+  s.on('toast', (txt) => toasts.push(txt));
+  s.worker.emitToMain({ t: 'events', events: [{ type: 'roll', playerId: 'h2', dice: 5 }] });
+  s.worker.emitToMain({ t: 'toast', text: '准备失败' });
+  assert.equal(sfx.length, 1);
+  assert.equal(sfx[0][0].type, 'roll');
+  assert.deepEqual(toasts, ['准备失败']);
+
+  // Local sessions ignore chain-bank notices (never send genesis context for unbound chains).
+  await s.handleBankNotice({ subtype: 'activated', sessionIdHex: 'ab'.repeat(16) });
+  await flush(5);
+  assert.equal(s.worker.sent.some((m) => m.t === 'setGenesisContext'), false);
+  assert.equal(s.worker.sent.some((m) => m.t === 'inChainEnvelope'), false);
+
+  // Confirmed epoch advances append replay frames, capped by REPLAY_MAX_FRAMES.
+  for (let e = 1; e <= REPLAY_MAX_FRAMES + 20; e += 1) {
+    s.worker.emitToMain({
+      t: 'update',
+      snapshot: baseSnapshot({ renderCoreState: { ...st1, round: e, lastEventId: e }, confirmedEpoch: e, epoch: e + 1 }),
+    });
+  }
+  assert.ok(s.replay.length <= REPLAY_MAX_FRAMES);
+  assert.equal(s.replay[s.replay.length - 1].label, 'epoch ' + (REPLAY_MAX_FRAMES + 20));
+  assert.equal(s.chainStatus.confirmedEpoch, REPLAY_MAX_FRAMES + 20);
+
+  const debug = s.debugStats();
+  assert.equal(debug.mode, 'local');
+  assert.equal(debug.isChainNative, true);
+  assert.equal(debug.phaseLabel, 'playing');
+  assert.equal(debug.minerSlots.length, 4);
+  assert.equal(debug.nonEmptyPayloadCounts.length, 2);
+
+  s.destroy();
+  assert.equal(s.worker.terminated, true);
+  assert.equal(s.worker.sent.some((m) => m.t === 'destroy'), true);
+  assert.equal(s.act('roll'), false);
+  s.destroy(); // idempotent
+});
+
+test('mesh bridge forwards only chain envelopes, dedupes sendMany, and handles bind nudge', async () => {
+  let subCb = null;
+  const sends = [];
+  const broadcasts = [];
+  const mesh = {
+    subscribe(cb) { subCb = cb; return () => { subCb = null; }; },
+    sendTo(pid, msg) { sends.push({ pid, msg }); },
+    sendBroadcast(msg) { broadcasts.push(msg); },
+  };
+  const api = {
+    requests: [],
+    async request(method, p, opts) {
+      this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest',
+    mesh,
+    myPeerId: 'peerMe',
+    peers: [{ peerId: 'peerMe', playerId: 'p_me', role: 'player' }, { peerId: 'peerA', playerId: 'p_a', role: 'player' }],
+    api,
+    playerId: 'p_me',
+    playerSecret: 'guest-secret-abcdefghijklmnop',
+    WorkerCtor: FakeWorker,
+    storage: memoryStorage(),
+    autoPrepare: false,
+  });
+  assert.equal(typeof subCb, 'function');
+  const w = s.worker;
+
+  const sid = 'aa'.repeat(16);
+  subCb('message', { from: 'peerB', data: { __pc: 1, k: 'ptx', sid, payloadHex: '00' } });
+  let envs = w.sent.filter((m) => m.t === 'inChainEnvelope');
+  assert.equal(envs.length, 1);
+  assert.equal(envs[0].fromPeerId, 'peerB');
+  assert.equal(envs[0].data.k, 'ptx');
+
+  // Non-chain game messages are not forwarded to the Chain Worker.
+  subCb('message', { from: 'peerB', data: { k: 'state', core: {} } });
+  assert.equal(w.sent.filter((m) => m.t === 'inChainEnvelope').length, 1);
+
+  // Worker -> mesh routing dedupes and excludes self.
+  w.emitToMain({ t: 'sendMany', toPeerIds: ['peerA', 'peerMe', 'peerA', 'peerB'], msg: { x: 1 } });
+  assert.deepEqual(sends.map((x) => x.pid), ['peerA', 'peerB']);
+  assert.equal(sends[0].msg.x, 1);
+  w.emitToMain({ t: 'sendTo', toPeerId: 'peerMe', msg: { x: 2 } });
+  assert.equal(sends.length, 2);
+  w.emitToMain({ t: 'sendTo', toPeerId: 'peerA', msg: { x: 3 } });
+  assert.equal(sends.length, 3);
+  assert.equal(sends[2].msg.x, 3);
+
+  // chainBindNudge triggers key binding (and is not forwarded as a chain envelope).
+  const before = w.sent.filter((m) => m.t === 'inChainEnvelope').length;
+  subCb('message', { from: 'peerB', data: { k: 'chainBindNudge' } });
+  await flush(5);
+  assert.equal(w.sent.filter((m) => m.t === 'inChainEnvelope').length, before);
+  const reg = api.requests.filter((r) => r.path === '/api/chain/bank/register-key');
+  assert.equal(reg.length, 1);
+  assert.equal(reg[0].body.playerId, 'p_me');
+  assert.equal(reg[0].body.playerSecret, 'guest-secret-abcdefghijklmnop');
+  assert.equal(reg[0].body.chainPubkey, keyPairFromSeed(deriveChainSeedFromSecret('guest-secret-abcdefghijklmnop')).publicKeyHex);
+  // Repeated nudge does not re-register (idempotent local cache).
+  s.handleMessage('peerB', { k: 'chainBindNudge' });
+  await flush(5);
+  assert.equal(api.requests.filter((r) => r.path === '/api/chain/bank/register-key').length, 1);
+  s.destroy();
+  assert.equal(subCb, null);
+});
+
+test('online guest join submits fee/miner key, samples minigame input and activates genesis', async () => {
+  const sid = 'cd'.repeat(16);
+  const guestSecret = 'guest-secret-for-join-abcdefghij';
+  const guestPub = keyPairFromSeed(deriveChainSeedFromSecret(guestSecret)).publicKeyHex;
+  const minerSlots = [
+    { id: 0, ownerPeerId: 'peerHost', isFallback: false, endpointKey: 'm:peerHost:s0' },
+    { id: 1, ownerPeerId: 'peerGuest', isFallback: false, endpointKey: 'm:peerGuest:s1' },
+    { id: 2, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:local:2' },
+    { id: 3, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:local:3' },
+  ];
+  const pendingJson = {
+    ok: true,
+    sessionIdHex: sid,
+    status: 'pending',
+    session: { sessionIdHex: sid, status: 'pending', playerPool: '100', stakePerPlayer: '50' },
+    minerSlots,
+    plan: {
+      seatPlayerIds: ['p_host', 'p_guest'],
+      roster: [
+        { id: 'peerHost', name: '房主', isBot: false },
+        { id: 'peerGuest', name: '客', isBot: false },
+      ],
+      params: { k: 4, wcMs: 100, wrMs: 60, maxView: 3, rewardPerEpoch: 10, commitReveal: true, turnBased: false },
+      feePlan: [
+        { pid: 0, pubkeyHex: 'aa'.repeat(32), kind: 0, amount: '60', nonce: 1, sessionIdHex: sid },
+        { pid: 1, pubkeyHex: guestPub, kind: 1, amount: '50', nonce: 2, sessionIdHex: sid },
+      ],
+      feeSubmittedPids: [],
+      feeRecords: [null, null],
+    },
+    continuePlanSummary: null,
+  };
+  const activeJson = {
+    ...pendingJson,
+    status: 'active',
+    session: { ...pendingJson.session, status: 'active' },
+    genesis: { sessionIdHex: sid, players: [], miners: [], initialStateHex: '00' },
+    genesisHashHex: 'ef'.repeat(32),
+    genesisPreimageHex: '12'.repeat(32),
+  };
+  let status = 'pending';
+  const api = {
+    requests: [],
+    async request(method, p, opts) {
+      const body = opts ? opts.body : undefined;
+      this.requests.push({ method, path: p, body });
+      if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: '10000' };
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return status === 'active' ? activeJson : pendingJson;
+      if (method === 'POST' && p === `/api/chain/bank/session/${sid}/submit-fee`) return { ok: true, submitted: true, activated: false };
+      if (method === 'POST' && p === `/api/chain/bank/session/${sid}/miner-key`) return { ok: true, submitted: true, activated: false };
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest',
+    myPeerId: 'peerGuest',
+    peers: [{ peerId: 'peerHost', playerId: 'p_host', role: 'player' }, { peerId: 'peerGuest', playerId: 'p_guest', role: 'player' }],
+    api,
+    playerId: 'p_guest',
+    playerSecret: guestSecret,
+    roomId: 'room-1',
+    sessionIdHex: sid,
+    autoPrepare: false,
+    WorkerCtor: FakeWorker,
+    storage: memoryStorage(),
+  });
+  await s.ready();
+  await flush(5);
+  const w = s.worker;
+
+  const init = w.sent.find((m) => m.t === 'init');
+  assert.ok(init);
+  assert.equal(init.sessionKind, 'online');
+  assert.deepEqual(init.myPids, [1]);
+  assert.equal(init.myPeerId, 'peerGuest');
+  assert.equal(init.bankSessionIdHex, sid);
+  assert.equal(typeof init.myPlayerSeeds['1'], 'string');
+  assert.equal(init.myPlayerSeeds['1'].length, 64);
+  assert.deepEqual(init.memberPeerIds.sort(), ['peerGuest', 'peerHost']);
+  assert.equal(init.params.k, 4);
+
+  const assign = w.sent.find((m) => m.t === 'assignMiners');
+  assert.ok(assign);
+  assert.deepEqual(assign.slots.map((x) => x.id), [1]);
+  assert.deepEqual(assign.slots.map((x) => x.endpointKey), ['m:peerGuest:s1']);
+  assert.equal(assign.endpointMap['0'], 'm:peerHost:s0');
+  assert.equal(assign.endpointOwners['m:peerGuest:s1'], 'peerGuest');
+  assert.equal(assign.endpointOwners['m:peerHost:s0'], 'peerHost');
+  assert.equal(s.chainStatus.playerPool, '100');
+  assert.equal(s.chainStatus.independentMiners, 2);
+  assert.equal(s.chainStatus.fallbackMiners, 2);
+
+  const feeReq = api.requests.find((r) => r.path === `/api/chain/bank/session/${sid}/submit-fee`);
+  assert.ok(feeReq, 'fee record submitted');
+  assert.equal(feeReq.body.pid, 1);
+  assert.match(feeReq.body.feeRecordHex, /^[0-9a-f]{218}$/);
+  assert.equal(api.requests.filter((r) => r.path === '/api/chain/bank/register-key').length, 1);
+
+  // Worker reports its local miner pubkey -> facade submits miner-key once.
+  w.emitToMain({
+    t: 'minerKeys',
+    miners: [{ id: 1, pubkeyHex: '77'.repeat(32), endpointKey: 'm:peerGuest:s1', isFallback: false }],
+  });
+  await flush(5);
+  const mkReqs = api.requests.filter((r) => r.path === `/api/chain/bank/session/${sid}/miner-key`);
+  assert.equal(mkReqs.length, 1);
+  assert.deepEqual(mkReqs[0].body, { minerId: 1, pubkeyHex: '77'.repeat(32) });
+  w.emitToMain({ t: 'minerKeys', miners: [{ id: 1, pubkeyHex: '77'.repeat(32), endpointKey: 'm:peerGuest:s1', isFallback: false }] });
+  await flush(5);
+  assert.equal(api.requests.filter((r) => r.path === `/api/chain/bank/session/${sid}/miner-key`).length, 1);
+
+  // Snapshot with minigame enables throttled input sampling to Worker.
+  const state = {
+    phase: 'playing',
+    currentSeat: 0,
+    players: [
+      { id: 'peerHost', name: '房主', isBot: false },
+      { id: 'peerGuest', name: '客', isBot: false },
+    ],
+    turn: { phase: 'minigame' },
+  };
+  w.emitToMain({
+    t: 'update',
+    snapshot: baseSnapshot({
+      renderCoreState: state,
+      mg: { id: 'sumo', index: 1, meta: { name: '相扑' }, snapshot: { t: 0 } },
+      confirmedEpoch: 2,
+      confirmedNonEmptyPayloadCounts: [1, 2],
+      recentBlocks: [],
+    }),
+  });
+  assert.deepEqual([...s.controlledIds()], ['peerGuest']);
+  assert.equal(s.sendMgInput({ left: true, action: true }, 1000, false), true);
+  const maskMsgs = () => w.sent.filter((m) => m.t === 'maskSample');
+  const before = maskMsgs().length;
+  assert.equal(s.sendMgInput({ left: false }, 1010, false), false);
+  assert.equal(maskMsgs().length, before);
+  assert.equal(s.sendMgInput({ right: true }, 1010, true), true);
+  const lastMask = maskMsgs()[maskMsgs().length - 1];
+  assert.equal(lastMask.pid, 1);
+  assert.equal(lastMask.mask, 2);
+  assert.ok(s.replay.some((f) => f.label === 'epoch 2'));
+  assert.equal(s.debugStats().nonEmptyPayloadCounts[1], 2);
+
+  // Spectator peer id is not controlled.
+  w.emitToMain({
+    t: 'update',
+    snapshot: baseSnapshot({
+      renderCoreState: { ...state, players: [{ id: 'peerHost', isBot: false }, { id: 'peerGuest', isBot: true }] },
+    }),
+  });
+  assert.equal(s.controlledIds().size, 0);
+
+  // Activated bank notice pulls genesis context once; duplicate notice does not repost.
+  status = 'active';
+  await s.handleBankNotice({ subtype: 'activated', sessionIdHex: sid });
+  await flush(5);
+  const ctxMsgs = w.sent.filter((m) => m.t === 'setGenesisContext');
+  assert.equal(ctxMsgs.length, 1);
+  assert.equal(ctxMsgs[0].genesisHashHex, 'ef'.repeat(32));
+  assert.equal(ctxMsgs[0].genesisPreimageHex, '12'.repeat(32));
+  await s.handleBankNotice({ subtype: 'activated', sessionIdHex: sid });
+  await flush(5);
+  assert.equal(w.sent.filter((m) => m.t === 'setGenesisContext').length, 1);
+
+  // genesisStarted -> playing, settled notice -> done.
+  w.emitToMain({ t: 'genesisStarted', sessionIdHex: sid, genesisHashHex: 'ef'.repeat(32) });
+  assert.equal(s.phaseLabel, 'playing');
+  await s.handleBankNotice({ subtype: 'settled', sessionIdHex: sid, result: 0 });
+  assert.equal(s.phaseLabel, 'done');
+  assert.equal(s.chainStatus.bankSettled, true);
+  assert.equal(s.debugStats().bankSettled, true);
+  s.destroy();
+});

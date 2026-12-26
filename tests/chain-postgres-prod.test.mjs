@@ -410,6 +410,11 @@ test('PostgresPool bounds concurrency, reuses idle connections, times out waiter
     if (sql === 'SELECT POOL_SLOW') {
       return { delayMs: 100, columns: ['v'], rows: [['slow']], command: 'SELECT 1' };
     }
+    if (sql === 'SELECT POOL_STALL') {
+      // Long enough that the 20ms acquire timeout cannot race the release even when the
+      // event loop is busy (e.g. the whole suite running in parallel on CI).
+      return { delayMs: 500, columns: ['v'], rows: [['stall']], command: 'SELECT 1' };
+    }
     if (sql === 'SELECT POOL_FAST') {
       return { columns: ['v'], rows: [['fast']], command: 'SELECT 1' };
     }
@@ -450,13 +455,13 @@ test('PostgresPool bounds concurrency, reuses idle connections, times out waiter
       host: '127.0.0.1', port, user: 'alice',
       max: 1, idleTimeoutMs: 0, acquireTimeoutMs: 20,
     });
-    const slow = pool2.query('SELECT POOL_SLOW');
+    const slow = pool2.query('SELECT POOL_STALL');
     await waitFor(() => pool2.stats().active === 1 && server.active > 0);
     await assert.rejects(
       () => pool2.query('SELECT POOL_FAST'),
       (err) => err.code === 'POOL_TIMEOUT',
     );
-    assert.equal((await slow).rows[0].v, 'slow');
+    assert.equal((await slow).rows[0].v, 'stall');
     assert.equal(pool2.stats().acquireTimeouts, 1);
 
     const txValue = await pool2.transaction(async (tx) => {

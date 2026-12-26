@@ -257,10 +257,21 @@ test('descriptorToJson / descriptorFromJson round-trip a real room-chain descrip
   assert.equal(round.params.rewardPerEpoch, d.params.rewardPerEpoch);
   assert.deepEqual(round.miners.map((m) => m.settleAddress), json.miners.map((m) => m.settleAddress));
 
-  const p = buildOpenParams({ descriptor: round, player1: '0x' + 'ab'.repeat(20), ttlSecs: 60, nowSec: 100 });
+  const p = buildOpenParams({
+    descriptor: round,
+    hostAddress: '0x' + 'cd'.repeat(20),
+    player1: '0x' + 'ab'.repeat(20),
+    ttlSecs: 60,
+    nowSec: 100,
+  });
   assert.equal(p.sid, d.sessionIdHex);
   assert.equal(p.rulesHash, bytesToHex(d.rulesHash));
   assert.equal(p.genesisHash, d.genesisHashHex);
+  assert.deepEqual(p.seatWallets, [
+    '0x' + 'cd'.repeat(20),
+    '0x' + 'ab'.repeat(20),
+    ...new Array(6).fill('0x' + '00'.repeat(20)),
+  ]);
 
   assert.throws(() => descriptorFromJson({ ...json, sessionIdHex: 'zz' }), RangeError);
   assert.throws(() => descriptorFromJson({ ...json, genesisHashHex: '00' }), RangeError);
@@ -305,7 +316,7 @@ test('room-chain settleAddress feeds validator slots and validators[].settleKeyF
   }
 });
 
-test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardScale', () => {
+test('buildOpenParams v4: rewardBudget defaults to rewardPerEpoch * 120 * rewardScale; multi-seat params', () => {
   const descriptor = {
     sessionIdHex: SID,
     rulesHash: new Uint8Array(32).fill(0xaa),
@@ -313,37 +324,65 @@ test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardSca
     params: { rewardPerEpoch: 100 },
     miners: [],
   };
-  const p = buildOpenParams({ descriptor, player1: '0x' + 'AB'.repeat(20), ttlSecs: 3600, nowSec: 1000, rewardScale: 10n ** 12n });
+  const host = '0x' + 'cd'.repeat(20);
+  const player1 = '0x' + 'AB'.repeat(20);
+  const p = buildOpenParams({
+    descriptor, hostAddress: host, player1, ttlSecs: 3600, nowSec: 1000, rewardScale: 10n ** 12n,
+  });
   assert.equal(p.sid, SID);
   assert.equal(p.rulesHash, 'aa'.repeat(32));
   assert.equal(p.genesisHash, 'bb'.repeat(32));
-  assert.equal(p.player1, '0x' + 'ab'.repeat(20));
+  assert.deepEqual(p.seatWallets, [host, '0x' + 'ab'.repeat(20), ...new Array(6).fill('0x' + '00'.repeat(20))]);
+  assert.equal('player1' in p, false);
+  assert.equal('prize' in p, false);
   assert.equal(p.deadline, 4600);
   assert.equal(p.rewardBudget, 100n * 120n * 10n ** 12n);
-  assert.equal(p.prize, 0n);
+  assert.equal(p.stakePerPlayer, 0n);
   assert.equal(p.feeCreate, EVM_FEE_CREATE);
   assert.equal(p.feeJoin, EVM_FEE_JOIN);
   assert.equal(p.rewardScale, 10n ** 12n);
   assert.equal(openValue(p), 100n * 120n * 10n ** 12n + 10n);
 
-  // prize scales with rewardScale; an explicit rewardBudget is used verbatim
-  const q = buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), deadline: 5000, prize: 7n, rewardScale: 100n, rewardBudget: 12345n });
+  // stakePerPlayer scales with rewardScale; an explicit rewardBudget is used verbatim
+  const q = buildOpenParams({
+    descriptor, hostAddress: host, player1, deadline: 5000,
+    stakePerPlayer: 7n, rewardScale: 100n, rewardBudget: 12345n,
+  });
   assert.equal(q.deadline, 5000);
-  assert.equal(q.prize, 700n);
+  assert.equal(q.stakePerPlayer, 700n);
   assert.equal(q.rewardBudget, 12345n);
   assert.equal(openValue(q), 12345n + 700n + 10n);
+
+  // explicit 8-seat wallets (no hostAddress/player1 needed)
+  const seats = [host, player1, '0x' + '11'.repeat(20), '0x' + '22'.repeat(20),
+    '0x' + '33'.repeat(20), '0x' + '44'.repeat(20), '0x' + '55'.repeat(20), '0x' + '00'.repeat(20)];
+  const explicit = buildOpenParams({ descriptor, seatWallets: seats, deadline: 9000, stakePerPlayer: 25n });
+  assert.deepEqual(explicit.seatWallets, [seats[0], '0x' + 'ab'.repeat(20), seats[2], seats[3], seats[4], seats[5], seats[6], '0x' + '00'.repeat(20)]);
+  assert.equal(explicit.stakePerPlayer, 25n);
+  assert.equal(openValue(explicit), 12000n + 25n + 10n);
+
   // fee overrides pass through; rewardScale 1 by default
-  const r = buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 1, nowSec: 0, feeCreate: 0n, feeJoin: 0n });
+  const r = buildOpenParams({
+    descriptor, hostAddress: host, player1, ttlSecs: 1, nowSec: 0, feeCreate: 0n, feeJoin: 0n,
+  });
   assert.equal(r.rewardBudget, 12000n);
   assert.equal(r.feeCreate, 0n);
   assert.equal(r.feeJoin, 0n);
   assert.equal(openValue(r), 12000n);
 
-  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20) }), /deadline or ttlSecs/);
-  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 0 }), /deadline or ttlSecs/);
-  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 10, rewardScale: 0n }), RangeError);
-  assert.throws(() => buildOpenParams({ descriptor: { ...descriptor, rulesHash: null }, player1: '0x' + 'ab'.repeat(20), ttlSecs: 10 }), RangeError);
-  assert.throws(() => buildOpenParams({ descriptor, player1: 'nope', ttlSecs: 10 }), TypeError);
+  // validation
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1 }), /deadline or ttlSecs/);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1, ttlSecs: 0 }), /deadline or ttlSecs/);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1: 'nope', ttlSecs: 10 }), TypeError);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, ttlSecs: 10 }), /player1 and hostAddress/);
+  assert.throws(() => buildOpenParams({ descriptor, player1, ttlSecs: 10 }), /player1 and hostAddress/);
+  assert.throws(() => buildOpenParams({ descriptor, seatWallets: seats.slice(0, 2), deadline: 1 }), RangeError);
+  const dup = [...seats];
+  dup[3] = host;
+  assert.throws(() => buildOpenParams({ descriptor, seatWallets: dup, deadline: 1 }), /duplicate non-zero seat/);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1, ttlSecs: 10, rewardScale: 0n }), RangeError);
+  assert.throws(() => buildOpenParams({ descriptor: { ...descriptor, rulesHash: null }, hostAddress: host, player1, ttlSecs: 10 }), RangeError);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1: 'nope', ttlSecs: 10 }), TypeError);
 });
 
 // ---------------------------------------------------------------------------
@@ -353,14 +392,14 @@ test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardSca
 test('signSettlement golden digest + validator signatures (low-s 65B r||s||v)', () => {
   const settlement = sampleSettlement();
   const signed = signSettlement({ chainId: 8453, contract: CONTRACT, settlement, validatorKeys: [KEY1, KEY2, KEY11] });
-  assert.equal(signed.digest, '0x0edef7f05920796aca9462f4771831eb73f330b629d3d3e74cefc1e9862555d7');
-  assert.equal(signed.digestHex, '0edef7f05920796aca9462f4771831eb73f330b629d3d3e74cefc1e9862555d7');
+  assert.equal(signed.digest, '0x9702f4c20da71b646d798d08236937938793426d4675e3da82e45ece3c68479f');
+  assert.equal(signed.digestHex, '9702f4c20da71b646d798d08236937938793426d4675e3da82e45ece3c68479f');
   assert.equal(signed.digest, '0x' + bytesToHex(settlementDigest({ chainId: 8453, contract: CONTRACT, settlement })));
   assert.deepEqual(signed.signers, [ADDR1, ADDR2, ADDR11]);
   assert.deepEqual(signed.sigs, [
-    '0xb2a25e80f05d2f72c6a4ba2ccba021e6e0f26e3c91edddd7fbcf199a10e55c9c43e3bbf2c478a0412fe610e3bac44eed64de6384030e7465bded9023247695cf1b',
-    '0x85219f8f6d11cffbdf7044cef35262787384b0344ad182a74e725fd43a9dee5f6b36ae29f41dd56c9db7b84f59b084b9fcf737d64d423f45190d142e573947a21c',
-    '0x1bf2833f59e0028e4c7df0f97606417c2c0a1cb65d46259dc32d464d582d53846f86a23b5e42a60bd316d8a849c70b3c45e5164cf0b37819ad6c3be521230ba81c',
+    '0x0c9ff8cf9793c531b334cc85cb293c65fec9bb3fbf5cf35d28708a093b44950f0832316e5f8f5c36421c9485eb7a3578ee7c0641447084511046f00a68c60b4c1c',
+    '0xeef6ddde0b041abbde93bf341ddb1bd6d9a1a53a3e3710275aa2ad47ebd924d91e2fa12ccb95d95a4e10379958f73737a77baf3a4e95ea80c52d51486eb79fed1c',
+    '0x4c0e0066a28a0aa0fb0f6057cd239019d7361a9c48d14643b01256f564e52b2024372a9b6db17cd1a997f8b55d229c09fb9eaa73b950b00dcf782ae51fe2bd1d1c',
   ]);
   for (let i = 0; i < 3; i += 1) {
     assert.equal(verifyDigest(signed.signers[i], signed.digest, signed.sigs[i]), true);
@@ -383,8 +422,11 @@ test('EvmRelayer.openSession: estimates gas, signs EIP-1559 locally, broadcasts,
   const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1 });
   assert.equal(relayer.address, ADDR1);
   const params = {
-    sid: SID, rulesHash: 'aa'.repeat(32), genesisHash: 'bb'.repeat(32), player1: '0x' + '22'.repeat(20),
-    deadline: 2000000000, rewardBudget: 30000n, prize: 2000n, feeCreate: 10n, feeJoin: 5n,
+    sid: SID, rulesHash: 'aa'.repeat(32), genesisHash: 'bb'.repeat(32),
+    seatWallets: [
+      ADDR1, '0x' + '22'.repeat(20), ...new Array(6).fill('0x' + '00'.repeat(20)),
+    ],
+    deadline: 2000000000, rewardBudget: 30000n, stakePerPlayer: 1000n, feeCreate: 10n, feeJoin: 5n,
   };
   const res = await relayer.openSession(params, { pollMs: 1 });
   assert.deepEqual(client.methods(), [
@@ -394,7 +436,7 @@ test('EvmRelayer.openSession: estimates gas, signs EIP-1559 locally, broadcasts,
   const est = client.calls[1].params[0];
   assert.equal(est.from, ADDR1);
   assert.equal(est.to, CONTRACT);
-  // points-escrow contract: never carries ETH value; open escrows rewardBudget + prize + feeCreate points
+  // points-escrow contract: never carries ETH value; open escrows rewardBudget + stakePerPlayer + feeCreate points
   assert.equal(est.value, '0x0');
   assert.equal(est.data, '0x' + bytesToHex(encodeOpenCalldata(params)));
   assert.deepEqual(client.calls[4].params, [ADDR1, 'pending']);
@@ -668,8 +710,9 @@ test('EvmRelayer arbiter + governance calls encode the new entry points', async 
   const rf = await relayer.resolveFrozenSession({ sid: SID, rewards: [10n, 20n, 30n, 40n] }, { pollMs: 1 });
   assert.equal(rf.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [10n, 20n, 30n, 40n] })));
   assert.equal(rf.data.slice(0, 10), SELECTORS.resolveFrozen);
-  const rf2 = await relayer.resolveFrozenSession({ sid: SID, rewards: [1n, 2n, 3n, 4n], prize: 7n, winner: 1 }, { pollMs: 1 });
-  assert.equal(rf2.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [1n, 2n, 3n, 4n], prize: 7n, winner: 1 })));
+  const rf2 = await relayer.resolveFrozenSession({ sid: SID, rewards: [1n, 2n, 3n, 4n], winner: 1 }, { pollMs: 1 });
+  assert.equal(rf2.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [1n, 2n, 3n, 4n], winner: 1 })));
+  assert.equal(hexToBytes(rf2.data).length, 196);
 
   const addr = '0x' + 'ab'.repeat(20);
   const st = await relayer.setTreasury(addr, { pollMs: 1 });
@@ -717,8 +760,8 @@ test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard art
   const code = extractArtifactBytecode(art);
   assert.match(code, /^0x[0-9a-f]+$/);
   assert.equal(code, art.bytecode);
-  assert.equal((code.length - 2) / 2, 14058);
-  assert.equal(art.abi.length, 95);
+  assert.equal((code.length - 2) / 2, 15710);
+  assert.equal(art.abi.length, 96);
   const solBytes = fs.readFileSync(new URL('../contracts/PummelSettlement.sol', import.meta.url));
   assert.equal(art.sourceSha256, sourceSha256OfBytes(solBytes), 'artifact sourceSha256 matches current .sol source bytes');
   const crlfBytes = Buffer.from(solBytes.toString('utf8').replace(/\r?\n/g, '\r\n'), 'utf8');
@@ -803,14 +846,31 @@ test('evm-relayer CLI exports Safe calldata for withdraw, resolve-frozen and res
 
   const frozen = run([
     'safe-calldata', 'resolve-frozen', '--contract', CONTRACT, '--sid', SID,
-    '--rewards', '1,2,3,4', '--prize', '5', '--winner', '0',
+    '--rewards', '1,2,3,4', '--winner', '0',
   ]);
   assert.equal(frozen.action, 'resolve-frozen');
   assert.equal(frozen.selector, SELECTORS.resolveFrozen);
   assert.equal(frozen.safeBatch[0].data, frozen.data);
+  assert.equal((frozen.data.length - 2) / 2, 196);
   assert.deepEqual(frozen.rewards, ['1', '2', '3', '4']);
-  assert.equal(frozen.prize, '5');
+  assert.equal('prize' in frozen, false);
   assert.equal(frozen.winner, 0);
+  // v4 default winner is 255 (refund every joined seat)
+  const frozenDefault = run([
+    'governance-calldata', 'resolve-frozen', '--contract', CONTRACT, '--sid', SID,
+    '--rewards', '1,2,3,4',
+  ]);
+  assert.equal(frozenDefault.winner, 255);
+  assert.equal(frozenDefault.selector, SELECTORS.resolveFrozen);
+  // invalid seat / legacy prize flag rejected
+  const badWinner = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', 'governance-calldata', 'resolve-frozen',
+    '--contract', CONTRACT, '--sid', SID, '--rewards', '1,2,3,4', '--winner', '8'], { encoding: 'utf8' });
+  assert.notEqual(badWinner.status, 0);
+  assert.match(badWinner.stderr, /--winner must be a seat 0\.\.7 or 255/);
+  const legacyPrize = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', 'governance-calldata', 'resolve-frozen',
+    '--contract', CONTRACT, '--sid', SID, '--rewards', '1,2,3,4', '--prize', '5'], { encoding: 'utf8' });
+  assert.notEqual(legacyPrize.status, 0);
+  assert.match(legacyPrize.stderr, /--prize was removed/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-safe-calldata-'));
   try {
@@ -1134,6 +1194,52 @@ test('evm-relayer CLI sign supports --validator-key-env (keys stay out of argv, 
     });
     assert.notEqual(miss.status, 0);
     assert.match(miss.stderr, /TEST_SIGN_MISSING_VAR/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI open supports v4 --seat-wallets / --stake-per-player and rejects --prize', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-open-v4-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    const second = '0x' + '22'.repeat(20);
+    const seats = [ADDR1, second].join(',');
+    const base = [
+      'scripts/evm-relayer.mjs', 'open', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath,
+      '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+    ];
+    const res = spawnSync(process.execPath, [
+      ...base, '--seat-wallets', seats, '--stake-per-player', '25',
+      '--deadline', '2000000000', '--reward-budget', '1000',
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const out = JSON.parse(res.stdout);
+    assert.equal((out.tx.data.length - 2) / 2, 516);
+    assert.equal(out.tx.data.slice(0, 10), SELECTORS.open);
+    assert.equal(out.pointsRequired, '1035'); // 1000 budget + 25 stake + 10 feeCreate
+    assert.equal(out.params.seatWallets.length, 8);
+    assert.equal(out.params.seatWallets[1], second);
+    assert.equal(out.params.seatWallets[2], '0x' + '00'.repeat(20));
+
+    // --host-address + --player1 path
+    const legacyStyle = spawnSync(process.execPath, [
+      ...base, '--host-address', ADDR1, '--player1', second, '--deadline', '2000000000',
+    ], { encoding: 'utf8' });
+    assert.equal(legacyStyle.status, 0, legacyStyle.stderr || legacyStyle.stdout);
+    assert.equal(JSON.parse(legacyStyle.stdout).params.seatWallets[1], second);
+
+    // --prize removed for open
+    const bad = spawnSync(process.execPath, [
+      ...base, '--seat-wallets', seats, '--deadline', '2000000000', '--prize', '5',
+    ], { encoding: 'utf8' });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--prize was removed from open in v4/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -26,7 +26,7 @@ import {
 } from './protocol.js';
 import { blake3 } from './blake3.js';
 import { cloneDuelState, deserializeCoreState, executeDuelEpoch, duelStateRoot } from './core.js';
-import { validateChainParams } from './params.js';
+import { adaptiveWindowMs, validateChainParams } from './params.js';
 import {
   FinalityOutbox, DEFAULT_FINALITY_RETRY_MS, DEFAULT_FINALITY_MAX_ATTEMPTS,
   finalityStorageKey as defaultFinalityStorageKey,
@@ -128,13 +128,23 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.minerPubKeys = {};
     for (const m of genesis.miners) this.minerPubKeys[m.id] = m.pubkey;
     this.playerPubKeys = genesis.players.map((p) => p.pubkey);
-    if (this.playerPubKeys.length !== 2) throw new Error('genesis must declare exactly 2 players');
+    const declaredPlayers = this.playerPubKeys.length;
+    if (!Number.isInteger(declaredPlayers) || declaredPlayers < 1 || declaredPlayers > 8) {
+      throw new Error('genesis must declare 1..8 players');
+    }
+    this.playerCount = declaredPlayers;
+    if (new Set(this.playerPubKeys.map((k) => bytesToHex(k))).size !== this.playerCount) {
+      throw new Error('genesis player pubkeys must be distinct');
+    }
     this.genesisHash = blake3(genesis.preimage);
     this.totalFee = genesis.players.reduce((acc, p) => acc + BigInt(p.feeRecord.amount), 0n);
+    if (this.engine.rulesHash instanceof Uint8Array && !bytesEqual(genesis.rulesHash, this.engine.rulesHash)) {
+      throw new Error('genesis rulesHash mismatch with engine');
+    }
 
     // Clone-only state loaded from genesis initialState; miners never see card openings.
-    this.coreState = deserializeCoreState(genesis.initialState);
-    const initRoot = duelStateRoot(this.coreState);
+    this.coreState = this._deserializeCoreState(genesis.initialState);
+    const initRoot = this._stateRootOf(this.coreState);
     if (!bytesEqual(initRoot, genesis.initialStateRoot)) throw new Error('genesis initialStateRoot mismatch');
     this.tipStateRoot = genesis.initialStateRoot.slice();
     this.tipHash = this.genesisHash;
@@ -145,8 +155,8 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.chain = [];
     this.rewards = [];
     this.violations = [];
-    this.playerStreaks = [0, 0];
-    this.lastViolationEpoch = [-Infinity, -Infinity];
+    this.playerStreaks = new Array(this.playerCount).fill(0);
+    this.lastViolationEpoch = new Array(this.playerCount).fill(-Infinity);
     this.faults = [];
     this.divergences = [];
     this.dropped = { duplicates: 0, invalid: 0, stale: 0, late: 0 };
@@ -175,7 +185,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.lastSeen = new Map();
     this._resetEpochState();
     this._resetEndBlockState();
-    // Verified player txs for the next epoch, keyed by epoch ([2] slots each).
+    // Verified player txs for the next epoch, keyed by epoch (R slots each).
     // Promoted into earlyCommits/earlyReveals when the local epoch advances.
     this._nextCommits = new Map();
     this._nextReveals = new Map();
@@ -188,16 +198,30 @@ export class MinerNode extends ConsensusFinalityMixin {
   }
 
 
+  /** Engine state-method fallbacks: PartyEngine plugs its own state hooks; Duel uses core.js. */
+  _cloneCoreState(s) {
+    return this.engine.cloneState ? this.engine.cloneState(s) : cloneDuelState(s);
+  }
+
+  _deserializeCoreState(bytes) {
+    return this.engine.deserializeState ? this.engine.deserializeState(bytes) : deserializeCoreState(bytes);
+  }
+
+  _stateRootOf(s) {
+    return this.engine.stateRoot ? this.engine.stateRoot(s) : duelStateRoot(s);
+  }
+
   _resetEpochState() {
-    this.commits = [null, null];
-    this.directReveals = [null, null];
-    this.reveals = [null, null];
-    this.revealProcessed = [false, false];
-    this._localMissingReveal = [false, false];
-    this._unverifiedReveals = [null, null];
-    this.effectiveCommits = [null, null];
-    this.effectivePayloads = [null, null];
-    this.effectiveNonces = [EMPTY_NONCE, EMPTY_NONCE];
+    const R = this.playerCount;
+    this.commits = new Array(R).fill(null);
+    this.directReveals = new Array(R).fill(null);
+    this.reveals = new Array(R).fill(null);
+    this.revealProcessed = new Array(R).fill(false);
+    this._localMissingReveal = new Array(R).fill(false);
+    this._unverifiedReveals = new Array(R).fill(null);
+    this.effectiveCommits = new Array(R).fill(null);
+    this.effectivePayloads = new Array(R).fill(null);
+    this.effectiveNonces = new Array(R).fill(EMPTY_NONCE);
     this.commitRoot = null;
     this.revealRoot = null;
     this.pendingHeader = null;
@@ -212,8 +236,8 @@ export class MinerNode extends ConsensusFinalityMixin {
     // Phase-skew buffers: real timers/clocks let a peer enter the next phase (or
     // Genesis release) a few milliseconds before us. Keep bounded pre-phase inputs
     // instead of dropping them as stale, then replay them when the phase opens.
-    this.earlyCommits = [null, null];
-    this.earlyReveals = [null, null];
+    this.earlyCommits = new Array(this.playerCount).fill(null);
+    this.earlyReveals = new Array(this.playerCount).fill(null);
     this.earlyHeaderBytes = null;
     this.earlyHeaderView = -1;
     this.earlyVotes = new Map();
@@ -229,9 +253,13 @@ export class MinerNode extends ConsensusFinalityMixin {
   /** True when local commit/reveal inputs are incomplete and may explain a roots mismatch. */
   _localInputsIncomplete() {
     if (!this.params.commitReveal) {
-      return !this.directReveals[0] || !this.directReveals[1];
+      for (let pid = 0; pid < this.playerCount; pid += 1) if (!this.directReveals[pid]) return true;
+      return false;
     }
-    return !this.commits[0] || !this.commits[1] || !this.revealProcessed[0] || !this.revealProcessed[1];
+    for (let pid = 0; pid < this.playerCount; pid += 1) {
+      if (!this.commits[pid] || !this.revealProcessed[pid]) return true;
+    }
+    return false;
   }
 
   _resetEndBlockState() {
@@ -372,9 +400,13 @@ export class MinerNode extends ConsensusFinalityMixin {
     return true;
   }
 
-  /** Adaptive window: only Wc/Wr move with observed EWMA; K is fixed from genesis. */
-  adaptWindows(ewmaOneWayMs) {
-    const w = Math.max(20, Math.min(150, Math.round(ewmaOneWayMs * 1.5)));
+  /**
+   * Adaptive window: only Wc/Wr move with observed EWMA; K is fixed from genesis.
+   * Multi-party BFT sessions must never call this per node independently (windows are
+   * genesis-fixed there); PartyWorkerHost leaves wcMs/wrMs untouched.
+   */
+  adaptWindows(ewmaOneWayMs, bounds = undefined) {
+    const w = adaptiveWindowMs(ewmaOneWayMs, bounds || {});
     this.wcMs = w;
     this.wrMs = w;
     return { wcMs: w, wrMs: w };
@@ -386,7 +418,7 @@ export class MinerNode extends ConsensusFinalityMixin {
 
   /** Record a player violation; 5 consecutive epochs with violations flags the player for audit. */
   _noteViolation(playerId, kind, reason = null, epoch = this.epoch) {
-    if (playerId !== 0 && playerId !== 1) return;
+    if (!Number.isInteger(playerId) || playerId < 0 || playerId >= this.playerCount) return;
     if (this.lastViolationEpoch[playerId] === epoch) return; // one streak increment per epoch
     if (this.lastViolationEpoch[playerId] === epoch - 1) this.playerStreaks[playerId] += 1;
     else this.playerStreaks[playerId] = 1;
@@ -408,8 +440,8 @@ export class MinerNode extends ConsensusFinalityMixin {
   _reconcileLocalMissingReveals(payloads, epoch = this.epoch) {
     const pending = this._localMissingReveal;
     if (!pending) return;
-    this._localMissingReveal = [false, false];
-    for (let pid = 0; pid < 2; pid += 1) {
+    this._localMissingReveal = new Array(this.playerCount).fill(false);
+    for (let pid = 0; pid < this.playerCount; pid += 1) {
       if (!pending[pid]) continue;
       const payload = payloads && payloads[pid];
       // Canonical non-empty payload proves the player did reveal; our local
@@ -427,9 +459,9 @@ export class MinerNode extends ConsensusFinalityMixin {
    */
   _reconcileUnverifiedReveals(commits, epoch = this.epoch) {
     const pending = this._unverifiedReveals;
-    if (!pending || (!pending[0] && !pending[1])) return;
-    const remaining = [null, null];
-    for (let pid = 0; pid < 2; pid += 1) {
+    if (!pending || !pending.some(Boolean)) return;
+    const remaining = new Array(this.playerCount).fill(null);
+    for (let pid = 0; pid < this.playerCount; pid += 1) {
       const item = pending[pid];
       if (!item) continue;
       if (item.epoch !== epoch) { remaining[pid] = item; continue; }
@@ -441,10 +473,7 @@ export class MinerNode extends ConsensusFinalityMixin {
   }
 
   _localRevealSkips() {
-    return [
-      this._localMissingReveal[0] || !!this._unverifiedReveals[0],
-      this._localMissingReveal[1] || !!this._unverifiedReveals[1],
-    ];
+    return Array.from({ length: this.playerCount }, (_, pid) => Boolean(this._localMissingReveal[pid] || this._unverifiedReveals[pid]));
   }
 
   _collectExecutionViolations(exec, { skipPlayers = null, skipMalformedPlayers = null, epoch = this.epoch } = {}) {
@@ -452,13 +481,13 @@ export class MinerNode extends ConsensusFinalityMixin {
     const skip = (pid) => Boolean(skipPlayers && skipPlayers[pid]);
     const skipMalformed = (pid) => skip(pid) || Boolean(skipMalformedPlayers && skipMalformedPlayers[pid]);
     if (exec.inputErrors) {
-      for (let pid = 0; pid < 2; pid += 1) {
+      for (let pid = 0; pid < this.playerCount; pid += 1) {
         if (exec.inputErrors[pid] && !skipMalformed(pid)) this._noteViolation(pid, 'malformed_payload', exec.inputErrors[pid], epoch);
       }
     }
     if (Array.isArray(exec.results)) {
       for (const r of exec.results) {
-        if (r && r.applied === 'invalid' && (r.player === 0 || r.player === 1) && !skip(r.player)) {
+        if (r && r.applied === 'invalid' && Number.isInteger(r.player) && r.player >= 0 && r.player < this.playerCount && !skip(r.player)) {
           this._noteViolation(r.player, 'invalid_input', r.reason || 'invalid', epoch);
         }
       }
@@ -529,7 +558,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
     const bufferedReveals = earlyReveals || nextReveals;
     if (bufferedReveals && this.params.commitReveal) {
-      for (let pid = 0; pid < 2; pid += 1) {
+      for (let pid = 0; pid < this.playerCount; pid += 1) {
         if (bufferedReveals[pid]) this.earlyReveals[pid] = bufferedReveals[pid];
       }
     }
@@ -553,6 +582,17 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (this.genesisReleaseAt !== null && this.now >= this.genesisReleaseAt) {
       this._beginEpoch();
     }
+  }
+
+  /**
+   * Advance the wall-clock without stepping phases. Callers inject asynchronous messages
+   * between ticks; without this, a block confirmed inside handleMessage starts the next
+   * epoch with a stale `now` and its commit window can expire immediately.
+   * @param {number} now
+   */
+  syncNow(now) {
+    const t = Number(now);
+    if (Number.isFinite(t)) this.now = Math.max(this.now, t);
   }
 
   tick(now) {
@@ -606,28 +646,36 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.gossipPending.clear();
     if (this.params.commitReveal) {
       const emptyCommit = (pid) => computeCommitHash(this.sessionId, this.epoch, pid, EMPTY_PAYLOAD, EMPTY_NONCE);
-      this.effectiveCommits = [0, 1].map((pid) => (this.commits[pid] ? this.commits[pid].commit : emptyCommit(pid)));
-      this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits);
+      this.effectiveCommits = Array.from({ length: this.playerCount }, (_, pid) => (
+        this.commits[pid] ? this.commits[pid].commit : emptyCommit(pid)
+      ));
+      this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits, this.playerCount);
       this.phase = PHASE.RevealWindow;
       this.phaseDeadline = this.now + this.wrMs;
       const earlyReveals = this.earlyReveals;
-      this.earlyReveals = [null, null];
+      this.earlyReveals = new Array(this.playerCount).fill(null);
       for (const bytes of earlyReveals) if (bytes) this._onReveal(bytes);
       return;
     }
     // Turn-based direct mode: TX_REVEAL payloads collected in the single window.
-    this.effectivePayloads = [0, 1].map((pid) => (this.directReveals[pid] ? this.directReveals[pid].payload : EMPTY_PAYLOAD));
-    this.effectiveNonces = [0, 1].map((pid) => (this.directReveals[pid] ? this.directReveals[pid].nonce : EMPTY_NONCE));
-    this.effectiveCommits = [0, 1].map((pid) => computeCommitHash(this.sessionId, this.epoch, pid, this.effectivePayloads[pid], this.effectiveNonces[pid]));
-    this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits);
-    this.revealRoot = computeRevealRoot(this.effectivePayloads);
+    this.effectivePayloads = Array.from({ length: this.playerCount }, (_, pid) => (
+      this.directReveals[pid] ? this.directReveals[pid].payload : EMPTY_PAYLOAD
+    ));
+    this.effectiveNonces = Array.from({ length: this.playerCount }, (_, pid) => (
+      this.directReveals[pid] ? this.directReveals[pid].nonce : EMPTY_NONCE
+    ));
+    this.effectiveCommits = Array.from({ length: this.playerCount }, (_, pid) => computeCommitHash(
+      this.sessionId, this.epoch, pid, this.effectivePayloads[pid], this.effectiveNonces[pid],
+    ));
+    this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits, this.playerCount);
+    this.revealRoot = computeRevealRoot(this.effectivePayloads, this.playerCount);
     this._startProposal();
   }
 
   _closeRevealWindow() {
     if (this.phase !== PHASE.RevealWindow) return;
     this.gossipPending.clear();
-    for (let pid = 0; pid < 2; pid += 1) {
+    for (let pid = 0; pid < this.playerCount; pid += 1) {
       if (!this.revealProcessed[pid]) {
         this._localMissingReveal[pid] = true;
         this.reveals[pid] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
@@ -635,8 +683,8 @@ export class MinerNode extends ConsensusFinalityMixin {
         this.reveals[pid] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
       }
     }
-    this.effectivePayloads = [0, 1].map((pid) => this.reveals[pid].payload);
-    this.revealRoot = computeRevealRoot(this.effectivePayloads);
+    this.effectivePayloads = Array.from({ length: this.playerCount }, (_, pid) => this.reveals[pid].payload);
+    this.revealRoot = computeRevealRoot(this.effectivePayloads, this.playerCount);
     this._startProposal();
   }
 
@@ -663,7 +711,7 @@ export class MinerNode extends ConsensusFinalityMixin {
   _propose() {
     let exec;
     try {
-      const base = cloneDuelState(this.coreState);
+      const base = this._cloneCoreState(this.coreState);
       exec = this.engine.execute(base, { epoch: this.epoch, k: this.k, playerPayloads: this.effectivePayloads });
     } catch (err) {
       this.faults.push({ minerId: this.id, epoch: this.epoch, view: this.view, kind: 'execution_error', message: String(err && err.message ? err.message : err) });
@@ -673,7 +721,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
     this._collectExecutionViolations(exec, {
       skipPlayers: this._localRevealSkips(),
-      skipMalformedPlayers: [this.effectivePayloads[0].length === 0, this.effectivePayloads[1].length === 0],
+      skipMalformedPlayers: this.effectivePayloads.map((p) => !p || p.length === 0),
     });
     const fields = {
       version: PROTOCOL_VERSION,
@@ -796,13 +844,13 @@ export class MinerNode extends ConsensusFinalityMixin {
     let exec = null;
     let execError = null;
     try {
-      exec = this.engine.execute(cloneDuelState(this.coreState), { epoch: this.epoch, k: this.k, playerPayloads: this.effectivePayloads });
+      exec = this.engine.execute(this._cloneCoreState(this.coreState), { epoch: this.epoch, k: this.k, playerPayloads: this.effectivePayloads });
     } catch (err) {
       execError = err;
     }
     if (exec) this._collectExecutionViolations(exec, {
       skipPlayers: this._localRevealSkips(),
-      skipMalformedPlayers: [this.effectivePayloads[0].length === 0, this.effectivePayloads[1].length === 0],
+      skipMalformedPlayers: this.effectivePayloads.map((p) => !p || p.length === 0),
     });
     this.pendingExecution = exec;
     const stateMatch = !!(exec && bytesEqual(exec.stateRoot, header.newStateRoot));

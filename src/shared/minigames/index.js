@@ -15,6 +15,18 @@ for (const m of MODULES) MINIGAMES[m.meta.id] = { ...m.meta, createSim: m.create
 export const MINIGAME_IDS = MODULES.map((m) => m.meta.id);
 export const MINIGAME_META = MODULES.map((m) => m.meta);
 
+/** Pure (state-in/state-out) simulator functions for chain execution: 5 functions per game id. */
+export const PURE_SIMS = {};
+for (const m of MODULES) {
+  PURE_SIMS[m.meta.id] = {
+    createState: m.createState,
+    stepState: m.stepState,
+    isFinished: m.isFinished,
+    getRanking: m.getRanking,
+    getSnapshot: m.getSnapshot,
+  };
+}
+
 export function createMinigame(id, { players, seed }) {
   const game = MINIGAMES[id];
   if (!game) throw new Error('unknown minigame: ' + id);

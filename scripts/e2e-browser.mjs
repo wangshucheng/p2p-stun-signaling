@@ -165,6 +165,49 @@ async function meshDiag(pg) {
   })()`);
 }
 
+/**
+ * Standalone smoke for the NEW default entry: bare `/` must boot the chain-native party
+ * (local same-screen mode needs no backend/peers and reaches >= 2 confirmed epochs quickly).
+ * The legacy host-relay/WebRTC flow below intentionally opts out with `?chain=0`.
+ */
+async function runDefaultChainSmoke(BASE, browser, chromes, profiles, pages) {
+  const cdp = await freePort();
+  const launch = await launchChromeCdp({
+    binary: browser,
+    name: 'chain-smoke',
+    cdpPort: cdp,
+    profilePrefix: 'p2p-e2e-chain-smoke-',
+    chromeArgs,
+    register: ({ child, dir }) => { chromes.push(child); profiles.push(dir); },
+  });
+  const pg = await connectFirstPage(launch.target, 'chain-smoke');
+  pages.push(pg);
+  await pg.goto(BASE + '/');
+  await pg.waitFor(`!!document.getElementById('btn-local') && !!window.__p2pApp`, 'default / home loaded');
+  const gate = await pg.eval(`(async () => {
+    const mod = await import('/js/game/chain-party-session.js');
+    const app = window.__p2pApp;
+    return { chainMode: app.chainMode === true, shouldUse: mod.shouldUseChainParty(), hasSession: !!app.session };
+  })()`);
+  assert(gate.shouldUse === true && gate.chainMode === false && gate.hasSession === false,
+    `default / selects chain-native party (${JSON.stringify(gate)})`);
+  await pg.eval(`(() => {
+    const app = window.__p2pApp;
+    if (app.sfx) { app.sfx.setMuted(true); app.sfx.unlock = () => {}; }
+    document.getElementById('btn-local').click();
+    return true;
+  })()`);
+  await pg.waitFor(`(() => { const s = window.__p2pApp.session; return !!(s && s.isChainNative === true && s.mode === 'local'); })()`, 'default / local chain-native session', 20000);
+  await waitFor(async () => {
+    const d = await pg.eval(`(() => { const s = window.__p2pApp.session; return s && s.isChainNative ? s.debugStats() : null; })()`);
+    return !!(d && d.confirmedEpoch >= 2);
+  }, { timeout: 30000, interval: 250, label: 'default / chain confirmedEpoch>=2' });
+  const d = await pg.eval(`window.__p2pApp.session.debugStats()`);
+  assert(d.isChainNative === true && d.confirmedEpoch >= 2,
+    `default / chain-native smoke reached confirmedEpoch=${d.confirmedEpoch} (local, 4 miners)`);
+  await pg.eval(`(() => { if (window.__p2pApp.leaveRoom) window.__p2pApp.leaveRoom(); return true; })()`).catch(() => {});
+}
+
 async function main() {
   const browser = findBrowser();
   if (!browser) {
@@ -206,6 +249,8 @@ async function main() {
     await waitFor(async () => { try { const r = await fetch(BASE + '/api/health'); return r.ok; } catch { return false; } }, { label: 'server health', timeout: 10000 });
     console.log(`[e2e-browser] server up on ${BASE} (browser: ${path.basename(browser)})`);
 
+    await runDefaultChainSmoke(BASE, browser, chromes, profiles, pages);
+
     const launchSpecs = [['host', cdpHost], ['guest', cdpGuest]];
     const launches = await Promise.all(launchSpecs.map(([name, cdp]) => launchChromeCdp({
       binary: browser,
@@ -218,8 +263,8 @@ async function main() {
     const [host, guest] = await Promise.all(launches.map((l, i) => connectFirstPage(l.target, launchSpecs[i][0])));
     pages.push(host, guest);
 
-    // 1. host creates room
-    await host.goto(BASE + '/');
+    // 1. host creates room (legacy host-relay session; opt out of the default chain-native party)
+    await host.goto(BASE + '/?chain=0');
     await host.waitFor(`!!document.getElementById('btn-create')`, 'home loaded');
     await host.eval(`(() => {
       document.getElementById('nick').value = '房主Alice';
@@ -235,8 +280,8 @@ async function main() {
     const settingsText = await host.eval(`document.getElementById('lobby-settings').textContent`);
     assert(!/null|undefined/.test(settingsText), `host lobby settings has no stray null/undefined text (got ${JSON.stringify(settingsText)})`);
 
-    // 2. guest joins through the invite link
-    await guest.goto(BASE + '/#room=' + code);
+    // 2. guest joins through the invite link (same ?chain=0 legacy opt-out)
+    await guest.goto(BASE + '/?chain=0#room=' + code);
     await guest.waitFor(`!!document.getElementById('join-code')`, 'home loaded');
     const prefill = await guest.waitFor(`document.getElementById('join-code').value`, 'invite prefill', 4000);
     assert(prefill === code, `invite link prefilled room code (${prefill})`);

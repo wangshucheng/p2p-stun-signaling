@@ -3,6 +3,20 @@ import { mountScreen, staggerIn } from './motion.js';
 import { LocalSession } from '../game/local-session.js';
 import { SCHEME_LABELS } from '../game/input.js';
 import { BOARD_IDS } from '/shared/constants.js';
+
+/**
+ * Synchronous URL/storage gate mirroring `shouldUseChainParty()` so legacy
+ * `?chain=0` / `?chain=1` pages keep using LocalSession without loading chain code.
+ */
+function chainPartyDefaultEnabled() {
+  try {
+    const params = new URLSearchParams(typeof location !== 'undefined' && location ? String(location.search || '') : '');
+    if (params.get('chain') === '1' || params.get('chain') === '0') return false;
+    const st = typeof localStorage !== 'undefined' ? localStorage : null;
+    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
+  } catch { return true; }
+  return true;
+}
 import { describeLadderRules } from '/shared/ladder.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
@@ -312,8 +326,40 @@ export async function loadLadder(app, box) {
   staggerIn(box, '.ladder-row', { step: 30, max: 300 });
 }
 
-export function launchLocal(app) {
+export async function launchLocal(app) {
   app._teardownSession();
+  const cfg = app.localCfg;
+  if (cfg && chainPartyDefaultEnabled()) {
+    let mod = null;
+    try {
+      mod = await import('../game/chain-party-session.js');
+    } catch (err) {
+      app.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
+      return;
+    }
+    if (app.localCfg !== cfg) return;
+    if (mod.shouldUseChainParty()) {
+      try {
+        const session = new mod.ChainPartySession({
+          mode: 'local',
+          localCfg: { ...cfg },
+          getInput: (scheme) => app.input.inputFor(scheme),
+          api: app.api,
+        });
+        app._attachSession(session);
+        app.showParty(session);
+      } catch (err) {
+        app.toast('本地链对局启动失败：' + (err && err.message ? err.message : err));
+        return;
+      }
+      if (cfg.humans.length > 1) {
+        app.toast('本地键位：' + cfg.humans.map((name, i) => `P${i + 1} ${name}：${SCHEME_LABELS[i]}`).join(' ｜ '));
+      } else {
+        app.toast('操作：' + SCHEME_LABELS[0]);
+      }
+      return;
+    }
+  }
   const session = new LocalSession({
     ...app.localCfg,
     getInput: (scheme) => app.input.inputFor(scheme),

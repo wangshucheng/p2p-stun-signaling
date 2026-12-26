@@ -64,24 +64,50 @@ function log(name, { topics = [], data: dataHex = '0x', blockNumber = 1, logInde
   };
 }
 
+const ZERO = '0x' + '00'.repeat(20);
+// v4 multi-seat: seat 0 = host, seat 1 = player1, other 6 seats empty.
+const SEATS = [HOST, PLAYER1, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO];
+// rewardBudget=1000, stakePerPlayer=25, host pool at open=25, fees 10/5 → after player1 joins:
+// pool=50, escrow = 1000 + 50 + 10 + (2-1)*5 = 1065.
+const STAKE = 25n;
+
 function makeOpened(extra = {}) {
+  const sid = extra.sid ?? SID;
+  const sidTopicHere = `0x${sid}${'0'.repeat(32)}`;
+  const host = extra.host ?? HOST;
+  const seats = extra.seats ?? [host, PLAYER1, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO];
+  const playerPool = seats.filter((a) => a.toLowerCase() !== ZERO).length === 1 ? STAKE : STAKE;
   return {
     address: CONTRACT,
-    topics: [EVM_EVENT_TOPICS.SessionOpened, sidTopic, addrTopic(HOST), addrTopic(PLAYER1)],
+    topics: [EVM_EVENT_TOPICS.SessionOpened, sidTopicHere, addrTopic(host)],
     data: data(
-      b32('44'), // rulesHash
-      b32('55'), // genesisHash
+      ...seats.map(aword),
       w(1000), // rewardBudget
-      w(50), // prize
+      w(STAKE), // stakePerPlayer
+      w(playerPool), // playerPool (host stake only at open)
       w(10), // feeCreate
       w(5), // feeJoin
       w(1_900_000_000), // deadline
       w(2), // valEpoch
+      b32('44'), // rulesHash
+      b32('55'), // genesisHash
     ),
     blockNumber: '0x1',
     logIndex: '0x0',
     transactionHash: `0x${b32('01')}`,
     ...extra,
+  };
+}
+
+function makeJoined({ sid = SID, player = PLAYER1, seatIndex = 1, stake = STAKE, feeJoin = 5n, blockNumber = 1, logIndex = 1 } = {}) {
+  const sidTopicHere = `0x${sid}${'0'.repeat(32)}`;
+  return {
+    address: CONTRACT,
+    topics: [EVM_EVENT_TOPICS.SessionJoined, sidTopicHere, addrTopic(player)],
+    data: data(w(seatIndex), w(stake), w(feeJoin)),
+    blockNumber: `0x${blockNumber.toString(16)}`,
+    logIndex: `0x${logIndex.toString(16)}`,
+    transactionHash: `0x${String(blockNumber).padStart(64, '0')}`,
   };
 }
 
@@ -97,9 +123,12 @@ function makeClient(logsByRange) {
   };
 }
 
-test('indexer: event topics match canonical signatures', () => {
+test('indexer: event topics match canonical signatures (v4 multi-seat ABI)', () => {
   // Independent spot-check: topic hash is keccak256 of the signature string (audited in evm-settlement tests).
   assert.deepEqual(Object.keys(EVM_EVENT_TOPICS), Object.keys(EVM_EVENT_SIGNATURES));
+  assert.equal(EVM_EVENT_SIGNATURES.SessionOpened,
+    'SessionOpened(bytes16,address,address[8],uint128,uint128,uint128,uint128,uint128,uint32,uint16,bytes32,bytes32)');
+  assert.equal(EVM_EVENT_SIGNATURES.SessionJoined, 'SessionJoined(bytes16,address,uint8,uint128,uint128)');
   for (const topic of Object.values(EVM_EVENT_TOPICS)) assert.match(topic, /^0x[0-9a-f]{64}$/);
   assert.equal(new Set(Object.values(EVM_EVENT_TOPICS)).size, Object.values(EVM_EVENT_TOPICS).length);
 });
@@ -128,17 +157,25 @@ test('indexer: replays open → join → propose → challenge → dispute (uphe
   let s = ix.sessions.get(`0x${SID}`);
   assert.equal(s.state, 'Opened');
   assert.equal(s.host, HOST);
-  assert.equal(s.player1, PLAYER1);
+  assert.deepEqual(s.seatWallets, SEATS);
+  assert.equal(s.nonzeroMask, '3');
+  assert.equal(s.joinedMask, '1');
+  assert.equal(s.joinedCount, 1);
   assert.equal(s.rewardBudget, '1000');
-  assert.equal(s.prize, '50');
+  assert.equal(s.stakePerPlayer, '25');
+  assert.equal(s.playerPool, '25');
   assert.equal(s.feeCreate, '10');
+  assert.equal(s.feeJoin, '5');
   assert.equal(s.deadline, 1_900_000_000);
   assert.equal(s.valEpoch, 2);
   assert.equal(s.escrowLocked, true);
 
-  assert.equal(ix.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) })), true);
+  assert.equal(ix.applyLog(makeJoined({ seatIndex: 1, stake: 25n })), true);
   s = ix.sessions.get(`0x${SID}`);
   assert.equal(s.state, 'Active');
+  assert.equal(s.joinedMask, '3');
+  assert.equal(s.joinedCount, 2);
+  assert.equal(s.playerPool, '50');
   assert.equal(s.feeJoin, '5');
 
   // SettlementProposed: digest + pendingAt + 13 settlement words (15 data words)
@@ -185,10 +222,48 @@ test('indexer: replays open → join → propose → challenge → dispute (uphe
   assert.equal(ix.refunds[1].refund, '5');
 });
 
+test('indexer: multi-seat partial joins stay Opened until every non-zero seat joined', async () => {
+  const ix = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
+  const P2 = '0x' + 'b3'.repeat(20);
+  const P3 = '0x' + 'b4'.repeat(20);
+  const seats3 = [HOST, P2, P3, ZERO, ZERO, ZERO, ZERO, ZERO];
+  assert.equal(ix.applyLog(makeOpened({ sid: 'ee'.repeat(16), seats: seats3, player: undefined })), true);
+  const sid3 = `0x${'ee'.repeat(16)}`;
+  let s = ix.sessions.get(sid3);
+  assert.equal(s.state, 'Opened');
+  assert.equal(s.nonzeroMask, '7');
+  assert.equal(s.joinedMask, '1');
+  assert.equal(s.joinedCount, 1);
+  assert.equal(s.playerPool, '25');
+  ix.applyLog(makeJoined({ sid: 'ee'.repeat(16), player: P2, seatIndex: 1 }));
+  s = ix.sessions.get(sid3);
+  assert.equal(s.state, 'Opened', 'partial join stays Opened');
+  assert.equal(s.playerPool, '50');
+  assert.equal(s.joinedMask, '3');
+  ix.applyLog(makeJoined({ sid: 'ee'.repeat(16), player: P3, seatIndex: 2, logIndex: 2 }));
+  s = ix.sessions.get(sid3);
+  assert.equal(s.state, 'Active');
+  assert.equal(s.playerPool, '75');
+  assert.equal(s.joinedMask, '7');
+  assert.equal(s.joinedCount, 3);
+  // escrow = 1000 + 75 + 10 + (3-1)*5 = 1095
+  const views = {
+    getTotalMinted: async () => 5000n,
+    getEscrow: async () => 1095n,
+    getTreasury: async () => TREASURY,
+    getPoints: async () => 0n,
+    getCredit: async () => 0n,
+  };
+  const res = await ix.reconcile(views);
+  // conservation will fail because points aren't supplied, but the projected escrow must match chain=1095
+  assert.equal(res.issues.some((x) => /escrow mismatch/.test(x)), false, res.issues.join('; '));
+  assert.ok(res.totals.lockedEscrow === '1095');
+});
+
 test('indexer: settle certificate (SessionSettled) and frozen path (SessionFrozen + FrozenResolved)', () => {
   const ix = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
   ix.applyLog(makeOpened());
-  ix.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix.applyLog(makeJoined());
   const settled = log('SessionSettled', {
     topics: [sidTopic],
     data: data(
@@ -221,33 +296,30 @@ test('indexer: settle certificate (SessionSettled) and frozen path (SessionFroze
   // Second session hits the frozen path
   const SID2 = 'cd'.repeat(16);
   const sid2Topic = `0x${SID2}${'0'.repeat(32)}`;
-  const settled2 = { ...SETTLEMENT, sessionId: SID2, result: 1, winner: 2, prize: 0n };
+  const settled2 = { ...SETTLEMENT, sessionId: SID2, result: 1, winner: 255, prize: 50n };
   const sw2 = [
     `${SID2}${'0'.repeat(32)}`, w(settled2.lastEpoch), settled2.lastBlockHash, settled2.stateRoot, settled2.headerRoot,
-    ...settled2.rewards.map(w), w(0), w(settled2.totalFee), w(2), w(1),
+    ...settled2.rewards.map(w), w(settled2.prize), w(settled2.totalFee), w(255), w(1),
   ];
-  const opened2 = log('SessionOpened', {
-    topics: [sid2Topic, addrTopic(HOST), addrTopic(PLAYER1)],
-    data: data(b32('44'), b32('55'), w(1000), w(0), w(10), w(5), w(1_900_000_000), w(2)),
-  });
+  const opened2 = makeOpened({ sid: SID2 });
   assert.equal(ix.applyLog(opened2), true);
   assert.equal(ix.applyLog(log('SessionFrozen', { topics: [sid2Topic], data: data(b32('ef'), ...sw2) })), true);
   let s2 = ix.sessions.get(`0x${SID2}`);
   assert.equal(s2.state, 'Frozen');
   assert.equal(s2.pendingDigest, `0x${b32('ef')}`);
   assert.equal(s2.proposal.result, 1);
-  assert.equal(s2.proposal.prize, '0');
+  assert.equal(s2.proposal.prize, '50');
   assert.equal(s2.escrowLocked, true);
 
   assert.equal(ix.applyLog(log('FrozenResolved', {
     topics: [sid2Topic],
-    data: data(b32('ef'), w(1), w(2), w(3), w(4), w(0), w(2)),
+    data: data(b32('ef'), w(1), w(2), w(3), w(4), w(50), w(255)),
   })), true);
   s2 = ix.sessions.get(`0x${SID2}`);
   assert.equal(s2.state, 'Settled');
   assert.equal(s2.escrowLocked, false);
-  assert.equal(s2.frozenResolution.winner, 2);
-  assert.equal(s2.frozenResolution.prize, '0');
+  assert.equal(s2.frozenResolution.winner, 255);
+  assert.equal(s2.frozenResolution.prize, '50');
   assert.deepEqual(s2.frozenResolution.rewards, ['1', '2', '3', '4']);
   assert.deepEqual(s2.rewardsPaid, ['1', '2', '3', '4']);
 });
@@ -321,7 +393,7 @@ test('indexer: reconcile matches chain views and reports drift', async () => {
   const VALS = ['0x' + 'e1'.repeat(20), '0x' + 'e2'.repeat(20), '0x' + 'e3'.repeat(20), '0x' + 'e4'.repeat(20)];
   const ix = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
   ix.applyLog(makeOpened());
-  ix.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix.applyLog(makeJoined());
   ix.applyLog(log('PointsMinted', { topics: [addrTopic(HOST)], data: data(w(5000)) }));
   ix.applyLog(log('PointsMinted', { topics: [addrTopic(PLAYER1)], data: data(w(100)) }));
   ix.applyLog({
@@ -384,7 +456,7 @@ test('indexer: reconcile matches chain views and reports drift', async () => {
   // Disputed: escrow 1065 + challenger bond 77 stay locked; challenger's points were debited.
   const ix2 = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
   ix2.applyLog(makeOpened());
-  ix2.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix2.applyLog(makeJoined());
   ix2.applyLog(log('PointsMinted', { topics: [addrTopic(HOST)], data: data(w(5000)) }));
   ix2.applyLog(log('PointsMinted', { topics: [addrTopic(PLAYER1)], data: data(w(100)) }));
   ix2.applyLog(log('PointsMinted', { topics: [addrTopic(CHALLENGER)], data: data(w(500)) }));
@@ -466,7 +538,7 @@ test('indexer: DisputeTimedOut liveness events and ownership/timeout-config even
   // Case 1: Disputed -> expireDisputed timeout executes pending settlement and returns bond to challenger.
   const ix = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
   ix.applyLog(makeOpened());
-  ix.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix.applyLog(makeJoined());
   ix.applyLog(log('PointsMinted', { topics: [addrTopic(HOST)], data: data(w(5000)) }));
   ix.applyLog(log('PointsMinted', { topics: [addrTopic(PLAYER1)], data: data(w(100)) }));
   ix.applyLog(log('PointsMinted', { topics: [addrTopic(CHALLENGER)], data: data(w(500)) }));
@@ -505,7 +577,7 @@ test('indexer: DisputeTimedOut liveness events and ownership/timeout-config even
   // Case 2: Frozen -> expireFrozen timeout cancels and refunds escrow via SessionCancelled.
   const ix2 = new EvmEventIndexer({ client: makeClient(() => []), contract: CONTRACT });
   ix2.applyLog(makeOpened());
-  ix2.applyLog(log('SessionJoined', { topics: [sidTopic, addrTopic(PLAYER1)], data: data(w(5)) }));
+  ix2.applyLog(makeJoined());
   ix2.applyLog(log('PointsMinted', { topics: [addrTopic(HOST)], data: data(w(5000)) }));
   ix2.applyLog(log('PointsMinted', { topics: [addrTopic(PLAYER1)], data: data(w(100)) }));
   ix2.applyLog(log('SessionFrozen', { topics: [sidTopic], data: data(DIGEST, ...SETTLEMENT_WORDS) }));

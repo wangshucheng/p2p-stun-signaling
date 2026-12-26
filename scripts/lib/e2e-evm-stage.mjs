@@ -7,7 +7,7 @@ import {
   openValue,
 } from '../../src/chain/evm-relayer.js';
 import { buildEvmSettlement, keccak256Hex, settlementDigest } from '../../src/chain/evm-settlement.js';
-import { encodeSettleCalldata } from '../../src/chain/evm-tx.js';
+import { encodeGetSessionCalldata, encodeSettleCalldata, decodeSessionReturn } from '../../src/chain/evm-tx.js';
 import { addressFromPrivateKey, verifyDigest } from '../../src/chain/secp256k1.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -37,12 +37,20 @@ function assert(cond, msg) {
 // ---------------------------------------------------------------------------
 
 const TOPIC = {
-  SessionOpened: '0x' + keccak256Hex(utf8('SessionOpened(bytes16,address,address,bytes32,bytes32,uint128,uint128,uint128,uint128,uint32,uint16)')),
-  SessionJoined: '0x' + keccak256Hex(utf8('SessionJoined(bytes16,address,uint128)')),
+  SessionOpened: '0x' + keccak256Hex(utf8('SessionOpened(bytes16,address,address[8],uint128,uint128,uint128,uint128,uint128,uint32,uint16,bytes32,bytes32)')),
+  SessionJoined: '0x' + keccak256Hex(utf8('SessionJoined(bytes16,address,uint8,uint128,uint128)')),
   SessionSettled: '0x' + keccak256Hex(utf8('SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint128,uint8)')),
   Withdrawn: '0x' + keccak256Hex(utf8('Withdrawn(address,uint256)')),
   ValidatorsChanged: '0x' + keccak256Hex(utf8('ValidatorsChanged(uint16,address[4])')),
 };
+
+const ZERO_ADDRESS = '0x' + '00'.repeat(20);
+
+/** getSession(bytes16) → decoded v4 Session struct (33 ABI words). */
+export async function readSession(relayer, sid) {
+  const raw = await relayer.callView(encodeGetSessionCalldata({ sid }));
+  return decodeSessionReturn(raw);
+}
 
 function parseFlag(name) {
   const argv = process.argv.slice(2);
@@ -158,12 +166,18 @@ export async function evmPreGame(evm, descriptor) {
     + (validatorKeys.length < 3 ? ' — pass --evm-owner-key to register miners[].settleAddress, or --evm-validator-keys for external validators' : ''));
 
   const sid = descriptorJson.sessionIdHex;
+  // v4 multi-seat: 2 human seats (host seat 0, player1 seat 1) + 6 empty seats, stake 0
+  // (playerPool = 0, matching the legacy Duel prize = 0 E2E path).
   const openParams = buildOpenParams({
     descriptor: descriptorJson,
+    hostAddress: host.address,
     player1: player1.address,
     ttlSecs: evm.ttlSecs,
     rewardScale: evm.rewardScale,
   });
+  const expectedSeats = [host.address, player1.address, ...new Array(6).fill(ZERO_ADDRESS)];
+  assert(JSON.stringify(openParams.seatWallets) === JSON.stringify(expectedSeats),
+    `EVM v4 seatWallets = [host, player1, 0×6] (humanCount=2, stakePerPlayer=${openParams.stakePerPlayer})`);
   const treasuryAddr = await callAddressView(host, 'treasury()');
   const beforeCredits = await Promise.all(validators.map((a) => host.getCredit(a)));
   const hostCreditBefore = await host.getCredit(host.address);
@@ -174,34 +188,49 @@ export async function evmPreGame(evm, descriptor) {
   // points for the host and player1; without --evm-owner-key the accounts must be pre-funded.
   if (owner) {
     const mintHost = openValue(openParams) + 1000000n;
-    const mintPlayer1 = openParams.feeJoin + 1000000n;
+    const mintPlayer1 = openParams.stakePerPlayer + openParams.feeJoin + 1000000n;
     await owner.mintPoints(host.address, mintHost, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
     await owner.mintPoints(player1.address, mintPlayer1, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
   }
   const hostPoints = await host.getPoints(host.address);
   const player1Points = await player1.getPoints(player1.address);
   assert(hostPoints >= openValue(openParams),
-    `EVM host has ${hostPoints} spendable points >= open cost ${openValue(openParams)} (owner faucet mintPoints)`);
-  assert(player1Points >= openParams.feeJoin,
-    `EVM player1 has ${player1Points} spendable points >= feeJoin ${openParams.feeJoin}`);
+    `EVM host has ${hostPoints} spendable points >= open cost ${openValue(openParams)} (rewardBudget + stakePerPlayer + feeCreate)`);
+  assert(player1Points >= openParams.stakePerPlayer + openParams.feeJoin,
+    `EVM player1 has ${player1Points} spendable points >= stakePerPlayer ${openParams.stakePerPlayer} + feeJoin ${openParams.feeJoin}`);
   const hostPointsBeforeOpen = hostPoints;
   const player1PointsBeforeJoin = player1Points;
 
   const openTx = await host.openSession(openParams, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
   assert(receiptHasEvent(openTx.receipt, host.contract, TOPIC.SessionOpened),
-    `EVM host open(sid=${sid.slice(0, 8)}…, budget=${openParams.rewardBudget} points, fees=${openParams.feeCreate}/${openParams.feeJoin}) emitted SessionOpened (tx ${openTx.hash.slice(0, 14)}…)`);
+    `EVM host open(sid=${sid.slice(0, 8)}…, budget=${openParams.rewardBudget} points, stake=${openParams.stakePerPlayer}, fees=${openParams.feeCreate}/${openParams.feeJoin}) emitted SessionOpened (tx ${openTx.hash.slice(0, 14)}…)`);
+  let sess = await readSession(host, sid);
+  assert(sess.state === 1 && sess.joinedMask === 1n && sess.nonzeroMask === 0b11n,
+    `EVM getSession after open: state=Opened, joinedMask=0b01, nonzeroMask=0b11, seatWallets[0..1] match host/player1`);
+  assert(sess.seatWallets[0] === host.address && sess.seatWallets[1] === player1.address
+    && sess.seatWallets.slice(2).every((a) => a === ZERO_ADDRESS),
+    'EVM getSession seatWallets = [host, player1, 0×6]');
+  assert(sess.playerPool === 0n && sess.stakePerPlayer === openParams.stakePerPlayer
+    && sess.feeCreate === openParams.feeCreate && sess.feeJoin === openParams.feeJoin,
+    `EVM getSession params: stakePerPlayer=${sess.stakePerPlayer}, playerPool=${sess.playerPool}, fees=${sess.feeCreate}/${sess.feeJoin}`);
   let escrow = await host.getEscrow(sid);
-  assert(escrow === openValue(openParams), `EVM escrow after open = ${escrow} points (rewardBudget + prize + feeCreate)`);
+  assert(escrow === openValue(openParams), `EVM escrow after open = ${escrow} points (rewardBudget + stakePerPlayer + feeCreate)`);
   assert((await host.getPoints(host.address)) === hostPointsBeforeOpen - openValue(openParams),
     `EVM host spendable points debited by ${openValue(openParams)} == open escrow`);
 
   const joinTx = await player1.joinSession({ sid }, { timeoutMs: evm.timeoutMs, pollMs: evm.pollMs });
   assert(receiptHasEvent(joinTx.receipt, host.contract, TOPIC.SessionJoined),
     `EVM player1 join(${sid.slice(0, 8)}…) emitted SessionJoined (tx ${joinTx.hash.slice(0, 14)}…)`);
+  sess = await readSession(host, sid);
+  assert(sess.state === 2 && sess.joinedMask === 0b11n,
+    'EVM getSession after join: state=Active (2), joinedMask=0b11');
+  assert(sess.playerPool === openParams.stakePerPlayer * 2n,
+    `EVM getSession playerPool=${sess.playerPool} == 2 * stakePerPlayer (${openParams.stakePerPlayer})`);
   escrow = await host.getEscrow(sid);
-  assert(escrow === openValue(openParams) + openParams.feeJoin, `EVM escrow after join = ${escrow} points (session is Active)`);
-  assert((await player1.getPoints(player1.address)) === player1PointsBeforeJoin - openParams.feeJoin,
-    `EVM player1 spendable points debited by feeJoin ${openParams.feeJoin}`);
+  assert(escrow === openValue(openParams) + openParams.stakePerPlayer + openParams.feeJoin,
+    `EVM escrow after join = ${escrow} points (rewardBudget + playerPool + feeCreate + feeJoin)`);
+  assert((await player1.getPoints(player1.address)) === player1PointsBeforeJoin - openParams.stakePerPlayer - openParams.feeJoin,
+    `EVM player1 spendable points debited by stakePerPlayer ${openParams.stakePerPlayer} + feeJoin ${openParams.feeJoin}`);
 
   return {
     descriptorJson, host, player1, relayer, chainId, valEpoch, validators, validatorKeys,
@@ -310,6 +339,10 @@ export async function evmPostGame(evm, state, payload, stateRootHex) {
     `EVM settle() confirmed status=1 (tx ${res.hash.slice(0, 14)}…, gasUsed=${BigInt(res.receipt.gasUsed).toString()})`);
   assert(receiptHasEvent(res.receipt, relayer.contract, TOPIC.SessionSettled),
     `EVM settle() emitted SessionSettled(lastEpoch=${settlement.lastEpoch}, result=${settlement.result}, winner=${settlement.winner})`);
+  const settledSession = await readSession(host, settlement.sessionId);
+  assert(settledSession.state === 4 && settledSession.playerPool === settlement.prize
+    && settledSession.pendingDigest === '0x' + '00'.repeat(32),
+    `EVM getSession after settle: state=Settled (4), playerPool=${settledSession.playerPool} == prize ${settlement.prize}`);
 
   const expectedRewards = settlement.rewards;
   const rewardSum = expectedRewards.reduce((a, b) => a + b, 0n);
@@ -322,13 +355,13 @@ export async function evmPostGame(evm, state, payload, stateRootHex) {
   const hostCreditAfter = await host.getCredit(host.address);
   const expectedRefund = state.escrowActive - rewardSum - settlement.prize - fee;
   assert(hostCreditAfter - state.hostCreditBefore === expectedRefund,
-    `EVM host credit +${hostCreditAfter - state.hostCreditBefore} == escrow ${state.escrowActive} - rewards ${rewardSum} - prize ${settlement.prize} - fee ${fee}`);
+    `EVM host credit +${hostCreditAfter - state.hostCreditBefore} == escrow ${state.escrowActive} - rewards ${rewardSum} - playerPool prize ${settlement.prize} - fee ${fee}`);
   const treasuryAfter = await host.getCredit(state.treasuryAddr);
   assert(treasuryAfter - state.treasuryBefore === fee,
     `EVM treasury ${state.treasuryAddr.slice(0, 10)}… credit +${treasuryAfter - state.treasuryBefore} == totalFee ${fee}`);
   const player1CreditAfter = await host.getCredit(player1.address);
   assert(player1CreditAfter - state.player1CreditBefore === settlement.prize,
-    `EVM player1 credit +${player1CreditAfter - state.player1CreditBefore} == prize ${settlement.prize}`);
+    `EVM player1 (seat 1) credit +${player1CreditAfter - state.player1CreditBefore} == playerPool prize ${settlement.prize}`);
   const credited = expectedRewards.reduce((a, b) => a + b, 0n)
     + (hostCreditAfter - state.hostCreditBefore)
     + (treasuryAfter - state.treasuryBefore)

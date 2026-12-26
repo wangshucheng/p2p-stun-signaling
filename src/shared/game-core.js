@@ -104,10 +104,10 @@ export class GameCore {
     return this.state;
   }
 
-  startGame() {
+  startGame(options = {}) {
     if (this.state.phase !== PHASE.LOBBY) throw new GameError('ALREADY_STARTED', 'game already started');
     if (this.state.players.length < 2) throw new GameError('NOT_ENOUGH_PLAYERS', 'need at least 2 players');
-    this.state.gameId = makeGameId();
+    this.state.gameId = (options && typeof options.gameId === 'string' && options.gameId.length > 0) ? options.gameId : makeGameId();
     this.state.board = buildBoard(this.state.settings.boardId);
     this.state.phase = PHASE.PLAYING;
     this.state.currentSeat = 0;

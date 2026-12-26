@@ -892,8 +892,10 @@ test('3-node Raft deployment over HTTP: transport, 421 auto redirect, backup CLI
         P2P_RAFT_STORAGE: 'file',
         P2P_RAFT_DATA_DIR: path.join(dir, `raft-try${attempt}`),
         P2P_RAFT_TICK_MS: '15',
-        P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
-        P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
+        // Generous election/heartbeat margins so a busy CI runner cannot force a mid-test
+        // re-election (which would legitimately reject an in-flight follower proxy write).
+        P2P_RAFT_ELECTION_TIMEOUT_MS: '600',
+        P2P_RAFT_HEARTBEAT_INTERVAL_MS: '80',
         P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
         P2P_RAFT_PROXY_TO_LEADER: '0',
         P2P_RAFT_RPC_TIMEOUT_MS: '1500',
@@ -1027,8 +1029,10 @@ test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and
           P2P_RAFT_STORAGE: 'file',
           P2P_RAFT_DATA_DIR: path.join(dir, `raft-try${attempt}`),
           P2P_RAFT_TICK_MS: '15',
-          P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
-          P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
+          // Generous election/heartbeat margins so a busy CI runner cannot force a mid-test
+          // re-election (which would legitimately reject an in-flight follower proxy write).
+          P2P_RAFT_ELECTION_TIMEOUT_MS: '600',
+          P2P_RAFT_HEARTBEAT_INTERVAL_MS: '80',
           P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
           P2P_RAFT_PROXY_TO_LEADER: '1',
           P2P_RAFT_RPC_TIMEOUT_MS: '1500',

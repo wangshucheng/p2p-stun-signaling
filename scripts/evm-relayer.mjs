@@ -13,7 +13,8 @@
 //   # Offline: settlement tuple + digest (no tx sent)
 //   node scripts/evm-relayer.mjs digest --chain-id 84532 --contract 0x<contract> \
 //        --descriptor descriptor.json --settlement payload.json --state-root 0x<64hex> \
-//        [--prize points] [--reward-scale N] [--fee-create N] [--fee-join N] [--reward-budget points]
+//        [--player-pool points] [--prize points] [--expected-total-fee N] [--expected-chain-total-fee N]
+//        [--reward-scale N] [--fee-create N] [--fee-join N] [--reward-budget points]
 //
 //   # Offline: digest + 65-byte validator signatures (65B r||s||v, low-s, v=27/28)
 //   node scripts/evm-relayer.mjs sign ...same as digest... --validator-key-env KEY1_ENV --validator-key-env KEY2_ENV
@@ -24,11 +25,13 @@
 //        --to 0x.. --amount points [--dry-run]
 //   node scripts/evm-relayer.mjs points  --rpc URL --contract 0x.. --key 0x.. [--to 0x..]
 //   node scripts/evm-relayer.mjs open    --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json \
-//        --player1 0x.. (--deadline unix | --ttl secs) [--reward-budget points] [--prize points]
+//        [--seat-wallets a,b,c,d,e,f,g,h | --player1 0x..] [--host-address 0x..]
+//        (--deadline unix | --ttl secs) [--reward-budget points] [--stake-per-player points]
 //        [--reward-scale N] [--fee-create N] [--fee-join N] [--dry-run]
-//   node scripts/evm-relayer.mjs join    --rpc URL --contract 0x.. --key 0x<player1> --sid <32hex>
+//   node scripts/evm-relayer.mjs join    --rpc URL --contract 0x.. --key 0x<seat> --sid <32hex>
 //   node scripts/evm-relayer.mjs settle  --rpc URL --contract 0x.. --key 0x.. --descriptor d.json \
-//        --settlement payload.json --state-root 0x<64hex> [--prize points] [--reward-scale N]
+//        --settlement payload.json --state-root 0x<64hex> [--player-pool points] [--prize points]
+//        [--expected-total-fee N] [--expected-chain-total-fee N] [--reward-scale N]
 //        [--fee-create N] [--fee-join N] [--validator-key 0x.. (repeatable) | --sigs 0x..,0x..,0x..]
 //   node scripts/evm-relayer.mjs challenge --rpc URL --contract 0x.. --key 0x.. --sid <32hex> \
 //        --evidence-hash 0x<64hex>   (bond is debited from the caller's points per challengeBond())
@@ -36,7 +39,7 @@
 //   node scripts/evm-relayer.mjs resolve-dispute --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> \
 //        --uphold true|false --descriptor d.json --settlement payload.json --state-root 0x<64hex> [...]
 //   node scripts/evm-relayer.mjs resolve-frozen --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> \
-//        --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2]
+//        --rewards v0,v1,v2,v3 [--winner 0..7|255]   (default 255 = refund every joined seat)
 //   node scripts/evm-relayer.mjs withdraw  --rpc URL --contract 0x.. --key 0x..   (credit -> spendable points)
 //   node scripts/evm-relayer.mjs set-validators --rpc URL --contract 0x.. --key 0x<owner> \
 //        --validators 0x..,0x..,0x..,0x.. | --descriptor descriptor.json
@@ -66,7 +69,7 @@
 //   node scripts/evm-relayer.mjs governance-calldata resolve-dispute --sid <32hex> --uphold true|false \
 //        --descriptor d.json --settlement payload.json --state-root 0x<64hex> [...]
 //   node scripts/evm-relayer.mjs governance-calldata resolve-frozen --sid <32hex> \
-//        --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2]
+//        --rewards v0,v1,v2,v3 [--winner 0..7|255]   (default 255 = refund every joined seat)
 // `safe-calldata` is an alias of `governance-calldata`. Prints
 // { action, chainId, contract, value:'0', selector, data, safeBatch? } as JSON.
 //
@@ -149,10 +152,16 @@ const OPTIONS = {
   settlement: { type: 'string' },
   'state-root': { type: 'string' },
   player1: { type: 'string' },
+  'seat-wallets': { type: 'string' },
+  'host-address': { type: 'string' },
   deadline: { type: 'string' },
   ttl: { type: 'string' },
   'reward-budget': { type: 'string' },
   prize: { type: 'string' },
+  'player-pool': { type: 'string' },
+  'expected-total-fee': { type: 'string' },
+  'expected-chain-total-fee': { type: 'string' },
+  'stake-per-player': { type: 'string' },
   'reward-scale': { type: 'string' },
   'fee-create': { type: 'string' },
   'fee-join': { type: 'string' },
@@ -306,6 +315,9 @@ function settlementArgs(values) {
   const args = { descriptor, settlement: payload };
   if (values['state-root'] !== undefined) args.stateRoot = normalizeHex(values['state-root']);
   if (values.prize !== undefined) args.prize = toBigInt(values.prize, '--prize');
+  if (values['player-pool'] !== undefined) args.playerPool = toBigInt(values['player-pool'], '--player-pool');
+  if (values['expected-total-fee'] !== undefined) args.expectedTotalFee = toBigInt(values['expected-total-fee'], '--expected-total-fee');
+  if (values['expected-chain-total-fee'] !== undefined) args.expectedChainTotalFee = toBigInt(values['expected-chain-total-fee'], '--expected-chain-total-fee');
   if (values['reward-scale'] !== undefined) args.rewardScale = toBigInt(values['reward-scale'], '--reward-scale');
   if (values['fee-create'] !== undefined) args.feeCreate = toBigInt(values['fee-create'], '--fee-create');
   if (values['fee-join'] !== undefined) args.feeJoin = toBigInt(values['fee-join'], '--fee-join');
@@ -318,6 +330,34 @@ function parseUphold(values) {
   if (raw === 'true' || raw === '1' || raw === 'yes') return true;
   if (raw === 'false' || raw === '0' || raw === 'no') return false;
   fail('--uphold must be true or false');
+}
+
+/** resolveFrozen winner: seat 0..7 or 255 (refund every joined seat); default 255. */
+function parseFrozenWinner(values) {
+  if (values.prize !== undefined) fail('--prize was removed from resolve-frozen in v4 (the stored playerPool is paid out)');
+  if (values.winner === undefined) return 255;
+  const w = Number(toBigInt(values.winner, '--winner'));
+  if (!Number.isInteger(w) || !((w >= 0 && w <= 7) || w === 255)) {
+    fail('--winner must be a seat 0..7 or 255 (no winner / refund every joined seat)');
+  }
+  return w;
+}
+
+/** --seat-wallets a,b,... (1..8 addresses, zero-padded to 8) or null when omitted. */
+function parseSeatWallets(values) {
+  if (values['seat-wallets'] === undefined) return null;
+  const parts = String(values['seat-wallets']).split(',').map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 1 || parts.length > 8) fail('--seat-wallets needs 1..8 comma-separated addresses');
+  const out = parts.map((s) => {
+    try {
+      return normalizeAddress(s);
+    } catch (err) {
+      fail(`invalid --seat-wallets address '${s}': ${err.message}`);
+      return s;
+    }
+  });
+  while (out.length < 8) out.push('0x' + '00'.repeat(20));
+  return out;
 }
 
 function commonSettlementContract(values) {
@@ -333,18 +373,21 @@ const USAGE = `PummelSettlement EVM relayer CLI (zero-dependency, points-escrow 
 Commands:
   address        --key 0x..                                     print the sending address
   digest         --chain-id N --contract 0x.. --descriptor d.json --settlement p.json
-                 --state-root 0x.. [--prize points] [--reward-scale N] [--fee-create N]
+                 --state-root 0x.. [--player-pool points] [--prize points] [--expected-total-fee N]
+                 [--expected-chain-total-fee N] [--reward-scale N] [--fee-create N]
                  [--fee-join N] [--reward-budget points]        print settlement tuple + digest
   sign           ...same as digest... (--validator-key-env ENV ... | --validator-key 0x.. ...)  digest + validator signatures
   mint-points    --rpc URL --contract 0x.. --key 0x<owner> --to 0x.. --amount points [tx opts]
                                                                  owner-only demo point faucet
   points         --rpc URL --contract 0x.. --key 0x.. [--to 0x..] spendable points / credit / totalMinted
-  open           --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json --player1 0x..
-                 (--deadline unix | --ttl secs) [--reward-budget points] [--prize points]
+  open           --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json
+                 [--seat-wallets a,b,c,d,e,f,g,h | --player1 0x..] [--host-address 0x..]
+                 (--deadline unix | --ttl secs) [--reward-budget points] [--stake-per-player points]
                  [--reward-scale N] [--fee-create N] [--fee-join N] [tx opts]
-  join           --rpc URL --contract 0x.. --key 0x<player1> --sid <32hex> [tx opts]
+  join           --rpc URL --contract 0x.. --key 0x<seat> --sid <32hex> [tx opts]
   settle         --rpc URL --contract 0x.. --key 0x.. --descriptor d.json --settlement p.json
-                 --state-root 0x.. [--prize points] [--reward-scale N] [--fee-create N]
+                 --state-root 0x.. [--player-pool points] [--prize points] [--expected-total-fee N]
+                 [--expected-chain-total-fee N] [--reward-scale N] [--fee-create N]
                  [--fee-join N] [--validator-key 0x.. ...] [--sigs 0x..,0x..,0x..] [tx opts]
   challenge      --rpc URL --contract 0x.. --key 0x.. --sid <32hex> --evidence-hash 0x.. [tx opts]
                  (bond is debited from the caller's points per challengeBond())
@@ -356,7 +399,7 @@ Commands:
   resolve-dispute --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex> --uphold true|false
                  --descriptor d.json --settlement p.json --state-root 0x.. [settlement opts] [tx opts]
   resolve-frozen --rpc URL --contract 0x.. --key 0x<arbiter> --sid <32hex>
-                 --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2] [tx opts]
+                 --rewards v0,v1,v2,v3 [--winner 0..7|255] [tx opts] (default 255 = refund seats)
   withdraw       --rpc URL --contract 0x.. --key 0x..           credit -> spendable points [tx opts]
   set-validators --rpc URL --contract 0x.. --key 0x.. (--validators a,b,c,d | --descriptor d.json) [tx opts]
   set-treasury   --rpc URL --contract 0x.. --key 0x<owner> --treasury 0x.. [tx opts]
@@ -384,7 +427,7 @@ Commands:
                  | withdraw
                  | resolve-dispute --sid <32hex> --uphold true|false --descriptor d.json
                    --settlement p.json --state-root 0x.. [settlement opts]
-                 | resolve-frozen --sid <32hex> --rewards v0,v1,v2,v3 [--prize points] [--winner 0|1|2]
+                 | resolve-frozen --sid <32hex> --rewards v0,v1,v2,v3 [--winner 0..7|255]
 
 key input: --key 0x.. | --key-env VAR | --key-file PATH (pick one; env/file keep the key out of argv)
 tx opts: --network base-sepolia (rpc+chainId 84532 preset) | --network base-mainnet (rpc+chainId 8453 preset)
@@ -517,10 +560,9 @@ async function main() {
           const rewards = requireOpt(values, 'rewards').split(',').map((s) => s.trim()).filter(Boolean);
           if (rewards.length !== 4) fail('--rewards needs 4 comma-separated uint128 values');
           const normalizedRewards = rewards.map((r) => toBigInt(r, '--rewards'));
-          const prize = values.prize !== undefined ? toBigInt(values.prize, '--prize') : 0n;
-          const winner = values.winner !== undefined ? Number(toBigInt(values.winner, '--winner')) : 2;
-          data = encodeResolveFrozenCalldata({ sid, rewards: normalizedRewards, prize, winner });
-          summary = { sid, rewards: normalizedRewards.map(String), prize: prize.toString(), winner };
+          const winner = parseFrozenWinner(values);
+          data = encodeResolveFrozenCalldata({ sid, rewards: normalizedRewards, winner });
+          summary = { sid, rewards: normalizedRewards.map(String), winner };
           break;
         }
         default:
@@ -582,19 +624,22 @@ async function main() {
     }
 
     case 'open': {
+      if (values.prize !== undefined) fail('--prize was removed from open in v4; use --stake-per-player');
       const descriptor = loadDescriptor(requireOpt(values, 'descriptor'));
+      const relayer = makeRelayer(values);
+      const seatWallets = parseSeatWallets(values);
+      const hostAddress = values['host-address'] !== undefined ? normalizeAddress(values['host-address']) : relayer.address;
       const openParams = buildOpenParams({
         descriptor,
-        player1: requireOpt(values, 'player1'),
+        ...(seatWallets !== null ? { seatWallets } : { hostAddress, player1: values.player1 ?? null }),
         deadline: values.deadline ?? null,
         ttlSecs: values.ttl ?? 0,
         rewardBudget: values['reward-budget'] ?? null,
-        prize: values.prize ?? 0n,
+        stakePerPlayer: values['stake-per-player'] ?? '0',
         ...(values['fee-create'] !== undefined ? { feeCreate: toBigInt(values['fee-create'], '--fee-create') } : {}),
         ...(values['fee-join'] !== undefined ? { feeJoin: toBigInt(values['fee-join'], '--fee-join') } : {}),
         rewardScale: values['reward-scale'] ?? 1n,
       });
-      const relayer = makeRelayer(values);
       const tx = await relayer.openSession(openParams, txOpts(values));
       jsonOut({ params: openParams, pointsRequired: openValue(openParams), tx });
       return;
@@ -697,10 +742,9 @@ async function main() {
       const rewards = requireOpt(values, 'rewards').split(',').map((s) => s.trim()).filter(Boolean);
       if (rewards.length !== 4) fail('--rewards needs 4 comma-separated uint128 values');
       const sid = requireOpt(values, 'sid');
-      const prize = values.prize !== undefined ? toBigInt(values.prize, '--prize') : 0n;
-      const winner = values.winner !== undefined ? Number(toBigInt(values.winner, '--winner')) : 2;
-      const tx = await relayer.resolveFrozenSession({ sid, rewards, prize, winner }, txOpts(values));
-      jsonOut({ sid, rewards: rewards.map((r) => toBigInt(r, '--rewards').toString()), prize, winner, tx });
+      const winner = parseFrozenWinner(values);
+      const tx = await relayer.resolveFrozenSession({ sid, rewards, winner }, txOpts(values));
+      jsonOut({ sid, rewards: rewards.map((r) => toBigInt(r, '--rewards').toString()), winner, tx });
       return;
     }
 

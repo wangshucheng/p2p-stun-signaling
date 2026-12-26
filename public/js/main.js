@@ -22,6 +22,20 @@ const RESUME_KEY = 'pummel-p2p.session';
 /** Minimum gap between host checkpoint uploads (trailing-edge throttle; pagehide flushes immediately). */
 const CHECKPOINT_INTERVAL_MS = 800;
 
+/**
+ * Synchronous gate mirroring `shouldUseChainParty()` from chain-party-session.js.
+ * Kept inline so legacy `?chain=0` / `?chain=1` pages never load the chain runtime.
+ */
+function isChainPartyUrlEnabled() {
+  try {
+    const params = new URLSearchParams(typeof location !== 'undefined' && location ? String(location.search || '') : '');
+    if (params.get('chain') === '1' || params.get('chain') === '0') return false;
+    const st = typeof localStorage !== 'undefined' ? localStorage : null;
+    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
+  } catch { return true; }
+  return true;
+}
+
 function randomPlayerId() {
   let s = '';
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -58,6 +72,8 @@ class App {
     this._resumeReq = null;
     this._hostMigrateTimer = null;
     this._checkpoint = null;
+    this._chainNoticeQueue = Promise.resolve();
+    this._chainResumeToken = 0;
     // Ladder settlement for the finished online match: `ladderResult` holds the server result
     // (winner +N, everyone's new totals); `_ladderReport` tracks the host's in-flight report.
     this.ladderResult = null;
@@ -255,18 +271,60 @@ class App {
     session.on('update', () => {
       if (this.session === session && this.screen === 'party') this._renderPartyChrome();
       // Every authoritative state change (sync broadcast) also queues a throttled server checkpoint.
-      if (this.session === session && session.mode === 'host') {
+      // Chain-native sessions settle through ChainBank only: skip legacy checkpoint/ladder writes.
+      if (this.session === session && !session.isChainNative && session.mode === 'host') {
         this._queueCheckpoint();
         this._maybeReportLadder();
       }
     });
     session.on('toast', (text) => this.toast(text));
     session.on('sfx', (events) => partyUi.playEventSfx(this, events));
-    if (session.mode === 'host' && session.state) this._queueCheckpoint(0);
-    if (session.mode === 'host') this._maybeReportLadder();
+    if (!session.isChainNative && session.mode === 'host' && session.state) this._queueCheckpoint(0);
+    if (!session.isChainNative && session.mode === 'host') this._maybeReportLadder();
+  }
+
+  /**
+   * Silently bind this player's derived chain key on the bank after joining a room.
+   * Failure is non-fatal: `session/request` nudges unbound players via `chainBindNudge`.
+   */
+  _prebindChainKey() {
+    if (!isChainPartyUrlEnabled()) return;
+    const me = this.me;
+    if (!me || !me.secret || !me.playerId) return;
+    const api = this.api;
+    Promise.resolve()
+      .then(async () => {
+        const [mod, keys] = await Promise.all([
+          import('./game/chain-party-session.js'),
+          // @ts-ignore -- browser-safe chain module resolved at runtime
+          import('/chain/keys-pure.js'),
+        ]);
+        const seed = mod.deriveChainSeedFromSecret(me.secret);
+        const kp = keys.keyPairFromSeed(seed);
+        const chainPubkey = kp && kp.publicKeyHex ? kp.publicKeyHex : '';
+        if (!chainPubkey) return;
+        await api.request('POST', '/api/chain/bank/register-key', {
+          body: { playerId: me.playerId, playerSecret: me.secret, chainPubkey },
+        });
+      })
+      .catch((err) => { console.warn('[chain] prebind failed', err && err.message ? err.message : err); });
+  }
+
+  /** Refresh the bank account view after a chain settlement (best effort UI state only). */
+  _refreshChainAccount() {
+    if (!this.api || typeof this.api.request !== 'function') return;
+    Promise.resolve()
+      .then(() => this.api.request('GET', '/api/chain/bank/my-account'))
+      .then((data) => {
+        if (data && typeof data === 'object') this.chainAccount = data;
+        if (this.screen === 'party') this._renderPartyChrome();
+        else if (this.screen === 'lobby' && this.lobbyEls) this._renderLobbyPeers();
+      })
+      .catch(() => { /* ignore */ });
   }
 
   _teardownSession() {
+    this._chainResumeToken += 1;
     if (this.partyRaf) { cancelAnimationFrame(this.partyRaf); this.partyRaf = 0; }
     if (this._checkpoint) {
       if (this._checkpoint.timer) clearTimeout(this._checkpoint.timer);
@@ -399,6 +457,7 @@ class App {
   _queueCheckpoint(minDelay = null) {
     const l = this.lobby;
     const s = this.session;
+    if (s && s.isChainNative) return;
     if (!l || !this._isHost() || !this.api.token || !s || s.mode !== 'host' || !s.state) return;
     const cp = this._checkpoint || (this._checkpoint = { timer: null, lastAt: 0, inFlight: false, pending: false });
     cp.pending = true;
@@ -412,6 +471,7 @@ class App {
     const cp = this._checkpoint;
     const l = this.lobby;
     const s = this.session;
+    if (s && s.isChainNative) return;
     if (!cp || !l || !s || s.mode !== 'host' || !s.state) return;
     if (!cp.pending && !keepalive) return;
     cp.pending = false;
@@ -540,8 +600,9 @@ class App {
    * the champion seat is a bot / takeover. The host then broadcasts the result to every guest.
    */
   _maybeReportLadder() {
-    const l = this.lobby;
     const s = this.session;
+    if (s && s.isChainNative) return;
+    const l = this.lobby;
     if (!l || !s || s.mode !== 'host' || !this._isHost() || !this.api.token) return;
     if (this.caps.ladderEnabled === false) return;
     const st = s.state;
@@ -658,6 +719,7 @@ class App {
   _onJoined(data, { resumed = false, wasInParty = false } = {}) {
     this._resumeReq = null;
     this._clearMigrateTimer();
+    this._chainResumeToken += 1;
     this.api.setToken(data.token);
     this.chat = [];
     const role = data.role || (data.peers || []).find((p) => p.peerId === data.peerId)?.role || 'player';
@@ -673,6 +735,7 @@ class App {
       botCount: 0,
       settings: { boardId: 'town', trophiesToWin: 3, minigameEveryRounds: 1 },
       name: this.me.displayName || this.me.name,
+      chainNativeSessionId: null,
     };
     // Both guests and hosts store a resume token for reload recovery (host also restores the
     // authoritative state from a guest snapshot via hostResume/resumeState).
@@ -690,23 +753,106 @@ class App {
     this.mesh.setSeq(data.seq);
     this.mesh.start();
     this._startChainSession();
-    if (!isHost && data.hostPeerId) {
-      // Ask the host for a snapshot right away: harmless in a fresh lobby, and lets a
+    this._prebindChainKey();
+    if (!isHost && data.hostPeerId && !isChainPartyUrlEnabled()) {
+      // Legacy host-authoritative lobby: ask the host for a snapshot right away: harmless in a fresh lobby, and lets a
       // late joiner (spectator) or relay-only guest get state even if a peers change was missed.
       this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
     }
     if (resumed) {
-      if (isHost) {
-        if (wasInParty) this._resumeHostState();
-      } else if (data.hostPeerId) {
-        // Ask the host to re-send the authoritative snapshot (force-relayed so a stale DataChannel can't swallow it).
-        this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
+      if (isChainPartyUrlEnabled()) {
+        const resumeToken = this._chainResumeToken;
+        this._resumeChainParty().then((ok) => {
+          if (ok || this.session || !this.lobby || this._chainResumeToken !== resumeToken) return;
+          this._resumeLegacyAfterReload(data, isHost, wasInParty);
+        }).catch((err) => {
+          console.warn('chain party resume failed', err);
+          if (!this.session && this.lobby && this._chainResumeToken === resumeToken) {
+            this._resumeLegacyAfterReload(data, isHost, wasInParty);
+          }
+        });
+      } else {
+        this._resumeLegacyAfterReload(data, isHost, wasInParty);
       }
     }
     this.renderLobby();
   }
 
+  /** Legacy reload recovery: host checkpoint/consensus resume or guest snapshot request. */
+  _resumeLegacyAfterReload(data, isHost, wasInParty) {
+    if (isHost) {
+      if (wasInParty) this._resumeHostState();
+    } else if (data.hostPeerId && this.mesh) {
+      // Ask the host to re-send the authoritative snapshot (force-relayed so a stale DataChannel can't swallow it).
+      this.mesh.sendTo(data.hostPeerId, { k: 'hello' });
+    }
+  }
+
+  /**
+   * After a reload, ask the bank whether this room has an active/pending chain session
+   * and rejoin it through the same ChainPartySession facade (trustless replay via P2P/sync).
+   * Returns true when a chain session was created and joined.
+   */
+  async _resumeChainParty() {
+    if (!isChainPartyUrlEnabled() || !this.lobby || !this.mesh || this.session) return false;
+    const lobby = this.lobby;
+    const mesh = this.mesh;
+    const token = this._chainResumeToken;
+    let res = null;
+    try {
+      res = await this.api.request('GET', `/api/chain/bank/active-session?roomId=${encodeURIComponent(lobby.roomId)}`);
+    } catch { return false; }
+    if (this._chainResumeToken !== token || this.lobby !== lobby || this.mesh !== mesh || this.session) return false;
+    const sess = res && res.session;
+    if (!sess || typeof sess !== 'object') return false;
+    if (sess.status !== 'active' && sess.status !== 'pending') return false;
+    const sid = typeof sess.sessionIdHex === 'string' ? sess.sessionIdHex.toLowerCase() : '';
+    if (!sid) return false;
+    let mod = null;
+    try {
+      mod = await import('./game/chain-party-session.js');
+    } catch (err) {
+      this.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
+      return false;
+    }
+    if (this._chainResumeToken !== token || this.lobby !== lobby || this.mesh !== mesh || this.session) return false;
+    if (!mod.shouldUseChainParty()) return false;
+    const isHost = lobby.hostPeerId === lobby.peerId || this._isHost();
+    let session = null;
+    try {
+      session = new mod.ChainPartySession({
+        mode: isHost ? 'host' : 'guest',
+        mesh,
+        myPeerId: lobby.peerId,
+        peers: lobby.peers,
+        api: this.api,
+        playerId: this.me ? this.me.playerId : null,
+        playerSecret: this.me && this.me.secret ? this.me.secret : null,
+        roomId: lobby.roomId,
+        sessionIdHex: sid,
+        autoPrepare: false,
+      });
+      lobby.chainNativeSessionId = sid;
+      this._attachSession(session);
+      this.showParty(session);
+      this._patchResume({ inParty: true });
+      await session.joinFromNotice(sid);
+      return true;
+    } catch (err) {
+      console.warn('chain session rejoin failed', err);
+      if (session && this.session === session) {
+        this._teardownSession();
+        if (this.lobby === lobby) this.renderLobby();
+      }
+      return false;
+    }
+  }
+
   _onMeshEvent(type, payload) {
+    if (type === 'chain-bank') {
+      this._handleChainBankNotice(payload);
+      return;
+    }
     if (type === 'link') {
       if (!payload || !payload.open || !this.lobby || !this.mesh) return;
       if (this.session && this.session.mode === 'host') {
@@ -728,7 +874,13 @@ class App {
         try { this.chain.reconcile(l.peers); } catch (err) { console.warn('chain reconcile failed', err); }
       }
       const newIds = new Set(l.peers.map((p) => p.peerId));
-      if (this.session && this.session.mode === 'host') {
+      const chainNative = !!(this.session && this.session.isChainNative);
+      if (chainNative) {
+        // Chain sessions follow the room host for coordination only; BFT miner liveness and
+        // continuation handle failures without legacy host-authoritative migration.
+        try { this.session.setHostPeerId?.(l.hostPeerId); } catch { /* ignore */ }
+      }
+      if (this.session && this.session.mode === 'host' && !chainNative) {
         let hadNewPeer = false;
         for (const id of newIds) if (!prevIds.has(id)) hadNewPeer = true;
         for (const id of prevIds) if (!newIds.has(id)) this.session.handlePeerLeft(id);
@@ -736,6 +888,7 @@ class App {
       }
       if (this.screen === 'lobby') this._renderLobbyPeers();
       if (this.screen === 'party') {
+        if (chainNative) return;
         const hostChanged = payload.hostChanged || (prevHost && prevHost !== l.hostPeerId);
         if (hostChanged && this.session && this.session.mode === 'guest') {
           this._onHostChangedInParty(prevHost || payload.prevHost || null);
@@ -810,13 +963,13 @@ class App {
   _onMeshMessage(from, data) {
     if (!data || typeof data !== 'object') return;
     if (data.k === 'hello') {
-      // A refreshed guest asks for the authoritative snapshot; relay it so a stale channel can't drop it.
-      if (this.session && this.session.mode === 'host') this.session.resendSync(from);
+      // A refreshed legacy guest asks for the authoritative snapshot; relay it so a stale channel can't drop it.
+      if (this.session && this.session.mode === 'host' && !this.session.isChainNative) this.session.resendSync(from);
       return;
     }
     if (data.k === 'hostResume') {
-      // The host reloaded and asks the room for the latest snapshot it had synced to us.
-      if (this.session && this.session.mode === 'guest' && this.session.state && from) {
+      // Legacy host reloaded and asks the room for the latest snapshot it had synced to us.
+      if (this.session && !this.session.isChainNative && this.session.mode === 'guest' && this.session.state && from) {
         this.mesh.sendTo(from, { k: 'resumeState', nonce: data.nonce, state: this.session.state }, { forceRelay: true });
       }
       return;
@@ -852,6 +1005,11 @@ class App {
       if (this.screen === 'party') this._renderOverlays();
       return;
     }
+    if (data.k === 'chainBindNudge') {
+      // Host could not create a chain session because some seat has no bound bank key yet.
+      if (!this.session && this.screen === 'lobby') this._prebindChainKey();
+      return;
+    }
     if (!this.session) {
       if (data.k === 'sync' && data.state && (this.screen === 'lobby')) {
         this._startGuestSession();
@@ -859,6 +1017,9 @@ class App {
       }
       return;
     }
+    // Chain-native mesh traffic (envelopes, nudges, sync) is handled by the facade's own
+    // mesh subscription; never feed it into the legacy host/guest snapshot handlers.
+    if (this.session.isChainNative) return;
     if (this.session.mode === 'guest' || this.session.mode === 'host') {
       this.session.handleMessage(from, data);
       if (data.k === 'sync' && this._hostMigrateTimer && this.lobby && from === this.lobby.hostPeerId && from !== this.lobby.peerId) {
@@ -870,6 +1031,8 @@ class App {
 
   _startGuestSession() {
     if (!this.lobby) return;
+    if (isChainPartyUrlEnabled()) return;
+    if (this.session && this.session.isChainNative) return;
     this._teardownSession();
     const session = new OnlineGuestSession({
       mesh: this.mesh,
@@ -878,6 +1041,123 @@ class App {
     });
     this._attachSession(session);
     this.showParty(session);
+  }
+
+  /* --------------------------- chain-bank room notices --------------------------- */
+
+  /**
+   * Serialize server room notices for the chain-native party. Notices are lightweight
+   * room messages; all setup still goes through the authenticated bank HTTP endpoints.
+   */
+  _handleChainBankNotice(data) {
+    const lobby = this.lobby;
+    const mesh = this.mesh;
+    this._chainNoticeQueue = (this._chainNoticeQueue || Promise.resolve())
+      .then(() => this._processChainBankNotice(data, lobby, mesh))
+      .catch((err) => { console.warn('chain-bank notice failed', err); });
+    return this._chainNoticeQueue;
+  }
+
+  async _processChainBankNotice(data, lobby, mesh) {
+    if (!isChainPartyUrlEnabled()) return;
+    if (!data || typeof data !== 'object') return;
+    if (!lobby || !mesh || this.lobby !== lobby || this.mesh !== mesh) return;
+    const subtype = typeof data.subtype === 'string' ? data.subtype : '';
+    const sid = typeof data.sessionIdHex === 'string' ? data.sessionIdHex.toLowerCase() : '';
+    if (!sid || !subtype) return;
+    const session = this.session;
+    if (session && session.isChainNative) {
+      if (this.screen !== 'party') return;
+      if (subtype === 'prepare') {
+        // Same session as ours: idempotent. A newer prepare while we are still preparing
+        // (e.g. a previous pending expired) lets the facade re-join the fresh session.
+        lobby.chainNativeSessionId = sid;
+        await session.handleBankNotice(data);
+        return;
+      }
+      if (subtype === 'activated') {
+        const known = (session.sessionIdHex || lobby.chainNativeSessionId || '').toLowerCase();
+        if (known && known !== sid) return;
+        lobby.chainNativeSessionId = sid;
+        await session.handleBankNotice(data);
+        return;
+      }
+      if (subtype === 'continued') {
+        await session.handleBankNotice(data);
+        const now = typeof session.sessionIdHex === 'string' ? session.sessionIdHex.toLowerCase() : '';
+        if (now === sid) lobby.chainNativeSessionId = sid;
+        return;
+      }
+      if (subtype === 'continue-prepare' || subtype === 'settled') {
+        await session.handleBankNotice(data);
+        if (subtype === 'settled') {
+          if (data.balance !== undefined && data.balance !== null) {
+            this.chainAccount = { ...(this.chainAccount || {}), balance: String(data.balance) };
+          }
+          this._refreshChainAccount();
+        }
+        return;
+      }
+      if (subtype === 'cancelled' || subtype === 'expired') {
+        const preparing = session.phaseLabel === 'preparing'
+          || (session.chainStatus && session.chainStatus.phaseLabel === 'preparing');
+        await session.handleBankNotice(data);
+        if (preparing && this.session === session && this.lobby === lobby && this.screen === 'party') {
+          lobby.chainNativeSessionId = null;
+          this._endPartyToLobby('链对局准备已取消或超时');
+        }
+        return;
+      }
+      return;
+    }
+    if (session) return; // a legacy host/guest session is active: never mix in chain notices
+    if (this.screen !== 'lobby') return;
+    if (subtype === 'prepare' || subtype === 'activated') {
+      await this._createChainSessionFromNotice(sid);
+    }
+  }
+
+  /** Passive lobby peer: create the chain session facade and join via GET session + bank endpoints. */
+  async _createChainSessionFromNotice(sid) {
+    const lobby = this.lobby;
+    const mesh = this.mesh;
+    if (!lobby || !mesh || this.session || this.screen !== 'lobby') return;
+    let mod = null;
+    try {
+      mod = await import('./game/chain-party-session.js');
+    } catch (err) {
+      this.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
+      return;
+    }
+    if (this.lobby !== lobby || this.mesh !== mesh || this.session || this.screen !== 'lobby') return;
+    if (!mod.shouldUseChainParty()) return;
+    const isHost = lobby.hostPeerId === lobby.peerId || this._isHost();
+    let session = null;
+    try {
+      session = new mod.ChainPartySession({
+        mode: isHost ? 'host' : 'guest',
+        mesh,
+        myPeerId: lobby.peerId,
+        peers: lobby.peers,
+        api: this.api,
+        playerId: this.me ? this.me.playerId : null,
+        playerSecret: this.me && this.me.secret ? this.me.secret : null,
+        roomId: lobby.roomId,
+        sessionIdHex: sid,
+        autoPrepare: false,
+      });
+      lobby.chainNativeSessionId = sid;
+      this._attachSession(session);
+      this.showParty(session);
+      this._patchResume({ inParty: true });
+      await session.joinFromNotice(sid);
+    } catch (err) {
+      console.warn('chain session notice join failed', err);
+      if (session && this.session === session && this.lobby === lobby && /** @type {string} */ (this.screen) === 'party') {
+        lobby.chainNativeSessionId = null;
+        this._endPartyToLobby('');
+      }
+    }
   }
 
   _apiError(err) {

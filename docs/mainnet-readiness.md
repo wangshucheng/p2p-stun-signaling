@@ -1,6 +1,6 @@
 # 主网前置手册（Mainnet Readiness）
 
-> **2026-12-25 字节码更新与测试网证据对应关系**：2026-12-19 Base Sepolia 彩排（`deployments/base-sepolia.json` 的 `0x96ece69da4acede3cb17cb10e2d37350d59a2061` 及 Safe-owned 彩排合约 `0x20e83b1ef22d91493d7233c71e6d8da1f47198aa`）对应**治理/活性加固前的旧字节码**（initcode 12,507 B，sourceSha256 `b5cd59750b2679c17db005044f612be2d37594f7cc2d9755653c206fbf7af6f4`）。当前源码新增两步 owner 迁移、`disputeTimeout`（快照）与 `expireFrozen`/`expireDisputed` 超时兜底，当前 artifact 为 initcode 14,058 B / runtime 13,723 B / sourceSha256 `f706a5595ab92a170b5a3de1507e05d053071c0d8ec94f1632cf51e8a99d0b43`。主网门禁的 `testnetRecordSha256` 只绑定记录文件哈希、**不自动比对测试网链上 bytecode 是否等于当前 artifact 字节码**，因此**在任何主网 attestation 之前，必须人工确保用当前 artifact 重新完成一次 Base Sepolia 部署与治理/结算彩排并更新 `deployments/base-sepolia.json`**（否则测试网证据对应的不是待上主网的代码；重部署用 `--force-redeploy` 新地址，不要试图把旧记录改哈希冒充）。
+> **2026-12-25 v4 字节码更新与测试网证据对应关系**：2026-12-19 Base Sepolia 彩排（`deployments/base-sepolia.json` 的 `0x96ece69da4acede3cb17cb10e2d37350d59a2061` 及 Safe-owned 彩排合约 `0x20e83b1ef22d91493d7233c71e6d8da1f47198aa`）对应旧版 v3 字节码（initcode 12,507 B；其 sourceSha256 为 `f706a5595ab92a170b5a3de1507e05d053071c0d8ec94f1632cf51e8a99d0b43`；更早治理加固前为 `b5cd…`），是**旧版 v3 字节码部署记录，非当前 v4 字节码彩排证据**。当前 v4 源码新增 8 座位 `seatWallets`/`stakePerPlayer`/`playerPool`/`feeJoin` 按人数计费与 99B `winnerSeat` 派款，`VERSION = 4`，当前 artifact 为 initcode 15,710 B / runtime 15,375 B / ABI 96 项 / `sourceSha256 = 0cf103c3cc929f89186854575746f094cf9a71d4e2918ec148e94447e5765692`。主网门禁的 `testnetRecordSha256` 只绑定记录文件哈希、**不自动比对测试网链上 bytecode 是否等于当前 artifact 字节码**，因此**在任何主网 attestation 之前，必须人工确保用当前 v4 artifact 重新完成一次 Base Sepolia 部署与治理/结算彩排并更新 `deployments/base-sepolia.json`**（否则测试网证据对应的不是待上主网的代码；重部署用 `--force-redeploy` 新地址，不要试图把旧记录改哈希冒充）。
 
 > **当前状态（2026-12-19）**：合约未经过第三方审计、未配置独立密钥管理、未在 Base 主网部署；**Base Sepolia 真实测试网彩排记录 `deployments/base-sepolia.json` 已生成**（测试角色/EOA owner，仅无经济价值积分）；同日在 Base Sepolia 完成了 Safe 2-of-3 治理彩排（测试 Safe `0xb47d9d8080452a2204555b4aa2d928c9981bad4c` → Safe-owned 测试合约 `0x20e83b1ef22d91493d7233c71e6d8da1f47198aa`，`governance-calldata` → Safe 执行 → `info`/`sync-record`）以及对局结算彩排（两局 `mint-points → open → join → settle 提案 → challenge → resolveDispute → withdraw`，含驳回与支持两条裁定路径，积分守恒、合约 ETH 余额 0），证据日志见 `deployments/base-sepolia-rehearsal.json`（不含私钥；真实测试网未等待 3600s 挑战窗口走无争议 finalize 路径，该路径由本地 anvil 覆盖）；**没有在主网广播过任何交易**。`docs/positioning.md` §5 红线「未审计即不接真资产」保持不变。本文只记录主网前的工程门禁、清单与操作模板，不构成任何上线、审计结论或可用性声明。真实主网广播被代码级门禁拒绝，直到下文全部前置条件以可核验文件形式落地。
 
@@ -34,7 +34,7 @@
 
 `deployments/mainnet-attestation.example.json` 中所有 `completed/independent` 均为 `false`；把它原样拷到默认路径也只会得到列出全部缺失项的拒绝信息（见 §6.2 本地演练 (c)）。**门禁模块不验证外部审计报告内容真伪，只绑定报告哈希与声明字段；报告真实有效性依赖人工尽职调查与独立评审流程。**
 
-> 预收签名与 daemon 密钥隔离全链路验证：本地 anvil 运行 `npm run e2e:evm:presigned`（75 断言：4 把随机独立验证者钥、3 个独立 `sign --validator-key-env` 子进程签名、只持 gas 钥的 daemon 完成预收 `settle` 及 `expire-disputed`/`expire-frozen` 超时活性任务、两步 owner 交接与 `sync-record`、各阶段 indexer `reconcile` 守恒且 `unknownLogs=0`）。已纳入 CI `evm-contract-and-e2e`。
+> 预收签名与 daemon 密钥隔离全链路验证：本地 anvil 运行 `npm run e2e:evm:presigned`（117 断言：4 把随机独立验证者钥、3 个独立 `sign --validator-key-env` 子进程签名、只持 gas 钥的 daemon 完成预收 `settle` 及 `expire-disputed`/`expire-frozen` 超时活性任务、两步 owner 交接与 `sync-record`、各阶段 indexer `reconcile` 守恒且 `unknownLogs=0`）。已纳入 CI `evm-contract-and-e2e`。
 
 ## 3. 关键信任模型与已识别风险（批判性清单）
 
@@ -74,7 +74,7 @@ node scripts/evm-deploy.mjs --network base-mainnet --preflight \
   --owner 0x1111111111111111111111111111111111111111
 ```
 
-2026-12-19 实测输出（**治理加固前旧字节码** initcode 12,507 B 的历史快照；当前 artifact initcode 14,058 B、部署 calldata 14,154 B，本地 anvil 预检 gasEstimate=3,115,561；下表 `gasEstimate`/`dataBytes`/`gasLimit` 为旧版历史值，真网操作前必须重跑预检）。
+2026-12-19 实测输出（**治理加固前旧字节码** initcode 12,507 B 的历史快照；当前 v4 artifact initcode 15,710 B、runtime 15,375 B、ABI 96 项、部署 calldata 15,806 B（`sourceSha256 = 0cf103c3cc929f89186854575746f094cf9a71d4e2918ec148e94447e5765692`）；本地 anvil `e2e:evm:admin-dispute` 实测 deploy gasUsed 3,472,947（v3 历史预检 gasEstimate=3,115,561）；下表 `gasEstimate`/`dataBytes`/`gasLimit` 为旧版历史值，真网操作前必须重跑预检）。
 
 `--preflight` 只读：不发交易、不签名、不需要 `--mainnet-ack`；`0x…dEaD` 只是占位观察地址，切勿用于真实部署。实测字段如下：
 

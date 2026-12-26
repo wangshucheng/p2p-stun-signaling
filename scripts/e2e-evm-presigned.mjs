@@ -27,16 +27,17 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 import { startLocalEvm, rpcCall, sendUnlocked } from './lib/local-evm.mjs';
-import { EvmRelayer, JsonRpcClient, descriptorFromJson } from '../src/chain/evm-relayer.js';
+import { EvmRelayer, JsonRpcClient, descriptorFromJson, buildOpenParams, openValue } from '../src/chain/evm-relayer.js';
 import { buildEvmSettlement, settlementDigestHex } from '../src/chain/evm-settlement.js';
 import { EvmEventIndexer, createReadonlyViews } from '../src/chain/evm-indexer.js';
 import { addressFromPrivateKey, SECP256K1_N, recoverAddress } from '../src/chain/secp256k1.js';
 import { keyPairFromSeed, makeSigner } from '../src/chain/keys.js';
 import { encodeEndBlock, signEndBlock, computeRewardsRoot, PROTOCOL_VERSION, END_RESULT } from '../src/chain/protocol.js';
 import { bytesToHex, hexToBytes } from '../src/chain/bytes.js';
-import { encodeGetSessionCalldata } from '../src/chain/evm-tx.js';
+import { encodeGetSessionCalldata, decodeSessionReturn } from '../src/chain/evm-tx.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ZERO_ADDRESS = '0x' + '00'.repeat(20);
 const execFileAsync = promisify(execFile);
 
 let passedChecks = 0;
@@ -123,9 +124,9 @@ function runDaemonOnce({ rpcUrl, contract, relayerKey, spoolDir, statePath }) {
 
 async function getSessionStateWord(rpcUrl, contract, sidHex) {
   const data = '0x' + bytesToHex(encodeGetSessionCalldata({ sid: sidHex }));
-  const ret = String(await rpcCall(rpcUrl, 'eth_call', [{ to: contract, data }, 'latest'])).replace(/^0x/, '');
-  const word = (i) => BigInt('0x' + ret.slice(i * 64, (i + 1) * 64));
-  return { state: Number(word(12)), bond: word(18), disputedAt: Number(word(22)), frozenAt: Number(word(23)) };
+  const ret = String(await rpcCall(rpcUrl, 'eth_call', [{ to: contract, data }, 'latest']));
+  const sess = decodeSessionReturn(ret);
+  return { state: sess.state, bond: sess.bond, disputedAt: sess.disputedAt, frozenAt: sess.frozenAt, session: sess };
 }
 
 async function increaseTime(rpcUrl, seconds) {
@@ -133,9 +134,10 @@ async function increaseTime(rpcUrl, seconds) {
   await rpcCall(rpcUrl, 'evm_mine', []);
 }
 
-function makeEndBlockAndPayload({ sessionIdHex, miners, result, totalFee = 15n, rewards }) {
+function makeEndBlockAndPayload({ sessionIdHex, miners, result, totalFee = 15n, rewards, outcomeCommit = false, winnerSeat = undefined }) {
   const minerSigners = miners.map((m) => makeSigner(m.kp).sign);
   const rewardEntries = rewards.map((r) => ({ minerId: r.minerId, epochs: r.epochs, amount: String(r.amount) }));
+  const seat = result === END_RESULT.NORMAL ? (outcomeCommit ? winnerSeat : 0) : 255;
   const fields = {
     version: PROTOCOL_VERSION,
     sessionId: hexToBytes(sessionIdHex),
@@ -144,6 +146,7 @@ function makeEndBlockAndPayload({ sessionIdHex, miners, result, totalFee = 15n, 
     rewardsRoot: computeRewardsRoot(rewardEntries),
     totalFee,
     result,
+    ...(outcomeCommit ? { outcomeCommit: true, winnerSeat } : {}),
     minerSigs: [],
   };
   // lastEpoch 0 with empty preimage header tip: buildEvmSettlement reads lastEpoch/lastBlockHash/totalFee/result from EndBlock.
@@ -155,7 +158,8 @@ function makeEndBlockAndPayload({ sessionIdHex, miners, result, totalFee = 15n, 
     headersHex: [],
     lastEpoch: 0,
     result,
-    winner: result === END_RESULT.AUDIT_FREEZE ? 2 : 0,
+    winner: seat,
+    ...(outcomeCommit ? { outcomeCommit: true, winnerSeat } : {}),
   };
   return { endBlock, payload };
 }
@@ -247,10 +251,11 @@ async function main() {
     await ownerRelayer.mintPoints(challengerAddr, 10000n);
 
     const chainMiners = [0, 1, 2, 3].map((i) => ({ id: i, kp: keyPairFromSeed(crypto.createHash('sha256').update('miner-' + i).digest()) }));
-    const writeSessionInputs = (tag, sidHex, rules, genesis, payloadObj) => {
+    const writeSessionInputs = (tag, sidHex, rules, genesis, payloadObj, extraDescriptor = {}) => {
       const descJson = {
         sessionIdHex: sidHex, rulesHash: rules.replace(/^0x/, ''), genesisHashHex: genesis.replace(/^0x/, ''),
         rewardPerEpoch: 100, miners: [0, 1, 2, 3].map((id) => ({ id })),
+        ...extraDescriptor,
       };
       const descriptorPath = path.join(dir, `descriptor-${tag}.json`);
       const payloadPath = path.join(dir, `payload-${tag}.json`);
@@ -258,16 +263,21 @@ async function main() {
       writeJson(payloadPath, payloadObj);
       return { descriptorPath, payloadPath, descriptor: descriptorFromJson(descJson) };
     };
+    const descFor = (sidHex, rules, genesis, extra = {}) => descriptorFromJson({
+      sessionIdHex: sidHex, rulesHash: rules.replace(/^0x/, ''), genesisHashHex: genesis.replace(/^0x/, ''),
+      rewardPerEpoch: 100, miners: [0, 1, 2, 3].map((id) => ({ id })), ...extra,
+    });
 
     // ---------- Phase A: pre-signed settle via gas-only daemon ----------
     const sidA = crypto.randomBytes(16).toString('hex');
     const rulesHash = '0x' + crypto.randomBytes(32).toString('hex');
     const genesisHash = '0x' + crypto.randomBytes(32).toString('hex');
-    const openA = {
-      sid: sidA, rulesHash, genesisHash, player1: p1Addr,
+    const openA = buildOpenParams({
+      descriptor: descFor(sidA, rulesHash, genesisHash),
+      hostAddress: hostAddr, player1: p1Addr,
       deadline: Math.floor(Date.now() / 1000) + 3600,
-      rewardBudget: 12000n, prize: 0n, feeCreate: 10n, feeJoin: 5n,
-    };
+      rewardBudget: 12000n, stakePerPlayer: 0n, feeCreate: 10n, feeJoin: 5n,
+    });
     await baseRelayer.withKey(hostKey).openSession(openA);
     await baseRelayer.withKey(p1Key).joinSession({ sid: sidA });
     ok(await baseRelayer.getEscrow(sidA) === 12015n, 'Phase A escrow = 12,015 points locked on-chain');
@@ -278,7 +288,7 @@ async function main() {
     });
     const stateRootA = crypto.randomBytes(32);
     const settlementA = buildEvmSettlement({
-      descriptor: descriptorFromJson({ sessionIdHex: sidA, rulesHash: rulesHash.replace(/^0x/, ''), genesisHashHex: genesisHash.replace(/^0x/, ''), rewardPerEpoch: 100, miners: [0, 1, 2, 3].map((id) => ({ id })) }),
+      descriptor: descFor(sidA, rulesHash, genesisHash),
       settlement: rA.payload, stateRoot: stateRootA, prize: 0n,
     });
     const inputsA = writeSessionInputs('a', sidA, rulesHash, genesisHash, rA.payload);
@@ -371,11 +381,12 @@ async function main() {
 
     // ---------- Phase C: Disputed -> expireDisputed timeout via daemon spool ----------
     const sidC = crypto.randomBytes(16).toString('hex');
-    await baseRelayer.withKey(hostKey).openSession({
-      sid: sidC, rulesHash, genesisHash, player1: p1Addr,
-      deadline: Math.floor(Date.now() / 1000) + 86400 * 2 + 3600,
-      rewardBudget: 10000n, prize: 0n, feeCreate: 10n, feeJoin: 5n,
-    });
+    await baseRelayer.withKey(hostKey).openSession(buildOpenParams({
+      descriptor: descFor(sidC, rulesHash, genesisHash),
+      hostAddress: hostAddr, player1: p1Addr,
+      deadline: Math.floor(Date.now() / 1000) + 86400 * 30,
+      rewardBudget: 10000n, stakePerPlayer: 0n, feeCreate: 10n, feeJoin: 5n,
+    }));
     await baseRelayer.withKey(p1Key).joinSession({ sid: sidC });
 
     const rC = makeEndBlockAndPayload({
@@ -384,7 +395,7 @@ async function main() {
     });
     const stateRootC = crypto.randomBytes(32);
     const settlementC = buildEvmSettlement({
-      descriptor: descriptorFromJson({ sessionIdHex: sidC, rulesHash: rulesHash.replace(/^0x/, ''), genesisHashHex: genesisHash.replace(/^0x/, ''), rewardPerEpoch: 100, miners: [0, 1, 2, 3].map((id) => ({ id })) }),
+      descriptor: descFor(sidC, rulesHash, genesisHash),
       settlement: rC.payload, stateRoot: stateRootC, prize: 0n,
     });
     const inputsC = writeSessionInputs('c', sidC, rulesHash, genesisHash, rC.payload);
@@ -438,11 +449,12 @@ async function main() {
 
     // ---------- Phase D: result=1 Frozen (with non-zero cert rewards) -> expireFrozen ----------
     const sidD = crypto.randomBytes(16).toString('hex');
-    await baseRelayer.withKey(hostKey).openSession({
-      sid: sidD, rulesHash, genesisHash, player1: p1Addr,
-      deadline: Math.floor(Date.now() / 1000) + 86400 * 2 + 3600,
-      rewardBudget: 8000n, prize: 0n, feeCreate: 10n, feeJoin: 5n,
-    });
+    await baseRelayer.withKey(hostKey).openSession(buildOpenParams({
+      descriptor: descFor(sidD, rulesHash, genesisHash),
+      hostAddress: hostAddr, player1: p1Addr,
+      deadline: Math.floor(Date.now() / 1000) + 86400 * 30,
+      rewardBudget: 8000n, stakePerPlayer: 0n, feeCreate: 10n, feeJoin: 5n,
+    }));
     await baseRelayer.withKey(p1Key).joinSession({ sid: sidD });
 
     const rD = makeEndBlockAndPayload({
@@ -451,10 +463,11 @@ async function main() {
     });
     const stateRootD = crypto.randomBytes(32);
     const settlementD = buildEvmSettlement({
-      descriptor: descriptorFromJson({ sessionIdHex: sidD, rulesHash: rulesHash.replace(/^0x/, ''), genesisHashHex: genesisHash.replace(/^0x/, ''), rewardPerEpoch: 100, miners: [0, 1, 2, 3].map((id) => ({ id })) }),
+      descriptor: descFor(sidD, rulesHash, genesisHash),
       settlement: rD.payload, stateRoot: stateRootD,
     });
-    ok(settlementD.result === 1 && settlementD.winner === 2 && settlementD.prize === 0n, 'frozen buildEvmSettlement normalizes result=1 winner=2 prize=0');
+    ok(settlementD.result === 1 && settlementD.winner === 255 && settlementD.prize === 0n,
+      'frozen buildEvmSettlement normalizes result=1 winner=255 (legacy 95B EndBlock) prize=0');
     const inputsD = writeSessionInputs('d', sidD, rulesHash, genesisHash, rD.payload);
     const signedD = [];
     for (const idx of [0, 2, 3]) {
@@ -479,6 +492,121 @@ async function main() {
     addExpectedCredit(hostAddr, 8010n);
     addExpectedCredit(p1Addr, 5n); // feeJoin back to player1
     await verifyExpectedCredits('Phase D after expireFrozen (zero miner reward paid on frozen cert rewards)');
+
+    // ---------- Phase E: v4 multi-seat (3 real wallets) — seat 2 wins the whole playerPool ----------
+    const p2Key = randomKey();
+    const p2Addr = addrOf(p2Key);
+    await fundEth(p2Addr, '0.2');
+    await ownerBRelayer.mintPoints(p2Addr, 10000n);
+    const sidE = crypto.randomBytes(16).toString('hex');
+    const seatsE = [hostAddr, p1Addr, p2Addr, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS];
+    const descEJson = {
+      seatWallets: seatsE, stakePerPlayer: 1000, playerPool: 3000, totalFee: 20,
+      feeCreate: 10, feeJoin: 5, rewardBudget: 5000,
+    };
+    const descE = descFor(sidE, rulesHash, genesisHash, descEJson);
+    const openE = buildOpenParams({
+      descriptor: descE, seatWallets: seatsE,
+      deadline: Math.floor(Date.now() / 1000) + 86400 * 30,
+      rewardBudget: 5000n, stakePerPlayer: 1000n, feeCreate: 10n, feeJoin: 5n,
+    });
+    ok(openValue(openE) === 6010n, 'Phase E open cost = rewardBudget 5000 + stake 1000 + feeCreate 10 = 6010');
+    await baseRelayer.withKey(hostKey).openSession(openE);
+    let sE = await getSessionStateWord(rpcUrl, contract, sidE);
+    ok(sE.state === 1 && sE.session.nonzeroMask === 7n && sE.session.joinedMask === 1n && sE.session.playerPool === 1000n,
+      'Phase E after open: Opened, nonzeroMask=0b111, joinedMask=0b001, playerPool=1000');
+    await baseRelayer.withKey(p1Key).joinSession({ sid: sidE });
+    sE = await getSessionStateWord(rpcUrl, contract, sidE);
+    ok(sE.state === 1 && sE.session.joinedMask === 3n && sE.session.playerPool === 2000n,
+      'Phase E after 2nd seat joins: still Opened (partial), playerPool=2000');
+    await baseRelayer.withKey(p2Key).joinSession({ sid: sidE });
+    sE = await getSessionStateWord(rpcUrl, contract, sidE);
+    ok(sE.state === 2 && sE.session.joinedMask === 7n && sE.session.playerPool === 3000n,
+      'Phase E after all 3 seats joined: Active, joinedMask=0b111, playerPool=3000');
+    ok(await baseRelayer.getEscrow(sidE) === 8020n,
+      'Phase E escrow = rewardBudget 5000 + playerPool 3000 + feeCreate 10 + 2*feeJoin 10 = 8020');
+
+    const rE = makeEndBlockAndPayload({
+      sessionIdHex: sidE, miners: chainMiners, result: END_RESULT.NORMAL, totalFee: 15n,
+      rewards: [{ minerId: 3, epochs: 5, amount: 150 }, { minerId: 0, epochs: 2, amount: 50 }],
+      outcomeCommit: true, winnerSeat: 2,
+    });
+    const stateRootE = crypto.randomBytes(32);
+    const settlementE = buildEvmSettlement({ descriptor: descE, settlement: rE.payload, stateRoot: stateRootE });
+    ok(settlementE.winner === 2 && settlementE.prize === 3000n && settlementE.totalFee === 20n,
+      'Phase E buildEvmSettlement: 99B winnerSeat=2, playerPool prize=3000, EVM totalFee=20');
+    const inputsE = writeSessionInputs('e', sidE, rulesHash, genesisHash, rE.payload, descEJson);
+    const signedE = [];
+    for (const idx of [0, 1, 2]) {
+      const s = await signAsValidatorInSubprocess({
+        chainId: 31337, contract, descriptorPath: inputsE.descriptorPath, payloadPath: inputsE.payloadPath,
+        stateRoot: '0x' + bytesToHex(stateRootE), validatorKey: validatorKeys[idx],
+      });
+      ok(s.digest.replace(/^0x/i, '').toLowerCase() === settlementDigestHex({ chainId: 31337, contract, settlement: settlementE }).toLowerCase(),
+        `Phase E sign CLI ${idx} digest matches multi-seat settlementDigest`);
+      signedE.push(s.sig);
+    }
+    await baseRelayer.settleSession({ sid: sidE, settlement: settlementE, sigs: signedE });
+    ok((await getSessionStateWord(rpcUrl, contract, sidE)).state === 3, 'Phase E first settle enters Pending (challengeWindow=60s)');
+    await increaseTime(rpcUrl, 61);
+    await baseRelayer.settleSession({ sid: sidE, settlement: settlementE, sigs: signedE });
+    ok((await getSessionStateWord(rpcUrl, contract, sidE)).state === 4, 'Phase E session Settled after seat-2 winner settlement matures');
+    addExpectedCredit(validatorAddrs[3], 150n);
+    addExpectedCredit(validatorAddrs[0], 50n);
+    addExpectedCredit(treasuryAddr, 20n);
+    addExpectedCredit(p2Addr, 3000n); // seat 2 wallet wins the whole playerPool
+    addExpectedCredit(hostAddr, 4800n); // unused rewardBudget = 5000 - 200 rewards
+    await verifyExpectedCredits('Phase E after multi-seat seat-2 payout');
+    await runIndexerAndReconcile('Phase E');
+
+    // ---------- Phase F: bot/empty seat winner (seat 2 without a wallet) refunds each joined seat stake ----------
+    const sidF = crypto.randomBytes(16).toString('hex');
+    const seatsF = [hostAddr, p1Addr, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS, ZERO_ADDRESS];
+    const descFJson = {
+      seatWallets: seatsF, stakePerPlayer: 500, playerPool: 1000, totalFee: 15,
+      feeCreate: 10, feeJoin: 5, rewardBudget: 2000,
+    };
+    const descF = descFor(sidF, rulesHash, genesisHash, descFJson);
+    await baseRelayer.withKey(hostKey).openSession(buildOpenParams({
+      descriptor: descF, seatWallets: seatsF,
+      deadline: Math.floor(Date.now() / 1000) + 86400 * 30,
+      rewardBudget: 2000n, stakePerPlayer: 500n, feeCreate: 10n, feeJoin: 5n,
+    }));
+    await baseRelayer.withKey(p1Key).joinSession({ sid: sidF });
+    ok(await baseRelayer.getEscrow(sidF) === 3015n,
+      'Phase F escrow = rewardBudget 2000 + playerPool 1000 + feeCreate 10 + feeJoin 5 = 3015');
+    const rF = makeEndBlockAndPayload({
+      sessionIdHex: sidF, miners: chainMiners, result: END_RESULT.NORMAL, totalFee: 15n,
+      rewards: [{ minerId: 2, epochs: 4, amount: 100 }],
+      outcomeCommit: true, winnerSeat: 2,
+    });
+    const stateRootF = crypto.randomBytes(32);
+    const settlementF = buildEvmSettlement({ descriptor: descF, settlement: rF.payload, stateRoot: stateRootF });
+    ok(settlementF.winner === 2 && settlementF.prize === 1000n && settlementF.totalFee === 15n,
+      'Phase F buildEvmSettlement: winnerSeat=2 (empty bot seat), playerPool=1000, EVM totalFee=15');
+    const inputsF = writeSessionInputs('f', sidF, rulesHash, genesisHash, rF.payload, descFJson);
+    const signedF = [];
+    for (const idx of [1, 2, 3]) {
+      const s = await signAsValidatorInSubprocess({
+        chainId: 31337, contract, descriptorPath: inputsF.descriptorPath, payloadPath: inputsF.payloadPath,
+        stateRoot: '0x' + bytesToHex(stateRootF), validatorKey: validatorKeys[idx],
+      });
+      ok(s.digest.replace(/^0x/i, '').toLowerCase() === settlementDigestHex({ chainId: 31337, contract, settlement: settlementF }).toLowerCase(),
+        `Phase F sign CLI ${idx} digest matches bot-seat settlementDigest`);
+      signedF.push(s.sig);
+    }
+    await baseRelayer.settleSession({ sid: sidF, settlement: settlementF, sigs: signedF });
+    ok((await getSessionStateWord(rpcUrl, contract, sidF)).state === 3, 'Phase F first settle enters Pending (challengeWindow=60s)');
+    await increaseTime(rpcUrl, 61);
+    await baseRelayer.settleSession({ sid: sidF, settlement: settlementF, sigs: signedF });
+    ok((await getSessionStateWord(rpcUrl, contract, sidF)).state === 4, 'Phase F session Settled (empty bot seat winner refunds humans)');
+    addExpectedCredit(validatorAddrs[2], 100n);
+    addExpectedCredit(treasuryAddr, 15n);
+    addExpectedCredit(hostAddr, 2400n); // unused budget 1900 + own stake refund 500
+    addExpectedCredit(p1Addr, 500n); // player1 seat stake refund
+    await verifyExpectedCredits('Phase F after bot-seat refund path');
+    await runIndexerAndReconcile('Phase F');
+
     const finalIx = await runIndexerAndReconcile('Final full-chain');
     ok(finalIx.unknownLogs === 0 && finalIx.eventsProcessed > 20, `final indexer processed ${finalIx.eventsProcessed} contract events with zero unknown`);
 

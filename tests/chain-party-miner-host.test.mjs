@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { LocalMinerSet } from '../src/chain/party-miner-host.js';
+import { MinerBusRouter, makeEndpointKey } from '../src/chain/party-router.js';
+import { partyTestParams, makeMockNEngine } from './chain-party-helpers.mjs';
+import {
+  PROTOCOL_VERSION, signFeeRecord, encodeGenesisPreimage, encodeGenesis, decodeGenesis, verifyGenesis,
+} from '../src/chain/protocol.js';
+import { keyPairFromSeed as nodeKeyPairFromSeed, signBytes as nodeSignBytes, verifyBytes as nodeVerifyBytes } from '../src/chain/keys.js';
+import { keyPairFromSeed, verifyBytes } from '../src/chain/keys-pure.js';
+import { blake3 } from '../src/chain/blake3.js';
+import { utf8, bytesToHex, hexToBytes } from '../src/chain/bytes.js';
+
+function clockBox(start = 1000) {
+  const box = { now: start, t: () => box.now };
+  return box;
+}
+
+function isAllZero(bytes) {
+  for (const b of bytes) if (b !== 0) return false;
+  return true;
+}
+
+test('assignMiners: idempotent slots, zero seed leakage, reset regenerates', () => {
+  const router = new MinerBusRouter();
+  const clock = clockBox();
+  const set = new LocalMinerSet({ router, verify: verifyBytes, clock: clock.t });
+  const slot0 = { id: 0, isFallback: false, endpointKey: makeEndpointKey({ ownerPeerId: 'peerA', minerId: 0, isFallback: false }) };
+  const slot1 = { id: 1, isFallback: true, endpointKey: makeEndpointKey({ ownerPeerId: 'peerA', minerId: 1, isFallback: true, hostPeerId: 'hostH' }) };
+  const views = set.assignMiners([slot0, slot1]);
+  assert.equal(views.length, 2);
+  assert.deepEqual(views.map((v) => v.id), [0, 1]);
+  assert.equal(views[0].pubkeyHex.length, 64);
+  assert.equal(views[0].endpointKey, slot0.endpointKey);
+  assert.equal(views[0].isFallback, false);
+  assert.equal(views[1].isFallback, true);
+  assert.equal(set.independentCount, 1);
+  assert.equal(set.fallbackCount, 1);
+  assert.equal(set.size, 2);
+  assert.deepEqual(router.localEndpointKeys().sort(), [slot0.endpointKey, slot1.endpointKey].sort());
+
+  // No seed material in the serialized public view.
+  const json = JSON.stringify(views);
+  for (const seed of set.seeds.values()) {
+    assert.equal(json.includes(bytesToHex(seed)), false, 'seed hex leaked in view');
+  }
+  assert.equal(/seed/i.test(json), false);
+
+  // Same id is idempotent (same pubkey, same seed object, no duplicate registration).
+  const seed0 = set.seeds.get(0);
+  const again = set.assignMiners([slot0]);
+  assert.equal(again.length, 2);
+  assert.equal(again[0].pubkeyHex, views[0].pubkeyHex);
+  assert.equal(set.seeds.get(0), seed0);
+  assert.equal(router.localEndpointKeys().length, 2);
+
+  // reset wipes old seeds to zero and generates fresh distinct keys.
+  const oldSeedRef = set.seeds.get(0);
+  const resetViews = set.assignMiners([slot0, slot1], { reset: true });
+  assert.equal(isAllZero(oldSeedRef), true, 'old seed must be zeroed on reset');
+  assert.notEqual(resetViews[0].pubkeyHex, views[0].pubkeyHex);
+  assert.notEqual(resetViews[1].pubkeyHex, views[1].pubkeyHex);
+  assert.equal(set.seeds.size, 2);
+
+  // Validation.
+  assert.throws(() => set.assignMiners([{ id: 4, isFallback: false, endpointKey: 'e' }]), RangeError);
+  assert.throws(() => set.assignMiners([{ id: 1.5, isFallback: false, endpointKey: 'e' }]), RangeError);
+  assert.throws(() => set.assignMiners([{ id: 0, isFallback: false, endpointKey: '' }]), TypeError);
+});
+
+test('adoptPreparedMiners: keeps pre-reported keys and rejects when runtimes are live', () => {
+  const router = new MinerBusRouter();
+  const clock = clockBox();
+  const set = new LocalMinerSet({ router, verify: verifyBytes, clock: clock.t });
+  const seed = new Uint8Array(32).fill(7);
+  const pubkeyHex = bytesToHex(keyPairFromSeed(seed).publicKey);
+  const slot = { id: 2, isFallback: true, endpointKey: 'm:hostA:local:2' };
+  const views = set.adoptPreparedMiners([{ slot, seed, pubkeyHex }]);
+  assert.deepEqual(views, [{ id: 2, pubkeyHex, endpointKey: slot.endpointKey, isFallback: true }]);
+  assert.equal(bytesToHex(set.seeds.get(2)), bytesToHex(seed));
+  assert.equal(router.has(slot.endpointKey), true);
+  // Signing uses the adopted seed, verified by its pre-reported pubkey.
+  const msg = utf8('genesis-preimage');
+  const [sig] = set.signGenesisPreimage(msg);
+  assert.equal(sig.minerId, 2);
+  assert.equal(verifyBytes(hexToBytes(pubkeyHex), msg, hexToBytes(sig.sigHex)), true);
+  assert.equal(nodeVerifyBytes(hexToBytes(pubkeyHex), msg, hexToBytes(sig.sigHex)), true);
+  // Re-adopting an existing slot is rejected.
+  set.closeAll();
+  set.adoptPreparedMiners([{ slot, seed, pubkeyHex }]);
+  assert.throws(() => set.adoptPreparedMiners([{ slot, seed, pubkeyHex }]), /already exists/);
+});
+
+test('3 local miners on peer A + 1 on peer B converge over VirtuanMinerMesh isolation', { timeout: 120000 }, async () => {
+  const nowBox = clockBox(5000);
+  const routerA = new MinerBusRouter();
+  const routerB = new MinerBusRouter();
+  routerA.sessionIdHex = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  routerB.sessionIdHex = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  const ep0 = makeEndpointKey({ ownerPeerId: 'hostA', minerId: 0, isFallback: false });
+  const ep1 = makeEndpointKey({ ownerPeerId: 'hostB', minerId: 1, isFallback: false });
+  const ep2 = makeEndpointKey({ ownerPeerId: 'hostA', minerId: 2, isFallback: true, hostPeerId: 'hostA' });
+  const ep3 = makeEndpointKey({ ownerPeerId: 'hostA', minerId: 3, isFallback: true, hostPeerId: 'hostA' });
+  const endpointMap = { 0: ep0, 1: ep1, 2: ep2, 3: ep3 };
+  const endpointOwners = { [ep0]: 'hostA', [ep1]: 'hostB', [ep2]: 'hostA', [ep3]: 'hostA' };
+  routerA.setEndpointOwners(endpointOwners);
+  routerB.setEndpointOwners(endpointOwners);
+
+  const route = (fromRouter) => (owner, envelope) => {
+    queueMicrotask(() => {
+      const target = owner === 'hostB' ? routerB : routerA;
+      target.deliverRemoteEnvelope(envelope);
+    });
+    void fromRouter;
+  };
+  routerA.onRemoteSend = route(routerA);
+  routerB.onRemoteSend = route(routerB);
+
+  const setA = new LocalMinerSet({ router: routerA, verify: verifyBytes, clock: nowBox.t });
+  const setB = new LocalMinerSet({ router: routerB, verify: verifyBytes, clock: nowBox.t });
+  const viewsA = setA.assignMiners([
+    { id: 0, isFallback: false, endpointKey: ep0 },
+    { id: 2, isFallback: true, endpointKey: ep2 },
+    { id: 3, isFallback: true, endpointKey: ep3 },
+  ]);
+  const viewsB = setB.assignMiners([{ id: 1, isFallback: false, endpointKey: ep1 }]);
+  assert.equal(setA.independentCount, 1);
+  assert.equal(setA.fallbackCount, 2);
+
+  /** @type {Record<number, string>} */
+  const pubById = {};
+  for (const v of [...viewsA, ...viewsB]) pubById[v.id] = v.pubkeyHex;
+  assert.equal(Object.keys(pubById).length, 4);
+
+  // Build a real 4-miner genesis whose miner keys are the seeds held by the two LocalMinerSets.
+  const sessionId = Uint8Array.from({ length: 16 }, (_, i) => 0x51 + i);
+  const params = partyTestParams();
+  const engine = makeMockNEngine(2, { finishEpoch: 99999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const stateBytes = utf8(JSON.stringify(initialState));
+  const initialStateRoot = engine.stateRoot(initialState);
+  const playerKeys = [0, 1].map((i) => nodeKeyPairFromSeed(blake3(utf8(`miner-host-test:player:${i}`))));
+  const feeRecords = playerKeys.map((kp, i) => signFeeRecord({
+    sessionId, playerId: i, pubkey: kp.publicKey, kind: i === 0 ? 0 : 1,
+    amount: i === 0 ? 10n : 5n, nonce: i + 1,
+  }, (m) => nodeSignBytes(kp.privateKey, m)));
+  const genesisFields = {
+    version: PROTOCOL_VERSION,
+    sessionId,
+    rulesHash: blake3(utf8('miner-host-test:rules')),
+    players: playerKeys.map((kp, i) => ({ pubkey: kp.publicKey, feeRecord: feeRecords[i] })),
+    miners: [0, 1, 2, 3].map((id) => ({ id, pubkey: hexToBytes(pubById[id]) })),
+    initialStateRoot,
+    seed: blake3(utf8('miner-host-test:seed')),
+    params: { ...params, rewardPerEpoch: Number(params.rewardPerEpoch) },
+    escrowRef: 'escrow-miner-host-test',
+    initialState: stateBytes,
+  };
+  const preimage = encodeGenesisPreimage(genesisFields);
+  const sigs = [...setA.signGenesisPreimage(preimage), ...setB.signGenesisPreimage(preimage)]
+    .sort((a, b) => a.minerId - b.minerId)
+    .map((s) => ({ minerId: s.minerId, sig: hexToBytes(s.sigHex) }));
+  assert.deepEqual(sigs.map((s) => s.minerId), [0, 1, 2, 3]);
+  const genesisBytes = encodeGenesis({ ...genesisFields, minerSigs: sigs });
+  const genesis = decodeGenesis(genesisBytes);
+  assert.equal(verifyGenesis(genesis, verifyBytes, 3).ok, true);
+
+  // startRuntimes validates that endpointMap matches each local slot.
+  assert.throws(() => setA.startRuntimes(genesis, genesisBytes, {
+    engineFactory: () => makeMockNEngine(2, { finishEpoch: 99999 }),
+    endpointMap: { ...endpointMap, 2: 'm:wrong' },
+  }), /endpointMap\[2\]/);
+  assert.equal(setA.started, false);
+
+  const engineFactory = () => makeMockNEngine(2, { finishEpoch: 99999 });
+  setA.startRuntimes(genesis, genesisBytes, { engineFactory, endpointMap });
+  setB.startRuntimes(genesis, genesisBytes, { engineFactory, endpointMap });
+  // Idempotent start.
+  setA.startRuntimes(genesis, genesisBytes, { engineFactory, endpointMap });
+  assert.equal(setA.runtimes.size, 3);
+  assert.equal(setB.runtimes.size, 1);
+  assert.equal(setA.started, true);
+
+  // Each runtime transport has a distinct selfPeerId equal to its own endpoint key.
+  const selfIdsA = [...setA.runtimes.values()].map((rt) => rt.transport.selfPeerId).sort();
+  assert.deepEqual(selfIdsA, [ep0, ep2, ep3].sort());
+  assert.equal(new Set(selfIdsA).size, 3);
+  assert.equal(setB.runtimes.get(1).transport.selfPeerId, ep1);
+
+  const flushQueue = () => new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 220; i += 1) {
+    nowBox.now += 20;
+    setA.tick(nowBox.now);
+    setB.tick(nowBox.now);
+    if (i % 2 === 0) await flushQueue();
+  }
+  await flushQueue();
+  await flushQueue();
+
+  const allRuntimes = [...setA.runtimes.values(), ...setB.runtimes.values()];
+  for (const rt of allRuntimes) {
+    assert.ok(rt.node.chain.length >= 2, `miner ${rt.id} chain height ${rt.node.chain.length}`);
+  }
+  const roots = allRuntimes.map((rt) => bytesToHex(rt.node.tipStateRoot));
+  assert.equal(new Set(roots).size, 1, `state roots diverged: ${roots.join(',')}`);
+  assert.ok(setA.chainHeight() >= 2);
+  const records = setA.bestChainRecords();
+  assert.ok(records.length >= 2);
+  assert.equal(records[0].epoch, 0);
+  assert.ok(typeof records[0].headerHex === 'string' && records[0].headerHex.length > 0);
+  assert.equal(records[0].payloadsHex.length, 2);
+  assert.equal(setA.finalEndBlockHex(), null);
+  assert.equal(setA.allDone(), false);
+  assert.equal(setA.inboundErrors, 0);
+  assert.equal(setB.inboundErrors, 0);
+
+  // closeAll wipes seeds, runtimes and router registrations.
+  const seedRefs = [...setA.seeds.values(), ...setB.seeds.values()];
+  setA.closeAll();
+  setB.closeAll();
+  for (const seed of seedRefs) assert.equal(isAllZero(seed), true);
+  assert.equal(setA.seeds.size, 0);
+  assert.equal(setA.runtimes.size, 0);
+  assert.equal(setA.meshes.size, 0);
+  assert.equal(setA.slots.size, 0);
+  assert.equal(setA.started, false);
+  assert.equal(routerA.localEndpointKeys().length, 0);
+  assert.equal(routerB.localEndpointKeys().length, 0);
+
+  // adoptPreparedMiners refuses while runtimes are live.
+  setA.assignMiners([{ id: 0, isFallback: false, endpointKey: ep0 }]);
+  setA.startRuntimes(genesis, genesisBytes, { engineFactory, endpointMap });
+  assert.throws(() => setA.adoptPreparedMiners([]), /close all runtimes/);
+  setA.closeAll();
+});

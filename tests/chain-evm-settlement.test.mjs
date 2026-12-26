@@ -53,6 +53,8 @@ const endBlockHex = ({
   lastBlockHash = sampleSettlement().lastBlockHash,
   totalFee = 15n,
   result = 0,
+  outcomeCommit = false,
+  winnerSeat = undefined,
   minerSigs = [],
 } = {}) => bytesToHex(encodeEndBlock({
   version: PROTOCOL_VERSION,
@@ -62,6 +64,7 @@ const endBlockHex = ({
   rewardsRoot: zeroBytes(32),
   totalFee,
   result,
+  ...(outcomeCommit ? { outcomeCommit: true, winnerSeat } : {}),
   minerSigs,
 }));
 
@@ -184,12 +187,12 @@ test('settlementDigest matches the on-chain golden vector (chainId 8453)', () =>
   const settlement = sampleSettlement();
   const pre = settlementDigestPreimage({ chainId: CHAIN_ID, contract: CONTRACT, settlement });
   assert.equal(pre.length, 17 * 32);
-  assert.equal(SETTLEMENT_VERSION, 3);
+  assert.equal(SETTLEMENT_VERSION, 4);
   assert.equal(SETTLEMENT_TUPLE_WORDS, 13);
   assert.equal(pre.length, (4 + SETTLEMENT_TUPLE_WORDS) * 32);
   // word 0..3: DOMAIN | VERSION | chainId | address(this) left-padded
   assert.equal(bytesToHex(pre.slice(0, 32)), bytesToHex(SETTLEMENT_DOMAIN_HASH));
-  assert.equal(bytesToHex(pre.slice(32, 64)), '00'.repeat(31) + '03');
+  assert.equal(bytesToHex(pre.slice(32, 64)), '00'.repeat(31) + '04');
   assert.equal(bytesToHex(pre.slice(64, 96)), BigInt(CHAIN_ID).toString(16).padStart(64, '0'));
   assert.equal(bytesToHex(pre.slice(96, 128)),
     '000000000000000000000000' + CONTRACT.slice(2));
@@ -197,11 +200,11 @@ test('settlementDigest matches the on-chain golden vector (chainId 8453)', () =>
 
   const digest = settlementDigest({ chainId: CHAIN_ID, contract: CONTRACT, settlement });
   assert.equal(digest.length, 32);
-  // Golden: viem keccak256(abi.encode(DOMAIN, 3, chainId, contract, settlement))
+  // Golden: viem keccak256(abi.encode(DOMAIN, 4, chainId, contract, settlement)) (v3 was 9d35c1c8...625a)
   assert.equal(bytesToHex(digest),
-    '9d35c1c86704a0d261c77eec4d3c820ea0547756fd235b84c7261ef78aa8625a');
+    'bc4c02af2a598c015af18ecfcfff9d9fc6897156ff925b10101d3a9938104d2c');
   assert.equal(settlementDigestHex({ chainId: CHAIN_ID, contract: CONTRACT, settlement }),
-    '9d35c1c86704a0d261c77eec4d3c820ea0547756fd235b84c7261ef78aa8625a');
+    'bc4c02af2a598c015af18ecfcfff9d9fc6897156ff925b10101d3a9938104d2c');
 });
 
 test('settlementDigest binds every settlement field, chainId and contract address', () => {
@@ -301,7 +304,7 @@ test('buildEvmSettlement: explicit stateRoot overrides node; headerRoot of empty
   assert.deepEqual(built.rewards, [0n, 0n, 0n, 0n]);
 });
 
-test('buildEvmSettlement: draw and audit-freeze force winner=2 and prize=0', () => {
+test('buildEvmSettlement: legacy draw and audit-freeze force winner=255 and keep the player pool as prize', () => {
   for (const result of [1, 2]) {
     const built = buildEvmSettlement({
       descriptor: descriptor(),
@@ -310,12 +313,12 @@ test('buildEvmSettlement: draw and audit-freeze force winner=2 and prize=0', () 
       prize: 5n,
     });
     assert.equal(built.result, result);
-    assert.equal(built.winner, 2);
-    assert.equal(built.prize, 0n);
+    assert.equal(built.winner, 255);
+    assert.equal(built.prize, 5n);
   }
 });
 
-test('buildEvmSettlement: normal settlement winner=0 pays prize to host seat; winner=2 needs prize=0', () => {
+test('buildEvmSettlement: legacy normal settlement accepts only winner 0/1 seats', () => {
   const hostWin = buildEvmSettlement({
     descriptor: descriptor(),
     settlement: payload({ winner: 0 }),
@@ -325,25 +328,86 @@ test('buildEvmSettlement: normal settlement winner=0 pays prize to host seat; wi
   assert.equal(hostWin.winner, 0);
   assert.equal(hostWin.prize, 7n);
 
-  const noWinner = buildEvmSettlement({
+  assert.throws(() => buildEvmSettlement({
     descriptor: descriptor(),
     settlement: payload({ winner: 2 }),
     stateRoot: '44'.repeat(32),
-  });
-  assert.equal(noWinner.winner, 2);
-  assert.equal(noWinner.prize, 0n);
-
+  }), /winner 0 or 1/);
   assert.throws(() => buildEvmSettlement({
     descriptor: descriptor(),
     settlement: payload({ winner: null }),
     stateRoot: '44'.repeat(32),
   }), /winner/);
+});
+
+test('buildEvmSettlement v4: 99B EndBlock winnerSeat drives winner; playerPool and fees are explicit', () => {
+  const win = buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: payload({ endBlockHex: endBlockHex({ outcomeCommit: true, winnerSeat: 6 }), winner: undefined }),
+    stateRoot: '66'.repeat(32),
+    playerPool: 75n,
+    expectedTotalFee: 20n,
+    expectedChainTotalFee: 15n,
+  });
+  assert.equal(win.winner, 6);
+  assert.equal(win.prize, 75n);
+  assert.equal(win.totalFee, 20n);
+  // explicit matching winner is accepted
+  const same = buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: payload({ endBlockHex: endBlockHex({ outcomeCommit: true, winnerSeat: 6 }), winner: 6 }),
+    stateRoot: '66'.repeat(32),
+  });
+  assert.equal(same.winner, 6);
   assert.throws(() => buildEvmSettlement({
     descriptor: descriptor(),
-    settlement: payload({ winner: 2 }),
-    stateRoot: '44'.repeat(32),
-    prize: 1n,
-  }), /prize/);
+    settlement: payload({ endBlockHex: endBlockHex({ outcomeCommit: true, winnerSeat: 6 }), winner: 2 }),
+    stateRoot: '66'.repeat(32),
+  }), /winner mismatch/);
+
+  const draw = buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: payload({ endBlockHex: endBlockHex({ result: 2, outcomeCommit: true, winnerSeat: 255 }), result: 2, winner: 255 }),
+    stateRoot: '66'.repeat(32),
+    playerPool: 75n,
+  });
+  assert.equal(draw.winner, 255);
+  assert.equal(draw.prize, 75n);
+
+  const freeze = buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: payload({ endBlockHex: endBlockHex({ result: 1, outcomeCommit: true, winnerSeat: 255 }), result: 1, winner: 255 }),
+    stateRoot: '66'.repeat(32),
+    playerPool: 75n,
+  });
+  assert.equal(freeze.winner, 255);
+  assert.equal(freeze.prize, 75n);
+
+  assert.throws(() => buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: payload({ endBlockHex: endBlockHex({ result: 2, outcomeCommit: true, winnerSeat: 255 }), result: 2, winner: 255 }),
+    stateRoot: '66'.repeat(32),
+    expectedChainTotalFee: 14n,
+  }), /totalFee mismatch/);
+
+  // descriptor.playerPool / descriptor.totalFee are picked up when explicit args are absent
+  const fromDescriptor = buildEvmSettlement({
+    descriptor: { ...descriptor(), playerPool: 50n, totalFee: 20n },
+    settlement: payload({ endBlockHex: endBlockHex({ outcomeCommit: true, winnerSeat: 3 }), winner: undefined }),
+    stateRoot: '66'.repeat(32),
+  });
+  assert.equal(fromDescriptor.winner, 3);
+  assert.equal(fromDescriptor.prize, 50n);
+  assert.equal(fromDescriptor.totalFee, 20n);
+
+  // explicit expectedTotalFee skips the decoded.totalFee == feeCreate+feeJoin legacy check
+  const explicitFee = buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: payload({ endBlockHex: endBlockHex({ totalFee: 99n }) }),
+    stateRoot: '66'.repeat(32),
+    expectedTotalFee: 20n,
+  });
+  assert.equal(explicitFee.totalFee, 20n);
 });
 
 test('buildEvmSettlement rejects mismatched or overdrawing inputs', () => {
@@ -425,7 +489,7 @@ test('buildEvmSettlement: rewardScale multiplies rewards, prize and the default 
     rewardBudget: 1000n, // < 400 * scale
     rewardScale: scale,
   }), /rewardBudget/);
-  // draw keeps prize 0 regardless of scale
+  // draw/audit-freeze keep prize = playerPool regardless of scale
   const drawn = buildEvmSettlement({
     descriptor: descriptor(),
     settlement: payload({ endBlockHex: endBlockHex({ result: 2 }), result: 2 }),
@@ -433,8 +497,8 @@ test('buildEvmSettlement: rewardScale multiplies rewards, prize and the default 
     prize: 3n,
     rewardScale: scale,
   });
-  assert.equal(drawn.prize, 0n);
-  assert.equal(drawn.winner, 2);
+  assert.equal(drawn.prize, 3n * scale);
+  assert.equal(drawn.winner, 255);
   assert.throws(() => buildEvmSettlement({
     descriptor: descriptor(),
     settlement: payload(),

@@ -37,11 +37,11 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
       this.dropped.stale += 1;
       return;
     }
-    if (tx.playerId > 1) { this.dropped.invalid += 1; return; }
+    if (!Number.isInteger(tx.playerId) || tx.playerId < 0 || tx.playerId >= this.playerCount) { this.dropped.invalid += 1; return; }
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     if (isNext) {
-      const buffered = this._nextCommits.get(tx.epoch) || [null, null];
+      const buffered = this._nextCommits.get(tx.epoch) || new Array(this.playerCount).fill(null);
       if (buffered[tx.playerId]) { this.dropped.duplicates += 1; return; }
       buffered[tx.playerId] = bytes.slice();
       this._nextCommits.set(tx.epoch, buffered);
@@ -118,11 +118,11 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
       this.dropped.stale += 1;
       return;
     }
-    if (tx.playerId > 1 || tx.payload.length > MAX_PAYLOAD_BYTES) { this.dropped.invalid += 1; return; }
+    if (!Number.isInteger(tx.playerId) || tx.playerId < 0 || tx.playerId >= this.playerCount || tx.payload.length > MAX_PAYLOAD_BYTES) { this.dropped.invalid += 1; return; }
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     if (isNext) {
-      const buffered = this._nextReveals.get(tx.epoch) || [null, null];
+      const buffered = this._nextReveals.get(tx.epoch) || new Array(this.playerCount).fill(null);
       if (buffered[tx.playerId]) { this.dropped.duplicates += 1; return; }
       buffered[tx.playerId] = bytes.slice();
       this._nextReveals.set(tx.epoch, buffered);

@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { PROJECT_ROOT, resolveProjectPath } from './config.js';
+import { PROJECT_ROOT, resolveProjectPath, DEFAULT_CHAIN_BANK_CONFIG } from './config.js';
+import { ChainBank } from './chain-bank.js';
+import { LedgerError } from '../chain/ledger.js';
 import { createLogger } from './logger.js';
 import { signToken, verifyToken, bearerFromHeader } from './auth.js';
 import { TokenBucketLimiter, buildLimiterConfig } from './rate-limit.js';
@@ -116,8 +118,11 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     res.end(req && req.method === 'HEAD' ? undefined : body);
   }
 
-  function sendError(req, res, status, code, message, extraHeaders = {}) {
-    sendJson(req, res, status, { ok: false, error: { code, message } }, extraHeaders);
+  function sendError(req, res, status, code, message, extraHeaders = {}, details = undefined) {
+    /** @type {any} */
+    const error = { code, message };
+    if (details !== undefined) error.details = details;
+    sendJson(req, res, status, { ok: false, error }, extraHeaders);
   }
 
   function getIp(req) {
@@ -165,7 +170,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     return cid;
   }
 
-  function readJsonBody(req, { allowPlain = false } = {}) {
+  function readJsonBody(req, { allowPlain = false, maxBytes = config.limits.maxBodyBytes } = {}) {
     return new Promise((resolve, reject) => {
       let size = 0;
       let failed = false;
@@ -176,7 +181,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       req.on('data', (chunk) => {
         if (failed) return;
         size += chunk.length;
-        if (size > config.limits.maxBodyBytes) {
+        if (size > maxBytes) {
           failed = true;
           chunks.length = 0;
           reject(new RoomError(413, 'BODY_TOO_LARGE', 'request body too large'));
@@ -602,6 +607,218 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     sendJson(req, res, 200, { ok: true, ...result });
   }
 
+  /* ----------------------------- chain bank ----------------------------- */
+
+  let chainBankSingleton = null;
+
+  /** Lazily construct the single ChainBank (WAL + treasury key file) on first chain-bank request. */
+  function getChainBank() {
+    if (config.chainBank && config.chainBank.enabled === false) {
+      throw new RoomError(503, 'CHAIN_BANK_DISABLED', 'chain bank is disabled');
+    }
+    if (!chainBankSingleton) {
+      const cb = { ...DEFAULT_CHAIN_BANK_CONFIG, ...(config.chainBank || {}) };
+      const cfg = { ...config, chainBank: cb };
+      const walPath = cb.walFile ? resolveProjectPath(PROJECT_ROOT, cb.walFile) : '';
+      const treasuryKeyFile = cb.treasuryKeyFile ? resolveProjectPath(PROJECT_ROOT, cb.treasuryKeyFile) : '';
+      chainBankSingleton = new ChainBank({
+        config: cfg, walPath, treasuryKeyFile, now, identity: identities, ladder,
+        logger: log,
+        onRoomEvent: (roomId, type, payload) => {
+          const room = rooms.getRoom(roomId);
+          if (room) rooms.addMessage(room, null, null, type, payload);
+        },
+      });
+      chainBankSingleton.start();
+    }
+    return chainBankSingleton;
+  }
+
+  /** Translate ChainBank / ledger error shapes into RoomError so the router emits its JSON error format. */
+  function mapChainBankError(err) {
+    if (err instanceof RoomError) return err;
+    if (err && typeof err.status === 'number') {
+      return new RoomError(err.status, err.code || 'BANK_ERROR', err.message, err.details);
+    }
+    if (err instanceof LedgerError || (err && typeof err.code === 'string')) {
+      const code = err.code || 'BANK_ERROR';
+      let status = 400;
+      if (['ALREADY_SETTLED', 'KEY_ALREADY_BOUND', 'SESSION_EXISTS', 'FEE_ALREADY_SUBMITTED', 'MINER_KEY_LOCKED',
+        'INSUFFICIENT_BALANCE', 'BAD_STATUS', 'ALREADY_CONTINUED', 'ROOM_CHAIN_SESSION_ACTIVE'].includes(code)) status = 409;
+      else if (code === 'BAD_FEE_SIG') status = 401;
+      return new RoomError(status, code, err.message);
+    }
+    return err;
+  }
+
+  /** Reject cross-room access: the chain session must belong to the caller's room (anti-IDOR). */
+  function requireBankSession(bank, id, room) {
+    const info = bank.getSessionJson(id);
+    if (info.roomId !== room.id) throw new RoomError(403, 'SESSION_ROOM_MISMATCH', 'chain session belongs to another room');
+    return info;
+  }
+
+  /** Dispatch `/api/chain/bank/*`. Returns true when the response was handled. */
+  async function handleChainBank(req, res, url, route) {
+    const method = req.method || 'GET';
+    const prefix = '/api/chain/bank';
+
+    if (route === prefix + '/account' && method === 'GET') {
+      if (!checkRate(req, res, 'ip')) return true;
+      const bank = getChainBank();
+      sendJson(req, res, 200, bank.accountView(url.searchParams.get('playerId') || ''));
+      return true;
+    }
+    if (route === prefix + '/my-account' && method === 'GET') {
+      const auth = authenticateForApi(req, res);
+      if (!auth) return true;
+      const { peer } = auth;
+      if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+      sendJson(req, res, 200, getChainBank().accountView(peer.playerId));
+      return true;
+    }
+    if (route === prefix + '/active-session' && method === 'GET') {
+      if (!checkRate(req, res, 'ip')) return true;
+      const roomId = url.searchParams.get('roomId') || '';
+      if (typeof roomId !== 'string' || !roomId || roomId.length > 64) {
+        throw new RoomError(400, 'BAD_ROOM_ID', 'roomId must be a non-empty string of at most 64 chars');
+      }
+      sendJson(req, res, 200, getChainBank().activeSessionForRoom(roomId));
+      return true;
+    }
+    if (route === prefix + '/register-key' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const playerId = typeof body.playerId === 'string' ? body.playerId : '';
+      const playerSecret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
+      const rec = identities.authenticate(playerId, playerSecret);
+      if (!rec) throw new RoomError(401, 'UNAUTHORIZED', 'invalid player credentials');
+      const token = bearerFromHeader(req.headers.authorization) || (typeof body.token === 'string' ? body.token : null);
+      if (token) {
+        const auth = authenticate(req, { body });
+        if (auth.peer.playerId !== playerId) throw new RoomError(401, 'UNAUTHORIZED', 'token does not match playerId');
+      }
+      if (!checkRate(req, res, 'ip')) return true;
+      if (!checkRate(req, res, 'chainBank', 'bind:' + playerId)) return true;
+      const bank = getChainBank();
+      const result = bank.bindKey({ playerId, playerSecret, chainPubkey: body.chainPubkey });
+      sendJson(req, res, 200, {
+        ok: true, duplicate: result.duplicate, rebound: result.rebound, chainPubkey: result.chainPubkey,
+        welcomeGranted: result.welcomeGranted, balance: result.balance,
+        account: { playerId, chainPubkey: result.chainPubkey, bound: true, balance: result.balance },
+      });
+      return true;
+    }
+    if (route === prefix + '/faucet' && method === 'POST') {
+      const auth = authenticateForApi(req, res);
+      if (!auth) return true;
+      const { peer } = auth;
+      if (!checkRate(req, res, 'chainBank', peerKey(peer))) return true;
+      sendJson(req, res, 200, getChainBank().claimDailyFaucet(peer.playerId));
+      return true;
+    }
+    if (route === prefix + '/session/request' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const auth = authenticateForApi(req, res, { body });
+      if (!auth) return true;
+      const { room, peer } = auth;
+      if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+      if (!checkRate(req, res, 'chainBank', peerKey(peer))) return true;
+      if (room.hostPeerId !== peer.peerId) throw new RoomError(403, 'NOT_HOST', 'only the host can request a chain session');
+      const onlinePeers = [...room.peers.values()].map((p) => ({
+        peerId: p.peerId, playerId: p.playerId, role: p.role || 'player', name: p.name,
+      }));
+      const result = getChainBank().createSessionRequest({
+        roomId: room.id, onlinePeers, hostPlayerId: peer.playerId, hostPeerId: peer.peerId,
+        seatPlayerIds: body.seatPlayerIds, botCount: Number(body.botCount === undefined ? 0 : body.botCount),
+        settings: body.settings || {}, profile: body.profile || 'online',
+        stakePerPlayer: body.stakePerPlayer === undefined ? undefined : Number(body.stakePerPlayer),
+      });
+      sendJson(req, res, 200, result);
+      return true;
+    }
+
+    const sm = /^\/api\/chain\/bank\/session\/([0-9a-fA-F]{32})(?:\/([a-z-]+))?$/.exec(route);
+    if (sm) {
+      const id = sm[1].toLowerCase();
+      const sub = sm[2] || null;
+      if (sub === null && method === 'GET') {
+        if (!checkRate(req, res, 'ip')) return true;
+        sendJson(req, res, 200, getChainBank().getSessionJson(id));
+        return true;
+      }
+      if (sub === 'blocks' && method === 'GET') {
+        if (!checkRate(req, res, 'ip')) return true;
+        const rawFrom = url.searchParams.get('fromEpoch');
+        const fromEpoch = rawFrom === null || rawFrom === '' ? 0 : Number(rawFrom);
+        sendJson(req, res, 200, getChainBank().getVerifiedBlocks(id, fromEpoch));
+        return true;
+      }
+      if (sub && method === 'POST') {
+        const cb = config.chainBank || {};
+        const maxBytes = sub === 'settle' ? (cb.maxSettleBodyBytes || 8388608)
+          : sub === 'sync-blocks' ? (cb.maxSyncBodyBytes || 2097152) : config.limits.maxBodyBytes;
+        const body = await readJsonBody(req, { maxBytes });
+        const auth = authenticateForApi(req, res, { body });
+        if (!auth) return true;
+        const { room, peer } = auth;
+        const bank = getChainBank();
+        requireBankSession(bank, id, room);
+        switch (sub) {
+          case 'miner-key':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.submitMinerKey({
+              sessionIdHex: id, peerId: peer.peerId, minerId: Number(body.minerId), pubkeyHex: body.pubkeyHex,
+              phase: body.phase === 'continue' ? 'continue' : 'initial',
+            }));
+            return true;
+          case 'submit-fee':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.submitFee({
+              sessionIdHex: id, playerId: peer.playerId, pid: Number(body.pid), feeRecordHex: body.feeRecordHex,
+            }));
+            return true;
+          case 'activate':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.activateSessionIfReady(id));
+            return true;
+          case 'cancel':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.cancelSession({
+              sessionIdHex: id, requesterPeerId: peer.peerId, hostPeerId: room.hostPeerId,
+              reason: typeof body.reason === 'string' ? body.reason : 'cancelled',
+            }));
+            return true;
+          case 'settle':
+            if (!checkRate(req, res, 'chainBank', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.settleSessionWithReplay({
+              sessionIdHex: id, endBlockHex: body.endBlock, rewards: body.rewards, blocks: body.blocks,
+            }));
+            return true;
+          case 'sync-blocks':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.submitBlocks({ sessionIdHex: id, blocks: body.blocks }));
+            return true;
+          case 'continue':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.continueSession({
+              sessionIdHex: id, requesterPeerId: peer.peerId, hostPeerId: room.hostPeerId,
+            }));
+            return true;
+          case 'continue-prepare':
+            if (!checkRate(req, res, 'ip', peerKey(peer))) return true;
+            sendJson(req, res, 200, bank.continuePrepare({
+              sessionIdHex: id, onlinePeerIds: [...room.peers.keys()], requesterPeerId: peer.peerId, hostPeerId: room.hostPeerId,
+            }));
+            return true;
+          default:
+            break;
+        }
+      }
+    }
+    sendError(req, res, 404, 'NOT_FOUND', 'unknown route: ' + route);
+    return true;
+  }
+
   /* ------------------------------- static ------------------------------- */
 
   async function serveStatic(req, res, url) {
@@ -784,6 +1001,13 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
             expiresIn: config.server.tokenTtlSec,
           });
         }
+        if (route.startsWith('/api/chain/bank/')) {
+          try {
+            return await handleChainBank(req, res, url, route);
+          } catch (err) {
+            throw mapChainBankError(err);
+          }
+        }
         return sendError(req, res, 404, 'NOT_FOUND', 'unknown route: ' + route);
       }
 
@@ -794,7 +1018,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       if (!res.writableEnded) sendError(req, res, 404, 'NOT_FOUND', 'not found');
     } catch (err) {
       if (res.headersSent || res.writableEnded) { try { res.end(); } catch { /* ignore */ } return; }
-      if (err instanceof RoomError) return sendError(req, res, err.status, err.code, err.message);
+      if (err instanceof RoomError) return sendError(req, res, err.status, err.code, err.message, {}, err.details);
       log.error('request failed:', err && err.stack ? err.stack : err);
       sendError(req, res, 500, 'INTERNAL', 'internal server error');
     } finally {
@@ -812,6 +1036,10 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
   rooms.startSweeper();
 
   function close() {
+    if (chainBankSingleton) {
+      chainBankSingleton.stop();
+      chainBankSingleton = null;
+    }
     return Promise.all([
       identities.flush(),
       ladder ? ladder.flush() : Promise.resolve(),
@@ -825,7 +1053,10 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     ]).then(() => undefined);
   }
 
-  return { server, rooms, limiter, config, ladder, identities, close, log };
+  return {
+    server, rooms, limiter, config, ladder, identities, close, log,
+    get chainBank() { return chainBankSingleton; },
+  };
 }
 
 function logLevelDebug(log) {

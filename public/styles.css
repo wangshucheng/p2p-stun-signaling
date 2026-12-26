@@ -195,6 +195,20 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .chain-status.observer { color: #c8b4ff; border-color: rgba(168, 139, 250, 0.45); background: rgba(168, 139, 250, 0.1); }
 .chain-status.error { color: var(--danger); border-color: rgba(255, 92, 108, 0.45); background: rgba(255, 92, 108, 0.1); }
 
+/* Chain-native party HUD (epoch / miners / pool), plain text updated via textContent. */
+.chain-native-hud {
+  display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 10px; padding: 6px 12px; border-radius: 10px;
+  font-size: 12.5px; line-height: 1.4; color: var(--accent2);
+  border: 1px solid rgba(74, 168, 255, 0.35); background: rgba(74, 168, 255, 0.08);
+  text-align: center; word-break: break-word;
+}
+.chain-native-hud.hidden { display: none; }
+.chain-native-hud.preparing {
+  color: var(--gold); border-color: rgba(255, 209, 102, 0.45); background: rgba(255, 209, 102, 0.1);
+}
+.chain-native-hud.settled { color: var(--green); border-color: rgba(61, 220, 151, 0.45); background: rgba(61, 220, 151, 0.1); }
+
 /* ---------- FX boost chip (chain demo page only, low budget) ----------
    Sits bottom-left (toasts own bottom-right). One click lends the page the full
    effect level for N seconds; motion.js falls back to the low baseline on its

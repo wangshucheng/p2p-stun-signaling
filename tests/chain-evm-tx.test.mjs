@@ -80,7 +80,7 @@ const awordHex = (a) => a.replace(/^0x/i, '').toLowerCase().padStart(64, '0');
 
 test('function selectors match the PummelSettlement ABI (viem cross-checked)', () => {
   assert.equal(functionSelectorHex('transfer(address,uint256)'), '0xa9059cbb');
-  assert.equal(SELECTORS.open, '0x78d9db24');
+  assert.equal(SELECTORS.open, '0xf7ea76e5');
   assert.equal(SELECTORS.join, '0x95a49b8d');
   assert.equal(SELECTORS.settle, '0xfa3896bf');
   assert.equal(SELECTORS.challenge, '0x76d2fdcf');
@@ -110,51 +110,73 @@ test('function selectors match the PummelSettlement ABI (viem cross-checked)', (
 // open / join
 // ---------------------------------------------------------------------------
 
-test('encodeOpenCalldata lays out 9 head words (static args)', () => {
+test('encodeOpenCalldata lays out 16 static head words (multi-seat v4)', () => {
   const rulesHash = '0x' + 'aa'.repeat(32);
   const genesisHash = 'bb'.repeat(32);
-  const player1 = '0xAbCdEf0123456789aBcDeF0123456789AbCdEf01';
+  const seats = [
+    '0xAbCdEf0123456789aBcDeF0123456789AbCdEf01',
+    '0x1111111111111111111111111111111111111111',
+    '0x2222222222222222222222222222222222222222',
+    '0x3333333333333333333333333333333333333333',
+    '0x4444444444444444444444444444444444444444',
+    '0x5555555555555555555555555555555555555555',
+    '0x6666666666666666666666666666666666666666',
+    '0x0000000000000000000000000000000000000000',
+  ];
   const cd = encodeOpenCalldata({
-    sid: SID, rulesHash, genesisHash, player1,
-    deadline: 1700003600, rewardBudget: 30000n, prize: 20000n, feeCreate: 10n, feeJoin: 5n,
+    sid: SID, seatWallets: seats, rulesHash, genesisHash,
+    deadline: 1700003600, rewardBudget: 30000n, stakePerPlayer: 10000n, feeCreate: 10n, feeJoin: 5n,
   });
-  assert.equal(cd.length, 4 + 9 * 32);
+  assert.equal(cd.length, 4 + 16 * 32);
+  assert.equal(cd.length, 516);
   assert.equal(selector(cd), SELECTORS.open);
   assert.equal(word(cd, 0), SID + '0'.repeat(32)); // bytes16 right-padded
-  assert.equal(word(cd, 1), 'aa'.repeat(32));
-  assert.equal(word(cd, 2), 'bb'.repeat(32));
-  assert.equal(word(cd, 3), '000000000000000000000000' + player1.slice(2).toLowerCase()); // address left-padded
-  assert.equal(word(cd, 4), padLeft((1700003600n).toString(16)));
-  assert.equal(word(cd, 5), padLeft((30000n).toString(16)));
-  assert.equal(word(cd, 6), padLeft((20000n).toString(16)));
-  assert.equal(word(cd, 7), padLeft((10n).toString(16)));
-  assert.equal(word(cd, 8), padLeft((5n).toString(16)));
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal(word(cd, 1 + i), awordHex(seats[i]), `seatWallets[${i}]`);
+  }
+  assert.equal(word(cd, 9), padLeft((30000n).toString(16)));
+  assert.equal(word(cd, 10), padLeft((10000n).toString(16)));
+  assert.equal(word(cd, 11), padLeft((10n).toString(16)));
+  assert.equal(word(cd, 12), padLeft((5n).toString(16)));
+  assert.equal(word(cd, 13), padLeft((1700003600n).toString(16)));
+  assert.equal(word(cd, 14), 'aa'.repeat(32));
+  assert.equal(word(cd, 15), 'bb'.repeat(32));
   // numeric strings accepted
   const cd2 = encodeOpenCalldata({
-    sid: '0x' + SID, rulesHash, genesisHash, player1, deadline: '1700003600',
-    rewardBudget: '30000', prize: '20000', feeCreate: '10', feeJoin: '5',
+    sid: '0x' + SID, seatWallets: seats, rulesHash, genesisHash, deadline: '1700003600',
+    rewardBudget: '30000', stakePerPlayer: '10000', feeCreate: '10', feeJoin: '5',
   });
   assert.deepEqual(cd, cd2);
-  // prize defaults to 0
+  // stakePerPlayer defaults to 0 only when omitted? encoder requires explicit via toUint; test zero
   const cd3 = encodeOpenCalldata({
-    sid: SID, rulesHash, genesisHash, player1, deadline: 1, rewardBudget: 1n, feeCreate: 0n, feeJoin: 0n,
+    sid: SID, seatWallets: seats, rulesHash, genesisHash, deadline: 1,
+    rewardBudget: 1n, stakePerPlayer: 0n, feeCreate: 0n, feeJoin: 0n,
   });
-  assert.equal(word(cd3, 6), '0'.repeat(64));
+  assert.equal(word(cd3, 10), '0'.repeat(64));
   // validation
   assert.throws(() => encodeOpenCalldata({
-    sid: '0011', rulesHash, genesisHash, player1, deadline: 1, rewardBudget: 1n, feeCreate: 0n, feeJoin: 0n,
+    sid: SID, seatWallets: seats.slice(0, 2), rulesHash, genesisHash, deadline: 1,
+    rewardBudget: 1n, stakePerPlayer: 0n, feeCreate: 0n, feeJoin: 0n,
   }), RangeError);
   assert.throws(() => encodeOpenCalldata({
-    sid: SID, rulesHash, genesisHash, player1, deadline: 2 ** 32, rewardBudget: 1n, feeCreate: 0n, feeJoin: 0n,
+    sid: '0011', seatWallets: seats, rulesHash, genesisHash, deadline: 1,
+    rewardBudget: 1n, stakePerPlayer: 0n, feeCreate: 0n, feeJoin: 0n,
   }), RangeError);
   assert.throws(() => encodeOpenCalldata({
-    sid: SID, rulesHash, genesisHash, player1, deadline: 1, rewardBudget: 1n << 128n, feeCreate: 0n, feeJoin: 0n,
+    sid: SID, seatWallets: seats, rulesHash, genesisHash, deadline: 2 ** 32,
+    rewardBudget: 1n, stakePerPlayer: 0n, feeCreate: 0n, feeJoin: 0n,
   }), RangeError);
   assert.throws(() => encodeOpenCalldata({
-    sid: SID, rulesHash: '0x1234', genesisHash, player1, deadline: 1, rewardBudget: 1n, feeCreate: 0n, feeJoin: 0n,
+    sid: SID, seatWallets: seats, rulesHash, genesisHash, deadline: 1,
+    rewardBudget: 1n, stakePerPlayer: 1n << 128n, feeCreate: 0n, feeJoin: 0n,
   }), RangeError);
   assert.throws(() => encodeOpenCalldata({
-    sid: SID, rulesHash, genesisHash, player1: '0x1234', deadline: 1, rewardBudget: 1n, feeCreate: 0n, feeJoin: 0n,
+    sid: SID, seatWallets: seats, rulesHash: '0x1234', genesisHash, deadline: 1,
+    rewardBudget: 1n, stakePerPlayer: 0n, feeCreate: 0n, feeJoin: 0n,
+  }), RangeError);
+  assert.throws(() => encodeOpenCalldata({
+    sid: SID, seatWallets: seats.map((a, i) => (i === 3 ? '0x1234' : a)), rulesHash, genesisHash, deadline: 1,
+    rewardBudget: 1n, stakePerPlayer: 0n, feeCreate: 0n, feeJoin: 0n,
   }), TypeError);
 });
 
@@ -302,12 +324,12 @@ test('view calldata encoders', () => {
 
 test('resolveDispute: selector + sid + bool + inline Settlement tuple (viem byte-identical)', () => {
   assert.equal(SELECTORS.resolveDispute, '0x18a85483');
-  assert.equal(SELECTORS.resolveFrozen, '0x29c4f079');
+  assert.equal(SELECTORS.resolveFrozen, '0x42257701');
   assert.equal(SELECTORS.setTreasury, '0xf0f44260');
   assert.equal(SELECTORS.setArbiter, '0x1c9c088a');
   assert.equal(FUNCTION_SIGNATURES.resolveDispute,
     'resolveDispute(bytes16,bool,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))');
-  assert.equal(FUNCTION_SIGNATURES.resolveFrozen, 'resolveFrozen(bytes16,uint128[4],uint128,uint8)');
+  assert.equal(FUNCTION_SIGNATURES.resolveFrozen, 'resolveFrozen(bytes16,uint128[4],uint8)');
 
   const tupleHex = bytesToHex(encodeSettlement(SAMPLE_SETTLEMENT));
   const yes = encodeResolveDisputeCalldata({ sid: SID, uphold: true, settlement: SAMPLE_SETTLEMENT });
@@ -325,21 +347,20 @@ test('resolveDispute: selector + sid + bool + inline Settlement tuple (viem byte
   assert.throws(() => encodeResolveDisputeCalldata({ sid: SID, uphold: true, settlement: { ...SAMPLE_SETTLEMENT, result: 256 } }), RangeError);
 });
 
-test('resolveFrozen: selector + sid + 4 rewards + prize + winner (defaults winner=2, prize=0)', () => {
-  const cd = encodeResolveFrozenCalldata({ sid: SID, rewards: [80n, 40n, 40n, 20n], prize: 5n, winner: 1 });
-  assert.equal(cd.length, 4 + 7 * 32); // 228 bytes
+test('resolveFrozen: selector + sid + 4 rewards + winner (defaults winner=255, 196 bytes)', () => {
+  const cd = encodeResolveFrozenCalldata({ sid: SID, rewards: [80n, 40n, 40n, 20n], winner: 1 });
+  assert.equal(cd.length, 4 + 6 * 32); // 196 bytes
   assert.equal(selector(cd), SELECTORS.resolveFrozen);
   assert.equal(word(cd, 0), SID + '0'.repeat(32));
   assert.equal(word(cd, 1), padLeft((80n).toString(16)));
   assert.equal(word(cd, 2), padLeft((40n).toString(16)));
   assert.equal(word(cd, 3), padLeft((40n).toString(16)));
   assert.equal(word(cd, 4), padLeft((20n).toString(16)));
-  assert.equal(word(cd, 5), padLeft((5n).toString(16)));
-  assert.equal(word(cd, 6), padLeft((1n).toString(16)));
+  assert.equal(word(cd, 5), padLeft((1n).toString(16)));
 
   const defaults = encodeResolveFrozenCalldata({ sid: SID, rewards: ['1', '2', '3', '4'] });
-  assert.equal(word(defaults, 5), '0'.repeat(64));
-  assert.equal(word(defaults, 6), padLeft('2'));
+  assert.equal(defaults.length, 196);
+  assert.equal(word(defaults, 5), padLeft('ff'));
   assert.throws(() => encodeResolveFrozenCalldata({ sid: SID, rewards: [1n, 2n, 3n] }), RangeError);
   assert.throws(() => encodeResolveFrozenCalldata({ sid: SID, rewards: [1n << 128n, 0n, 0n, 0n] }), RangeError);
   assert.throws(() => encodeResolveFrozenCalldata({ sid: SID, rewards: [0n, 0n, 0n, 0n], winner: 256 }), RangeError);

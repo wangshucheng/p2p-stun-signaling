@@ -7,7 +7,7 @@
  */
 import {
   PROTOCOL_VERSION, encodeEndBlock, decodeEndBlock, encodeEndBlockPreimage, verifyEndBlock,
-  computeRewardsRoot, signHeartbeat, decodeHeartbeat, bytesEqual,
+  computeRewardsRoot, signHeartbeat, decodeHeartbeat, bytesEqual, sameEndBlockFields,
 } from './protocol.js';
 import { QUORUM, PHASE, aggregateRewards } from './consensus-config.js';
 import {
@@ -23,6 +23,7 @@ export class ConsensusFinalityMixin extends ConsensusGossipMixin {
   _startEndBlock(result) {
     const lastBlock = this.chain[this.chain.length - 1] || null;
     const aggregated = aggregateRewards(this.rewards);
+    const outcomeCommit = this.engine.outcomeCommit === true;
     const fields = {
       version: PROTOCOL_VERSION,
       sessionId: this.sessionId,
@@ -32,6 +33,15 @@ export class ConsensusFinalityMixin extends ConsensusGossipMixin {
       totalFee: this.totalFee,
       result: result & 0xff,
     };
+    if (outcomeCommit) {
+      // Party chains sign the winning human seat inside the EndBlock preimage (99B).
+      const ws = (result === 0 && this.engine.winnerSeatOf) ? this.engine.winnerSeatOf(this.coreState, result) : 255;
+      if (result === 0 && (!Number.isInteger(ws) || ws < 0 || ws > 7)) {
+        throw new Error('missing winner seat at finality');
+      }
+      fields.outcomeCommit = true;
+      fields.winnerSeat = ws & 0xff;
+    }
     const preimage = encodeEndBlockPreimage(fields);
     const sig = this.sign(preimage);
     this.endBlockBase = fields;
@@ -45,6 +55,8 @@ export class ConsensusFinalityMixin extends ConsensusGossipMixin {
     let block;
     try { block = decodeEndBlock(bytes); } catch { this.dropped.invalid += 1; return; }
     if (block.version !== PROTOCOL_VERSION || !bytesEqual(block.sessionId, this.sessionId)) { this.dropped.stale += 1; return; }
+    // Format admission guard: legacy (95B) and outcomeCommit (99B) EndBlocks must never mix in one session.
+    if ((block.outcomeCommit === true) !== (this.engine.outcomeCommit === true)) { this.dropped.invalid += 1; return; }
     const sigValid = [];
     for (const ms of block.minerSigs) {
       const pk = this.minerPubKeys[ms.minerId];
@@ -57,11 +69,7 @@ export class ConsensusFinalityMixin extends ConsensusGossipMixin {
     if (this.phase === PHASE.Done) {
       const final = this.endBlockFinalDecoded;
       if (!final) { this.dropped.late += 1; return; }
-      const sameFields = block.lastEpoch === final.lastEpoch
-        && bytesEqual(block.lastBlockHash, final.lastBlockHash)
-        && bytesEqual(block.rewardsRoot, final.rewardsRoot)
-        && block.totalFee === final.totalFee
-        && block.result === final.result;
+      const sameFields = sameEndBlockFields(block, final);
       if (!sameFields) {
         this.divergences.push({ epoch: block.lastEpoch, kind: 'cheat', reason: 'conflicting_endblock_after_done' });
         this.dropped.invalid += 1;
@@ -120,12 +128,12 @@ export class ConsensusFinalityMixin extends ConsensusGossipMixin {
         this.endBlockBase = {
           version: block.version, sessionId: block.sessionId, lastEpoch: block.lastEpoch,
           lastBlockHash: block.lastBlockHash, rewardsRoot: block.rewardsRoot, totalFee: block.totalFee, result: block.result,
+          ...(block.outcomeCommit === true ? { outcomeCommit: true, winnerSeat: block.winnerSeat } : {}),
         };
         this.endBlockSigs = new Map();
       } else {
         const base = this.endBlockBase;
-        if (block.lastEpoch !== base.lastEpoch || !bytesEqual(block.lastBlockHash, base.lastBlockHash)
-          || !bytesEqual(block.rewardsRoot, base.rewardsRoot) || block.totalFee !== base.totalFee || block.result !== base.result) {
+        if (!sameEndBlockFields(block, base)) {
           this.divergences.push({ epoch: block.lastEpoch, kind: 'cheat', reason: 'endblock_fields_mismatch' });
           this.dropped.invalid += 1;
           return;

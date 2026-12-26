@@ -17,6 +17,26 @@ function normalizeSid(sid) {
   return hex.toLowerCase();
 }
 
+function normalizeAddress(value, name) {
+  let hex;
+  if (typeof value === 'string') hex = value.replace(/^0x/i, '');
+  else if (value instanceof Uint8Array) hex = bytesToHex(value);
+  else throw new TypeError(`${name} must be a 20-byte address`);
+  if (!/^[0-9a-fA-F]{40}$/.test(hex)) throw new RangeError(`${name} must be a 20-byte address`);
+  return '0x' + hex.toLowerCase();
+}
+
+function parseOptionalUint(value, name) {
+  if (value === undefined || value === null) return undefined;
+  try {
+    const n = BigInt(String(value));
+    if (n < 0n || n >= (1n << 256n)) throw new RangeError();
+    return n;
+  } catch {
+    throw new RangeError(`descriptor.${name} must be a non-negative integer`);
+  }
+}
+
 /** Serialize a room-chain descriptor to a plain JSON object (no private keys). */
 export function descriptorToJson(descriptor) {
   if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
@@ -28,7 +48,7 @@ export function descriptorToJson(descriptor) {
   const rewardPerEpoch = descriptor.params && descriptor.params.rewardPerEpoch !== undefined
     ? descriptor.params.rewardPerEpoch
     : descriptor.rewardPerEpoch;
-  return {
+  const out = {
     version: 1,
     sessionIdHex: hexField(descriptor.sessionIdHex, 16, 'sessionIdHex'),
     rulesHash: hexField(descriptor.rulesHash, 32, 'rulesHash'),
@@ -42,6 +62,19 @@ export function descriptorToJson(descriptor) {
       settleAddress: m.settleAddress ?? null,
     })),
   };
+  // Optional v4 settlement fields (multi-seat pool). Absent fields are omitted so legacy
+  // JSON keeps its exact shape and pre-v4 descriptors still deserialize.
+  if (Array.isArray(descriptor.seatWallets)) {
+    if (descriptor.seatWallets.length !== 8) throw new RangeError('descriptor.seatWallets must have 8 addresses');
+    out.seatWallets = descriptor.seatWallets.map((w, i) => normalizeAddress(w, `seatWallets[${i}]`));
+  }
+  for (const field of ['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin', 'rewardBudget']) {
+    if (descriptor[field] !== undefined && descriptor[field] !== null) {
+      const n = parseOptionalUint(descriptor[field], field);
+      out[field] = n.toString();
+    }
+  }
+  return out;
 }
 
 /** Inverse of descriptorToJson(): shape accepted by buildEvmSettlement / buildOpenParams. */
@@ -71,5 +104,21 @@ export function descriptorFromJson(json) {
       peerId: m.peerId ?? null,
       settleAddress: m.settleAddress ?? null,
     })),
+    ...optionalV4Fields(json),
   };
+}
+
+function optionalV4Fields(json) {
+  const out = {};
+  if (json.seatWallets !== undefined && json.seatWallets !== null) {
+    if (!Array.isArray(json.seatWallets) || json.seatWallets.length !== 8) {
+      throw new RangeError('descriptor.seatWallets must have 8 addresses');
+    }
+    out.seatWallets = json.seatWallets.map((w, i) => normalizeAddress(w, `seatWallets[${i}]`));
+  }
+  for (const field of ['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin', 'rewardBudget']) {
+    const n = parseOptionalUint(json[field], field);
+    if (n !== undefined) out[field] = n;
+  }
+  return out;
 }

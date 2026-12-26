@@ -134,10 +134,21 @@ test('client rolls back prediction, verifies proposer rotation/prev root, and ra
   const block0 = sim.nodes[0].chain[0];
   assert.ok(block0);
 
-  // wrong proposer/signature for epoch 0 (seat should be miner 0)
+  // A validly signed header by another seated miner (view-rotation style) passes the
+  // signature gate now that proposer rotation is not bound in the header preimage; this
+  // forged block is instead rejected on state-root mismatch.
   let client = makeClient(sim);
   const wrongProposer = forgedBlock0(sim, block0, { proposerId: 1, signer: sim.miners[1].signer.sign });
   let res = client.applyConfirmedBlock(wrongProposer);
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'state root mismatch');
+
+  // A tampered signature (even with a seated proposer id) is rejected at the signature gate.
+  client = makeClient(sim);
+  const badSig = forgedBlock0(sim, block0);
+  badSig.headerBytes = badSig.headerBytes.slice();
+  badSig.headerBytes[badSig.headerBytes.length - 1] ^= 1;
+  res = client.applyConfirmedBlock(badSig);
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'invalid signature/proposer');
 

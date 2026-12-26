@@ -139,9 +139,15 @@ export class LedgerArbitrationMixin {
     const resText = String(resolution ?? '').trim().slice(0, 1000);
     if (!resText) throw new LedgerError('BAD_FIELD', 'resolution is required');
     if (!Array.isArray(allocations) || allocations.length > 16) throw new LedgerError('BAD_ALLOCATION', 'allocations must be an array of at most 16 entries');
-    const participants = new Set([s.hostPubkey]);
-    for (const p of s.players || []) participants.add(p.pubkey);
-    for (const m of s.miners || []) participants.add(m.pubkey);
+    const participants = s.kind === 'party'
+      // Party: player principal + platform fee are settled before a freeze; frozen escrow (the
+      // miner reward budget) may only go to the miner committee and the treasury funder.
+      ? new Set([...(s.miners || []).map((m) => m.pubkey), s.funderPubkey].filter(Boolean))
+      : new Set([s.hostPubkey]);
+    if (s.kind !== 'party') {
+      for (const p of s.players || []) participants.add(p.pubkey);
+      for (const m of s.miners || []) participants.add(m.pubkey);
+    }
     const seen = new Set();
     const normAlloc = [];
     let total = 0n;

@@ -44,7 +44,8 @@
     "signal": { "capacity": 900, "refillPerSec": 20 },
     "ice": { "capacity": 120, "refillPerSec": 1 },
     "checkpoint": { "capacity": 240, "refillPerSec": 4 },
-    "ladder": { "capacity": 60, "refillPerSec": 0.5 }
+    "ladder": { "capacity": 60, "refillPerSec": 0.5 },
+    "chainBank": { "capacity": 120, "refillPerSec": 2 }
   },
   "ladder": {
     "enabled": true,
@@ -59,6 +60,23 @@
   "identity": {
     "file": "data/identities.json",
     "maxIdentities": 100000
+  },
+  "chainBank": {
+    "enabled": true,
+    "walFile": "data/chain-bank.wal.jsonl",
+    "treasuryKeyFile": "data/chain-bank-treasury.json",
+    "initialTreasuryBalance": 100000000,
+    "welcomeGrant": 10000,
+    "faucetDaily": 500,
+    "stakePerPlayer": 50,
+    "feeCreate": 10,
+    "rewardPerEpoch": 2,
+    "rebindCooldownMs": 60000,
+    "pendingTtlMs": 120000,
+    "activeTtlMs": 7200000,
+    "maxSettleBodyBytes": 8388608,
+    "maxSyncBodyBytes": 2097152,
+    "continueMinIdleMs": 15000
   },
   "ice": {
     "stunUrls": [

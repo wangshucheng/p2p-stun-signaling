@@ -64,9 +64,22 @@ function normalizeContract(contract) {
  * @param {string|number|bigint} args.chainId   target EVM chain id (e.g. 84532 Base Sepolia)
  * @param {string} args.contract     deployed PummelSettlement address
  * @param {string|number|bigint} [args.rewardScale] point multiplier per off-chain reward unit (default 1)
+ * @param {bigint|number|string} [args.playerPool] optional v4 player pool override (otherwise descriptor.playerPool)
+ * @param {bigint|number|string} [args.expectedTotalFee] optional v4 EVM platform fee override
+ * @param {bigint|number|string} [args.expectedChainTotalFee] optional expected EndBlock totalFee
  * @returns {{ chainId: string, contract: string, descriptorJson: object, settlement: object, digest: string, stateRoot: string }}
  */
-export function buildBrowserSettlementBundle({ descriptor, payload, stateRoot, chainId, contract, rewardScale } = {}) {
+export function buildBrowserSettlementBundle({
+  descriptor,
+  payload,
+  stateRoot,
+  chainId,
+  contract,
+  rewardScale,
+  playerPool,
+  expectedTotalFee,
+  expectedChainTotalFee,
+} = {}) {
   if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
   if (!payload || typeof payload !== 'object') throw new TypeError('settlement payload is required');
   const cid = normalizeChainId(chainId);
@@ -78,6 +91,9 @@ export function buildBrowserSettlementBundle({ descriptor, payload, stateRoot, c
     settlement: payload,
     stateRoot: stateRootHex,
     rewardScale: scale,
+    playerPool,
+    expectedTotalFee,
+    expectedChainTotalFee,
   });
   const digestHex = settlementDigestHex({ chainId: cid, contract: contractHex, settlement });
   if (!/^[0-9a-f]{64}$/.test(digestHex)) throw new Error('unexpected settlement digest encoding');

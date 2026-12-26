@@ -7,6 +7,20 @@ import { BOARD_IDS } from '/shared/constants.js';
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 const CHAT_MAX = 80;
 
+/**
+ * Synchronous URL/storage gate mirroring `shouldUseChainParty()` so the lobby
+ * can avoid loading the chain runtime on legacy `?chain=0` / `?chain=1` pages.
+ */
+function chainPartyDefaultEnabled() {
+  try {
+    const params = new URLSearchParams(typeof location !== 'undefined' && location ? String(location.search || '') : '');
+    if (params.get('chain') === '1' || params.get('chain') === '0') return false;
+    const st = typeof localStorage !== 'undefined' ? localStorage : null;
+    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
+  } catch { return true; }
+  return true;
+}
+
 export function pushChat(app, msg) {
   const entry = { from: msg.from || '', name: msg.name || '玩家', text: String(msg.text || '').slice(0, 200) };
   app.chat.push(entry);
@@ -208,7 +222,7 @@ export function renderLobbyPeers(app) {
   renderLobbySettings(app);
 }
 
-export function startOnlineGame(app) {
+export async function startOnlineGame(app) {
   const l = app.lobby;
   if (!l || !app._isHost() || !app.mesh) return;
   const maxPeers = Math.min(l.room.maxPeers || 8, app.caps.maxPeers || 8);
@@ -218,6 +232,41 @@ export function startOnlineGame(app) {
   const total = players.length + l.botCount;
   if (total < 2) { app.toast('至少需要 2 名玩家'); return; }
   app._teardownSession();
+  if (chainPartyDefaultEnabled()) {
+    let mod = null;
+    try {
+      mod = await import('../game/chain-party-session.js');
+    } catch (err) {
+      app.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
+      return;
+    }
+    if (app.lobby !== l || !app._isHost() || !app.mesh) return;
+    if (mod.shouldUseChainParty()) {
+      try {
+        const session = new mod.ChainPartySession({
+          mode: 'host',
+          mesh: app.mesh,
+          myPeerId: l.peerId,
+          peers: players,
+          botCount: l.botCount,
+          settings: { ...l.settings },
+          getInput: (scheme) => app.input.inputFor(scheme),
+          api: app.api,
+          playerId: app.me ? app.me.playerId : null,
+          playerSecret: app.me && app.me.secret ? app.me.secret : null,
+          roomId: l.roomId,
+          autoPrepare: true,
+        });
+        app._attachSession(session);
+        app.showParty(session);
+        app._patchResume({ inParty: true });
+        return;
+      } catch (err) {
+        app.toast('链对局启动失败：' + (err && err.message ? err.message : err));
+        return;
+      }
+    }
+  }
   const session = new OnlineHostSession({
     mesh: app.mesh,
     myPeerId: l.peerId,

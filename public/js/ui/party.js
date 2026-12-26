@@ -9,6 +9,45 @@ import { MINIGAMES } from '/shared/minigames/index.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 
+/**
+ * Plain-text HUD line for a chain-native party session (rendered via textContent).
+ * @param {any} chainStatus
+ * @param {'local'|'host'|'guest'|string} mode
+ * @returns {string}
+ */
+export function formatChainNativeHud(chainStatus, mode) {
+  const cs = chainStatus && typeof chainStatus === 'object' ? chainStatus : {};
+  if (cs.phaseLabel === 'preparing') return '链对局准备中（等待签名与激活）…';
+  const confirmed = Number.isInteger(cs.confirmedEpoch) && cs.confirmedEpoch >= 0 ? cs.confirmedEpoch : 0;
+  let text;
+  if (mode === 'local') {
+    const total = Number.isInteger(cs.totalMiners) && cs.totalMiners > 0 ? cs.totalMiners : 4;
+    text = `本地链 BFT · epoch ${confirmed} · ${total} 本地矿工（同机）`;
+  } else {
+    const independent = Number.isFinite(Number(cs.independentMiners)) ? Number(cs.independentMiners) : 0;
+    const fallback = Number.isFinite(Number(cs.fallbackMiners)) ? Number(cs.fallbackMiners) : 0;
+    const pool = cs.playerPool !== undefined && cs.playerPool !== null ? String(cs.playerPool) : '0';
+    text = `链原生 · epoch ${confirmed} · 独立矿工 ${independent}/4${fallback > 0 ? '（补位 ' + fallback + '）' : ''} · 奖池 ${pool} 积分`;
+  }
+  if (cs.bankSettled) text += ' · 积分奖池已结算';
+  return text;
+}
+
+/** Idempotently refresh the chain-native HUD element (safe with plain textContent). */
+function renderChainNativeHud(els, s) {
+  const hud = els && els.chainNativeHud;
+  if (!hud) return;
+  if (!s || !s.isChainNative) {
+    hud.classList.add('hidden');
+    return;
+  }
+  const cs = s.chainStatus || {};
+  hud.classList.remove('hidden');
+  hud.classList.toggle('preparing', cs.phaseLabel === 'preparing');
+  hud.classList.toggle('settled', !!cs.bankSettled);
+  hud.textContent = formatChainNativeHud(cs, s.mode);
+}
+
 /** Maps authoritative game events to synthesized sounds. */
 export function playEventSfx(app, events) {
   if (!Array.isArray(events)) return;
@@ -200,6 +239,7 @@ export function showParty(app, session) {
   // never intercepts pointer events (CSS `pointer-events: none`).
   const fxLayer = h('div', { class: 'dice-layer', id: 'dice-layer', 'aria-hidden': 'true' });
   const soundBtn = soundButton(app);
+  const chainNativeHud = h('div', { id: 'chain-native-hud', class: 'chain-native-hud hidden', 'aria-live': 'polite' });
   const replayBtn = h('button', {
     class: 'btn small', id: 'btn-replay', type: 'button', title: '观看本局回放',
     onclick: () => app._openReplay(),
@@ -221,6 +261,7 @@ export function showParty(app, session) {
       replayBtn,
       soundBtn
     ),
+    chainNativeHud,
     h('div', { class: 'party-main' },
       h('aside', { class: 'players-panel', id: 'players-panel' }),
       h('section', { class: 'stage' },
@@ -244,6 +285,7 @@ export function showParty(app, session) {
     title: screen.querySelector('#party-title'),
     round: screen.querySelector('#party-round'),
     soundBtn,
+    chainNativeHud,
     players: screen.querySelector('#players-panel'),
     action: screen.querySelector('#action-panel'),
     boardCanvas,
@@ -411,6 +453,7 @@ export function renderPartyChrome(app) {
   const s = app.session;
   const els = app.partyEls;
   if (!s || !els) return;
+  renderChainNativeHud(els, s);
   const st = s.state;
   if (!st) {
     els.title.textContent = '💥 揍击派对 · 等待同步…';
@@ -419,7 +462,8 @@ export function renderPartyChrome(app) {
     return;
   }
   const spectator = (s.mode === 'guest' || s.mode === 'host') && !st.players.some((p) => p.id === s.myPeerId);
-  const modeLabel = s.mode === 'local' ? '本地同屏' : s.mode === 'replay' ? '回放' : s.mode === 'host' ? '线上 · 房主' : spectator ? '线上 · 观战' : '线上 · 玩家';
+  const modeLabel = (s.mode === 'local' ? '本地同屏' : s.mode === 'replay' ? '回放' : s.mode === 'host' ? '线上 · 房主' : spectator ? '线上 · 观战' : '线上 · 玩家')
+    + (s.isChainNative ? ' · ⛓ 链原生' : '');
   const boardName = st.board ? (BOARD_NAMES[st.board.id] || st.board.id) : '';
   els.title.textContent = `💥 揍击派对 · ${boardName} · ${modeLabel}${spectator ? ' 👁' : ''}`;
   els.round.textContent = st.phase === 'playing' ? `第 ${st.round} 轮` : st.phase === 'finished' ? '🏁 游戏结束' : '';

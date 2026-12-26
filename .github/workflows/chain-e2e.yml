@@ -59,3 +59,7 @@ jobs:
         run: npm run e2e:chain
       - name: 4-browser cross-peer real input E2E (?chain=1&duel=1&crossInput=1)
         run: npm run e2e:chain:cross-input
+      - name: Static site build (needed by chain-native party subpath scenario)
+        run: npm run build:site
+      - name: Chain-native party E2E (default mode, 3 pages + reload/hidden/local/subpath)
+        run: npm run e2e:chain-party

@@ -5,7 +5,7 @@ pragma solidity ^0.8.24;
  * @title PummelSettlement
  * @notice Minimal on-chain POINTS settlement escrow for Pummel P2P lockstep duel sessions.
  *
- * Design spec: docs/evm-l2-settlement.md (v3, points-escrow mode).
+ * Design spec: docs/evm-l2-settlement.md (v4, multi-seat points-escrow mode).
  *
  * Escrow is denominated in internal non-transferable POINTS, not ETH and not an ERC-20:
  *   - the contract holds no ETH (all functions are non-payable; plain ETH transfers revert);
@@ -16,8 +16,8 @@ pragma solidity ^0.8.24;
  *     transferred between accounts.
  *
  * Business entry points (4):
- *   open      - host creates a session and escrows rewardBudget + prize + feeCreate (points)
- *   join      - player1 joins and escrows feeJoin (skipped when feeJoin == 0)
+ *   open      - host creates a multi-seat session and escrows rewardBudget + own stake + feeCreate
+ *   join      - another seat wallet joins and escrows stakePerPlayer + feeJoin
  *   settle    - permissionless submission of a Settlement certificate signed by >= 3 of 4
  *               secp256k1 validators; credits payouts (or enters Pending when challengeWindow > 0)
  *   challenge - freezes a Pending settlement during the challenge window (posts a point bond)
@@ -33,7 +33,7 @@ pragma solidity ^0.8.24;
  *   - Disputed / Frozen sessions cannot be locked forever by an unavailable arbiter: after
  *     the session's open-time snapshot `disputeTimeoutSnap` (>= MIN_DISPUTE_TIMEOUT, default
  *     7 days), anyone may call expireDisputed (executes the signed pending certificate and
- *     returns the bond to the challenger) or expireFrozen (refunds escrow to host/player1).
+ *     returns the bond to the challenger) or expireFrozen (refunds escrow to seat wallets).
  *
  * SECURITY: unaudited reference implementation. Off-chain lockstep chain keys
  * (Ed25519, publicly derivable dev keys) must NOT be reused here; validators sign
@@ -65,17 +65,21 @@ contract PummelSettlement {
         bytes32 stateRoot;
         bytes32 headerRoot;
         uint128[4] rewards;
-        uint128 prize;
-        uint128 totalFee; // wide enough for feeCreate + feeJoin (both uint128)
-        uint8 winner; // 0 | 1 | 2 (none / draw / freeze)
+        uint128 prize; // == sess.playerPool for every settlement/frozen certificate
+        uint128 totalFee; // feeCreate + (popcount(joinedMask) - 1) * feeJoin
+        uint8 winner; // 0..7 seat index | 255 none/draw/freeze
         uint8 result; // 0 normal | 1 audit-freeze | 2 draw
     }
 
+    /// @dev v4 layout: field order is the ABI word order of getSession (33 words).
     struct Session {
         address host;
-        address player1;
+        address[8] seatWallets; // seat index -> EVM wallet; 0 == bot / empty
+        uint256 joinedMask; // low 8 bits: seat has paid stake and joined
+        uint256 nonzeroMask; // low 8 bits: seatWallets[i] != address(0)
         uint128 rewardBudget;
-        uint128 prize;
+        uint128 stakePerPlayer;
+        uint128 playerPool; // == popcount(joinedMask) * stakePerPlayer
         uint128 feeCreate;
         uint128 feeJoin;
         bytes32 rulesHash;
@@ -85,7 +89,6 @@ contract PummelSettlement {
         uint32 settleGraceSnap; // settleGrace snapshot at open
         uint16 valEpoch;
         State state;
-        bool joined;
         uint32 pendingAt;
         bytes32 pendingDigest;
         uint8 pendingValidSigs;
@@ -93,10 +96,9 @@ contract PummelSettlement {
         uint256 bond;
         uint256 challengeBondSnap; // challengeBond snapshot at open
         bytes32 evidenceHash;
-        // Appended at the end so indices 0..20 of getSession calldata/return stay unchanged.
         uint32 disputeTimeoutSnap; // disputeTimeout snapshot at open
-        uint32 disputedAt;         // block.timestamp when Disputed was entered
-        uint32 frozenAt;           // block.timestamp when Frozen was entered
+        uint32 disputedAt; // block.timestamp when Disputed was entered
+        uint32 frozenAt; // block.timestamp when Frozen was entered
     }
 
     // ------------------------------------------------------------------
@@ -104,7 +106,7 @@ contract PummelSettlement {
     // ------------------------------------------------------------------
 
     bytes32 public constant DOMAIN = keccak256("PummelSettlement");
-    uint256 public constant VERSION = 3;
+    uint256 public constant VERSION = 4;
     uint256 public constant QUORUM = 3;
     uint256 public constant MAX_SIGS = 4;
     uint32 public constant MIN_DISPUTE_TIMEOUT = 1 days;
@@ -145,17 +147,24 @@ contract PummelSettlement {
     event SessionOpened(
         bytes16 indexed sid,
         address indexed host,
-        address indexed player1,
-        bytes32 rulesHash,
-        bytes32 genesisHash,
+        address[8] seatWallets,
         uint128 rewardBudget,
-        uint128 prize,
+        uint128 stakePerPlayer,
+        uint128 playerPool,
         uint128 feeCreate,
         uint128 feeJoin,
         uint32 deadline,
-        uint16 valEpoch
+        uint16 valEpoch,
+        bytes32 rulesHash,
+        bytes32 genesisHash
     );
-    event SessionJoined(bytes16 indexed sid, address indexed player1, uint128 feeJoin);
+    event SessionJoined(
+        bytes16 indexed sid,
+        address indexed player,
+        uint8 seatIndex,
+        uint128 stakePerPlayer,
+        uint128 feeJoin
+    );
     /// @dev Full certificate is emitted at proposal time so anyone can finalize later without
     ///      relying on the proposer to republish calldata.
     event SettlementProposed(bytes16 indexed sid, bytes32 digest, uint32 pendingAt, Settlement s);
@@ -191,8 +200,8 @@ contract PummelSettlement {
         uint128 prize,
         uint8 winner
     );
-    /// @dev Emitted once per refund recipient; on expiry of an Active session the player1
-    ///      join fee is refunded to player1 (matches the off-chain ledger cancel semantics).
+    /// @dev Emitted once per refund recipient; each joined seat wallet receives its stake
+    ///      and feeCreate (host) / feeJoin (other seats); rewardBudget returns to host.
     event SessionCancelled(bytes16 indexed sid, address indexed to, uint256 refund);
     event Withdrawn(address indexed to, uint256 amount);
     event PointsMinted(address indexed to, uint256 amount);
@@ -232,8 +241,9 @@ contract PummelSettlement {
     error DuplicateSigner();
     error QuorumNotMet();
     error BadResult();
+    error BadSeatWallets();
     error BadWinner();
-    error PrizeWithoutWinner();
+    error BadPrizePool();
     error BadFeeTotal();
     error RewardsExceedBudget();
     error Overdraw();
@@ -345,24 +355,35 @@ contract PummelSettlement {
 
     function open(
         bytes16 sid,
-        bytes32 rulesHash,
-        bytes32 genesisHash,
-        address player1,
-        uint32 deadline,
+        address[8] calldata seatWallets,
         uint128 rewardBudget,
-        uint128 prize,
+        uint128 stakePerPlayer,
         uint128 feeCreate,
-        uint128 feeJoin
+        uint128 feeJoin,
+        uint32 deadline,
+        bytes32 rulesHash,
+        bytes32 genesisHash
     ) external {
-        _checkOpen(sid, player1, deadline, rewardBudget, prize, feeCreate);
-        points[msg.sender] -= uint256(rewardBudget) + uint256(prize) + uint256(feeCreate);
+        (uint256 nonzeroMask, uint256 hostSeat) = _checkOpen(
+            sid,
+            seatWallets,
+            deadline,
+            rewardBudget,
+            stakePerPlayer,
+            feeCreate
+        );
+        points[msg.sender] -= uint256(rewardBudget) + uint256(stakePerPlayer) + uint256(feeCreate);
 
-        bool joined_ = feeJoin == 0;
         Session storage sess = sessions[sid];
         sess.host = msg.sender;
-        sess.player1 = player1;
+        for (uint256 i; i < 8; ++i) {
+            sess.seatWallets[i] = seatWallets[i];
+        }
+        sess.joinedMask = uint256(1) << hostSeat;
+        sess.nonzeroMask = nonzeroMask;
         sess.rewardBudget = rewardBudget;
-        sess.prize = prize;
+        sess.stakePerPlayer = stakePerPlayer;
+        sess.playerPool = stakePerPlayer;
         sess.feeCreate = feeCreate;
         sess.feeJoin = feeJoin;
         sess.rulesHash = rulesHash;
@@ -375,8 +396,7 @@ contract PummelSettlement {
         sess.challengeBondSnap = challengeBond;
         sess.disputeTimeoutSnap = disputeTimeout;
         sess.valEpoch = valEpoch;
-        sess.state = joined_ ? State.Active : State.Opened;
-        sess.joined = joined_;
+        sess.state = ((sess.joinedMask & nonzeroMask) == nonzeroMask) ? State.Active : State.Opened;
 
         _emitOpened(sid, sess);
     }
@@ -385,32 +405,50 @@ contract PummelSettlement {
         emit SessionOpened(
             sid,
             sess.host,
-            sess.player1,
-            sess.rulesHash,
-            sess.genesisHash,
+            sess.seatWallets,
             sess.rewardBudget,
-            sess.prize,
+            sess.stakePerPlayer,
+            sess.playerPool,
             sess.feeCreate,
             sess.feeJoin,
             sess.deadline,
-            sess.valEpoch
+            sess.valEpoch,
+            sess.rulesHash,
+            sess.genesisHash
         );
     }
 
     function _checkOpen(
         bytes16 sid,
-        address player1,
+        address[8] calldata seatWallets,
         uint32 deadline,
         uint128 rewardBudget,
-        uint128 prize,
+        uint128 stakePerPlayer,
         uint128 feeCreate
-    ) internal view {
+    ) internal view returns (uint256 nonzeroMask, uint256 hostSeat) {
         if (sid == bytes16(0)) revert BadSessionId();
-        if (player1 == address(0) || player1 == msg.sender) revert BadPlayer();
         if (uint256(deadline) <= block.timestamp) revert BadDeadline();
         if (sessions[sid].state != State.None) revert SessionExists();
         if (validators[valEpoch][0] == address(0)) revert NoValidators();
-        if (points[msg.sender] < uint256(rewardBudget) + uint256(prize) + uint256(feeCreate)) {
+        if (uint256(stakePerPlayer) * 8 >= (1 << 128)) revert BadSeatWallets();
+
+        bool hostFound;
+        uint256 humanCount;
+        for (uint256 i; i < 8; ++i) {
+            address w = seatWallets[i];
+            if (w == address(0)) continue;
+            ++humanCount;
+            nonzeroMask |= (uint256(1) << i);
+            if (w == msg.sender) {
+                hostSeat = i;
+                hostFound = true;
+            }
+            for (uint256 j; j < i; ++j) {
+                if (seatWallets[j] == w) revert BadSeatWallets();
+            }
+        }
+        if (humanCount == 0 || !hostFound) revert BadSeatWallets();
+        if (points[msg.sender] < uint256(rewardBudget) + uint256(stakePerPlayer) + uint256(feeCreate)) {
             revert InsufficientPoints();
         }
     }
@@ -418,14 +456,29 @@ contract PummelSettlement {
     function join(bytes16 sid) external {
         Session storage sess = sessions[sid];
         if (sess.state != State.Opened) revert BadState(uint8(sess.state));
-        if (msg.sender != sess.player1) revert BadPlayer();
-        uint256 fee = uint256(sess.feeJoin);
-        if (points[msg.sender] < fee) revert InsufficientPoints();
-        points[msg.sender] -= fee;
 
-        sess.joined = true;
-        sess.state = State.Active;
-        emit SessionJoined(sid, msg.sender, sess.feeJoin);
+        uint256 seatIndex;
+        bool found;
+        for (uint256 i; i < 8; ++i) {
+            if (sess.seatWallets[i] == msg.sender) {
+                seatIndex = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) revert BadPlayer();
+        if (((sess.joinedMask >> seatIndex) & 1) == 1) revert BadPlayer();
+
+        uint256 cost = uint256(sess.stakePerPlayer) + uint256(sess.feeJoin);
+        if (points[msg.sender] < cost) revert InsufficientPoints();
+        points[msg.sender] -= cost;
+
+        sess.playerPool += sess.stakePerPlayer;
+        sess.joinedMask |= (uint256(1) << seatIndex);
+        if ((sess.joinedMask & sess.nonzeroMask) == sess.nonzeroMask) {
+            sess.state = State.Active;
+        }
+        emit SessionJoined(sid, msg.sender, uint8(seatIndex), sess.stakePerPlayer, sess.feeJoin);
     }
 
     function settle(bytes16 sid, Settlement calldata s, bytes[] calldata sigs) external {
@@ -446,6 +499,7 @@ contract PummelSettlement {
                 // certificate so the frozen session's settlement data stays recoverable on-chain.
                 sess.state = State.Frozen;
                 sess.pendingDigest = digest;
+                sess.pendingValidSigs = valid;
                 sess.frozenAt = uint32(block.timestamp);
                 emit SessionFrozen(sid, digest, s);
                 return;
@@ -507,18 +561,23 @@ contract PummelSettlement {
         _refundEscrow(sid, sess);
     }
 
-    /// @dev Refunds a cancelled session's escrow. An Active session paid feeJoin, which goes
-    ///      back to player1 (matching LedgerService.cancelSession); the rest refunds to host.
-    ///      Emits one SessionCancelled per recipient with a full uint256 amount.
+    /// @dev Refunds a cancelled session's escrow to every joined seat wallet plus the host's
+    ///      rewardBudget. Host's own seat refunds stakePerPlayer + feeCreate; each other
+    ///      joined seat refunds stakePerPlayer + feeJoin. Emits one SessionCancelled per
+    ///      recipient with a full uint256 amount; total credits equal _escrowOf(sess).
     function _refundEscrow(bytes16 sid, Session storage sess) internal {
-        uint256 esc = _escrowOf(sess);
-        uint256 p1Refund = sess.joined ? uint256(sess.feeJoin) : 0;
-        uint256 hostRefund = esc - p1Refund;
-        if (hostRefund > 0) credit[sess.host] += hostRefund;
-        emit SessionCancelled(sid, sess.host, hostRefund);
-        if (p1Refund > 0) {
-            credit[sess.player1] += p1Refund;
-            emit SessionCancelled(sid, sess.player1, p1Refund);
+        for (uint256 i; i < 8; ++i) {
+            address w = sess.seatWallets[i];
+            if (w == address(0) || ((sess.joinedMask >> i) & 1) == 0) continue;
+            uint256 refund = uint256(sess.stakePerPlayer) +
+                (w == sess.host ? uint256(sess.feeCreate) : uint256(sess.feeJoin));
+            credit[w] += refund;
+            emit SessionCancelled(sid, w, refund);
+        }
+        uint256 rb = uint256(sess.rewardBudget);
+        if (rb > 0) {
+            credit[sess.host] += rb;
+            emit SessionCancelled(sid, sess.host, rb);
         }
     }
 
@@ -587,23 +646,25 @@ contract PummelSettlement {
         _execute(sid, sess, s, digest, sess.pendingValidSigs);
     }
 
-    /// @dev Arbiter distribution for an AUDIT_FREEZE (result == 1) session.
+    /// @dev Arbiter distribution for an AUDIT_FREEZE (result == 1) session. The prize pool
+    ///      is always the stored sess.playerPool; the arbiter only picks a seat (or 255).
     function resolveFrozen(
         bytes16 sid,
         uint128[4] calldata rewards,
-        uint128 prize,
         uint8 winner
     ) external onlyArbiter {
         Session storage sess = sessions[sid];
         if (sess.state != State.Frozen) revert BadState(uint8(sess.state));
-        if (winner > 2) revert BadWinner();
-        if (prize > 0 && winner >= 2) revert PrizeWithoutWinner();
+        if (winner > 7 && winner != 255) revert BadWinner();
 
         uint128[4] memory rw = rewards;
-        uint256 fee = uint256(sess.feeCreate) + uint256(sess.feeJoin);
-        _payout(sess, rw, uint256(prize), fee, winner);
+        uint256 sum;
+        for (uint256 i; i < 4; ++i) sum += uint256(rw[i]);
+        if (sum > uint256(sess.rewardBudget)) revert RewardsExceedBudget();
+
         sess.state = State.Settled;
-        emit FrozenResolved(sid, sess.pendingDigest, rw, prize, winner);
+        _payout(sess, rw, winner);
+        emit FrozenResolved(sid, sess.pendingDigest, rw, sess.playerPool, winner);
     }
 
     // ------------------------------------------------------------------
@@ -626,12 +687,18 @@ contract PummelSettlement {
     // Internal helpers
     // ------------------------------------------------------------------
 
+    function _popcount(uint256 x) internal pure returns (uint256 c) {
+        for (uint256 i; i < 8; ++i) {
+            if (((x >> i) & 1) == 1) c += 1;
+        }
+    }
+
     function _escrowOf(Session storage sess) internal view returns (uint256) {
         return
             uint256(sess.rewardBudget) +
-            uint256(sess.prize) +
+            uint256(sess.playerPool) +
             uint256(sess.feeCreate) +
-            (sess.joined ? uint256(sess.feeJoin) : 0);
+            (_popcount(sess.joinedMask) - 1) * uint256(sess.feeJoin);
     }
 
     /// @dev 17-word digest (544 B): DOMAIN | VERSION | chainid | this | Settlement tuple.
@@ -641,17 +708,20 @@ contract PummelSettlement {
 
     function _checkSettlement(Session storage sess, Settlement calldata s) internal view {
         if (s.result > 2) revert BadResult();
-        if (s.winner > 2) revert BadWinner();
-        // A prize only makes sense for a normal result with an actual winner (0 = host, 1 = player1).
-        if (s.prize > 0 && (s.winner >= 2 || s.result != 0)) revert PrizeWithoutWinner();
-        if (uint256(s.totalFee) != uint256(sess.feeCreate) + uint256(sess.feeJoin)) {
-            revert BadFeeTotal();
+        if (s.result == 0) {
+            if (s.winner > 7) revert BadWinner();
+        } else {
+            if (s.winner != 255) revert BadWinner();
         }
+        if (s.prize != sess.playerPool) revert BadPrizePool();
+        if (
+            uint256(s.totalFee) !=
+            uint256(sess.feeCreate) + (_popcount(sess.joinedMask) - 1) * uint256(sess.feeJoin)
+        ) revert BadFeeTotal();
         uint256 sum;
         for (uint256 i; i < 4; ++i) sum += uint256(s.rewards[i]);
-        if (
-            sum + uint256(s.prize) + uint256(s.totalFee) > _escrowOf(sess)
-        ) revert Overdraw();
+        if (sum > uint256(sess.rewardBudget)) revert RewardsExceedBudget();
+        if (sum + uint256(s.prize) + uint256(s.totalFee) > _escrowOf(sess)) revert Overdraw();
     }
 
     function _verifySigners(
@@ -707,18 +777,16 @@ contract PummelSettlement {
         bytes32 digest,
         uint8 validSigs
     ) internal {
-        uint128[4] memory rw = s.rewards;
-        _payout(sess, rw, uint256(s.prize), uint256(s.totalFee), s.winner);
         sess.state = State.Settled;
+        _payout(sess, s.rewards, s.winner);
         _emitSettled(sid, s, digest, validSigs);
     }
 
-    /// @dev Writes credit[] for a settlement / frozen resolution and checks conservation.
+    /// @dev Writes credit[] for a settlement / frozen resolution. Sum of credits is
+    ///      mathematically equal to _escrowOf(sess); player pool only flows to seat wallets.
     function _payout(
         Session storage sess,
         uint128[4] memory rw,
-        uint256 prize,
-        uint256 fee,
         uint8 winner
     ) internal {
         uint256 sum;
@@ -726,20 +794,36 @@ contract PummelSettlement {
         // Rewards are paid out of the host's rewardBudget only; prize, fees and the unused
         // budget can never be redirected to validators.
         if (sum > uint256(sess.rewardBudget)) revert RewardsExceedBudget();
-        uint256 total = sum + prize + fee;
-        uint256 esc = _escrowOf(sess);
-        if (total > esc) revert Overdraw();
 
         uint16 ve = sess.valEpoch;
         for (uint256 i; i < 4; ++i) {
             if (rw[i] > 0) credit[validators[ve][i]] += uint256(rw[i]);
         }
-        if (fee > 0) credit[treasury] += fee;
-        if (prize > 0) {
-            credit[winner == 0 ? sess.host : sess.player1] += prize;
-        }
-        uint256 refund = esc - total;
+        uint256 feeTotal = uint256(sess.feeCreate) +
+            (_popcount(sess.joinedMask) - 1) * uint256(sess.feeJoin);
+        if (feeTotal > 0) credit[treasury] += feeTotal;
+        _payoutPlayerPool(sess, winner);
+        uint256 refund = uint256(sess.rewardBudget) - sum;
         if (refund > 0) credit[sess.host] += refund;
+    }
+
+    /// @dev Pays the full playerPool to a joined human seat when winner is 0..7 and that
+    ///      seat has a wallet; otherwise refunds stakePerPlayer to every joined seat.
+    function _payoutPlayerPool(Session storage sess, uint8 winner) internal {
+        if (winner <= 7) {
+            address w = sess.seatWallets[winner];
+            if (w != address(0) && ((sess.joinedMask >> winner) & 1) == 1) {
+                credit[w] += uint256(sess.playerPool);
+                return;
+            }
+        }
+        uint256 stake = uint256(sess.stakePerPlayer);
+        for (uint256 i; i < 8; ++i) {
+            address w = sess.seatWallets[i];
+            if (w != address(0) && ((sess.joinedMask >> i) & 1) == 1) {
+                credit[w] += stake;
+            }
+        }
     }
 
     function _emitSettled(

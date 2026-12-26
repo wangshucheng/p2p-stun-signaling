@@ -192,3 +192,42 @@ createSim({ players: [{id, isBot}], seed }) -> {
   "ttlSec": 3600
 }
 ```
+---
+
+## 8. 链原生派对协议（N 玩家、99B `EndBlock`、Party 负载与 ChainBank HTTP）
+
+> 2026-12-25 链原生统一派对 M1–M4 增补；默认页面（无 `?chain` 参数）走本节协议，`?chain=0` 仍使用第 1–7 节旧房主权威协议，`?chain=1` 仍使用旧 Duel 证书（95B 前像）。
+
+### 8.1 玩家数量泛化与 `EndBlock` 长度分流
+
+- 共识/客户端/传输的玩家数量由 `playerCount`（1..8）参数化；矿工恒为 4 席、法定人数 3-of-4。`MinerNode`/`ChainClient`/`consensus-gossip`/`consensus-sync`/`consensus-finality` 不再写死 2 玩家：`roster` 座位 0..`playerCount-1` 的签名与违规记录按玩家数动态处理；`RoomChainSession` 旧 Duel 路径仍默认 2 玩家。
+- `EndBlock` 固定 96B 前缀 + `miner_sig_count(1)` + `n × 65B`（`n` 个矿工签名）；签名前像有两种长度：
+  - 旧版 Duel：95B，`version1|type1(0x07)|sessionId16|last_epoch4|last_block_hash32|rewards_root32|total_fee8|result1`；编码总长 `96+n×65`，`length % 65 = 31`。
+  - 链原生 Party：99B，在 95B 之后追加 `winnerSeat(1)`（0..7 正常胜负 / 255 非正常）+ `reserved(3)`（必须为 0），并约定 `result == 0` 时 `winnerSeat <= 7`，`result ∈ {1,2}` 时 `winnerSeat == 255`；编码总长 `100+n×65`，`length % 65 = 35`。接收方按长度模 65（31 / 35）区分两种版本，不额外引入版本字段；越界或非零 reserved 一律拒绝。
+- `EndBlock.rewardsRoot` 绑定 4 矿工逐 epoch 聚合奖励；`EndBlock` 的 ≥3 签名与 `totalFee` 在 `ChainBank.settle` 中与托管账本核对。
+
+### 8.2 `PartyState` 与 `PartyEngine` 负载
+
+- `PartyState` 为纯 JSON 11 字段：`v`（1）、`seatMap`（座位→玩家索引，bot 座位 `-1`）、`logicFrame`、`turnFrames`、`rngS`（精确整数状态，不截断）、`mgQueue`、`mgSim`（小游戏纯状态或 `null`）、`maxEpochs`、`botDelayFrames`（默认 12）、`turnTimeoutFrames`（默认 360）、`core`（`GameCore.state` 的纯 JSON 快照）。状态根 = canonical JSON（精确 IEEE-754 数字规范化、`-0 → 0`、拒绝非有限数）字节的 BLAKE3。
+- 输入负载（`src/chain/party-payload.js`）：棋盘操作最多 4 个 op（`PASS=0/ROLL=1/USE_ITEM=2/SHOP_BUY=3/SELF_HOST=4`），`SELF_HOST` 只能操作本人座位；小游戏负载为每帧 5-bit 输入掩码（`LEFT=1/RIGHT=2/UP=4/DOWN=8/ACTION=16`）打包数组；解码失败或规则层 `GameError` 按“跳过候选/空输入”处理，只对字节畸形记 `inputErrors`，不误罚玩家。
+- 每逻辑帧 `dt=1/60s`；`PartyEngine` 每 epoch 执行 `k=24` 帧（0.4s 逻辑时间），在 `f=0` 前决策、`f=k-1` 后汇总 `events/mgResults/winnerSeat`；`maxEpochs` 到期或无合法输入时按 `turnTimeoutFrames` 进入 bot/托管；终局 `winnerSeat`：正常胜负为胜者座位 `0..7`，平局 `255`，与 99B `EndBlock.winnerSeat` 一致。
+- 浏览器 Chain Worker 消息（`public/js/game/chain-party-session.js` ↔ `public/js/chain-party-worker.js`）：仅传递会话/genesis/矿工槽位、玩家公钥与签名请求/响应、`cblock`/`csyncReq`/`csyncRes`/`cfrag`、已确认区块与状态根、UI 统计；玩家链私钥 seed 仅从主线程发往本页 Worker，Worker 不回传私钥或密钥材料。
+
+### 8.3 ChainBank HTTP 路由（`/api/chain/bank/*`）
+
+| 路由 | 方法与鉴权 | 语义 |
+| --- | --- | --- |
+| `/account`、`/my-account`、`/active-session` | GET（`/account?playerId=` 与 `/active-session?roomId=` 为按 IP 限流的公开只读；`/my-account` 需 Bearer） | 查询账户绑定与余额（`bound`/`chainPubkey`/`balance`，不含累计与水龙头状态）、当前房间 pending/active 链会话摘要 |
+| `/register-key` | POST（`playerId + playerSecret` 身份认证；若附房间 Bearer token 还须与 `playerId` 一致） | 首次绑定 `playerId ↔ chainPubkey` 并发放欢迎金；换钥受托管锁与 `rebindCooldownMs` 冷却期约束 |
+| `/faucet` | POST（Bearer） | 领取每日水龙头（`chainBank.faucetDaily`，每玩家每 UTC 日一次，重复领取返回 `duplicate:true, amount:"0"`；需先绑钥） |
+| `/session/request` | POST（Bearer，仅房主） | 创建 pending 链会话：校验 profile 白名单（`online` / `online-far`）、房主+全部在线非观战真人的座位表（至少 1 真人、总座位 2..8、bot 在后）与全员已绑钥，生成 seeds/roster/初始 `PartyState`；返回会话参数、矿工槽位与逐座位 `feePlan`（此时尚未扣款，激活时一次性扣款） |
+| `/session/:sid` | GET（按 IP 限流的公开只读） | 查询会话（state、events、`minerSlots`、genesis 字段、超时）；`roomId` 用于跨房访问校验 |
+| `/session/:sid/blocks` | GET（按 IP 限流公开只读，`?fromEpoch=`） | 查询已验证区块与状态根，供客户端同步/追平 |
+| `/session/:sid/miner-key`、`submit-fee`、`activate` | POST（Bearer，且会话须属于调用者所在房间） | 提交各矿工公钥槽位（会话创建者/槽位归属 peer）、各座位 `feeRecordHex`（只能提交自己座位 `pid`）并尝试激活；4 个矿工公钥与全部真人手续费记录齐备时一次性扣款并转 active，余额不足返回 `ready:false, reason:"INSUFFICIENT_BALANCE"` |
+| `/session/:sid/settle` | POST（Bearer，会话须属于调用者房间，body 上限 `maxSettleBodyBytes`） | 提交 `endBlock`（99B `EndBlock` hex）+ `rewards`（`minerId/epochs/amount` 列表）+ `blocks`（`header/payloads/commits` 逐 epoch 列表）；服务端验签 ≥3、逐块重放 `PartyEngine` 校验状态根/`lastBlockHash`/终局/`winnerSeat`、核对 `rewardsRoot` 与托管守恒后原子派奖与天梯记录（幂等，重复返回 `duplicate:true`） |
+| `/session/:sid/sync-blocks` | POST（Bearer，会话须属于调用者房间，body 上限 `maxSyncBodyBytes`） | 分块上传/同步区块历史（`blocks[]`），供 `settle` 重放校验与续链前缀校验 |
+| `/session/:sid/continue-prepare`、`continue` | POST（Bearer，会话须属于调用者房间） | quorum 不足时验证连续前缀并以单条复合 WAL 事件结转玩家本金与矿工预算到新链会话（`continuationGen+1`、新 `endpointKey` 后缀 `:r<gen>`、同 `rootMatchId` 家族） |
+| `/session/:sid/cancel` | POST（Bearer，会话须属于调用者房间） | 手动取消仅允许 `pending` 会话（此时尚未扣款；`active` 会话返回 `409 ACTIVE_CANCEL_DISABLED`，不可手动取消）；`active` 过期由 TTL 清扫按 `expireSessions` 退还全部真人质押、房主 `feeCreate` 与未消耗奖励预算 |
+
+- 写接口（POST）需 `Authorization: Bearer <token>` 且会话路径必须在调用者所在房间（`SESSION_ROOM_MISMATCH` 防越权）；`/account`、`/active-session`、`/session/:sid`、`/session/:sid/blocks` 为按 IP 限流公开只读；`rateLimit.chainBank`（默认 120 突发 / 2 次每秒）限制绑钥、水龙头、`session/request`、`settle`，其余写路由按 IP/peer 限流；`settle`/`sync-blocks` 分别受 `maxSettleBodyBytes`/`maxSyncBodyBytes` 上限约束（超限 `413 BODY_TOO_LARGE`）。
+- 账本 WAL 事件（`LedgerService`）覆盖：账户开户/欢迎金、水龙头、绑钥/换钥、Party 会话请求/激活/区块/结算/取消/继续（`session_continue` 单事件原子结转）、冻结与人工仲裁；重启时由 WAL 重放恢复 `ChainBank` 的 `room → active session` 索引，`treasuryKeyFile` 必须与 WAL 的 `bankFunderPubkey` 一致否则拒绝启动。

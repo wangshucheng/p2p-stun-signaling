@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 
 export class RoomError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, details = undefined) {
     super(message);
     this.status = status;
     this.code = code;
+    if (details !== undefined) this.details = details;
   }
 }
 
