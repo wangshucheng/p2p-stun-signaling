@@ -735,3 +735,259 @@ test('online minerSeeds persist per tab in sessionStorage across simulated reloa
   assert.notDeepEqual(a4.minerSeeds, a1.minerSeeds, 'a different tab does not share miner seeds');
   s4.destroy();
 });
+
+function onlineSessionFixtureJson(sid, overrides = {}) {
+  return {
+    ok: true, sessionIdHex: sid, status: 'pending',
+    session: { sessionIdHex: sid, status: 'pending', playerPool: '100', stakePerPlayer: '50', feeCreate: '10', expectedFeeNonces: [1, 2], ...overrides.session },
+    minerSlots: [
+      { id: 0, ownerPeerId: 'peerHost', isFallback: false, endpointKey: 'm:peerHost:s0' },
+      { id: 1, ownerPeerId: 'peerGuest', isFallback: false, endpointKey: 'm:peerGuest:s1' },
+      { id: 2, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:f2' },
+      { id: 3, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:f3' },
+    ],
+    plan: {
+      seatPlayerIds: ['p_host', 'p_guest'],
+      roster: [{ id: 'peerHost', name: '房主', isBot: false }, { id: 'peerGuest', name: '客', isBot: false }],
+      params: { k: 4, wcMs: 100, wrMs: 60, maxView: 3, rewardPerEpoch: 10, commitReveal: true, turnBased: false },
+      feePlan: [
+        { pid: 0, pubkeyHex: 'aa'.repeat(32), kind: 0, amount: '60', nonce: 1, sessionIdHex: sid },
+        { pid: 1, pubkeyHex: overrides.guestPub || 'bb'.repeat(32), kind: 1, amount: '50', nonce: 2, sessionIdHex: sid },
+      ],
+      feeSubmittedPids: [], minerKeySubmittedIds: [], feeRecords: [null, null],
+      ...(overrides.plan || {}),
+    },
+  };
+}
+
+test('fee precheck claims daily faucet when balance covers after top-up and signs via Worker', async () => {
+  const sid = 'a1'.repeat(16);
+  const guestSecret = 'guest-secret-faucet-pass-abcdef';
+  const guestPub = keyPairFromSeed(deriveChainSeedFromSecret(guestSecret)).publicKeyHex;
+  const baseJson = onlineSessionFixtureJson(sid, { guestPub });
+  let balance = 30; // < 50 stake; faucet top-up brings to 530
+  const api = {
+    requests: [],
+    async request(method, p, opts) {
+      this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+      if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: String(balance) };
+      if (method === 'GET' && p.startsWith('/api/chain/bank/account?playerId=')) return { ok: true, balance: String(balance) };
+      if (method === 'POST' && p === '/api/chain/bank/faucet') { balance += 500; return { ok: true, balance: String(balance) }; }
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return baseJson;
+      if (method === 'POST' && p.endsWith('/submit-fee')) return { ok: true, submitted: true, activated: false };
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerGuest', peers: [{ peerId: 'peerHost', playerId: 'p_host' }, { peerId: 'peerGuest', playerId: 'p_guest' }],
+    api, playerId: 'p_guest', playerSecret: guestSecret, roomId: 'r', sessionIdHex: sid,
+    autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  const aborts = [];
+  s.on('abort', (r) => aborts.push(r));
+  await s.ready();
+  await flush(20);
+  assert.equal(api.requests.filter((r) => r.path === '/api/chain/bank/faucet').length, 1, 'faucet claimed once');
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/submit-fee')).length, 1, 'fee submitted after faucet top-up');
+  assert.deepEqual(aborts, [], 'no abort when faucet covers fee');
+  assert.equal(s.chainStatus.feeSignedCount, 0);
+  assert.equal(s.chainStatus.feeRequiredCount, 2);
+  s.destroy();
+});
+
+test('fee precheck aborts to lobby with reason (host also cancels pending session) when faucet cannot cover', async () => {
+  for (const mode of ['guest', 'host']) {
+    const sid = (mode === 'guest' ? 'a2' : 'a3').repeat(16);
+    const secret = `secret-${mode}-insufficient-abcdefgh`;
+    const pub = keyPairFromSeed(deriveChainSeedFromSecret(secret)).publicKeyHex;
+    const baseJson = onlineSessionFixtureJson(sid, { guestPub: mode === 'guest' ? pub : 'bb'.repeat(32) });
+    const myPlayerId = mode === 'host' ? 'p_host' : 'p_guest';
+    const myPub = mode === 'host' ? pub : undefined;
+    const jsonWithHostPub = mode === 'host'
+      ? { ...baseJson, plan: { ...baseJson.plan, feePlan: [{ ...baseJson.plan.feePlan[0], pubkeyHex: pub }, baseJson.plan.feePlan[1]] } }
+      : baseJson;
+    void myPub;
+    const api = {
+      requests: [],
+      async request(method, p, opts) {
+        this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+        if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: '30' };
+        if (method === 'GET' && p.startsWith('/api/chain/bank/account?playerId=')) return { ok: true, balance: '30' };
+        if (method === 'POST' && p === '/api/chain/bank/faucet') return { ok: true, duplicate: true, amount: '0', balance: '30' };
+        if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return jsonWithHostPub;
+        return { ok: true };
+      },
+    };
+    const myPeerId = mode === 'host' ? 'peerHost' : 'peerGuest';
+    const s = new ChainPartySession({
+      mode, myPeerId, peers: [{ peerId: 'peerHost', playerId: 'p_host' }, { peerId: 'peerGuest', playerId: 'p_guest' }],
+      api, playerId: myPlayerId, playerSecret: secret, roomId: 'r', sessionIdHex: sid,
+      autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: memoryStorage(),
+    });
+    const aborts = [];
+    const toasts = [];
+    s.on('abort', (r) => aborts.push(r));
+    s.on('toast', (t) => toasts.push(t));
+    await s.ready();
+    await flush(20);
+    assert.equal(api.requests.filter((r) => r.path.endsWith('/submit-fee')).length, 0, `${mode}: insufficient fee never submitted`);
+    assert.equal(aborts.length, 1, `${mode}: one abort event emitted`);
+    assert.match(aborts[0], /积分不足|余额不足/);
+    assert.equal(s.phaseLabel, 'error');
+    assert.ok(toasts.some((t) => /积分不足|余额不足/.test(t)));
+    const cancels = api.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/cancel'));
+    assert.equal(cancels.length, mode === 'host' ? 1 : 0, `${mode}: host cancels server pending session to avoid room lock`);
+    s.destroy();
+  }
+});
+
+test('submit-fee response INSUFFICIENT_BALANCE reason surfaces in status and toast', async () => {
+  const sid = 'a4'.repeat(16);
+  const guestSecret = 'guest-secret-reason-abcdefgh';
+  const guestPub = keyPairFromSeed(deriveChainSeedFromSecret(guestSecret)).publicKeyHex;
+  const baseJson = onlineSessionFixtureJson(sid, { guestPub });
+  const api = {
+    async request(method, p) {
+      if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: '10000' };
+      if (method === 'GET' && p.startsWith('/api/chain/bank/account?playerId=')) return { ok: true, balance: '10000' };
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return baseJson;
+      if (method === 'POST' && p.endsWith('/submit-fee')) return { ok: true, submitted: true, activated: false, ready: false, reason: 'INSUFFICIENT_BALANCE' };
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerGuest', peers: [{ peerId: 'peerGuest', playerId: 'p_guest' }, { peerId: 'peerHost', playerId: 'p_host' }],
+    api, playerId: 'p_guest', playerSecret: guestSecret, roomId: 'r', sessionIdHex: sid,
+    autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  const toasts = [];
+  s.on('toast', (t) => toasts.push(t));
+  await s.ready();
+  await flush(20);
+  assert.equal(s.chainStatus.prepareReason, 'INSUFFICIENT_BALANCE');
+  assert.ok(toasts.some((t) => /INSUFFICIENT_BALANCE|积分不足|余额不足/.test(t)), `reason toast: ${JSON.stringify(toasts)}`);
+  s.destroy();
+});
+
+test('spectator can submit settle requests and online act rejects bot or non-controlled seats', async () => {
+  const sid = 'a5'.repeat(16);
+  const api = {
+    requests: [],
+    async request(method, p, opts) {
+      this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+      if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: '10000' };
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return onlineSessionFixtureJson(sid);
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerSpectator', peers: [{ peerId: 'peerHost', playerId: 'p_host' }, { peerId: 'peerGuest', playerId: 'p_guest' }],
+    api, playerId: 'p_spec', playerSecret: 'spec-secret-abcdefghijklmnop', roomId: 'r', sessionIdHex: sid,
+    autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  await s.ready();
+  await flush(10);
+  assert.deepEqual(s._myPids, [], 'spectator has no human seat pids');
+  s._onWorkerMessage({ t: 'settleRequest', sessionIdHex: sid, payload: { endBlock: 'ab'.repeat(100), rewards: [], blocks: [] } });
+  await flush(10);
+  const settlePosts = api.requests.filter((r) => r.method === 'POST' && r.path === `/api/chain/bank/session/${sid}/settle`);
+  assert.equal(settlePosts.length, 1, 'spectator page forwards settle POST to ChainBank');
+  assert.ok(s.worker.sent.some((m) => m.t === 'settleResult' && m.ok === true), 'settleResult ok reported back to Worker');
+
+  // Online act on a bot-takeover seat or mismatched seat id must be rejected.
+  s.worker.emitToMain({
+    t: 'update',
+    snapshot: baseSnapshot({
+      renderCoreState: {
+        phase: 'playing', currentSeat: 0,
+        players: [{ id: 'peerSpectator', name: '观战', isBot: true }, { id: 'peerHost', name: '房主', isBot: false }],
+        turn: { phase: 'roll' },
+      },
+    }),
+  });
+  assert.equal(s.act('roll'), false, 'bot seat act rejected online');
+  assert.equal(s.worker.sent.filter((m) => m.t === 'act').length, 0);
+  s.destroy();
+});
+
+test('preparation progress tracks fee x/R and miner y/4 and polling refreshes it; settled notice aggregates settlementInfo', async () => {
+  const sid = 'a6'.repeat(16);
+  const guestSecret = 'guest-secret-settle-info-abcde';
+  const guestPub = keyPairFromSeed(deriveChainSeedFromSecret(guestSecret)).publicKeyHex;
+  let sessionJson = onlineSessionFixtureJson(sid, {
+    guestPub,
+    plan: { feeSubmittedPids: [0], minerKeySubmittedIds: [0, 1] },
+  });
+  sessionJson.plan.minerKeySubmittedIds = [0, 1];
+  let settled = false;
+  const api = {
+    async request(method, p) {
+      if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: '10050' };
+      if (method === 'GET' && p.startsWith('/api/chain/bank/account?playerId=')) return { ok: true, balance: '10000' };
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) {
+        if (!settled) return sessionJson;
+        const activeBase = { ...onlineSessionFixtureJson(sid, { guestPub }), status: 'settled' };
+        return {
+          ...activeBase,
+          session: {
+            ...activeBase.session, status: 'settled', result: 0, winnerSeat: 1, feeCreate: '10',
+            seatPubkeys: ['aa'.repeat(32), guestPub, null, null],
+          },
+          settlement: {
+            platformFee: '10', result: 0, winnerSeat: 1,
+            poolPayouts: [{ pubkey: guestPub, amount: '100' }],
+            credits: [
+              { minerId: 0, pubkey: 'c0'.repeat(32), epochs: 5, amount: '10' },
+              { minerId: 1, pubkey: 'c1'.repeat(32), epochs: 3, amount: '6' },
+            ],
+          },
+        };
+      }
+      if (method === 'GET' && p === '/api/chain/bank/my-account') return { ok: true, balance: settled ? '10090' : '10000' };
+      if (method === 'POST' && p.endsWith('/submit-fee')) return { ok: true, submitted: true, activated: false };
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerGuest', peers: [{ peerId: 'peerHost', playerId: 'p_host' }, { peerId: 'peerGuest', playerId: 'p_guest' }],
+    api, playerId: 'p_guest', playerSecret: guestSecret, roomId: 'r', sessionIdHex: sid,
+    autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  await s.ready();
+  await flush(10);
+  assert.equal(s.chainStatus.feeSignedCount, 1);
+  assert.equal(s.chainStatus.feeRequiredCount, 2);
+  assert.equal(s.chainStatus.minerKeyCount, 2);
+  assert.equal(s.chainStatus.minerKeyTotal, 4);
+
+  // Poll while preparing updates progress from server.
+  sessionJson = { ...sessionJson, plan: { ...sessionJson.plan, feeSubmittedPids: [0, 1], minerKeySubmittedIds: [0, 1, 2] } };
+  let updates = 0;
+  s.on('update', () => { updates += 1; });
+  await s._pollPreparationProgress();
+  assert.equal(s.chainStatus.feeSignedCount, 2);
+  assert.equal(s.chainStatus.minerKeyCount, 3);
+  assert.ok(updates >= 1, 'progress poll emits update');
+
+  // Settled notice loads session/settlement + my-account and builds settlementInfo.
+  settled = true;
+  await s.handleBankNotice({
+    subtype: 'settled', sessionIdHex: sid, result: 0, winnerSeat: 1,
+    poolPayouts: [{ pubkey: guestPub, amount: '100' }], ladderRecorded: false, ladderSkipped: 'MIN_HUMANS',
+  });
+  assert.equal(s.phaseLabel, 'done');
+  const info = s.settlementInfo;
+  assert.ok(info, 'settlementInfo populated');
+  assert.equal(info.platformFee, '10');
+  assert.equal(info.ladderSkipped, 'MIN_HUMANS');
+  assert.equal(info.ladderRecorded, false);
+  assert.equal(info.humanPayouts.length, 2, 'one row per human seat');
+  assert.equal(info.humanPayouts[1].amount, '100');
+  assert.equal(info.humanPayouts[1].name, '客');
+  assert.equal(info.minerRewards.length, 2);
+  assert.equal(info.minerRewards[0].amount, '10');
+  assert.equal(info.balanceAfter, '10090');
+  assert.equal(info.balanceBefore, '10000', 'balance before fee debit captured at precheck');
+  assert.equal(info.balanceDelta, '90');
+  s.destroy();
+});

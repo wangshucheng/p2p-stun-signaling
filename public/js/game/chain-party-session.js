@@ -27,7 +27,7 @@ import { ITEM_ORDER } from '/shared/items.js';
 
 /** @typedef {{ id: number, ownerPeerId?: string, isFallback?: boolean, endpointKey: string }} MinerSlot */
 
-/** @typedef {{ update: Function[], toast: Function[], sfx: Function[] }} SessionListeners */
+/** @typedef {{ update: Function[], toast: Function[], sfx: Function[], abort: Function[] }} SessionListeners */
 
 const LOCAL_CHAIN_PARAMS = Object.freeze({
   k: 24,
@@ -199,13 +199,13 @@ export class ChainPartySession {
 
     this._destroyed = false;
     /** @type {SessionListeners} */
-    this.listeners = { update: [], toast: [], sfx: [] };
+    this.listeners = { update: [], toast: [], sfx: [], abort: [] };
     /** @type {any} */
     this._snapshot = null;
     /** @type {any[]} */
     this.replay = [];
     this.phaseLabel = this.mode === 'local' ? 'playing' : 'preparing';
-    /** @type {{ phaseLabel: string, confirmedEpoch: number, logicFrame: number, independentMiners: number, fallbackMiners: number, totalMiners: number, playerPool: string, bankSettled: boolean, anomaly: boolean, needsSync: boolean }} */
+    /** @type {{ phaseLabel: string, confirmedEpoch: number, logicFrame: number, independentMiners: number, fallbackMiners: number, totalMiners: number, playerPool: string, bankSettled: boolean, anomaly: boolean, needsSync: boolean, feeSignedCount: number, feeRequiredCount: number, minerKeyCount: number, minerKeyTotal: number, continuing: boolean, stalled: boolean, prepareReason: string | null, settlement: any }} */
     this.chainStatus = {
       phaseLabel: this.phaseLabel,
       confirmedEpoch: -1,
@@ -217,6 +217,14 @@ export class ChainPartySession {
       bankSettled: false,
       anomaly: false,
       needsSync: false,
+      feeSignedCount: 0,
+      feeRequiredCount: 0,
+      minerKeyCount: 0,
+      minerKeyTotal: 4,
+      continuing: false,
+      stalled: false,
+      prepareReason: null,
+      settlement: null,
     };
 
     /** @type {MinerSlot[]} */
@@ -275,6 +283,12 @@ export class ChainPartySession {
     this._endpointMap = {};
     this._bankSettled = false;
     this._lastSnapshotAtMs = 0;
+    this.settlementInfo = null;
+    this._settledNotice = null;
+    this._balanceAtStart = null;
+    this._feeFaucetTried = false;
+    this._aborted = false;
+    this._prepPollInFlight = false;
     /** @type {any} */
     this._mgTimer = null;
     /** @type {any} */
@@ -308,7 +322,7 @@ export class ChainPartySession {
     if (this.mode === 'local') {
       this._startLocal();
     } else {
-      const statusTimer = setInterval(() => { this._autoContinueTick(); }, 2000);
+      const statusTimer = setInterval(() => { this._autoContinueTick(); this._pollPreparationProgress(); }, 2000);
       unrefTimer(statusTimer);
       this._statusTimer = statusTimer;
       this._ready = this._bootstrapOnline().catch((err) => {
@@ -346,7 +360,7 @@ export class ChainPartySession {
   /* ------------------------------- events ------------------------------- */
 
   /**
-   * @param {'update'|'toast'|'sfx'} event
+   * @param {'update'|'toast'|'sfx'|'abort'} event
    * @param {Function} fn
    * @returns {() => void}
    */
@@ -357,7 +371,7 @@ export class ChainPartySession {
     return () => { this.off(event, fn); };
   }
 
-  /** @param {'update'|'toast'|'sfx'} event @param {Function} fn */
+  /** @param {'update'|'toast'|'sfx'|'abort'} event @param {Function} fn */
   off(event, fn) {
     const list = this.listeners[event];
     if (!list) return;
@@ -365,7 +379,7 @@ export class ChainPartySession {
     if (i >= 0) list.splice(i, 1);
   }
 
-  /** @param {'update'|'toast'|'sfx'} event @param {...any} args */
+  /** @param {'update'|'toast'|'sfx'|'abort'} event @param {...any} args */
   _emit(event, ...args) {
     const list = this.listeners[event];
     if (!list || list.length === 0) return;
@@ -448,6 +462,9 @@ export class ChainPartySession {
       this.chainStatus.needsSync = !!snap.needsSync;
       this.chainStatus.bankSettled = !!this._bankSettled || !!snap.bankSettled;
       this.chainStatus.playerPool = this._playerPool || this.chainStatus.playerPool;
+      this.chainStatus.continuing = !!this._continuing;
+      this.chainStatus.stalled = this.phaseLabel === 'playing' && !this._bankSettled
+        && (snap.needsSync === true || (this._lastConfirmedAtMs > 0 && Date.now() - this._lastConfirmedAtMs >= 8000));
       if (this.minerSlots && this.minerSlots.length > 0) {
         this._updateChainStatusFromSlots();
       } else {
@@ -476,7 +493,6 @@ export class ChainPartySession {
   /** @param {any} msg */
   _handleSettleRequest(msg) {
     if (this.mode === 'local' || !this.api || !this.sessionIdHex) return;
-    if (!this._myPids || this._myPids.length === 0) return;
     const sid = typeof msg.sessionIdHex === 'string' ? msg.sessionIdHex.toLowerCase() : this.sessionIdHex;
     if (sid !== this.sessionIdHex) return;
     if (this._settleInFlight) return;
@@ -782,7 +798,32 @@ export class ChainPartySession {
       this._playerPool = String(Number(sess.stakePerPlayer) * this._seatPlayerIds.length);
     }
     this.chainStatus.playerPool = this._playerPool || this.chainStatus.playerPool;
+    if (plan) {
+      const seatTotal = Array.isArray(plan.seatPlayerIds) ? plan.seatPlayerIds.length
+        : (Array.isArray(plan.feePlan) ? plan.feePlan.length : 0);
+      if (seatTotal > 0) this.chainStatus.feeRequiredCount = seatTotal;
+      if (Array.isArray(plan.feeSubmittedPids)) this.chainStatus.feeSignedCount = plan.feeSubmittedPids.length;
+      else if (Array.isArray(plan.feeRecords)) this.chainStatus.feeSignedCount = plan.feeRecords.filter(Boolean).length;
+      if (Array.isArray(plan.minerKeySubmittedIds)) this.chainStatus.minerKeyCount = plan.minerKeySubmittedIds.length;
+      else if (Array.isArray(plan.pendingMinerIds)) this.chainStatus.minerKeyCount = Math.max(0, 4 - plan.pendingMinerIds.length);
+      this.chainStatus.minerKeyTotal = 4;
+    }
     this._updateChainStatusFromSlots();
+  }
+
+  async _pollPreparationProgress() {
+    if (this._destroyed || this.mode === 'local' || !this.api || !this.sessionIdHex) return;
+    if (this.phaseLabel !== 'preparing' || this._prepPollInFlight) return;
+    this._prepPollInFlight = true;
+    const sid = this.sessionIdHex;
+    try {
+      const json = await this.api.request('GET', `/api/chain/bank/session/${encodeURIComponent(sid)}`);
+      if (this._destroyed || this.sessionIdHex !== sid) return;
+      this._absorbSessionJson(json);
+      this._emit('update');
+    } catch { /* transient poll failure; retried on next status tick */ } finally {
+      this._prepPollInFlight = false;
+    }
   }
 
   _updateChainStatusFromSlots() {
@@ -1015,6 +1056,8 @@ export class ChainPartySession {
     };
     this._feeSubmittingPid = pid;
     try {
+      const canProceed = await this._ensureFeeBalanceReady(entry);
+      if (!canProceed || this._destroyed) return;
       const feeRecordHex = await this._requestWorkerFeeSign({
         pid,
         sessionIdHex: sid,
@@ -1029,12 +1072,65 @@ export class ChainPartySession {
         body: { pid, feeRecordHex },
       });
       this._feeSubmittedPid = pid;
-      if (res && res.activated === true) this._activateJoin();
+      if (res && res.activated === true) {
+        this._activateJoin();
+      } else if (res && res.reason) {
+        this.chainStatus.prepareReason = String(res.reason);
+        if (res.reason === 'INSUFFICIENT_BALANCE') {
+          this._emit('toast', '费用已提交但激活未完成：积分不足（INSUFFICIENT_BALANCE），请领取每日水龙头或补充积分');
+        }
+        this._emit('update');
+      }
     } catch (err) {
       if (!this._destroyed) this._emit('toast', '费用签名上报失败：' + this._errorText(err));
     } finally {
       if (this._feeSubmittingPid === pid) this._feeSubmittingPid = null;
     }
+  }
+
+  async _ensureFeeBalanceReady(entry) {
+    if (!this.api || !this.playerId || !entry || entry.amount === undefined || entry.amount === null) return true;
+    let needed;
+    try { needed = BigInt(String(entry.amount)); } catch { return true; }
+    const readBalance = async () => {
+      try {
+        const r = await this.api.request('GET', `/api/chain/bank/account?playerId=${encodeURIComponent(this.playerId)}`);
+        if (r && r.balance !== undefined && r.balance !== null && /^\d+$/.test(String(r.balance))) return String(r.balance);
+      } catch { /* fall through: bank activation remains authoritative */ }
+      return null;
+    };
+    let cur = await readBalance();
+    if (cur !== null && this._balanceAtStart === null) this._balanceAtStart = cur;
+    if (cur !== null && BigInt(cur) < needed) {
+      if (!this._feeFaucetTried) {
+        this._feeFaucetTried = true;
+        try { await this.api.request('POST', '/api/chain/bank/faucet'); } catch { /* faucet error handled by balance re-check */ }
+      }
+      cur = await readBalance();
+    }
+    if (cur !== null && BigInt(cur) < needed) {
+      await this._abortPreparation(`积分不足：支付链会话质押/手续费需 ${needed.toString()} 积分，当前 ${cur} 积分（每日水龙头已领取或不足），请补充积分后重试`);
+      return false;
+    }
+    return true;
+  }
+
+  async _abortPreparation(reason) {
+    if (this._aborted || this._destroyed) return;
+    this._aborted = true;
+    const text = String(reason || '链对局准备失败');
+    this.phaseLabel = 'error';
+    this.chainStatus.phaseLabel = 'error';
+    this.chainStatus.prepareReason = text;
+    if (this.mode === 'host' && this.api && this.sessionIdHex) {
+      try {
+        await this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(this.sessionIdHex)}/cancel`, { body: { reason: 'insufficient_balance' } });
+      } catch { /* best-effort server pending cancellation */ }
+    }
+    if (this._destroyed) return;
+    this._emit('toast', text);
+    this._emit('abort', text);
+    this._emit('update');
   }
 
   _requestWorkerFeeSign(payload) {
@@ -1178,7 +1274,9 @@ export class ChainPartySession {
         this.chainStatus.bankSettled = true;
         this.phaseLabel = 'done';
         this.chainStatus.phaseLabel = 'done';
+        this._settledNotice = { ...(this._settledNotice || {}), ...data };
         this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
+        await this._loadSettlementInfo(sid, this._settledNotice);
         this._emit('update');
         return;
       }
@@ -1192,6 +1290,68 @@ export class ChainPartySession {
     } catch (err) {
       this._emit('toast', '处理链房间通知失败：' + this._errorText(err));
     }
+  }
+
+  async _loadSettlementInfo(sid, notice) {
+    const prev = this.settlementInfo || {};
+    let json = null;
+    let myAcct = null;
+    if (this.api && typeof this.api.request === 'function') {
+      try { json = await this.api.request('GET', `/api/chain/bank/session/${encodeURIComponent(sid)}`); } catch { json = null; }
+      if (this._destroyed || this.sessionIdHex !== sid) return;
+      try { myAcct = await this.api.request('GET', '/api/chain/bank/my-account'); } catch { myAcct = null; }
+    }
+    const sess = (json && json.session) || this._rawSession || {};
+    const stl = (json && json.settlement) || {};
+    const plan = (json && json.plan) || this._plan || {};
+    const result = Number(notice && notice.result !== undefined ? notice.result
+      : (stl.result !== undefined ? stl.result : (sess.result !== undefined ? sess.result : (prev.result ?? 0))));
+    const winnerSeat = notice && notice.winnerSeat !== undefined && notice.winnerSeat !== null ? Number(notice.winnerSeat)
+      : (stl.winnerSeat !== undefined && stl.winnerSeat !== null ? Number(stl.winnerSeat) : (prev.winnerSeat ?? null));
+    const noticePool = notice && Array.isArray(notice.poolPayouts) && notice.poolPayouts.length > 0 ? notice.poolPayouts : null;
+    const poolPayouts = noticePool || (Array.isArray(stl.poolPayouts) && stl.poolPayouts.length ? stl.poolPayouts
+      : (Array.isArray(sess.poolPayouts) && sess.poolPayouts.length ? sess.poolPayouts : (prev.poolPayouts || [])));
+    const seatPks = Array.isArray(sess.seatPubkeys) && sess.seatPubkeys.length ? sess.seatPubkeys
+      : (sess.meta && Array.isArray(sess.meta.seatPubkeys) ? sess.meta.seatPubkeys : []);
+    const seatPlayerIds = Array.isArray(plan.seatPlayerIds) && plan.seatPlayerIds.length ? plan.seatPlayerIds : this._seatPlayerIds;
+    const roster = Array.isArray(plan.roster) && plan.roster.length ? plan.roster
+      : (sess.meta && Array.isArray(sess.meta.roster) ? sess.meta.roster : []);
+    const feePlan = Array.isArray(plan.feePlan) ? plan.feePlan : [];
+    const R = seatPlayerIds.length || feePlan.length || (prev.humanPayouts ? prev.humanPayouts.length : 0);
+    const humanPayouts = [];
+    for (let seat = 0; seat < R; seat += 1) {
+      const pk = seatPks[seat] || (feePlan[seat] && feePlan[seat].pubkeyHex) || null;
+      const hit = pk ? poolPayouts.find((x) => x && x.pubkey && String(x.pubkey).toLowerCase() === String(pk).toLowerCase()) : null;
+      humanPayouts.push({
+        seat,
+        name: roster[seat] && roster[seat].name ? String(roster[seat].name) : `玩家${seat + 1}`,
+        pubkey: pk,
+        amount: hit ? String(hit.amount) : '0',
+      });
+    }
+    const credits = Array.isArray(stl.credits) ? stl.credits : (Array.isArray(prev.minerRewards) ? prev.minerRewards : []);
+    const isFreeze = result === 1;
+    const minerRewards = credits.map((c, i) => ({
+      minerId: Number.isInteger(Number(c.minerId)) ? Number(c.minerId) : i,
+      epochs: c.epochs !== undefined ? Number(c.epochs) : 0,
+      amount: isFreeze ? '0' : String(c.amount !== undefined ? c.amount : '0'),
+    }));
+    const platformFee = stl.platformFee !== undefined && stl.platformFee !== null ? String(stl.platformFee)
+      : (sess.feeCreate !== undefined && sess.feeCreate !== null ? String(sess.feeCreate) : String(prev.platformFee ?? '0'));
+    const ladderRecorded = !!(prev.ladderRecorded || (notice && notice.ladderRecorded));
+    const ladderSkipped = notice && notice.ladderSkipped !== undefined && notice.ladderSkipped !== null
+      ? String(notice.ladderSkipped) : (prev.ladderSkipped !== undefined ? prev.ladderSkipped : null);
+    const balanceBefore = this._balanceAtStart !== null ? String(this._balanceAtStart) : (prev.balanceBefore ?? null);
+    const balanceAfter = myAcct && myAcct.balance !== undefined && myAcct.balance !== null ? String(myAcct.balance) : (prev.balanceAfter ?? null);
+    let balanceDelta = null;
+    if (balanceBefore !== null && balanceAfter !== null) {
+      try { balanceDelta = (BigInt(balanceAfter) - BigInt(balanceBefore)).toString(); } catch { balanceDelta = null; }
+    }
+    this.settlementInfo = {
+      result, winnerSeat, poolPayouts: poolPayouts.map((p) => ({ pubkey: p.pubkey, amount: String(p.amount) })),
+      humanPayouts, minerRewards, platformFee, ladderRecorded, ladderSkipped, balanceBefore, balanceAfter, balanceDelta,
+    };
+    this.chainStatus.settlement = this.settlementInfo;
   }
 
   /** @param {string} sid */
@@ -1534,7 +1694,11 @@ export class ChainPartySession {
         pid = seat;
       }
     } else if (this._myPids && this._myPids.length > 0) {
-      pid = this._myPids[0];
+      const cand = this._myPids[0];
+      if (Number.isInteger(cand) && cand >= 0 && Array.isArray(st.players) && st.players[cand]
+        && !st.players[cand].isBot && this.controlledIds().has(st.players[cand].id)) {
+        pid = cand;
+      }
     }
     if (!Number.isInteger(pid) || pid < 0) return false;
     if (opName === 'useItem') {
@@ -1626,6 +1790,6 @@ export class ChainPartySession {
     try {
       if (this.worker && typeof this.worker.terminate === 'function') this.worker.terminate();
     } catch { /* ignore */ }
-    this.listeners = { update: [], toast: [], sfx: [] };
+    this.listeners = { update: [], toast: [], sfx: [], abort: [] };
   }
 }

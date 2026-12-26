@@ -278,6 +278,12 @@ class App {
       }
     });
     session.on('toast', (text) => this.toast(text));
+    session.on('abort', (reason) => {
+      if (this.session === session && session.isChainNative && session.phaseLabel === 'error'
+        && (this.screen === 'party' || this.screen === 'lobby')) {
+        this._endPartyToLobby(reason || '链对局准备失败');
+      }
+    });
     session.on('sfx', (events) => partyUi.playEventSfx(this, events));
     if (!session.isChainNative && session.mode === 'host' && session.state) this._queueCheckpoint(0);
     if (!session.isChainNative && session.mode === 'host') this._maybeReportLadder();

@@ -9,7 +9,7 @@
 //               matchId uniqueness + idempotent duplicate settle).
 //   Scenario 2a: reload the host page (2 local miner slots) mid-match, restore miner runtimes/quorum.
 //   Scenario 2: reload the non-host human page mid-match and rejoin the same chain session.
-//   Scenario 3: background a miner tab (document.hidden) for 20s; consensus keeps advancing.
+//   Scenario 3: background a miner tab (document.hidden) for 30s; consensus keeps advancing.
 //   Scenario 4: URL gates: ?chain=0 legacy local, default / local chain-native (2 humans), ?chain=1 demo.
 //   Scenario 5: static subpath deploy (build:site output under /pummel-sub/) local chain Worker smoke.
 //
@@ -423,6 +423,13 @@ async function debugStats(pg) {
       minerPhase: snap.minerPhase, view: snap.view,
       anomaly: snap.anomaly, needsSync: snap.needsSync, resultCode: snap.resultCode,
       frozenReason: snap.frozenReason, minerDebug: snap.minerDebug,
+      game: s.state ? {
+        round: s.state.round, phase: s.state.phase, turnPhase: s.state.turn && s.state.turn.phase,
+        currentSeat: s.state.currentSeat, trophies: (s.state.players || []).map((p) => p.trophies),
+        minigameIndex: s.state.minigameIndex,
+      } : null,
+      meshLinks: window.__p2pApp.mesh && window.__p2pApp.mesh.stats ? window.__p2pApp.mesh.stats().links : -1,
+      meshOpen: window.__p2pApp.mesh && window.__p2pApp.mesh.stats ? window.__p2pApp.mesh.stats().open : -1,
       peerId: window.__p2pApp.lobby ? window.__p2pApp.lobby.peerId : null,
       playerId: window.__p2pApp.me ? window.__p2pApp.me.playerId : null,
       chainStatus: s.chainStatus ? { ...s.chainStatus } : null,
@@ -467,9 +474,9 @@ async function runScenario1(ctx) {
   }
   assert(initialAccounts.every((a) => a.balance > 0n), 'all new accounts received a positive welcome balance');
 
-  // 20 trophies keeps the match alive through the 20s hidden-tab window and the mid-match reload
-  // (idle auto-play reaches ~6 trophies in the window) while still finishing well inside timeouts.
-  await startOnlineParty(host, { trophiesToWin: 20, minigameEveryRounds: 1 });
+  // 4 trophies (whitelisted 1..10; server rejects >10 with 400 BAD_SETTINGS rather than silently defaulting)
+  // survives the 20s idle/hidden window (idle turns take 15 epochs each) and finishes quickly with active driver.
+  await startOnlineParty(host, { trophiesToWin: 4, minigameEveryRounds: 1 });
   await waitAllInPlaying(pages, 60000);
   console.log('  ok - all 3 pages entered the chain-native party and confirmed genesis/playing');
 
@@ -514,11 +521,10 @@ async function runScenario1(ctx) {
 
   let driver = null;
   try {
-    // ---------- Scenario 3: background a miner tab for 20s ----------
-    // Run before any driver inputs / guest reload: all 4 miners are freshly active and the match
-    // is still waiting on the first human turn (turnTimeoutMs=30000 > hidden window), so consensus
-    // progress is isolated from game completion and from the reloaded guest's miner slot.
-    console.log('--- Scenario 3: background miner tab (document.hidden) for 20s, consensus keeps advancing ---');
+    // ---------- Scenario 3: background a miner tab for 30s ----------
+    // Run before any driver inputs / guest reload so consensus progress is isolated from active
+    // driver completion and from the reloaded guest's miner slot (Spec §13.2: 30s background tab).
+    console.log('--- Scenario 3: background miner tab (document.hidden) for 30s, consensus keeps advancing ---');
     const blocker = startHiddenBlocker(spec);
     await blocker.waitHidden();
     const hiddenFlag = await spec.eval('({ hidden: document.hidden, visibility: document.visibilityState })');
@@ -526,7 +532,7 @@ async function runScenario1(ctx) {
     const epochStart = (await debugStats(host)).confirmedEpoch;
     const samples = [];
     const t0 = Date.now();
-    while (Date.now() - t0 < 20000) {
+    while (Date.now() - t0 < 30000) {
       await sleep(1000);
       const d = await debugStats(host);
       if (d) samples.push(d.confirmedEpoch);
@@ -540,7 +546,7 @@ async function runScenario1(ctx) {
       }
     }
     assert(epochEnd >= epochStart + 2, `confirmedEpoch kept advancing while 1 miner tab was hidden (${epochStart} -> ${epochEnd}, samples ${samples.join(',')})`);
-    assert(await spec.eval('document.hidden === true'), 'hidden miner tab stayed hidden for the full 20s window');
+    assert(await spec.eval('document.hidden === true'), 'hidden miner tab stayed hidden for the full 30s window');
     await blocker.restore();
     await waitFor(async () => {
       const ds = await debugStats(spec);
@@ -552,7 +558,7 @@ async function runScenario1(ctx) {
     // ---------- Scenario 2a: reload the HOST page (owns 2 miner slots incl. fallback) ----------
     // Host owns 2 of 4 miners, so remaining pages hold only 2 miners (< quorum 3): chain can only
     // resume if the reloaded host recovers the exact genesis miner keys from this tab's sessionStorage
-    // and restarts its local miner runtimes. No driver is running yet, and trophiesToWin=20 keeps
+    // and restarts its local miner runtimes. No driver is running yet, and trophiesToWin=4 keeps
     // the match far from finishing on its own during the reload window.
     console.log('--- Scenario 2a: reload host page (multi-miner slots) and restore BFT quorum + runtime miners ---');
     const beforeHostReloadHost = await debugStats(host);
@@ -648,6 +654,12 @@ async function runScenario1(ctx) {
       return false;
     }, { timeout: 45000, interval: 120, label: '3 pages converge on same confirmedEpoch + confirmedRootHex' });
     assert(converged && /^[0-9a-f]{64}$/.test(converged.confirmedRootHex), `3 pages agree on confirmedEpoch=${converged.confirmedEpoch} root=${converged.confirmedRootHex.slice(0, 12)}…`);
+    const hostHudTitle = await host.eval(`(() => {
+      const el = document.getElementById('chain-native-hud');
+      return el ? (el.getAttribute('title') || '') : '';
+    })()`);
+    assert(hostHudTitle.includes('同机故障域') && hostHudTitle.includes('补位'),
+      `host chain HUD exposes fault-domain tooltip (got "${hostHudTitle}")`);
 
     // Canvas sanity: at least one board/minigame canvas has non-empty pixels drawn.
     const canvasInk = await Promise.all(pages.map((pg) => pg.eval(`(() => {
@@ -681,6 +693,17 @@ async function runScenario1(ctx) {
       return true;
     }, { timeout: 20000, interval: 300, label: 'all 3 pages observe bankSettled' });
     assert(true, 'all 3 pages observed settlement (bankSettled === true)');
+    await waitFor(async () => {
+      for (const pg of pages) {
+        const ok = await pg.eval(`(() => {
+          const el = document.getElementById('chain-settlement-card');
+          return !!(el && !el.classList.contains('hidden') && el.textContent.includes('ChainBank') && el.textContent.includes('天梯'));
+        })()`);
+        if (!ok) return false;
+      }
+      return true;
+    }, { timeout: 15000, interval: 250, label: 'ChainBank settlement detail card visible with ladder info on all 3 pages' });
+    assert(true, 'ChainBank settlement detail card rendered on all 3 pages (human payouts, miner rewards, fee, ladder, balance)');
 
     const settled = await sessionJson(base, sid);
     const st = settled.session || {};

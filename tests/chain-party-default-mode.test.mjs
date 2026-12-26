@@ -196,3 +196,142 @@ test('docs key-handling red lines are consistent (playerSecret HTTPS auth vs cha
   assert.ok(protocol.includes('feeSignResult') || protocol.includes('signFee'), 'protocol documents Worker fee-signing message');
   assert.ok(architecture.includes('双因子'), 'architecture retains dual-factor register-key statement');
 });
+
+test('chain-native fault domain tooltip, ladder skip text, banner model and settlement view model match spec §12.2', async () => {
+  const party = await import('../public/js/ui/party.js');
+  assert.equal(typeof party.formatChainFaultDomainTooltip, 'function');
+  assert.equal(typeof party.formatLadderSkipReason, 'function');
+  assert.equal(typeof party.chainBannerModel, 'function');
+  assert.equal(typeof party.chainSettlementViewModel, 'function');
+  assert.equal(typeof party.renderChainStatusExtras, 'function');
+
+  const tip = party.formatChainFaultDomainTooltip({ independentMiners: 3, fallbackMiners: 1 }, 'host');
+  assert.ok(tip.includes('在线独立矿工 3 个') && tip.includes('房主本机补位 1 个') && tip.includes('同机故障域'), `tooltip: ${tip}`);
+  assert.ok(party.formatChainFaultDomainTooltip({}, 'local').includes('本地同屏'));
+  assert.ok(party.formatChainFaultDomainTooltip({ independentMiners: 4, fallbackMiners: 0 }, 'guest').includes('独立'));
+
+  for (const code of ['MIN_HUMANS', 'BOT_OR_DRAW', 'MIN_MATCH_DURATION', 'LADDER_DISABLED', 'LADDER_ERROR']) {
+    const txt = party.formatLadderSkipReason(code);
+    assert.ok(typeof txt === 'string' && txt.length >= 4, `skip text for ${code}`);
+  }
+  assert.ok(party.formatLadderSkipReason('CUSTOM_X').includes('CUSTOM_X'));
+
+  const prepBanner = party.chainBannerModel({
+    chainStatus: { phaseLabel: 'preparing', feeSignedCount: 2, feeRequiredCount: 3, minerKeyCount: 1 },
+  });
+  assert.ok(prepBanner.statusText.includes('2/3') && prepBanner.statusText.includes('1/4'), `prep banner: ${prepBanner.statusText}`);
+
+  const anomBanner = party.chainBannerModel({ chainStatus: { phaseLabel: 'playing', anomaly: true } });
+  assert.ok(anomBanner.anomalyText && /anomaly|分歧|异常/.test(anomBanner.anomalyText), 'anomaly red banner text');
+
+  const stallBanner = party.chainBannerModel({ chainStatus: { phaseLabel: 'playing', needsSync: true, continuing: false } });
+  assert.ok(stallBanner.statusText && /同步|恢复/.test(stallBanner.statusText));
+  const contBanner = party.chainBannerModel({ chainStatus: { phaseLabel: 'playing', continuing: true } });
+  assert.ok(contBanner.statusText && contBanner.statusText.includes('续链') && contBanner.statusText.includes('本金'));
+
+  const vm = party.chainSettlementViewModel({
+    chainStatus: { bankSettled: true },
+    settlementInfo: {
+      result: 0, winnerSeat: 1, platformFee: '10', ladderRecorded: false, ladderSkipped: 'MIN_MATCH_DURATION',
+      humanPayouts: [{ seat: 0, name: '甲', amount: '0' }, { seat: 1, name: '乙', amount: '150' }],
+      minerRewards: [{ minerId: 0, amount: '20' }, { minerId: 1, amount: '10' }],
+      balanceBefore: '100', balanceAfter: '240', balanceDelta: '140',
+    },
+  }, { chainAccount: { balance: '240' } });
+  assert.ok(vm && vm.title.includes('ChainBank'));
+  assert.equal(vm.humanRows.length, 2);
+  assert.equal(vm.minerRows.length, 2);
+  assert.ok(vm.feeText.includes('10'));
+  assert.ok(vm.ladderText.includes(party.formatLadderSkipReason('MIN_MATCH_DURATION')) || vm.ladderText.includes('时长'));
+  assert.ok(vm.balanceText.includes('100') && vm.balanceText.includes('240') && vm.balanceText.includes('+140'));
+});
+
+test('renderChainStatusExtras + HUD tooltip render real DOM nodes for progress, anomaly, tooltip and settlement card', async () => {
+  const party = await import('../public/js/ui/party.js');
+  const prevDoc = globalThis.document;
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      children: [],
+      attributes: {},
+      style: { setProperty() {} },
+      _ownText: '',
+      listeners: {},
+      classList: {
+        _set: () => new Set(el.className.split(/\s+/).filter(Boolean)),
+        _sync(set) { el.className = [...set].join(' '); },
+        add(c) { const s = el.classList._set(); s.add(c); el.classList._sync(s); },
+        remove(c) { const s = el.classList._set(); s.delete(c); el.classList._sync(s); },
+        contains(c) { return el.classList._set().has(c); },
+        toggle(c, force) {
+          const s = el.classList._set();
+          const on = force === undefined ? !s.has(c) : !!force;
+          if (on) s.add(c); else s.delete(c);
+          el.classList._sync(s);
+          return on;
+        },
+      },
+      setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'title') el.title = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(el.attributes, k) ? el.attributes[k] : null; },
+      addEventListener(t, fn) { el.listeners[t] = fn; },
+      appendChild(c) { el.children.push(c); return c; },
+      replaceChildren(...cs) { el.children = []; el._ownText = ''; for (const c of cs.flat(Infinity)) if (c !== null && c !== undefined && c !== false) el.children.push(c); },
+    };
+    Object.defineProperty(el, 'textContent', {
+      get() { return el._ownText + el.children.map((c) => c.textContent).join(''); },
+      set(v) { el._ownText = String(v ?? ''); el.children = []; },
+    });
+    return el;
+  };
+  globalThis.document = {
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (txt) => { const n = makeEl('#text'); n._ownText = String(txt); return n; },
+  };
+  try {
+    const hud = makeEl('div');
+    hud.classList.add('chain-native-hud', 'hidden');
+    const anomalyBanner = makeEl('div');
+    anomalyBanner.className = 'chain-banner danger hidden';
+    const statusBanner = makeEl('div');
+    statusBanner.className = 'chain-banner hidden';
+    const card = makeEl('div');
+    card.className = 'chain-settlement-card hidden';
+    const els = { chainNativeHud: hud, chainAnomalyBanner: anomalyBanner, chainStatusBanner: statusBanner, chainSettlementCard: card };
+
+    // Preparing + fallback topology tooltip
+    const prepS = {
+      mode: 'host', isChainNative: true, chainStatus: { phaseLabel: 'preparing', independentMiners: 3, fallbackMiners: 1, feeSignedCount: 1, feeRequiredCount: 2, minerKeyCount: 2 },
+      settlementInfo: null,
+    };
+    party.renderPartyChrome({ session: prepS, partyEls: { ...els, title: makeEl('div'), round: makeEl('div') }, _renderChainStatus() {}, replay: null });
+    assert.ok(hud.getAttribute('title') && hud.getAttribute('title').includes('同机故障域'), `hud title=${hud.getAttribute('title')}`);
+    assert.equal(statusBanner.classList.contains('hidden'), false, 'preparing status banner visible');
+    assert.ok(statusBanner.textContent.includes('1/2') && statusBanner.textContent.includes('2/4'), `banner text: ${statusBanner.textContent}`);
+
+    // Anomaly red banner
+    const anomS = { mode: 'guest', isChainNative: true, chainStatus: { phaseLabel: 'playing', anomaly: true, independentMiners: 3, fallbackMiners: 1 }, settlementInfo: null };
+    party.renderPartyChrome({ session: anomS, partyEls: { ...els, title: makeEl('div'), round: makeEl('div'), players: makeEl('div'), action: makeEl('div'), resultOverlay: makeEl('div'), winnerOverlay: makeEl('div') }, _renderChainStatus() {}, replay: null });
+    assert.equal(anomalyBanner.classList.contains('hidden'), false, 'anomaly banner visible');
+    assert.ok(anomalyBanner.textContent.includes('anomaly') || anomalyBanner.textContent.includes('分歧'));
+
+    // Settlement card
+    const doneS = {
+      mode: 'guest', isChainNative: true,
+      chainStatus: { phaseLabel: 'done', bankSettled: true, independentMiners: 2, fallbackMiners: 2, playerPool: '0' },
+      settlementInfo: {
+        result: 0, winnerSeat: 0, platformFee: '10', ladderRecorded: true, ladderSkipped: null,
+        humanPayouts: [{ seat: 0, name: '甲', amount: '100' }],
+        minerRewards: [{ minerId: 0, amount: '8' }],
+        balanceBefore: '1000', balanceAfter: '1090', balanceDelta: '90',
+      },
+    };
+    party.renderPartyChrome({ session: doneS, partyEls: { ...els, title: makeEl('div'), round: makeEl('div'), players: makeEl('div'), action: makeEl('div'), resultOverlay: makeEl('div'), winnerOverlay: makeEl('div') }, _renderChainStatus() {}, replay: null });
+    assert.equal(card.classList.contains('hidden'), false, 'settlement card visible when bankSettled');
+    const cardText = card.textContent;
+    assert.ok(cardText.includes('ChainBank') && cardText.includes('100') && cardText.includes('8') && cardText.includes('10') && cardText.includes('天梯') && cardText.includes('+90'), `card text: ${cardText}`);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});

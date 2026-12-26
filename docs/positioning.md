@@ -13,7 +13,7 @@
 
 **“双硬标准”的准确含义（CI 验收门禁）**：
 
-1. **玩法/链原生侧**：链原生派对、刷新恢复、后台 Worker 节拍、`ChainBank` 派奖守恒与防冒领由 `node:test`（683 项）与真实浏览器 E2E（`e2e:chain-party`、`e2e:browser`、`e2e:multi`、`e2e:motion`、`e2e:chain-ticker`）验收。
+1. **玩法/链原生侧**：链原生派对、刷新恢复、后台 Worker 节拍、`ChainBank` 派奖守恒与防冒领由 `node:test`（696 项）与真实浏览器 E2E（`e2e:chain-party`、`e2e:browser`、`e2e:multi`、`e2e:motion`、`e2e:chain-ticker`）验收。
 2. **确定性/合约侧**：触及 `src/chain/**`、`PartyEngine`、小游戏纯状态化或 EVM 结算的改动，必须通过 Duel 与 Party 两套 1000 局跨运行时同 digest 门禁、4 浏览器 `e2e:chain`/`e2e:chain:cross-input`、Foundry 79 项（77 test + 2 invariant）与三条本地 anvil EVM E2E（`e2e:evm:admin-dispute`、`e2e:chain:evm:local`、`e2e:evm:presigned`）。
 3. **诚实表述规则**：不得把客户端 60fps 预测说成链已确认；不得把同机补位说成 4 个独立分布式节点；不得把内部积分、公开房间信息推导的 dev 密钥或演示账本说成生产级免信任托管；不得把测试门禁通过说成“已审计 / 已上线主网”。
 
@@ -21,7 +21,7 @@
 
 | 维度 | 能做什么 | 证据 |
 | --- | --- | --- |
-| 链原生派对（默认） | 2–8 座位派对（至少 1 名真人、其余 bot），4 矿工在浏览器 Chain Worker 内直接执行棋盘与 9 个小游戏；真人与 bot 输入经 `PartyEngine` 纯状态模拟，链上每 24 逻辑帧确认状态根 | `npm test` 683 项；`npm run e2e:chain-party`（3 页默认模式完整对局、刷新恢复、后台矿工、静态子路径 Worker） |
+| 链原生派对（默认） | 2–8 座位派对（至少 1 名真人、其余 bot），4 矿工在浏览器 Chain Worker 内直接执行棋盘与 9 个小游戏；真人与 bot 输入经 `PartyEngine` 纯状态模拟，链上每 24 逻辑帧确认状态根 | `npm test` 696 项；`npm run e2e:chain-party`（3 页默认模式完整对局、刷新恢复、后台矿工、静态子路径 Worker） |
 | 多矿工与混合拓扑 | 在线 peer 各任 1 独立矿工；不足 4 席由房主页面补位矿工补齐；`MinerBusRouter` 按 `endpointKey` 路由，每个矿工独立 `MinerRuntime`/`MeshChainTransport`/`VirtualMinerMesh`，私钥留在 Worker 内 | `tests/chain-party-router.test.mjs`、`chain-party-worker-core.test.mjs`、`e2e:chain-party` 非房主输入/补位断言 |
 | 确定性跨运行时 | Duel 与 Party 各一套 1000 局同 digest：Node 跨 OS 与无头 Chrome 同值；Party 固定 digest `ac8be4ed95bd185020edaa6f3cc30738187beedac59b2a0427a4d544f4e7fdff`（`maxEpochs=120,k=24`） | `npm run chain:determinism` / `chain:determinism:browser`、`npm run chain:party-determinism` / `chain:party-determinism:browser` |
 | `ChainBank` 账本与自动派奖 | 服务端 WAL 事件溯源：入金/欢迎金/每日水龙头、注册绑钥（双因子：身份 `playerId + playerSecret` 认证 + 房间 Bearer token 且 `peer.playerId` 与 `playerId` 一致）、激活时托管扣款（房主付 `stakePerPlayer + feeCreate`、其他真人付 `stakePerPlayer`；奖励预算由金库按 `rewardPerEpoch × maxEpochs` 出资）、`settle` 全链重放校验后自动派奖与天梯记录（真人冠军得 `playerPool`、bot 胜/平局退真人本金、`feeCreate` 计平台费、未用奖励预算退金库、`frozen` 不入账）、TTL 过期/取消退款、3-of-4 不足时 `continue` 托管责任结转续链（旧会话一次性 `continued`，单条复合 WAL 事件原子结转） | `tests/chain-bank-*.test.mjs`、`chain-ledger-party-*.test.mjs`、`e2e:chain-party` |
@@ -59,5 +59,5 @@
 1. **未审计即不接真资产**：不充值、不对内/对外托管、不以任何演示密钥签名。`ChainBank` 与 `PummelSettlement` 只操作内部不可转让积分（无 ETH、无 ERC-20），积分无经济价值；文档里的「预检就绪」只表示只读预检脚本可跑通，不等于可上线。
 2. **真实部署的前置条件**：独立安全评审 + 外部审计完成 + 独立密钥管理 + 当前 v4 `artifact` 对应的 Base Sepolia 真实部署记录（v4 改动后旧 v3 测试网记录与旧审计绑定全部失效，必须重部署彩排与重审）。`PummelSettlement` 主网广播有代码级硬门禁：`EvmRelayer` 默认 `allowMainnet=false`；deploy CLI 另要求 `--mainnet-ack` + `--record` + readiness attestation（绑定外部审计/独立评审/独立密钥管理与当前 `artifact.sourceSha256`）+ Base Sepolia 真实部署记录文件 sha256。门禁只校验格式与哈希绑定，不等于审计通过；不得伪造外部审计报告、评审报告或测试网部署记录。
 3. **禁止把仓库内的 dev 密钥或 fixture 证书当生产凭据**：由 `roomId` 推导的创世/玩家/矿工/结算密钥、`tests/fixtures/tls/*` 证书仅用于演示与测试；relayer/队列守护进程在主网上禁止配置验证者私钥（只用预收签名提交），非主网也需显式开关才允许本地持验证者钥签名。玩家 `playerSecret` 由服务端签发，与建房/入房一致地作为登录身份凭证仅经 HTTPS 提交服务端 `IdentityStore` 鉴权（不写日志、不经 P2P 发给 peer）；**绝不上传**的是域分离派生的链私钥 seed `chainSeed` 与矿工私钥 seed（玩家费用记录 `feeRecord` 与链上签名都只在 Chain Worker 内完成，服务端与对端 peer 永不接触链私钥）。
-4. **改动即门禁**：任何 EVM / 合约 / relayer 相关改动必须通过 CI `evm-contract-and-e2e`（Foundry + 本地 anvil E2E）与 `npm run docs:check`；任何 `src/chain/**` 改动必须通过 `npm test`（含链测试 467 项）、Duel/Party 两套 1000 局确定性门禁、`e2e:chain-party` 与 `e2e:chain*`；所有改动必须通过 `npm run lint`、`npm run typecheck`。
+4. **改动即门禁**：任何 EVM / 合约 / relayer 相关改动必须通过 CI `evm-contract-and-e2e`（Foundry + 本地 anvil E2E）与 `npm run docs:check`；任何 `src/chain/**` 改动必须通过 `npm test`（含链测试 480 项）、Duel/Party 两套 1000 局确定性门禁、`e2e:chain-party` 与 `e2e:chain*`；所有改动必须通过 `npm run lint`、`npm run typecheck`。
 5. **表述不越界**：对外介绍本项目时，既要讲清默认已是链原生统一派对，也要如实说明 epoch 级确认 + 60fps 本地预测、补位矿工同机故障域与房主可审查输入的残余边界、积分不可转让、账本与链上互斥、**未审计即不接真资产**；不得用「完全去信任」「已审计」「主网就绪」等不实措辞拔高完成度。
