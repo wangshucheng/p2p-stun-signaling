@@ -10,8 +10,8 @@ import { keyPairFromSeed, signBytes } from '../src/chain/keys.js';
 import { createPartyEngine, PARTY_DEFAULTS } from '../src/chain/party-engine.js';
 import { encodePartyBoardPayload, encodePartyMgPayload, PARTY_OP, SHOP_CLOSE_ARG } from '../src/chain/party-payload.js';
 import {
-  computeCommitRoot, computeRevealRoot, signBlockHeader, signEndBlock, computeRewardsRoot, headerHash,
-  PROTOCOL_VERSION, END_RESULT,
+  computeCommitRoot, computeRevealRoot, computeCommitHash, signBlockHeader, signEndBlock, computeRewardsRoot, headerHash,
+  PROTOCOL_VERSION, END_RESULT, EMPTY_PAYLOAD, EMPTY_NONCE,
 } from '../src/chain/protocol.js';
 
 /** Temporary directory with automatic cleanup. */
@@ -120,14 +120,15 @@ export function buildPartyChain({ session, minerKeyPairs, proposerSeq = [0, 1, 2
         payloads[humanPid] = encodePartyBoardPayload(ops);
       }
     }
+    const commits = Array.from({ length: R }, (_, pid) => computeCommitHash(sessionIdBytes, e, pid, EMPTY_PAYLOAD, EMPTY_NONCE));
     const exec = engine.execute(ps, { epoch: e, k, playerPayloads: payloads });
     const proposerId = proposerSeq[e % proposerSeq.length];
     const header = signBlockHeader({
       version: PROTOCOL_VERSION, sessionId: sessionIdBytes, epoch: e, prevStateRoot: prevRoot,
-      commitRoot: computeCommitRoot(sessionIdBytes, e, [], R), revealRoot: computeRevealRoot(payloads, R),
+      commitRoot: computeCommitRoot(sessionIdBytes, e, commits, R), revealRoot: computeRevealRoot(payloads, R),
       newStateRoot: exec.stateRoot, proposerId,
     }, (m) => signBytes(minerKeyPairs[proposerId].privateKey, m));
-    blocks.push({ headerHex: bytesToHex(header), payloadsHex: payloads.map((p) => bytesToHex(p)), commitsHex: [] });
+    blocks.push({ headerHex: bytesToHex(header), payloadsHex: payloads.map((p) => bytesToHex(p)), commitsHex: commits.map((c) => bytesToHex(c)) });
     proposerCounts.set(proposerId, (proposerCounts.get(proposerId) || 0) + 1);
     prevRoot = exec.stateRoot;
     ps = exec.state;

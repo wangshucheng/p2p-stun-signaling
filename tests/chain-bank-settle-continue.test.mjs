@@ -536,3 +536,39 @@ test('cancel + sweep: pending host-only cancel, pending TTL auto-expire (no debi
   bank3.stop();
   assert.equal(bank3.timer, null);
 });
+test('submitBlocks rejects missing/empty/malformed commitsHex and never caches tampered commit blocks', (t) => {
+  const s = setupSession(t, { botCount: 0 });
+  const { bank, sid } = s;
+  const session = bank.ledger.sessions.get(sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  assert.ok(chain.blocks.length >= 2);
+  const b0 = chain.blocks[0];
+  const R = b0.commitsHex.length;
+  assert.ok(R >= 2);
+  assert.ok(b0.commitsHex.every((c) => /^[0-9a-f]{64}$/.test(c)));
+
+  assert.throws(() => bank.submitBlocks({ sessionIdHex: sid, blocks: [{ headerHex: b0.headerHex, payloadsHex: b0.payloadsHex }] }),
+    (e) => e.status === 400 && e.code === 'BAD_BLOCKS');
+  assert.throws(() => bank.submitBlocks({ sessionIdHex: sid, blocks: [{ ...b0, commitsHex: Array.from({ length: R }, () => '') }] }),
+    (e) => e.status === 400 && e.code === 'BAD_BLOCKS');
+  assert.equal(bank.getVerifiedBlocks(sid, 0).nextEpoch, 0, 'nothing cached after malformed commitsHex');
+
+  // Valid-hex commitsHex but wrong count or wrong commit values -> verified-block mismatch, accepted 0.
+  const wrongCount = bank.submitBlocks({ sessionIdHex: sid, blocks: [{ ...b0, commitsHex: [b0.commitsHex[0]] }] });
+  assert.equal(wrongCount.accepted, 0);
+  const wrongVal = bank.submitBlocks({
+    sessionIdHex: sid,
+    blocks: [{ ...b0, commitsHex: ['11'.repeat(32), b0.commitsHex[1]] }],
+  });
+  assert.equal(wrongVal.accepted, 0);
+  assert.equal(bank.getVerifiedBlocks(sid, 0).nextEpoch, 0, 'tampered commit blocks never enter verified prefix');
+
+  const ok = bank.submitBlocks({ sessionIdHex: sid, blocks: [b0] });
+  assert.equal(ok.accepted, 1);
+  assert.equal(bank.getVerifiedBlocks(sid, 0).nextEpoch, 1);
+  // settle full-chain replay must also reject tampered/missing commits on later blocks.
+  const badReplay = chain.blocks.map((b) => ({ ...b }));
+  badReplay[1] = { ...badReplay[1], commitsHex: badReplay[1].commitsHex.map((c, i) => (i === 0 ? '22'.repeat(32) : c)) };
+  assert.throws(() => bank.settleSessionWithReplay({ sessionIdHex: sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: badReplay }),
+    (e) => e.status === 400 && (e.code === 'REPLAY_VERIFICATION_FAILED' || e.code === 'BAD_BLOCKS'));
+});

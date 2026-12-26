@@ -21,7 +21,7 @@ import {
 } from './party-payload.js';
 import {
   encodeGenesis, decodeGenesis, verifyGenesis, encodeGenesisPreimage, signFeeRecord,
-  decodeFeeRecord, decodeEndBlock, computeRewardsRoot,
+  decodeFeeRecord, decodeEndBlock, computeRewardsRoot, decodeBlockHeader,
 } from './protocol.js';
 import { keyPairFromSeed, signBytes, verifyBytes } from './keys-pure.js';
 import { makeCachedVerify } from './verify-cache.js';
@@ -46,6 +46,8 @@ const LOCAL_CHAIN_PARAMS = Object.freeze({
 
 const SYNC_RESPONSE_MAX_CHARS = 24000;
 const SYNC_MAX_RECORDS = 24;
+const SYNC_MAX_PULL_ROUNDS = 32;
+const SYNC_HEARTBEAT_INTERVAL_MS = 2000;
 const GENESIS_SIG_RESEND_MS = 500;
 const SETTLE_RESEND_MS = 3000;
 
@@ -154,6 +156,11 @@ export class PartyWorkerHost {
     this.settleRequestedAt = 0;
 
     this.lastConfirmAtMs = 0;
+    this._pullRounds = 0;
+    this._lastSyncCheckAtMs = null;
+    this._remoteTipEpoch = null;
+    this._unansweredPull = false;
+    this._announcedStartedAtMs = null;
     this._dirty = true;
     this._lastUpdateAt = -Infinity;
     this._destroyed = false;
@@ -471,6 +478,9 @@ export class PartyWorkerHost {
     this._genesisSigMap = new Map();
     this._lastGenesisSigSentAt = 0;
     this._minerKeyMismatchWarned = false;
+    this._pullRounds = 0;
+    this._remoteTipEpoch = null;
+    this._unansweredPull = false;
     this._lastBroadcastEndBlockHex = null;
     this.localEndBlockHex = null;
     this.remoteEndBlockHex = null;
@@ -674,6 +684,9 @@ export class PartyWorkerHost {
   _announceStarted() {
     if (this._announcedStarted || !this.chainClient) return;
     this._announcedStarted = true;
+    this._announcedStartedAtMs = this.clock();
+    this._lastSyncCheckAtMs = this.clock();
+    this._pullRounds = 0;
     this._post({
       t: 'genesisStarted',
       sessionIdHex: this.sessionIdHex,
@@ -704,7 +717,9 @@ export class PartyWorkerHost {
       case 'gsig':
         this._handleGenesisSig(data, fromPeerId);
         break;
-      case 'cblock':
+      case 'cblock': {
+        const ep = this._recordEpoch(data.rec);
+        if (ep >= 0 && (this._remoteTipEpoch === null || ep > this._remoteTipEpoch)) this._remoteTipEpoch = ep;
         if (this.chainClient) {
           this._applyClientRecord(data.rec);
         } else {
@@ -712,6 +727,7 @@ export class PartyWorkerHost {
           this._requestChainSync(fromPeerId);
         }
         break;
+      }
       case 'csyncReq':
         this._handleChainSyncReq(data, fromPeerId);
         break;
@@ -721,6 +737,12 @@ export class PartyWorkerHost {
       case 'cend':
         if (typeof data.endBlockHex === 'string') {
           this.remoteEndBlockHex = data.endBlockHex;
+          if (this.chainClient) {
+            try {
+              const dec = decodeEndBlock(hexToBytes(data.endBlockHex));
+              if (this.chainClient.confirmedEpoch < dec.lastEpoch) this._requestChainSync();
+            } catch { /* malformed endBlockHex ignored by settle path */ }
+          }
           this._maybeRequestSettle();
         }
         break;
@@ -799,53 +821,82 @@ export class PartyWorkerHost {
   }
 
   /** @param {any} data */
+  _recordEpoch(rec) {
+    if (!rec || typeof rec !== 'object') return -1;
+    if (Number.isSafeInteger(rec.epoch) && rec.epoch >= 0) return rec.epoch;
+    try {
+      const b = rec.headerBytes instanceof Uint8Array
+        ? rec.headerBytes : hexToBytes(rec.headerHex || rec.header || '');
+      return decodeBlockHeader(b).epoch;
+    } catch {
+      return -1;
+    }
+  }
+
   _handleChainSyncRes(data) {
-    if (this.chainClient) {
-      for (const rec of (Array.isArray(data.records) ? data.records : [])) this._applyClientRecord(rec);
-      if (typeof data.genesisHex === 'string' && this.localMiners.slots.size > 0 && !this.localMiners.started) {
-        try {
-          const gBytes = hexToBytes(data.genesisHex);
-          const g = decodeGenesis(gBytes);
-          const vg = verifyGenesis(g, this.verify, 3);
-          const hashHex = bytesToHex(blake3(g.preimage));
-          const expected = this.expectedGenesisHashHex || this.genesisHashHex;
-          if (vg && vg.ok && (!expected || hashHex === expected)
-            && (!this.sessionIdHex || bytesToHex(g.sessionId) === this.sessionIdHex)) {
-            this._startLocalMiners(g, gBytes);
-          }
-        } catch { /* malformed genesisHex ignored */ }
+    this._unansweredPull = false;
+    const recs = Array.isArray(data.records) ? data.records : [];
+    let maxRecEpoch = -1;
+    for (const rec of recs) {
+      const ep = this._recordEpoch(rec);
+      if (ep > maxRecEpoch) maxRecEpoch = ep;
+    }
+    if (!this.chainClient) {
+      if (typeof data.genesisHex !== 'string') return;
+      let gBytes;
+      let g;
+      try {
+        gBytes = hexToBytes(data.genesisHex);
+        g = decodeGenesis(gBytes);
+      } catch {
+        return;
+      }
+      const vg = verifyGenesis(g, this.verify, 3);
+      if (!vg || !vg.ok) return;
+      const hashHex = bytesToHex(blake3(g.preimage));
+      if (this.expectedGenesisHashHex && hashHex !== this.expectedGenesisHashHex) {
+        this._toast('创世哈希与预期不符');
+        return;
+      }
+      if (!this.expectedGenesisHashHex) this.expectedGenesisHashHex = hashHex;
+      const sidHex = bytesToHex(g.sessionId);
+      if (this.sessionIdHex && this.sessionIdHex !== sidHex) return;
+      this._startFromFullGenesis(g, gBytes);
+    } else if (typeof data.genesisHex === 'string' && this.localMiners.slots.size > 0 && !this.localMiners.started) {
+      try {
+        const gBytes = hexToBytes(data.genesisHex);
+        const g = decodeGenesis(gBytes);
+        const vg = verifyGenesis(g, this.verify, 3);
+        const hashHex = bytesToHex(blake3(g.preimage));
+        const expected = this.expectedGenesisHashHex || this.genesisHashHex;
+        if (vg && vg.ok && (!expected || hashHex === expected)
+          && (!this.sessionIdHex || bytesToHex(g.sessionId) === this.sessionIdHex)) {
+          this._startLocalMiners(g, gBytes);
+        }
+      } catch { /* malformed genesisHex ignored */ }
+    }
+    if (!this.chainClient) return;
+    if (this._remoteTipEpoch === null || maxRecEpoch > this._remoteTipEpoch) this._remoteTipEpoch = maxRecEpoch;
+    for (const rec of recs) this._applyClientRecord(rec);
+    if (recs.length < SYNC_MAX_RECORDS) {
+      if (this.chainClient.confirmedEpoch > (this._remoteTipEpoch ?? -1)) {
+        this._remoteTipEpoch = this.chainClient.confirmedEpoch;
       }
       return;
     }
-    if (typeof data.genesisHex !== 'string') return;
-    let gBytes;
-    let g;
-    try {
-      gBytes = hexToBytes(data.genesisHex);
-      g = decodeGenesis(gBytes);
-    } catch {
-      return;
+    if (this.chainClient.confirmedEpoch < (this._remoteTipEpoch ?? -1)) return;
+    this._remoteTipEpoch = Math.max(this._remoteTipEpoch ?? -1, maxRecEpoch, this.chainClient.confirmedEpoch + 1);
+    if (this._pullRounds < SYNC_MAX_PULL_ROUNDS) {
+      this._pullRounds += 1;
+      this._requestChainSync();
     }
-    const vg = verifyGenesis(g, this.verify, 3);
-    if (!vg || !vg.ok) return;
-    const hashHex = bytesToHex(blake3(g.preimage));
-    if (this.expectedGenesisHashHex && hashHex !== this.expectedGenesisHashHex) {
-      this._toast('创世哈希与预期不符');
-      return;
-    }
-    if (!this.expectedGenesisHashHex) this.expectedGenesisHashHex = hashHex;
-    const sidHex = bytesToHex(g.sessionId);
-    if (this.sessionIdHex && this.sessionIdHex !== sidHex) return;
-    this._startFromFullGenesis(g, gBytes);
-    const recs = Array.isArray(data.records) ? data.records : [];
-    for (const rec of recs) this._applyClientRecord(rec);
-    if (this.chainClient && this.chainClient.needsSync && recs.length > 0) this._requestChainSync();
   }
 
   _requestChainSync(fromPeerId = null) {
     const sid = this.sessionIdHex || this._candidateSid || null;
     const fromEpoch = this.chainClient ? this.chainClient.nextEpoch : 0;
     const req = { __pc: 1, k: 'csyncReq', sid, fromEpoch };
+    this._unansweredPull = true;
     if (fromPeerId && fromPeerId !== this.myPeerId) {
       this._post({ t: 'sendTo', toPeerId: fromPeerId, msg: req });
     } else {
@@ -1040,6 +1091,7 @@ export class PartyWorkerHost {
 
   /** @param {any} msg */
   _handleRequestSync(msg) {
+    this._pullRounds = 0;
     this._requestChainSync();
     if (typeof msg.fromPeerId === 'string' && msg.fromPeerId && msg.fromPeerId !== this.myPeerId) {
       this._handleChainSyncReq({ fromEpoch: msg.fromEpoch }, msg.fromPeerId);
@@ -1285,6 +1337,22 @@ export class PartyWorkerHost {
         }
       }
       this._maybeRequestSettle();
+      if (this.sessionKind === 'online' && !this.bankSettled) {
+        const lastBlock = this.chainClient.blocks.length ? this.chainClient.blocks[this.chainClient.blocks.length - 1] : null;
+        if (!(lastBlock && lastBlock.finished)) {
+          const lastCheck = this._lastSyncCheckAtMs === null ? -Infinity : this._lastSyncCheckAtMs;
+          if (nowMs - lastCheck >= SYNC_HEARTBEAT_INTERVAL_MS) {
+            this._lastSyncCheckAtMs = nowMs;
+            const cc = this.chainClient;
+            const behindKnown = Number.isInteger(this._remoteTipEpoch) && cc.confirmedEpoch < this._remoteTipEpoch;
+            const minerAhead = this.localMiners.slots.size > 0 && this.localMiners.chainHeight() > cc.confirmedEpoch + 1;
+            if (cc.needsSync || behindKnown || minerAhead || this._unansweredPull) {
+              this._pullRounds = 0;
+              this._requestChainSync();
+            }
+          }
+        }
+      }
     }
     if (this.genesisFields && this._genesisPreimage && this.localMiners.slots.size > 0
       && !this.localMiners.started && this.sessionIdHex && this._localMinerKeysMatchGenesis()

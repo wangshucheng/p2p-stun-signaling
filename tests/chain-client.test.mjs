@@ -253,3 +253,42 @@ test('client handles a 1-miner-offline view-1 block (proposer rotation uses (epo
   assert.equal(client.getStateRoot(), bytesToHex(sim.nodes[1].tipStateRoot));
   void plan;
 });
+test('client rejects missing, empty, wrong-length or malformed commits with a valid signed header', () => {
+  const sim = makeSim();
+  const fin = finishPlannedGame(sim);
+  const b0 = fin.blocks[0];
+  assert.ok(b0.commits.length === 2 && b0.commits.every((c) => c.length === 32));
+  const badVariants = [
+    (b) => { const { commits, ...rest } = b; void commits; return rest; },
+    (b) => ({ ...b, commits: undefined }),
+    (b) => ({ ...b, commits: null }),
+    (b) => ({ ...b, commits: [] }),
+    (b) => ({ ...b, commits: [b.commits[0]] }),
+    (b) => ({ ...b, commits: [...b.commits, new Uint8Array(32)] }),
+    (b) => ({ ...b, commits: [new Uint8Array(0), b.commits[1]] }),
+    (b) => ({ ...b, commits: [new Uint8Array(31), b.commits[1]] }),
+    (b) => ({ ...b, commits: ['', ''] }),
+    (b) => ({ ...b, commits: ['zz'.repeat(32), b.commits[1]] }),
+  ];
+  badVariants.forEach((fn, i) => {
+    const client = makeClient(sim);
+    const rec = fn(b0);
+    let res;
+    assert.doesNotThrow(() => { res = client.applyConfirmedBlock(rec); }, `variant ${i} must not throw`);
+    assert.equal(res.ok, false, `variant ${i} must reject`);
+    assert.equal(res.mismatch, true, `variant ${i} flagged mismatch`);
+    assert.equal(res.reason, 'commit root mismatch', `variant ${i} reason`);
+    assert.equal(client.confirmedEpoch, -1, `variant ${i} confirmedEpoch untouched`);
+    assert.equal(client.blocks.length, 0);
+    assert.equal(client.consecutiveMismatches, 1);
+  });
+
+  for (const payloads of [undefined, [], [b0.payloads[0]]]) {
+    const client = makeClient(sim);
+    let res;
+    assert.doesNotThrow(() => { res = client.applyConfirmedBlock({ ...b0, payloads }); });
+    assert.equal(res.ok, false);
+    assert.equal(res.mismatch, true);
+    assert.equal(client.confirmedEpoch, -1);
+  }
+});

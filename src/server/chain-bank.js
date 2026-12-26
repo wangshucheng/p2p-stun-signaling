@@ -70,9 +70,9 @@ function normalizeBlockInput(b) {
   if (!Array.isArray(b.payloadsHex) || b.payloadsHex.some((x) => !isHexString(x))) {
     throw bankError(400, 'BAD_BLOCKS', 'payloadsHex must be an array of hex strings');
   }
-  const commitsHex = b.commitsHex === undefined ? [] : b.commitsHex;
-  if (!Array.isArray(commitsHex) || commitsHex.some((x) => !isHexString(x))) {
-    throw bankError(400, 'BAD_BLOCKS', 'commitsHex must be an array of hex strings');
+  const commitsHex = b.commitsHex;
+  if (!Array.isArray(commitsHex) || commitsHex.some((x) => typeof x !== 'string' || !PUBKEY_RE.test(x))) {
+    throw bankError(400, 'BAD_BLOCKS', 'commitsHex must be an array of 32-byte hex strings');
   }
   return {
     headerHex: b.headerHex.toLowerCase(),
