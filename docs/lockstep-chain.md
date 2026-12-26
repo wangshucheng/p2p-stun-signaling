@@ -440,9 +440,9 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken, linearizableReads=false
 ## 运行命令
 
 ```bash
-# 全量测试（非链 216 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 480 项 = 696 项）
+# 全量测试（非链 216 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 485 项 = 701 项）
 npm test
-npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（480 项 / 56 个测试文件）
+npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（485 项 / 56 个测试文件）
 
 # 静态站点（含 39 个浏览器安全链模块复制到 deploy-site/chain/）
 node scripts/build-site.mjs
@@ -556,7 +556,7 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 - `open(bytes16,address[8],uint128,uint128,uint128,uint128,uint32,bytes32,bytes32)`：`seatWallets[8]` 为 8 个座位 EVM 钱包（0 地址=空/机器人座位，非零地址互异且必须包含 host `msg.sender`）；`rewardBudget/stakePerPlayer/feeCreate/feeJoin` 从 host 的 `points` 托管 `rewardBudget + stakePerPlayer + feeCreate`，`playerPool` 初始为 host 的 `stakePerPlayer`，`joinedMask=1<<hostSeat`；其他真人座位 `join(sid)` 扣 `stakePerPlayer + feeJoin`，`playerPool` 累加，全部非零座位加入后 `Active`。
 - 99B `EndBlock` 的 `outcomeCommit/winnerSeat` 映射到 v4 证书：`result==0` 时 `winner` 为座位号 `0..7`；`result==1/2` 时 `winner=255`；证书 `prize` 必须等于 `playerPool`，`totalFee` 等于 `feeCreate + (popcount(joinedMask)-1)*feeJoin`。95B legacy 证书仅允许 `winner 0/1`（result==0）或 255（非正常），由 `buildEvmSettlement` 校验。
 - `settle` 派款：`rewards[i]` 给验证者、`feeTotal` 给 treasury、`rewardBudget−Σrewards` 退 host；`playerPool` 归已加入的胜者座位钱包，若 `winner` 为 255/空座位/未加入座位则按 `stakePerPlayer` 逐座退给已加入座位。`resolveFrozen(bytes16,uint128[4],uint8 winner)` 的奖品池固定为 `playerPool`（不再传 `prize`）。
-- 事件 `SessionOpened`（17 数据字）与 `SessionJoined`（3 数据字）由 `src/chain/evm-indexer.js` 按 v4 签名解码；`getSession` 返回 33 ABI 字，由 `decodeSessionReturn` 解码。Foundry 79 项（77 test 函数 + 2 invariant 函数）与三条本地 anvil E2E（184/113/117 断言）验证多座位、空 bot 座位退款与旧 v3 路径兼容（stake=0 两参路径数值不变）。详见 `docs/evm-l2-settlement.md` §2–§11 与 §13.11。
+- 事件 `SessionOpened`（17 数据字）与 `SessionJoined`（3 数据字）由 `src/chain/evm-indexer.js` 按 v4 签名解码；`getSession` 返回 33 ABI 字，由 `decodeSessionReturn` 解码。Foundry 79 项（77 test 函数 + 2 invariant 函数）与三条本地 anvil E2E（184/162/117 断言）验证多座位、空 bot 座位退款与旧 v3 路径兼容（stake=0 两参路径数值不变）。详见 `docs/evm-l2-settlement.md` §2–§11 与 §13.11。
 
 ---
 
@@ -606,4 +606,4 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 ### 23.6 共识边界与测试验收
 
 - 3-of-4 边界：任一矿工离线/作恶仍可确认；≥2 席离线或对同一块无法达成 3 票时链停止确认（不牺牲一致性出坏块），由 `ChainBank` 验证连续前缀后走 `continue` 续链（新委员会、新信任假设，不改变已确认历史）。房主本机若控制 ≥3 矿工槽位，理论上可审查/扣留玩家输入或拒绝出块（活性攻击），但 `ChainBank` 逐块重放 `PartyEngine` 会拒绝任何与输入不符的状态根/`winnerSeat`，且 `EndBlock` 需 ≥3 签名 + 服务端重放才派奖，无法伪造结果或盗取 `playerPool`。
-- 验收：`npm test` 696 项 / 79 个测试文件（链 56 个测试文件 480 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/113/117 断言）覆盖 EVM v4 互斥后端。
+- 验收：`npm test` 701 项 / 79 个测试文件（链 56 个测试文件 485 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/162/117 断言）覆盖 EVM v4 互斥后端。

@@ -37,6 +37,8 @@ import {
   encodeOpenCalldata,
   encodeJoinCalldata,
   encodeSettleCalldata,
+  encodeGetSessionCalldata,
+  decodeSessionReturn,
   encodeChallengeCalldata,
   encodeExpireCalldata,
   encodeWithdrawCalldata,
@@ -205,7 +207,7 @@ export class JsonRpcClient {
 // Descriptor JSON (moved to browser-safe evm-descriptor.js; re-exported here)
 // ---------------------------------------------------------------------------
 
-export { descriptorToJson, descriptorFromJson } from './evm-descriptor.js';
+export { descriptorToJson, descriptorFromJson, validateEvmDescriptor, validateEvmDescriptor as validateDescriptor } from './evm-descriptor.js';
 
 // ---------------------------------------------------------------------------
 // Domain helpers: open params, signing
@@ -546,6 +548,27 @@ export class EvmRelayer {
   }
 
   async settleSession({ sid, settlement, sigs }, opts = {}) {
+    if (!settlement || typeof settlement !== 'object') throw new TypeError('settlement is required');
+    // Fail-fast precheck via read-only getSession(sid) before any gas estimate / sign / broadcast:
+    // session state must allow settle (Active=2 or Pending=3), prize must equal sess.playerPool,
+    // and totalFee must equal sess.feeCreate + (popcount(joinedMask)-1)*sess.feeJoin.
+    const sess = await this.getSession(sid);
+    const st = Number(sess.state);
+    if (st !== 2 && st !== 3) {
+      throw new Error(`settleSession precheck failed: session state ${st} does not allow settle (expected Active=2 or Pending=3, BadState)`);
+    }
+    const pool = BigInt(sess.playerPool);
+    if (toBigInt(settlement.prize, 'settlement.prize') !== pool) {
+      throw new Error(`settleSession precheck failed: settlement.prize ${settlement.prize} != session playerPool ${pool} (BadPrizePool)`);
+    }
+    let mask = BigInt(sess.joinedMask);
+    let pop = 0n;
+    while (mask > 0n) { if (mask & 1n) pop += 1n; mask >>= 1n; }
+    const joinedMinusOne = pop > 0n ? pop - 1n : 0n;
+    const expectedTotalFee = BigInt(sess.feeCreate) + joinedMinusOne * BigInt(sess.feeJoin);
+    if (toBigInt(settlement.totalFee, 'settlement.totalFee') !== expectedTotalFee) {
+      throw new Error(`settleSession precheck failed: settlement.totalFee ${settlement.totalFee} != expectedTotalFee ${expectedTotalFee} (BadFeeTotal)`);
+    }
     return this.send({ data: encodeSettleCalldata({ sid, settlement, sigs }), value: 0n, ...opts });
   }
 
@@ -558,12 +581,13 @@ export class EvmRelayer {
     descriptor,
     payload,
     stateRoot = null,
-    prize = 0n,
+    prize = undefined,
     feeCreate = EVM_FEE_CREATE,
     feeJoin = EVM_FEE_JOIN,
     rewardBudget = null,
     rewardScale = 1n,
     playerPool = undefined,
+    expectedPlayerPool = undefined,
     expectedTotalFee = undefined,
     expectedChainTotalFee = undefined,
     validatorKeys = null,
@@ -580,6 +604,7 @@ export class EvmRelayer {
       rewardBudget,
       rewardScale,
       playerPool,
+      expectedPlayerPool,
       expectedTotalFee,
       expectedChainTotalFee,
     });
@@ -678,6 +703,11 @@ export class EvmRelayer {
 
   async getEscrow(sid) {
     return decodeUintWord(await this.callView(encodeEscrowOfCalldata({ sid })));
+  }
+
+  /** Read-only getSession(sid) decoded into the 33-field Session object (used by settle precheck). */
+  async getSession(sid) {
+    return decodeSessionReturn(await this.callView(encodeGetSessionCalldata({ sid })));
   }
 
   async getCredit(address) {

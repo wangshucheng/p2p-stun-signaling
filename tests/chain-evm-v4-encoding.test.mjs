@@ -15,7 +15,7 @@ import {
 import { SETTLEMENT_VERSION, keccak256Hex, buildEvmSettlement } from '../src/chain/evm-settlement.js';
 import { encodeEndBlock, PROTOCOL_VERSION } from '../src/chain/protocol.js';
 import { bytesToHex, hexToBytes, zeroBytes, concatBytes, utf8 } from '../src/chain/bytes.js';
-import { descriptorToJson, descriptorFromJson } from '../src/chain/evm-descriptor.js';
+import { descriptorToJson, descriptorFromJson, validateEvmDescriptor, validate } from '../src/chain/evm-descriptor.js';
 
 const SID = '00112233445566778899aabbccddeeff';
 const HASH_A = 'aa'.repeat(32);
@@ -318,9 +318,10 @@ test('descriptorToJson/descriptorFromJson round-trip optional v4 fields without 
   assert.deepEqual(descriptorFromJson(legacy).players, base.players);
   assert.equal('playerPool' in descriptorFromJson(legacy), false);
 
+  const SEATS2 = [SEATS[0], SEATS[1], ...new Array(6).fill('0x' + '00'.repeat(20))];
   const v4 = descriptorToJson({
     ...base,
-    seatWallets: SEATS,
+    seatWallets: SEATS2,
     stakePerPlayer: 10000n,
     playerPool: 20000n,
     totalFee: 15n,
@@ -328,8 +329,10 @@ test('descriptorToJson/descriptorFromJson round-trip optional v4 fields without 
     feeJoin: 5n,
     rewardBudget: 30000n,
   });
-  assert.equal(v4.version, 1);
-  assert.deepEqual(v4.seatWallets, SEATS);
+  assert.equal(v4.version, 4);
+  assert.equal(v4.humanCount, 2);
+  assert.equal(v4.nonzeroMask, 3);
+  assert.deepEqual(v4.seatWallets, SEATS2);
   assert.equal(v4.stakePerPlayer, '10000');
   assert.equal(v4.playerPool, '20000');
   assert.equal(v4.totalFee, '15');
@@ -337,10 +340,83 @@ test('descriptorToJson/descriptorFromJson round-trip optional v4 fields without 
   assert.equal(v4.feeJoin, '5');
   assert.equal(v4.rewardBudget, '30000');
   const back = descriptorFromJson(JSON.parse(JSON.stringify(v4)));
-  assert.deepEqual(back.seatWallets, SEATS);
+  assert.deepEqual(back.seatWallets, SEATS2);
+  assert.equal(back.humanCount, 2);
   assert.equal(back.playerPool, 20000n);
   assert.equal(back.stakePerPlayer, 10000n);
   assert.equal(back.totalFee, 15n);
   assert.throws(() => descriptorToJson({ ...base, seatWallets: SEATS.slice(0, 2) }), RangeError);
   assert.throws(() => descriptorFromJson({ ...legacy, playerPool: 'abc' }), RangeError);
+});
+
+test('evm-descriptor v4 schema: version, validate invariants, uint128 bounds and humanCount/nonzeroMask checks', () => {
+  const ZERO = '0x' + '00'.repeat(20);
+  const SEATS2 = [SEATS[0], SEATS[1], ZERO, ZERO, ZERO, ZERO, ZERO, ZERO];
+  const validJson = {
+    version: 4,
+    sessionIdHex: SID,
+    rulesHash: HASH_A,
+    genesisHashHex: HASH_B,
+    rewardPerEpoch: 100,
+    miners: [{ id: 0 }, { id: 1 }, { id: 2 }, { id: 3 }],
+    seatWallets: SEATS2,
+    humanCount: 2,
+    nonzeroMask: 3,
+    stakePerPlayer: '10000',
+    playerPool: '20000',
+    totalFee: '15',
+    feeCreate: '10',
+    feeJoin: '5',
+    rewardBudget: '30000',
+  };
+  assert.equal(typeof validateEvmDescriptor, 'function');
+  assert.equal(typeof validate, 'function');
+  const v = validateEvmDescriptor(validJson);
+  assert.equal(v.humanCount, 2);
+  assert.equal(validate(validJson).humanCount, 2);
+  const fromJson = descriptorFromJson(validJson);
+  assert.equal(fromJson.humanCount, 2);
+  assert.equal(fromJson.playerPool, 20000n);
+
+  // Also accepts version 1 JSON carrying consistent v4 fields (pre-fix descriptor files), still validating them.
+  const legacyTagged = descriptorFromJson({ ...validJson, version: 1 });
+  assert.equal(legacyTagged.playerPool, 20000n);
+
+  // Invalid version rejected.
+  assert.throws(() => descriptorFromJson({ ...validJson, version: 3 }), RangeError);
+  assert.throws(() => descriptorFromJson({ ...validJson, version: 5 }), RangeError);
+
+  // seatWallets non-zero distinct & humanCount 1..8 matching nonzero count & nonzeroMask bitmask.
+  assert.throws(() => validateEvmDescriptor({ ...validJson, seatWallets: [SEATS[0], SEATS[0], ...new Array(6).fill(ZERO)] }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, humanCount: 0 }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, humanCount: 3 }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, humanCount: 9 }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, nonzeroMask: 5 }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, humanCount: '2.5' }), RangeError);
+
+  // Pool and fee formulas must hold; amounts must be non-negative uint128.
+  assert.throws(() => validateEvmDescriptor({ ...validJson, playerPool: '19999' }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, totalFee: '20' }), RangeError);
+  assert.throws(() => validateEvmDescriptor({ ...validJson, stakePerPlayer: '-1' }), RangeError);
+  const OVER_U128 = (1n << 128n).toString();
+  assert.throws(() => validateEvmDescriptor({ ...validJson, stakePerPlayer: OVER_U128, playerPool: (2n << 128n).toString() }), RangeError);
+  assert.throws(() => descriptorToJson({ ...baseForV4(), playerPool: OVER_U128 }), RangeError);
+  assert.throws(() => descriptorFromJson({ ...validJson, feeJoin: OVER_U128 }), RangeError);
+
+  // Missing required v4 core amounts rejected by strict validate.
+  assert.throws(() => validateEvmDescriptor({ ...validJson, stakePerPlayer: undefined }), RangeError);
+
+  function baseForV4() {
+    return {
+      sessionIdHex: SID, rulesHash: HASH_A, genesisHashHex: HASH_B, params: { rewardPerEpoch: 100 },
+      seatWallets: SEATS2, stakePerPlayer: 10000n, feeCreate: 10n, feeJoin: 5n,
+    };
+  }
+  // descriptorToJson derives omitted playerPool/totalFee from formula, but rejects explicit mismatches.
+  const derived = descriptorToJson(baseForV4());
+  assert.equal(derived.version, 4);
+  assert.equal(derived.playerPool, '20000');
+  assert.equal(derived.totalFee, '15');
+  assert.throws(() => descriptorToJson({ ...baseForV4(), playerPool: '19999' }), RangeError);
+  assert.throws(() => descriptorToJson({ ...baseForV4(), totalFee: '999' }), RangeError);
 });

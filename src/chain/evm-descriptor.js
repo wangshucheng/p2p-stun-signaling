@@ -1,12 +1,27 @@
 /**
- * Pure-data descriptor serialization for EVM settlement (browser-safe).
+ * Pure-data descriptor serialization for EVM settlement (Node/browser server-side helper).
  *
  * Carries only plain data needed by buildEvmSettlement / buildOpenParams:
  * function fields (keyPairFor* / settleKeyForMiner) are dropped and private keys
  * never enter the JSON. `miners[i].settleAddress` is kept (the dev-only
  * secp256k1 address derived per miner seat by room-chain.js).
+ *
+ * Schema versions:
+ *  - version 1: legacy Duel descriptor (no seatWallets). Optional v4 amount fields may be
+ *    present and are validated as uint128 on round-trip.
+ *  - version 4: multi-seat v4 descriptor with seatWallets[8], humanCount, stakePerPlayer,
+ *    playerPool, totalFee, feeCreate, feeJoin (and optional rewardBudget, nonzeroMask).
+ *    Validated by validateEvmDescriptor / validate. Legacy version 1 JSON files that
+ *    already carry seatWallets are still accepted and validated for v4 invariants.
  */
 import { bytesToHex, hexToBytes } from './bytes.js';
+
+export const V4_AMOUNT_FIELDS = Object.freeze([
+  'stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin', 'rewardBudget',
+]);
+const V4_CORE_POOL_FIELDS = Object.freeze(['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin']);
+const UINT128_LIMIT = 1n << 128n;
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 function normalizeSid(sid) {
   let hex;
@@ -26,16 +41,105 @@ function normalizeAddress(value, name) {
   return '0x' + hex.toLowerCase();
 }
 
+function parseUint128(value, name) {
+  if (value === undefined || value === null) {
+    throw new RangeError(`descriptor.${name} must be a non-negative uint128 integer`);
+  }
+  let n;
+  try {
+    n = BigInt(String(value));
+  } catch {
+    throw new RangeError(`descriptor.${name} must be a non-negative uint128 integer`);
+  }
+  if (n < 0n || n >= UINT128_LIMIT) {
+    throw new RangeError(`descriptor.${name} must be a non-negative uint128 integer (< 2^128)`);
+  }
+  return n;
+}
+
 function parseOptionalUint(value, name) {
   if (value === undefined || value === null) return undefined;
-  try {
-    const n = BigInt(String(value));
-    if (n < 0n || n >= (1n << 256n)) throw new RangeError();
-    return n;
-  } catch {
-    throw new RangeError(`descriptor.${name} must be a non-negative integer`);
-  }
+  return parseUint128(value, name);
 }
+
+function normalizeSeatWalletsList(list) {
+  if (!Array.isArray(list) || list.length !== 8) {
+    throw new RangeError('descriptor.seatWallets must have 8 addresses');
+  }
+  const seatWallets = list.map((w, i) => normalizeAddress(w, `seatWallets[${i}]`));
+  const seen = new Set();
+  let nonzeroCount = 0;
+  let maskBig = 0n;
+  for (let i = 0; i < 8; i += 1) {
+    const addr = seatWallets[i];
+    if (addr === ZERO_ADDRESS) continue;
+    if (seen.has(addr)) throw new RangeError(`descriptor.seatWallets duplicate non-zero address ${addr}`);
+    seen.add(addr);
+    nonzeroCount += 1;
+    maskBig |= (1n << BigInt(i));
+  }
+  return { seatWallets, humanCountFromSeats: nonzeroCount, maskBig };
+}
+
+function parseHumanCount(value, fallback) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'string' && !/^\d+$/.test(value)) {
+    throw new RangeError('descriptor.humanCount must be an integer in 1..8');
+  }
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 8) {
+    throw new RangeError('descriptor.humanCount must be an integer in 1..8');
+  }
+  return n;
+}
+
+/**
+ * Validate a v4 multi-seat descriptor (or JSON object) against Spec §11.5 invariants.
+ * Returns normalized `{ seatWallets, humanCount, nonzeroMask, amounts }` (amounts are BigInt).
+ */
+export function validateEvmDescriptor(json, { requireFields = true } = {}) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new TypeError('descriptor must be an object');
+  const seats = normalizeSeatWalletsList(json.seatWallets);
+  if (requireFields && (json.humanCount === undefined || json.humanCount === null)) {
+    throw new RangeError('descriptor.humanCount is required for v4 descriptor');
+  }
+  const humanCount = parseHumanCount(json.humanCount, seats.humanCountFromSeats);
+  if (humanCount < 1 || humanCount > 8 || humanCount !== seats.humanCountFromSeats) {
+    throw new RangeError('descriptor.humanCount must be in 1..8 and equal the non-zero seatWallets count');
+  }
+  if (json.nonzeroMask !== undefined && json.nonzeroMask !== null) {
+    let maskVal;
+    try { maskVal = BigInt(String(json.nonzeroMask)); } catch { throw new RangeError('descriptor.nonzeroMask must be an integer bitmask'); }
+    if (maskVal !== seats.maskBig) throw new RangeError('descriptor.nonzeroMask does not match seatWallets non-zero bitmask');
+  }
+
+  const amounts = {};
+  for (const field of V4_CORE_POOL_FIELDS) {
+    if (requireFields) amounts[field] = parseUint128(json[field], field);
+    else {
+      const n = parseOptionalUint(json[field], field);
+      if (n !== undefined) amounts[field] = n;
+    }
+  }
+  const rb = parseOptionalUint(json.rewardBudget, 'rewardBudget');
+  if (rb !== undefined) amounts.rewardBudget = rb;
+
+  if (amounts.stakePerPlayer !== undefined && amounts.stakePerPlayer * 8n >= UINT128_LIMIT) {
+    throw new RangeError('descriptor.stakePerPlayer * 8 must fit in uint128');
+  }
+  if (amounts.playerPool !== undefined && amounts.stakePerPlayer !== undefined
+    && amounts.playerPool !== BigInt(humanCount) * amounts.stakePerPlayer) {
+    throw new RangeError('descriptor.playerPool must equal humanCount * stakePerPlayer');
+  }
+  if (amounts.totalFee !== undefined && amounts.feeCreate !== undefined && amounts.feeJoin !== undefined
+    && amounts.totalFee !== amounts.feeCreate + BigInt(humanCount - 1) * amounts.feeJoin) {
+    throw new RangeError('descriptor.totalFee must equal feeCreate + (humanCount - 1) * feeJoin');
+  }
+
+  return { seatWallets: seats.seatWallets, humanCount, nonzeroMask: Number(seats.maskBig), amounts };
+}
+
+export { validateEvmDescriptor as validate };
 
 /** Serialize a room-chain descriptor to a plain JSON object (no private keys). */
 export function descriptorToJson(descriptor) {
@@ -62,17 +166,46 @@ export function descriptorToJson(descriptor) {
       settleAddress: m.settleAddress ?? null,
     })),
   };
-  // Optional v4 settlement fields (multi-seat pool). Absent fields are omitted so legacy
-  // JSON keeps its exact shape and pre-v4 descriptors still deserialize.
-  if (Array.isArray(descriptor.seatWallets)) {
-    if (descriptor.seatWallets.length !== 8) throw new RangeError('descriptor.seatWallets must have 8 addresses');
-    out.seatWallets = descriptor.seatWallets.map((w, i) => normalizeAddress(w, `seatWallets[${i}]`));
-  }
-  for (const field of ['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin', 'rewardBudget']) {
-    if (descriptor[field] !== undefined && descriptor[field] !== null) {
-      const n = parseOptionalUint(descriptor[field], field);
-      out[field] = n.toString();
+
+  if (descriptor.seatWallets !== undefined && descriptor.seatWallets !== null) {
+    if (!Array.isArray(descriptor.seatWallets)) throw new RangeError('descriptor.seatWallets must have 8 addresses');
+    const seats = normalizeSeatWalletsList(descriptor.seatWallets);
+    const humanCount = parseHumanCount(descriptor.humanCount, seats.humanCountFromSeats);
+    const stakePerPlayer = parseUint128(descriptor.stakePerPlayer, 'stakePerPlayer');
+    const feeCreate = parseUint128(descriptor.feeCreate, 'feeCreate');
+    const feeJoin = parseUint128(descriptor.feeJoin, 'feeJoin');
+    const playerPool = descriptor.playerPool !== undefined && descriptor.playerPool !== null
+      ? parseUint128(descriptor.playerPool, 'playerPool')
+      : BigInt(humanCount) * stakePerPlayer;
+    const totalFee = descriptor.totalFee !== undefined && descriptor.totalFee !== null
+      ? parseUint128(descriptor.totalFee, 'totalFee')
+      : feeCreate + BigInt(humanCount - 1) * feeJoin;
+    const candidate = {
+      seatWallets: seats.seatWallets,
+      humanCount,
+      nonzeroMask: descriptor.nonzeroMask !== undefined && descriptor.nonzeroMask !== null ? descriptor.nonzeroMask : Number(seats.maskBig),
+      stakePerPlayer: String(stakePerPlayer),
+      playerPool: String(playerPool),
+      totalFee: String(totalFee),
+      feeCreate: String(feeCreate),
+      feeJoin: String(feeJoin),
+      ...(descriptor.rewardBudget !== undefined && descriptor.rewardBudget !== null
+        ? { rewardBudget: String(parseUint128(descriptor.rewardBudget, 'rewardBudget')) } : {}),
+    };
+    const v = validateEvmDescriptor(candidate, { requireFields: true });
+    out.version = 4;
+    out.seatWallets = v.seatWallets;
+    out.humanCount = v.humanCount;
+    out.nonzeroMask = v.nonzeroMask;
+    for (const field of V4_AMOUNT_FIELDS) {
+      if (v.amounts[field] !== undefined) out[field] = v.amounts[field].toString();
     }
+    return out;
+  }
+
+  for (const field of V4_AMOUNT_FIELDS) {
+    const n = parseOptionalUint(descriptor[field], field);
+    if (n !== undefined) out[field] = n.toString();
   }
   return out;
 }
@@ -80,6 +213,9 @@ export function descriptorToJson(descriptor) {
 /** Inverse of descriptorToJson(): shape accepted by buildEvmSettlement / buildOpenParams. */
 export function descriptorFromJson(json) {
   if (!json || typeof json !== 'object') throw new TypeError('descriptor JSON must be an object');
+  if (json.version !== undefined && json.version !== 1 && json.version !== 4) {
+    throw new RangeError('descriptor.version must be 1 or 4');
+  }
   const sessionIdHex = normalizeSid(json.sessionIdHex);
   const genesisHashHex = String(json.genesisHashHex || '').replace(/^0x/i, '').toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(genesisHashHex)) throw new RangeError('descriptor.genesisHashHex must be 32 bytes hex');
@@ -92,7 +228,7 @@ export function descriptorFromJson(json) {
   if (!Number.isSafeInteger(Number(rewardPerEpoch)) || Number(rewardPerEpoch) < 0) {
     throw new RangeError('descriptor.rewardPerEpoch must be a non-negative integer');
   }
-  return {
+  const base = {
     sessionIdHex,
     rulesHash,
     genesisHashHex,
@@ -104,19 +240,22 @@ export function descriptorFromJson(json) {
       peerId: m.peerId ?? null,
       settleAddress: m.settleAddress ?? null,
     })),
-    ...optionalV4Fields(json),
   };
-}
 
-function optionalV4Fields(json) {
-  const out = {};
   if (json.seatWallets !== undefined && json.seatWallets !== null) {
     if (!Array.isArray(json.seatWallets) || json.seatWallets.length !== 8) {
       throw new RangeError('descriptor.seatWallets must have 8 addresses');
     }
-    out.seatWallets = json.seatWallets.map((w, i) => normalizeAddress(w, `seatWallets[${i}]`));
+    const candidate = { seatWallets: json.seatWallets, humanCount: json.humanCount, nonzeroMask: json.nonzeroMask };
+    for (const field of V4_AMOUNT_FIELDS) candidate[field] = parseOptionalUint(json[field], field);
+    const v = validateEvmDescriptor(candidate, { requireFields: false });
+    const out = { ...base, seatWallets: v.seatWallets, humanCount: v.humanCount };
+    for (const field of V4_AMOUNT_FIELDS) if (v.amounts[field] !== undefined) out[field] = v.amounts[field];
+    return out;
   }
-  for (const field of ['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin', 'rewardBudget']) {
+
+  const out = { ...base };
+  for (const field of V4_AMOUNT_FIELDS) {
     const n = parseOptionalUint(json[field], field);
     if (n !== undefined) out[field] = n;
   }

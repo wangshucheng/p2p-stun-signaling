@@ -595,3 +595,39 @@ test('indexer: DisputeTimedOut liveness events and ownership/timeout-config even
   assert.equal(r.ok, true, r.issues.join('; '));
   assert.deepEqual(r.totals, { totalMinted: '5100', spendable: '5100', lockedEscrow: '0', disputedBonds: '0' });
 });
+
+test('indexer winner validation enforces seat 0..7 or 255 and result/winner consistency (v4)', () => {
+  const tupleWords = ({ winner = 1, result = 0 } = {}) => [
+    SID + '0'.repeat(32), w(9), SETTLEMENT.lastBlockHash, SETTLEMENT.stateRoot, SETTLEMENT.headerRoot,
+    ...SETTLEMENT.rewards.map(w), w(SETTLEMENT.prize), w(SETTLEMENT.totalFee), w(winner), w(result),
+  ];
+  for (const okW of [0, 1, 7]) assert.equal(decodeSettlementWords(tupleWords({ winner: okW, result: 0 })).winner, okW);
+  assert.equal(decodeSettlementWords(tupleWords({ winner: 255, result: 1 })).winner, 255);
+  assert.equal(decodeSettlementWords(tupleWords({ winner: 255, result: 2 })).winner, 255);
+  for (const badW of [8, 9, 254, 256, 1000]) {
+    assert.throws(() => decodeSettlementWords(tupleWords({ winner: badW, result: 0 })), /winner/);
+  }
+  assert.throws(() => decodeSettlementWords(tupleWords({ winner: 2, result: 1 })), /winner/);
+  assert.throws(() => decodeSettlementWords(tupleWords({ winner: 2, result: 2 })), /winner/);
+  assert.throws(() => decodeSettlementWords(tupleWords({ winner: 255, result: 0 })), /winner/);
+
+  const settledData = ({ result = 0, winner = 1 } = {}) => data(
+    DIGEST, w(result), w(winner), w(9), b32('11'), b32('22'), b32('33'),
+    w(7n), w(10n), w(20n), w(30n), w(40n), w(15n), w(3n),
+  );
+  const okSettled = decodeLog(log('SessionSettled', { topics: [sidTopic], data: settledData({ result: 2, winner: 255 }) }));
+  assert.equal(okSettled.winner, 255);
+  assert.throws(() => decodeLog(log('SessionSettled', { topics: [sidTopic], data: settledData({ result: 0, winner: 8 }) })), /winner/);
+  assert.throws(() => decodeLog(log('SessionSettled', { topics: [sidTopic], data: settledData({ result: 2, winner: 1 }) })), /winner/);
+
+  const frozenResData = (winner) => data(DIGEST, w(1n), w(2n), w(3n), w(4n), w(50n), w(winner));
+  assert.equal(decodeLog(log('FrozenResolved', { topics: [sidTopic], data: frozenResData(7) })).winner, 7);
+  assert.equal(decodeLog(log('FrozenResolved', { topics: [sidTopic], data: frozenResData(255) })).winner, 255);
+  assert.throws(() => decodeLog(log('FrozenResolved', { topics: [sidTopic], data: frozenResData(8) })), /winner/);
+
+  // SessionFrozen also routes through decodeSettlementWords (result=1 => winner must be 255).
+  assert.throws(
+    () => decodeLog(log('SessionFrozen', { topics: [sidTopic], data: data(DIGEST, ...tupleWords({ winner: 3, result: 1 })) })),
+    /winner/,
+  );
+});
