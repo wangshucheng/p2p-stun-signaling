@@ -627,3 +627,53 @@ test('settled broadcast carries ladderSkipped, session JSON exposes settlement, 
   bank._sweep();
   assert.equal(bank.verifiedPrefixes.has(sid), false, 'settled prefix evicted after 10 minutes');
 });
+
+test('settle: 1 human + bot human winner gets playerPool and ladder skipped with MIN_HUMANS', (t) => {
+  mockDeterministicRandom(t, 'min-humans-win-6');
+  const s = setupSession(t, {
+    humanCount: 1, botCount: 1, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 0, withLadder: true, roomId: 'room-mh',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  assert.equal(session.seatCount, 2);
+  assert.equal(session.playerPool, 50n);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  assert.equal(chain.result, 0);
+  assert.equal(chain.winnerSeat, 0, 'deterministic label makes human seat 0 win');
+
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.duplicate, false);
+  assert.equal(res.result, 0);
+  assert.equal(res.winnerSeat, 0);
+  assert.equal(res.ladderRecorded, false);
+  assert.equal(res.ladderSkipped, 'MIN_HUMANS');
+  assert.equal(s.ladder.matches.size, 0, 'MIN_HUMANS must not write ladder match record');
+  assert.deepEqual(res.settlement.poolPayouts, [{ pubkey: session.plannedPubkeys[0], amount: '50' }]);
+  // Human winner paid stake 50 + feeCreate 10, receives playerPool 50 -> net -10 (platform fee), ladder untouched.
+  assert.equal(s.bank.ledger.getAccount(session.plannedPubkeys[0]).balance, 10000n - 10n);
+  assert.equal(totalLedgerValueV4(s.bank.ledger), 100000000n);
+});
+
+test('settle: >=2 humans human champion below minMatchMs deterministically skips with MIN_MATCH_DURATION and still pays pool', (t) => {
+  mockDeterministicRandom(t, 'three-human-win-0');
+  const s = setupSession(t, {
+    humanCount: 3, botCount: 0, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 60000, withLadder: true, roomId: 'room-h3',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  assert.equal(chain.result, 0);
+  assert.ok(chain.winnerSeat >= 0 && chain.winnerSeat < 3, 'deterministic label makes a human seat win');
+  // clock is not advanced past activation, so matchMs = 0 < minMatchMs = 60000.
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.result, 0);
+  assert.equal(res.ladderRecorded, false);
+  assert.equal(res.ladderSkipped, 'MIN_MATCH_DURATION');
+  assert.equal(s.ladder.matches.size, 0);
+  assert.deepEqual(res.settlement.poolPayouts, [{ pubkey: session.plannedPubkeys[chain.winnerSeat], amount: '150' }]);
+  assert.equal(totalLedgerValueV4(s.bank.ledger), 100000000n);
+});

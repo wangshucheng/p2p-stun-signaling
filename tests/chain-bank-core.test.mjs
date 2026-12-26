@@ -135,7 +135,7 @@ test('bindKey + faucet: welcome once, bad secret 401, daily idempotency per UTC 
   assert.equal(again.balance, '10000');
   assert.equal(bank.ledger.events.length, evBefore + 1);
   // other player cannot steal the same pubkey
-  assert.throws(() => bank.bindKey({ playerId: accounts[1].playerId, playerSecret: accounts[1].playerSecret, chainPubkey: k0.publicKeyHex }), (e) => e.status === 409 || e.code === 'KEY_ALREADY_BOUND');
+  assert.throws(() => bank.bindKey({ playerId: accounts[1].playerId, playerSecret: accounts[1].playerSecret, chainPubkey: k0.publicKeyHex }), (e) => e.code === 'KEY_ALREADY_BOUND');
   // faucet: unbound rejected
   assert.throws(() => bank.claimDailyFaucet(accounts[1].playerId), (e) => e.code === 'PLAYER_KEY_NOT_BOUND');
   const f1 = bank.claimDailyFaucet(accounts[0].playerId);

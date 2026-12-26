@@ -16,8 +16,8 @@ import { makeTmpDir, makeClock, makeIdentities, makeBank, minerKeys, chainKeyPai
 
 const SECRET = 'test-secret-chain-bank-0123456789';
 
-async function boot(t, overrides = {}) {
-  const dir = makeTmpDir(t, 'p2p-chain-bank-http-');
+async function boot(t, overrides = {}, existingDir = null) {
+  const dir = existingDir || makeTmpDir(t, 'p2p-chain-bank-http-');
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
@@ -31,9 +31,11 @@ async function boot(t, overrides = {}) {
   const app = createApp(cfg, { logger: silentLogger });
   const addr = await listen(app);
   const base = `http://127.0.0.1:${addr.port}`;
-  t.after(async () => { await app.close(); });
+  let closed = false;
+  const closeOnce = async () => { if (closed) return; closed = true; await app.close(); };
+  t.after(closeOnce);
   const call = (method, pathname, opts) => httpCall(base, method, pathname, opts);
-  return { app, base, dir, call };
+  return { app, base, dir, call, closeOnce };
 }
 
 async function httpCall(base, method, pathname, { token, body, rawBody, headers } = {}) {
@@ -394,3 +396,361 @@ test('room broadcast messages: chain-bank lifecycle notifications are lightweigh
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+async function createRoomWithPeers(call, hostAcc, otherAccs) {
+  const cr = await call('POST', '/api/rooms', { body: { name: hostAcc.name, playerId: hostAcc.playerId, playerSecret: hostAcc.playerSecret, roomName: '链房' + hostAcc.name } });
+  assert.equal(cr.status, 201, JSON.stringify(cr.data));
+  const roomId = cr.data.room.id;
+  const peers = [{ playerId: hostAcc.playerId, peerId: cr.data.peerId, token: cr.data.token, name: hostAcc.name, secret: hostAcc.playerSecret, spectator: false }];
+  for (const o of otherAccs) {
+    const jr = await call('POST', `/api/rooms/${roomId}/join`, { body: { name: o.name, playerId: o.playerId, playerSecret: o.playerSecret, spectator: !!o.spectator } });
+    assert.equal(jr.status, 200, JSON.stringify(jr.data));
+    peers.push({ playerId: o.playerId, peerId: jr.data.peerId, token: jr.data.token, name: o.name, secret: o.playerSecret, spectator: !!o.spectator });
+  }
+  return { roomId, peers, tokenByPeer: new Map(peers.map((p) => [p.peerId, p.token])), host: peers[0] };
+}
+
+async function registerChainKeyHttp(call, acc, chainKey) {
+  const r = await call('POST', '/api/chain/bank/register-key', {
+    token: acc.token,
+    body: { playerId: acc.playerId, playerSecret: acc.secret || acc.playerSecret, chainPubkey: chainKey.publicKeyHex },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  return r.data;
+}
+
+test('HTTP multi-R/N flows (R=1,N=3 and R=2,N=4), in-flight rebind 409, KEY_ALREADY_BOUND 409, manual /activate, restart view', async (t) => {
+  const env = await boot(t, { rateLimit: { enabled: false }, chainBank: { rebindCooldownMs: 1 } });
+  const { call } = env;
+  const saved = new Map();
+
+  for (let ci = 0; ci < 2; ci += 1) {
+    const [R, N] = ci === 0 ? [1, 3] : [2, 4];
+    const others = [];
+    for (let i = 0; i < R - 1; i += 1) {
+      const h = await newIdentity(call, `房${ci}人类${i}`);
+      others.push({ ...h, secret: h.playerSecret, spectator: false });
+    }
+    for (let i = 0; i < 4 - R; i += 1) {
+      const s = await newIdentity(call, `房${ci}观战${i}`);
+      others.push({ ...s, secret: s.playerSecret, spectator: true });
+    }
+    const hostAcc = (await newIdentity(call, `房${ci}房主`));
+    const hostWithSecret = { ...hostAcc, secret: hostAcc.playerSecret };
+    const ctx = await createRoomWithPeers(call, hostWithSecret, others);
+    ctx.host.secret = hostAcc.playerSecret;
+    const byPlayerId = new Map(ctx.peers.map((p) => [p.playerId, p]));
+    const host = byPlayerId.get(ctx.host.playerId);
+
+    const nonSpec = ctx.peers.filter((p) => !p.spectator);
+    assert.equal(nonSpec.length, R);
+    const seatPlayerIds = [ctx.host.playerId, ...nonSpec.slice(1).map((p) => p.playerId).sort()];
+    const chainKeys = seatPlayerIds.map((_, i) => chainKeyPair(600 + ci * 20 + i));
+    for (let i = 0; i < R; i += 1) {
+      const p = byPlayerId.get(seatPlayerIds[i]);
+      const reg = await registerChainKeyHttp(call, p, chainKeys[i]);
+      assert.equal(reg.account.balance, '10000');
+    }
+
+    const req = await call('POST', '/api/chain/bank/session/request', {
+      token: host.token,
+      body: { seatPlayerIds, botCount: N - R, settings: { boardId: 'town', trophiesToWin: 2, minigameEveryRounds: 1 }, profile: 'online' },
+    });
+    assert.equal(req.status, 200, JSON.stringify(req.data));
+    const sid = req.data.sessionIdHex;
+    assert.equal(req.data.status, 'pending');
+    assert.equal(req.data.plan.feePlan.length, R);
+
+    // In-flight session lock: rebindCooldownMs=1 has elapsed (>15ms sleep), so 409 must come from pending session lock.
+    await new Promise((r) => setTimeout(r, 15));
+    const inFlightRebind = await call('POST', '/api/chain/bank/register-key', {
+      token: host.token,
+      body: { playerId: host.playerId, playerSecret: hostAcc.playerSecret, chainPubkey: chainKeyPair(980 + ci).publicKeyHex },
+    });
+    assert.equal(inFlightRebind.status, 409, `in-flight rebind must be HTTP 409 (got ${inFlightRebind.status} ${JSON.stringify(inFlightRebind.data)})`);
+    assert.equal(inFlightRebind.data.error.code, 'KEY_REBIND_BLOCKED');
+    const accAfterRebind = await call('GET', `/api/chain/bank/account?playerId=${encodeURIComponent(host.playerId)}`);
+    assert.equal(accAfterRebind.data.chainPubkey, chainKeys[0].publicKeyHex, 'rejected in-flight rebind leaves original binding intact');
+
+    // Binding a pubkey already owned by another playerId is HTTP 409 KEY_ALREADY_BOUND.
+    const thief = ctx.peers.find((p) => p.playerId !== host.playerId);
+    const steal = await call('POST', '/api/chain/bank/register-key', {
+      token: thief.token,
+      body: { playerId: thief.playerId, playerSecret: thief.secret, chainPubkey: chainKeys[0].publicKeyHex },
+    });
+    assert.equal(steal.status, 409, JSON.stringify(steal.data));
+    assert.equal(steal.data.error.code, 'KEY_ALREADY_BOUND');
+
+    // Non-host /session/request rejected 403.
+    const nonHostReq = await call('POST', '/api/chain/bank/session/request', {
+      token: ctx.peers[1].token,
+      body: { seatPlayerIds, botCount: N - R },
+    });
+    assert.equal(nonHostReq.status, 403);
+    assert.equal(nonHostReq.data.error.code, 'NOT_HOST');
+
+    // Manual /activate route before readiness returns ready:false without activating.
+    const actEarly = await call('POST', `/api/chain/bank/session/${sid}/activate`, { token: host.token, body: {} });
+    assert.equal(actEarly.status, 200, JSON.stringify(actEarly.data));
+    assert.equal(actEarly.data.ok, true);
+    assert.equal(actEarly.data.activated, false);
+    assert.equal(actEarly.data.ready, false);
+    // Pre-activation /settle rejected 409 BAD_STATUS.
+    const settlePending = await call('POST', `/api/chain/bank/session/${sid}/settle`, {
+      token: host.token, body: { endBlock: '00'.repeat(96), rewards: [], blocks: [] },
+    });
+    assert.equal(settlePending.status, 409);
+    assert.equal(settlePending.data.error.code, 'BAD_STATUS');
+
+    // miner-key: non-owner token rejected; each slot owner accepted.
+    const mk = minerKeys(300 + ci * 20);
+    const slot0 = req.data.minerSlots[0];
+    const nonOwner = ctx.peers.find((p) => p.peerId !== slot0.ownerPeerId);
+    const badMiner = await call('POST', `/api/chain/bank/session/${sid}/miner-key`, {
+      token: nonOwner.token, body: { minerId: slot0.id, pubkeyHex: mk[slot0.id].publicKeyHex },
+    });
+    assert.equal(badMiner.status, 403);
+    assert.equal(badMiner.data.error.code, 'NOT_SLOT_OWNER');
+    for (const slot of req.data.minerSlots) {
+      const r = await call('POST', `/api/chain/bank/session/${sid}/miner-key`, {
+        token: ctx.tokenByPeer.get(slot.ownerPeerId), body: { minerId: slot.id, pubkeyHex: mk[slot.id].publicKeyHex },
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      assert.equal(r.data.submitted, true);
+    }
+    const actNoFees = await call('POST', `/api/chain/bank/session/${sid}/activate`, { token: host.token, body: {} });
+    assert.equal(actNoFees.data.ready, false);
+    assert.equal(actNoFees.data.activated, false);
+
+    // submit-fee: wrong pid 403; bad signature rejected pre-WAL.
+    const feePlan = req.data.plan.feePlan;
+    const keyByPid = feePlan.map((f) => chainKeys.find((k) => k.publicKeyHex === f.pubkeyHex));
+    const pid0Hex = signFeeHex(keyByPid[0], sid, 0, feePlan[0].kind, feePlan[0].amount, feePlan[0].nonce);
+    const otherPidAcc = ctx.peers.find((p) => p.playerId !== seatPlayerIds[0]);
+    const wrongPidFee = await call('POST', `/api/chain/bank/session/${sid}/submit-fee`, {
+      token: otherPidAcc.token, body: { pid: 0, feeRecordHex: pid0Hex },
+    });
+    assert.equal(wrongPidFee.status, 403);
+    assert.equal(wrongPidFee.data.error.code, 'FEE_PID_NOT_YOURS');
+
+    const evBeforeBadFee = env.app.chainBank.ledger.events.length;
+    const lastByte = parseInt(pid0Hex.slice(-2), 16) ^ 0x01;
+    const badSigHex = pid0Hex.slice(0, -2) + lastByte.toString(16).padStart(2, '0');
+    const badSigFee = await call('POST', `/api/chain/bank/session/${sid}/submit-fee`, {
+      token: byPlayerId.get(seatPlayerIds[0]).token, body: { pid: 0, feeRecordHex: badSigHex },
+    });
+    assert.ok(badSigFee.status >= 400 && badSigFee.status < 500, `bad fee signature must 4xx (got ${badSigFee.status})`);
+    assert.equal(env.app.chainBank.ledger.events.length, evBeforeBadFee, 'rejected bad signature fee must not append WAL events');
+
+    let lastFee = null;
+    for (let pid = 0; pid < R; pid += 1) {
+      const f = feePlan[pid];
+      const hex = signFeeHex(keyByPid[pid], sid, pid, f.kind, f.amount, f.nonce);
+      lastFee = await call('POST', `/api/chain/bank/session/${sid}/submit-fee`, {
+        token: byPlayerId.get(seatPlayerIds[pid]).token, body: { pid, feeRecordHex: hex },
+      });
+      assert.equal(lastFee.status, 200, JSON.stringify(lastFee.data));
+    }
+    assert.equal(lastFee.data.activated, true);
+
+    // Manual /activate after auto-activation is idempotent.
+    const actDup = await call('POST', `/api/chain/bank/session/${sid}/activate`, { token: host.token, body: {} });
+    assert.equal(actDup.status, 200);
+    assert.equal(actDup.data.activated, true);
+    assert.equal(actDup.data.duplicate, true);
+
+    const g = await call('GET', `/api/chain/bank/session/${sid}`);
+    assert.equal(g.status, 200);
+    assert.equal(g.data.status, 'active');
+    assert.equal(g.data.session.status, 'active');
+    assert.equal(g.data.genesis.players.length, R);
+    assert.equal(g.data.genesis.miners.length, 4);
+    const ps = deserializePartyState(hexToBytes(g.data.genesis.initialStateHex));
+    assert.equal(ps.core.players.length, N, `R=${R}, N=${N} board state seat count`);
+    assert.ok(ps.core.players.slice(0, R).every((p) => !p.isBot), 'first R board seats are humans');
+    assert.ok(ps.core.players.slice(R).every((p) => p.isBot), 'remaining N-R board seats are bots');
+    assert.equal(g.data.session.playerPool, String(50 * R));
+
+    assert.equal((await call('GET', '/api/chain/bank/my-account', { token: host.token })).data.balance, '9940');
+    for (let i = 1; i < R; i += 1) {
+      assert.equal((await call('GET', '/api/chain/bank/my-account', { token: byPlayerId.get(seatPlayerIds[i]).token })).data.balance, '9950');
+    }
+    saved.set(sid, {
+      roomId: ctx.roomId, genesis: g.data.genesis, plan: g.data.plan,
+      genesisPreimageHex: g.data.genesisPreimageHex, genesisHashHex: g.data.genesisHashHex,
+    });
+  }
+
+  // Simulated server restart: close app1, boot app2 on same WAL/identity/ladder/treasury files, compare session view.
+  await env.closeOnce();
+  const env2 = await boot(t, { rateLimit: { enabled: false }, chainBank: { rebindCooldownMs: 1 } }, env.dir);
+  try {
+    for (const [sid, snap] of saved) {
+      const g = await env2.call('GET', `/api/chain/bank/session/${sid}`);
+      assert.equal(g.status, 200);
+      assert.equal(g.data.status, 'active');
+      assert.deepEqual(g.data.genesis, snap.genesis, 'restart GET /session returns identical genesis');
+      assert.deepEqual(g.data.plan, snap.plan, 'restart GET /session returns identical plan');
+      assert.equal(g.data.genesisPreimageHex, snap.genesisPreimageHex);
+      assert.equal(g.data.genesisHashHex, snap.genesisHashHex);
+      const act = await env2.call('GET', `/api/chain/bank/active-session?roomId=${encodeURIComponent(snap.roomId)}`);
+      assert.equal(act.status, 200);
+      assert.equal(act.data.session.sessionIdHex, sid);
+      assert.equal(act.data.session.status, 'active');
+    }
+  } finally {
+    await env2.closeOnce();
+  }
+});
+
+test('HTTP continuation routes: /sync-blocks, /continue-prepare, phase=continue miner-key, non-host 403 and /continue', async (t) => {
+  const env = await boot(t, { rateLimit: { enabled: false }, chainBank: { continueMinIdleMs: 15000 } });
+  const { call, app } = env;
+  const h0 = await newIdentity(call, '续房主');
+  const h1 = await newIdentity(call, '续玩家');
+  const sp1 = await newIdentity(call, '续观1');
+  const sp2 = await newIdentity(call, '续观2');
+  const ctx = await createRoomWithPeers(call, { ...h0, secret: h0.playerSecret }, [
+    { ...h1, secret: h1.playerSecret, spectator: false },
+    { ...sp1, secret: sp1.playerSecret, spectator: true },
+    { ...sp2, secret: sp2.playerSecret, spectator: true },
+  ]);
+  const seatPlayerIds = [h0.playerId, h1.playerId];
+  const hostPeer = ctx.peers.find((p) => p.playerId === h0.playerId);
+  const guestPeer = ctx.peers.find((p) => p.playerId === h1.playerId);
+  const hostToken = hostPeer.token;
+  const guestToken = guestPeer.token;
+
+  const ck0 = chainKeyPair(710);
+  const ck1 = chainKeyPair(711);
+  await registerChainKeyHttp(call, { playerId: hostPeer.playerId, secret: h0.playerSecret, token: hostToken }, ck0);
+  await registerChainKeyHttp(call, { playerId: guestPeer.playerId, secret: h1.playerSecret, token: guestToken }, ck1);
+
+  const req = await call('POST', '/api/chain/bank/session/request', {
+    token: hostToken, body: { seatPlayerIds, botCount: 0, settings: { trophiesToWin: 1 }, profile: 'online' },
+  });
+  assert.equal(req.status, 200, JSON.stringify(req.data));
+  const sid = req.data.sessionIdHex;
+  const mk = minerKeys(60);
+  for (const slot of req.data.minerSlots) {
+    const r = await call('POST', `/api/chain/bank/session/${sid}/miner-key`, {
+      token: ctx.tokenByPeer.get(slot.ownerPeerId), body: { minerId: slot.id, pubkeyHex: mk[slot.id].publicKeyHex },
+    });
+    assert.equal(r.status, 200);
+  }
+  const feePlan = req.data.plan.feePlan;
+  for (let pid = 0; pid < feePlan.length; pid += 1) {
+    const f = feePlan[pid];
+    const ck = chainKeysByPk([ck0, ck1], f.pubkeyHex);
+    const r = await call('POST', `/api/chain/bank/session/${sid}/submit-fee`, {
+      token: ctx.tokenByPeer.get(peerForPid(ctx.peers, seatPlayerIds[pid]).peerId),
+      body: { pid, feeRecordHex: signFeeHex(ck, sid, pid, f.kind, f.amount, f.nonce) },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    if (pid === feePlan.length - 1) assert.equal(r.data.activated, true);
+  }
+
+  const bank = app.chainBank;
+  let fakeNow = bank.chainBankStartedAtMs + 1000;
+  bank.now = () => fakeNow;
+  const session = bank.ledger.sessions.get(sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: mk });
+  assert.ok(chain.blocks.length >= 12, `chain has >=12 blocks (got ${chain.blocks.length})`);
+
+  // Multi-client /sync-blocks plus forged block rejected from prefix.
+  const s1 = await call('POST', `/api/chain/bank/session/${sid}/sync-blocks`, { token: hostToken, body: { blocks: chain.blocks.slice(0, 6) } });
+  assert.equal(s1.status, 200, JSON.stringify(s1.data));
+  assert.equal(s1.data.accepted, 6);
+  assert.equal(s1.data.nextEpoch, 6);
+
+  const forged = { ...chain.blocks[6], payloadsHex: [...chain.blocks[6].payloadsHex] };
+  const fb = hexToBytes(forged.payloadsHex[0]);
+  fb[fb.length - 1] ^= 0x7f;
+  forged.payloadsHex[0] = bytesToHex(fb);
+  const badSync = await call('POST', `/api/chain/bank/session/${sid}/sync-blocks`, { token: guestToken, body: { blocks: [forged] } });
+  assert.equal(badSync.status, 200);
+  assert.equal(badSync.data.accepted, 0, 'forged newStateRoot/payload block is rejected from verified prefix');
+  assert.equal(badSync.data.nextEpoch, 6);
+
+  const s2 = await call('POST', `/api/chain/bank/session/${sid}/sync-blocks`, { token: guestToken, body: { blocks: chain.blocks.slice(6, 12) } });
+  assert.equal(s2.status, 200);
+  assert.equal(s2.data.accepted, 6);
+  assert.equal(s2.data.nextEpoch, 12);
+  const gotBlocks = await call('GET', `/api/chain/bank/session/${sid}/blocks?fromEpoch=0`);
+  assert.equal(gotBlocks.data.nextEpoch, 12);
+  assert.equal(gotBlocks.data.blocks.length, 12);
+
+  // Non-host /continue-prepare and /continue both rejected 403 NOT_HOST.
+  const prepNonHost = await call('POST', `/api/chain/bank/session/${sid}/continue-prepare`, { token: guestToken, body: {} });
+  assert.equal(prepNonHost.status, 403);
+  assert.equal(prepNonHost.data.error.code, 'NOT_HOST');
+  const contNonHost = await call('POST', `/api/chain/bank/session/${sid}/continue`, { token: guestToken, body: {} });
+  assert.equal(contNonHost.status, 403);
+  assert.equal(contNonHost.data.error.code, 'NOT_HOST');
+
+  const prep = await call('POST', `/api/chain/bank/session/${sid}/continue-prepare`, { token: hostToken, body: {} });
+  assert.equal(prep.status, 200, JSON.stringify(prep.data));
+  assert.equal(prep.data.ok, true);
+  assert.equal(prep.data.minerSlots.length, 4);
+
+  const contNotReady = await call('POST', `/api/chain/bank/session/${sid}/continue`, { token: hostToken, body: {} });
+  assert.equal(contNotReady.status, 409);
+  assert.equal(contNotReady.data.error.code, 'CONTINUE_PLAN_NOT_READY');
+
+  // phase=continue miner keys via HTTP: non-owner rejected, slot owner accepted.
+  const nk = minerKeys(90);
+  const firstSlot = prep.data.minerSlots[0];
+  const notOwner = prep.data.minerSlots.find((s) => s.ownerPeerId !== firstSlot.ownerPeerId);
+  const contWrongOwner = await call('POST', `/api/chain/bank/session/${sid}/miner-key`, {
+    token: ctx.tokenByPeer.get(notOwner.ownerPeerId),
+    body: { minerId: firstSlot.id, pubkeyHex: nk[firstSlot.id].publicKeyHex, phase: 'continue' },
+  });
+  assert.equal(contWrongOwner.status, 403);
+  assert.equal(contWrongOwner.data.error.code, 'NOT_SLOT_OWNER');
+
+  let lastKeySub = null;
+  for (const slot of prep.data.minerSlots) {
+    lastKeySub = await call('POST', `/api/chain/bank/session/${sid}/miner-key`, {
+      token: ctx.tokenByPeer.get(slot.ownerPeerId),
+      body: { minerId: slot.id, pubkeyHex: nk[slot.id].publicKeyHex, phase: 'continue' },
+    });
+    assert.equal(lastKeySub.status, 200, JSON.stringify(lastKeySub.data));
+    assert.equal(lastKeySub.data.submitted, true);
+  }
+  assert.equal(lastKeySub.data.ready, true);
+
+  fakeNow += 30000; // exceed continueMinIdleMs without real sleeping
+  const cont = await call('POST', `/api/chain/bank/session/${sid}/continue`, { token: hostToken, body: {} });
+  assert.equal(cont.status, 200, JSON.stringify(cont.data));
+  assert.equal(cont.data.ok, true);
+  assert.equal(cont.data.oldSessionIdHex, sid);
+  const newSid = cont.data.sessionIdHex;
+  assert.match(newSid, /^[0-9a-f]{32}$/);
+  assert.notEqual(newSid, sid);
+  assert.equal(cont.data.session.status, 'active');
+
+  const oldView = await call('GET', `/api/chain/bank/session/${sid}`);
+  assert.equal(oldView.data.session.status, 'continued');
+  assert.equal(oldView.data.session.continuedToSessionId, newSid);
+
+  const newView = await call('GET', `/api/chain/bank/session/${newSid}`);
+  assert.equal(newView.data.session.status, 'active');
+  assert.ok(newView.data.genesis);
+  assert.deepEqual(newView.data.genesis.miners.map((m) => m.pubkeyHex), [0, 1, 2, 3].map((id) => nk[id].publicKeyHex));
+
+  const room = app.rooms.getRoom(ctx.roomId);
+  const continuedMsgs = room.history.filter((m) => m.type === 'chain-bank' && m.data && m.data.subtype === 'continued');
+  assert.ok(continuedMsgs.length >= 1, 'room history contains continued chain-bank broadcast');
+  assert.equal(continuedMsgs[continuedMsgs.length - 1].data.sessionIdHex, newSid);
+  assert.equal(continuedMsgs[continuedMsgs.length - 1].data.oldSessionIdHex, sid);
+  assert.ok(Buffer.byteLength(JSON.stringify(continuedMsgs[continuedMsgs.length - 1].data)) < 1024, 'continued broadcast stays lightweight');
+});
+
+function chainKeysByPk(keys, pubkeyHex) {
+  const k = keys.find((x) => x.publicKeyHex === pubkeyHex);
+  if (!k) throw new Error('chain key not found for pubkey ' + pubkeyHex);
+  return k;
+}
+
+function peerForPid(peers, playerId) {
+  return peers.find((p) => p.playerId === playerId);
+}

@@ -276,3 +276,75 @@ test('settleSession with decoded object EndBlock re-encodes identical 99B bytes 
   const reloaded = new LedgerService({ walPath: f.walPath });
   assert.equal(reloaded.sessions.get(f.sessionIdHex).settledAtMs, 123456, 'settledAtMs survives WAL replay');
 });
+
+test('activateSession party R=1,2,3,8 atomic debit matrix and pre-commit rejections keep balances/state untouched', (t) => {
+  const snapLedger = (f) => ({
+    events: f.ledger.events.length,
+    balances: [...f.ledger.accounts.entries()].map(([k, a]) => `${k}:${a.balance}:${a.staked}`).sort(),
+    sessionStatus: f.ledger.sessions.get(f.sessionIdHex).status,
+    pool: f.ledger.sessions.get(f.sessionIdHex).playerPool.toString(),
+  });
+
+  for (const R of [1, 2, 3, 8]) {
+    const sid = (R * 16).toString(16).padStart(2, '0').repeat(16);
+    const f = makePartyFixture(t, { R, N: Math.max(2, R), autoActivate: false, sessionIdHex: sid });
+    // requestSession alone never debits escrow.
+    for (const k of f.players) assert.equal(f.ledger.getAccount(k.publicKeyHex).balance, 500n, `R=${R} pending balances untouched`);
+    assert.equal(f.ledger.getAccount(f.funder.publicKeyHex).balance, f.initialMint);
+    assert.equal(f.ledger.sessions.get(sid).status, 'pending');
+
+    const baseArgs = () => ({
+      players: f.feeRecords.map((rec, pid) => ({ playerId: pid, pubkey: f.players[pid].publicKeyHex, feeRecord: { ...rec } })),
+      miners: f.miners.map((m) => ({ ...m })),
+      params: { ...f.params },
+      genesisHash: f.genesisHash,
+      initialStateRoot: f.initialStateRootHex,
+      initialStateHex: f.initialStateHex,
+      nowMs: 1000,
+    });
+    const badSign = (pid) => signFeeRecord({
+      sessionId: hexToBytes(sid), pubkey: f.players[pid].publicKey, playerId: pid, kind: pid === 0 ? 0 : 1,
+      amount: pid === 0 ? f.feeCreate + f.stake : f.stake, nonce: f.nonces[pid],
+    }, (m) => signBytes(kp(99).privateKey, m));
+
+    const rejectCases = [
+      ['wrong kind', (a) => { a.players[0].feeRecord = { ...f.feeRecords[0], kind: 1 }; }],
+      ['wrong amount', (a) => { a.players[0].feeRecord = { ...f.feeRecords[0], amount: f.feeRecords[0].amount + 1n }; }],
+      ['wrong nonce', (a) => { a.players[0].feeRecord = { ...f.feeRecords[0], nonce: f.feeRecords[0].nonce + 1 }; }],
+      ['forged signature', (a) => { a.players[0].feeRecord = badSign(0); }],
+      ['initialStateHex root mismatch', (a) => { a.initialStateRoot = 'ee'.repeat(32); }],
+      ['miner key overlaps player key', (a) => { a.miners[0].pubkey = f.players[0].publicKeyHex; }],
+      ...(R >= 2 ? [
+        ['duplicate player pubkey', (a) => { a.players[1].pubkey = a.players[0].pubkey; }],
+        ['substituted non-planned pubkey', (a) => { const other = kp(90 + R); a.players[R - 1].pubkey = other.publicKeyHex; a.players[R - 1].feeRecord = signFeeRecord({ sessionId: hexToBytes(sid), pubkey: other.publicKey, playerId: R - 1, kind: 1, amount: f.stake, nonce: f.nonces[R - 1] }, (m) => signBytes(other.privateKey, m)); }],
+      ] : []),
+    ];
+    for (const [label, mut] of rejectCases) {
+      const before = snapLedger(f);
+      const args = baseArgs();
+      mut(args);
+      assert.throws(() => f.ledger.activateSession(sid, args), undefined, `R=${R} must reject ${label}`);
+      assert.deepEqual(snapLedger(f), before, `R=${R} rejection (${label}) must leave events/balances/session untouched`);
+    }
+
+    const res = f.ledger.activateSession(sid, baseArgs());
+    assert.equal(res.ok, true);
+    const s = f.ledger.sessions.get(sid);
+    assert.equal(s.status, 'active');
+    assert.equal(s.playerPool, 50n * BigInt(R));
+    assert.equal(s.playerPoolInitial, 50n * BigInt(R));
+    assert.equal(s.feesCollected, 10n, `R=${R} only host feeCreate collected as platform fee`);
+    assert.equal(f.ledger.getAccount(f.players[0].publicKeyHex).balance, 500n - 60n, `R=${R} host debited feeCreate+stake`);
+    for (let i = 1; i < R; i += 1) {
+      assert.equal(f.ledger.getAccount(f.players[i].publicKeyHex).balance, 500n - 50n, `R=${R} player ${i} debited stake only`);
+    }
+    assert.equal(f.ledger.getAccount(f.funder.publicKeyHex).balance, f.initialMint - 4800n, `R=${R} funder debited rewardBudget`);
+    assert.equal(totalLedgerValueV4(f.ledger), f.initialTotal, `R=${R} total ledger value conserved`);
+
+    const reloaded = new LedgerService({ walPath: f.walPath });
+    assert.equal(reloaded.sessions.get(sid).playerPool, 50n * BigInt(R));
+    assert.equal(reloaded.getAccount(f.players[0].publicKeyHex).balance, 440n);
+    for (let i = 1; i < R; i += 1) assert.equal(reloaded.getAccount(f.players[i].publicKeyHex).balance, 450n);
+    assert.equal(totalLedgerValueV4(reloaded), f.initialTotal, `R=${R} WAL reload conserves total value`);
+  }
+});
