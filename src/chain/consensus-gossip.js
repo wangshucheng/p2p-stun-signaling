@@ -61,6 +61,15 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
 
+    if (isCurrent && this._canonPool && this._canonPool.epoch === this.epoch) {
+      const prevRaw = this._canonPool.commits[tx.playerId];
+      let keep = !prevRaw;
+      if (prevRaw) {
+        try { keep = cmpBytes32(tx.commit, decodeTxCommit(prevRaw).commit) < 0; } catch { keep = true; }
+      }
+      if (keep) this._canonPool.commits[tx.playerId] = bytes.slice();
+    }
+
     this._broadcastCanonTx(bytes, tx.commit, 'c');
 
     if (isNext) {
@@ -125,6 +134,17 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
 
     const actualCommit = computeCommitHash(this.sessionId, tx.epoch, tx.playerId, tx.payload, tx.nonce);
+    if (isCurrent && this._canonPool && this._canonPool.epoch === this.epoch) {
+      const prevRaw = this._canonPool.reveals[tx.playerId];
+      let keep = !prevRaw;
+      if (prevRaw) {
+        try {
+          const prev = decodeTxReveal(prevRaw);
+          keep = cmpBytes32(actualCommit, computeCommitHash(this.sessionId, tx.epoch, tx.playerId, prev.payload, prev.nonce)) < 0;
+        } catch { keep = true; }
+      }
+      if (keep) this._canonPool.reveals[tx.playerId] = bytes.slice();
+    }
     this._broadcastCanonTx(bytes, actualCommit, 'r');
 
     if (isNext) {

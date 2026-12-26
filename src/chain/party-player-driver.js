@@ -13,10 +13,11 @@ import { signBytes } from './keys-pure.js';
 import { computeCommitHash, signTxCommit, signTxReveal } from './protocol.js';
 
 /**
- * Retries of the same frozen commit/reveal pair continue on a bounded retryWindowMs budget
- * (default covers all maxView+1 propose/vote timeout rounds) until the epoch confirms, rather
- * than stopping at wcMs — so miners whose CommitWindow opens late (page reload/catch-up skew)
- * still receive every player's frozen commit and reveal instead of deadlocking on emptyCommit.
+ * Retries of the same frozen commit/reveal pair continue while the epoch stays unconfirmed
+ * (until chainClient.nextEpoch advances, a finished block is observed, or an optional explicit
+ * retryWindowMs / maxCommitSends / maxRevealSends cap is hit). Miners whose CommitWindow opens
+ * late (page reload / quorum pause / catch-up skew) still receive every player's frozen commit
+ * and reveal instead of deadlocking on emptyCommit after an arbitrary wall-clock cutoff.
  *
  * @param {{ sessionId: Uint8Array, epoch: number, playerId: number, payloadBytes: Uint8Array, seed: Uint8Array, nonce16?: Uint8Array|null }} args
  * @returns {{ nonce: Uint8Array, commit32: Uint8Array, commitTxBytes: Uint8Array, revealTxBytes: Uint8Array }}
@@ -46,17 +47,18 @@ export function computePartyTxPair({ sessionId, epoch, playerId, payloadBytes, s
  *   sendTx: (txBytes: Uint8Array, kind: 'commit' | 'reveal', meta: { epoch: number, playerId: number }) => void,
  *   params: { wcMs: number, wrMs?: number, k?: number },
  *   retryIntervalMs?: number,
+ *   revealIntervalMs?: number,
  *   retryWindowMs?: number | null,
- *   maxCommitSends?: number,
+ *   maxCommitSends?: number | null,
  *   revealDelayMs?: number | null,
- *   maxRevealSends?: number,
+ *   maxRevealSends?: number | null,
  * }} PartyPlayerDriverOptions
  */
 export class PartyPlayerDriver {
   /** @param {PartyPlayerDriverOptions} options */
   constructor({
     pid, seed, chainClient, buildPayload, sendTx, params,
-    retryIntervalMs = 45, retryWindowMs = null, maxCommitSends = 64, revealDelayMs = null, maxRevealSends = 64,
+    retryIntervalMs = 60, revealIntervalMs = 90, retryWindowMs = null, maxCommitSends = null, revealDelayMs = null, maxRevealSends = null,
   }) {
     this.pid = pid;
     this.seed = seed;
@@ -64,17 +66,13 @@ export class PartyPlayerDriver {
     this.buildPayload = buildPayload;
     this.sendTx = sendTx;
     this.params = params;
-    this.retryIntervalMs = retryIntervalMs;
-    const wc = Number(params && params.wcMs) || 0;
-    const proposeMs = Number(params && params.proposeTimeoutMs) || 300;
-    const voteMs = Number(params && params.voteTimeoutMs) || 300;
-    const maxView = params && Number.isInteger(params.maxView) && params.maxView >= 0 ? params.maxView : 3;
-    const computedWindow = Math.max(wc * 2, (maxView + 1) * (proposeMs + voteMs));
+    this.retryIntervalMs = Number.isFinite(Number(retryIntervalMs)) && Number(retryIntervalMs) > 0 ? Number(retryIntervalMs) : 60;
+    this.revealIntervalMs = Number.isFinite(Number(revealIntervalMs)) && Number(revealIntervalMs) >= 10 ? Number(revealIntervalMs) : 90;
     this.retryWindowMs = Number.isFinite(Number(retryWindowMs)) && Number(retryWindowMs) > 0
-      ? Math.trunc(Number(retryWindowMs)) : computedWindow;
-    this.maxCommitSends = maxCommitSends;
+      ? Math.trunc(Number(retryWindowMs)) : Infinity;
+    this.maxCommitSends = Number.isFinite(Number(maxCommitSends)) && Number(maxCommitSends) > 0 ? Number(maxCommitSends) : null;
     this.revealDelayMs = revealDelayMs;
-    this.maxRevealSends = maxRevealSends;
+    this.maxRevealSends = Number.isFinite(Number(maxRevealSends)) && Number(maxRevealSends) > 0 ? Number(maxRevealSends) : null;
     /** @type {any[]} */
     this.pendingBoardOps = [];
     /** @type {Array<{ atMs: number, mask: number }>} */
@@ -158,7 +156,7 @@ export class PartyPlayerDriver {
     if (!pair) return;
     const wcMs = Number(this.params && this.params.wcMs) || 0;
     if (nowMs - this._commitFirstAt < this.retryWindowMs
-      && this._commitSends < this.maxCommitSends
+      && (this.maxCommitSends === null || this._commitSends < this.maxCommitSends)
       && (this._lastCommitAt === null || nowMs - this._lastCommitAt >= this.retryIntervalMs)) {
       this.sendTx(pair.commitTxBytes.slice(), 'commit', { epoch, playerId: this.pid });
       this._commitSends += 1;
@@ -168,8 +166,8 @@ export class PartyPlayerDriver {
       ? this.revealDelayMs
       : Math.max(30, Math.round(wcMs * 0.55));
     if (nowMs - this._commitFirstAt >= revealDelay && nowMs - this._commitFirstAt < this.retryWindowMs
-      && this._revealSends < this.maxRevealSends
-      && (this._lastRevealAt === null || nowMs - this._lastRevealAt >= 60)) {
+      && (this.maxRevealSends === null || this._revealSends < this.maxRevealSends)
+      && (this._lastRevealAt === null || nowMs - this._lastRevealAt >= this.revealIntervalMs)) {
       this.sendTx(pair.revealTxBytes.slice(), 'reveal', { epoch, playerId: this.pid });
       this._revealSends += 1;
       this._lastRevealAt = nowMs;

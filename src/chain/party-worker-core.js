@@ -1371,8 +1371,10 @@ export class PartyWorkerHost {
     if (this._destroyed) return;
     this.localMiners.tick(nowMs);
     if (this.chainClient) {
-      for (const slot of this.players.values()) {
-        if (slot.driver && typeof slot.driver.tick === 'function') slot.driver.tick(nowMs);
+      if (!this.bankSettled) {
+        for (const slot of this.players.values()) {
+          if (slot.driver && typeof slot.driver.tick === 'function') slot.driver.tick(nowMs);
+        }
       }
       const localEnd = this.localMiners.finalEndBlockHex();
       if (localEnd) {

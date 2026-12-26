@@ -309,6 +309,7 @@ export class ConsensusFinalityMixin extends ConsensusGossipMixin {
     const pk = this.minerPubKeys[hb.minerId];
     if (!pk || !this.verify(pk, hb.preimage, hb.sig)) { this.dropped.invalid += 1; return; }
     this.lastSeen.set(hb.minerId, this.now);
+    if (this.pauseViewTimeoutWithoutQuorum) this._hbSeenSinceStart.set(hb.minerId, this.now);
     if (this.phase === PHASE.Genesis && hb.minerId !== this.id) {
       this.genesisSeen.add(hb.minerId);
       return;

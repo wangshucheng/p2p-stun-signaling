@@ -68,6 +68,7 @@ test('driver timing: commit cadence, reveal after revealDelay, explicit count ca
     buildPayload: (epoch) => ({ payloadBytes: utf8(`p-${epoch}`), takenOps: [] }),
     sendTx: (bytes, kind, meta) => sent.push({ bytes: new Uint8Array(bytes), kind, meta }),
     params: { wcMs: 100, wrMs: 60, k: 4 },
+    retryIntervalMs: 45,
     maxCommitSends: 2,
     maxRevealSends: 3,
   });
@@ -100,26 +101,42 @@ test('driver timing: commit cadence, reveal after revealDelay, explicit count ca
   driver.tick(900);
   assert.equal(sent.filter((s) => s.kind === 'reveal').length, 3, 'reveal cap holds');
 
-  // Default driver keeps re-sending frozen commit/reveal past wcMs until bounded retryWindowMs, then stops.
+  // Default driver keeps re-sending frozen commit/reveal while epoch stays unconfirmed (no arbitrary short cutoff).
+  const lateChain = makeStubChain();
   const lateSent = [];
   const lateDriver = new PartyPlayerDriver({
     pid: 1,
     seed: new Uint8Array(32).fill(6),
-    chainClient: makeStubChain(),
+    chainClient: lateChain,
     buildPayload: (epoch) => ({ payloadBytes: utf8(`late-${epoch}`), takenOps: [] }),
-    sendTx: (bytes, kind) => lateSent.push(kind),
+    sendTx: (bytes, kind) => lateSent.push({ kind, bytes: new Uint8Array(bytes) }),
     params: { wcMs: 80, wrMs: 80, k: 4, proposeTimeoutMs: 100, voteTimeoutMs: 100, maxView: 3 },
   });
-  for (let t = 0; t <= 300; t += 20) lateDriver.tick(t); // well past wcMs=80, still inside retryWindowMs (800ms)
-  assert.ok(lateSent.filter((k) => k === 'commit').length > 3, 'commits continue past wcMs to reach late-opening miner windows');
-  assert.ok(lateSent.filter((k) => k === 'reveal').length > 3, 'reveals continue past wcMs to reach late-opening miner windows');
+  for (let t = 0; t <= 6000; t += 25) lateDriver.tick(t); // 6s stall > any fixed 2.4s retryWindowMs
+  const lateCommits = lateSent.filter((s) => s.kind === 'commit');
+  const lateReveals = lateSent.filter((s) => s.kind === 'reveal');
+  assert.ok(lateCommits.length > 10 && lateReveals.length > 10, 'commits/reveals keep flowing while epoch 0 is still unconfirmed');
+  assert.ok(lateSent.some((s, i) => s.kind === 'commit' && i > lateSent.length - 20), 'commits still sent near t=6000ms');
+  for (const c of lateCommits) assert.equal(bytesToHex(c.bytes), bytesToHex(lateCommits[0].bytes), 'all retries byte-identical frozen commit');
+  // Once game finished block is observed, all sends stop immediately.
   lateSent.length = 0;
-  for (let t = 250; t <= 2000; t += 25) lateDriver.tick(t);
-  const countAfterBudget = lateSent.length;
-  assert.ok(countAfterBudget > 0, 'sends occurred inside retryWindowMs');
-  lateSent.length = 0;
-  lateDriver.tick(5000);
-  assert.equal(lateSent.length, 0, 'unconfirmed epoch retries stop after bounded retryWindowMs (no infinite spam)');
+  lateChain.blocks.push({ finished: true });
+  lateDriver.tick(6050);
+  assert.equal(lateDriver.finished, true);
+  assert.equal(lateSent.length, 0, 'no sends after finished block observed');
+  // Also respects explicit finite retryWindowMs override when caller sets one.
+  const winSent = [];
+  const winDriver = new PartyPlayerDriver({
+    pid: 0, seed: new Uint8Array(32).fill(7), chainClient: makeStubChain(),
+    buildPayload: () => ({ payloadBytes: new Uint8Array(0), takenOps: [] }),
+    sendTx: (bytes, kind) => winSent.push(kind),
+    params: { wcMs: 80, k: 4 }, retryWindowMs: 200,
+  });
+  for (let t = 0; t <= 1000; t += 20) winDriver.tick(t);
+  assert.equal(winSent.length > 0, true);
+  winSent.length = 0;
+  winDriver.tick(1500);
+  assert.equal(winSent.length, 0, 'explicit retryWindowMs override still bounds retries');
 });
 
 test('maxCommitSends explicit cap inside open window and stop immediately on epoch advance', () => {

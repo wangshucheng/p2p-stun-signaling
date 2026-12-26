@@ -389,3 +389,165 @@ test('canonical commit/reveal convergence resolves split double-commit and early
     assert.equal(bytesToHex(n.chain[0].stateRoot), bytesToHex(expectedStateRoot), `miner ${n.id} block state root matches canonical payload`);
   }
 });
+
+test('pauseViewTimeoutWithoutQuorum keeps 2-of-4 miners live across long peer outage then resumes after rejoin', () => {
+  const params = partyTestParams({
+    k: 4, wcMs: 60, wrMs: 60, proposeTimeoutMs: 90, voteTimeoutMs: 90, maxView: 3, heartbeatTimeoutMs: 400,
+  });
+  const R = 2;
+  const engine = makeMockNEngine(R, { finishEpoch: 9999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const info = buildPartyGenesis({ R, engine, initialState, params, seedLabel: 'quorum-pause' });
+  const { genesis, playerKeys, minerKeys, sessionId } = info;
+
+  // Controllable bus with simulated offline miner set (messages to/from offline miners dropped, nodes not ticked).
+  const bus = [];
+  const offline = new Set([2, 3]);
+  const mkNode = (i) => new MinerNode({
+    id: i, sign: (m) => nodeSignBytes(minerKeys[i].privateKey, m), verify: verifyBytes,
+    genesis, engine, now: 0,
+    pauseViewTimeoutWithoutQuorum: true,
+    maxFutureCommitBufferEpochs: 64, canonicalCommitConvergence: true, followProposerHeaderImmediately: true,
+    send: (bytes, opts) => {
+      const targets = opts && opts.to !== undefined ? [opts.to] : [0, 1, 2, 3].filter((x) => x !== i);
+      for (const to of targets) bus.push({ from: i, to, bytes: bytes.slice() });
+    },
+  });
+  const nodes = [0, 1, 2, 3].map(mkNode);
+  // Nodes 0 and 1 start alone; 2 and 3 are offline (not started yet, simulating multi-second reload outage).
+  nodes[0].start(0);
+  nodes[1].start(0);
+  let now = 0;
+  const pumpMs = (ms) => {
+    const end = now + ms;
+    while (now < end) {
+      now += 10;
+      // Deliver messages from online to online (online miners keep re-broadcasting commits they hold).
+      let guard = 0;
+      while (bus.length && guard < 20000) {
+        guard += 1;
+        const m = bus.shift();
+        if (offline.has(m.from) || offline.has(m.to)) continue;
+        const target = nodes[m.to];
+        try { target.handleMessage(m.bytes, m.from); } catch { /* ignore */ }
+      }
+      for (const n of nodes) if (!offline.has(n.id)) n.tick(now);
+    }
+  };
+  pumpMs(6000); // 6 seconds with only 2 of 4 miners online — old behavior would burn maxView in ~1s and freeze!
+  for (const i of [0, 1]) {
+    assert.equal(nodes[i].frozenReason, null, `miner ${i} must not audit-freeze during temporary 2-of-4 quorum outage (got ${nodes[i].frozenReason})`);
+    assert.notEqual(nodes[i].phase, PHASE.Done);
+    assert.notEqual(nodes[i].phase, PHASE.FrozenAudit);
+  }
+
+  // Miners 2 and 3 come back online (fresh runtimes after reload) and all 4 participate in epoch 0.
+  offline.clear();
+  nodes[2] = mkNode(2); nodes[3] = mkNode(3);
+  // Re-register bus sender for replaced nodes (bus closures reference index `i` not node object, so works directly).
+  nodes[2].start(now); nodes[3].start(now);
+
+  const step = 20;
+  const end = now + 6000;
+  let payloadDone = new Set();
+  while (now < end && !nodes.every((n) => n.chain.length >= 1)) {
+    // Feed player 0 and player 1 commits/reveals into all live nodes each window tick.
+    const e = 0;
+    for (const pid of [0, 1]) {
+      const payload = Uint8Array.of(20 + pid, 1);
+      const nonce = blake3(utf8(`qp:nonce:${pid}`)).slice(0, 16);
+      const commit = computeCommitHash(sessionId, e, pid, payload, nonce);
+      const c = signTxCommit({ version: PROTOCOL_VERSION, sessionId, epoch: e, playerId: pid, commit }, (m) => nodeSignBytes(playerKeys[pid].privateKey, m));
+      const r = signTxReveal({ version: PROTOCOL_VERSION, sessionId, epoch: e, playerId: pid, payload, nonce }, (m) => nodeSignBytes(playerKeys[pid].privateKey, m));
+      for (const n of nodes) {
+        try { n.handleMessage(c, null); n.handleMessage(r, null); } catch { /* ignore */ }
+      }
+      payloadDone.add(pid);
+    }
+    pumpMs(step);
+  }
+  void payloadDone;
+  const snapDesc = nodes.map((n) => {
+    const ages = [...n.lastSeen.entries()].map(([k, v]) => `${k}:${Math.round(n.now - v)}`).join(',');
+    return `m${n.id}[frz=${n.frozenReason},ph=${n.phase},e=${n.epoch},v=${n.view},L=${n.chain.length},live=${n._liveMinerCountForQuorum()},ages=${ages},inv=${n.dropped.invalid},stale=${n.dropped.stale},faults=${n.faults.length},commits=${n.commits ? n.commits.filter(Boolean).length : -1}]`;
+  }).join(' | ');
+  for (const n of nodes) {
+    assert.equal(n.frozenReason, null, `miner ${n.id} not frozen after quorum returns :: ${snapDesc}`);
+    assert.ok(n.chain.length >= 1, `miner ${n.id} confirmed block 0 after quorum recovery :: ${snapDesc}`);
+  }
+});
+
+test('canonicalCommitConvergence rebuilds proposal roots on view rotation from late current-epoch txs (no fixed 2:2 split freeze)', () => {
+  const params = partyTestParams({
+    k: 4, wcMs: 60, wrMs: 60, proposeTimeoutMs: 90, voteTimeoutMs: 90, maxView: 3, heartbeatTimeoutMs: 400,
+  });
+  const R = 2;
+  const engine = makeMockNEngine(R, { finishEpoch: 9999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const info = buildPartyGenesis({ R, engine, initialState, params, seedLabel: 'canon-pool-rotate' });
+  const { genesis, playerKeys, minerKeys, sessionId } = info;
+
+  const bus = [];
+  const nodes = [0, 1, 2, 3].map((i) => new MinerNode({
+    id: i, sign: (m) => nodeSignBytes(minerKeys[i].privateKey, m), verify: verifyBytes,
+    genesis, engine, now: 0,
+    canonicalCommitConvergence: true, followProposerHeaderImmediately: true,
+    send: (bytes, opts) => {
+      const targets = opts && opts.to !== undefined ? [opts.to] : [0, 1, 2, 3].filter((x) => x !== i);
+      for (const to of targets) bus.push({ from: i, to, bytes: bytes.slice() });
+    },
+  }));
+  for (const n of nodes) n.start(0);
+
+  const txFor = (pid) => {
+    const payload = Uint8Array.of(30 + pid, 2);
+    const nonce = blake3(utf8(`canon-pool:nonce:${pid}`)).slice(0, 16);
+    const commit = computeCommitHash(sessionId, 0, pid, payload, nonce);
+    return {
+      payload,
+      c: signTxCommit({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: pid, commit }, (m) => nodeSignBytes(playerKeys[pid].privateKey, m)),
+      r: signTxReveal({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: pid, payload, nonce }, (m) => nodeSignBytes(playerKeys[pid].privateKey, m)),
+    };
+  };
+  const t0 = txFor(0);
+  const t1 = txFor(1);
+
+  let now = 0;
+  let injectedLateT1 = false;
+  const t1CHex = bytesToHex(t1.c);
+  const t1RHex = bytesToHex(t1.r);
+  const pastWindows = () => nodes.every((n) => n.phase === PHASE.VoteCollect || n.phase === PHASE.AwaitHeader || n.phase === PHASE.Propose);
+  while (now < 5000 && !nodes.every((n) => n.chain.length >= 1 && n.epoch >= 1)) {
+    now += 10;
+    if (!injectedLateT1 && pastWindows()) injectedLateT1 = true;
+    for (const n of nodes) {
+      // Only pid 0's tx reaches miners 2 and 3 during window close (miners 0,1 see both).
+      n.handleMessage(t0.c, null); n.handleMessage(t0.r, null);
+      if (injectedLateT1 || n.id <= 1) { n.handleMessage(t1.c, null); n.handleMessage(t1.r, null); }
+    }
+    let guard = 0;
+    while (bus.length && guard < 20000) {
+      guard += 1;
+      const m = bus.shift();
+      if (!injectedLateT1 && m.to >= 2) {
+        const h = bytesToHex(m.bytes);
+        if (h === t1CHex || h === t1RHex) continue;
+      }
+      try { nodes[m.to].handleMessage(m.bytes, m.from); } catch { /* ignore */ }
+    }
+    for (const n of nodes) n.tick(now);
+  }
+
+  const desc = nodes.map((n) => `m${n.id}[L=${n.chain.length},v=${n.view},e=${n.epoch},frz=${n.frozenReason},rr=${n.lastRejectReason}]`).join(' ');
+  for (const n of nodes) {
+    assert.equal(n.frozenReason, null, `miner ${n.id} must not freeze on transient window close skew :: ${desc}`);
+    assert.ok(n.chain.length >= 1, `miner ${n.id} confirmed epoch 0 after view rotation :: ${desc}`);
+    assert.deepEqual(n.chain[0].payloads[1], t1.payload, `miner ${n.id} block 0 includes late-arriving pid 1 payload :: ${desc}`);
+  }
+  const expectedRoot = engine.execute(engine.deserializeState(genesis.initialState), {
+    epoch: 0, k: params.k, playerPayloads: [t0.payload, t1.payload],
+  }).stateRoot;
+  for (const n of nodes) {
+    assert.equal(bytesToHex(n.chain[0].stateRoot), bytesToHex(expectedRoot), `miner ${n.id} block 0 stateRoot matches full canonical payloads`);
+  }
+});

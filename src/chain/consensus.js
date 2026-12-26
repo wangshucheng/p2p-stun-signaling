@@ -58,6 +58,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     maxFutureCommitBufferEpochs = 1,
     canonicalCommitConvergence = false,
     followProposerHeaderImmediately = false,
+    pauseViewTimeoutWithoutQuorum = false,
   }) {
     super();
     if (!genesis) throw new Error('genesis required');
@@ -86,6 +87,12 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
     if (typeof canonicalCommitConvergence !== 'boolean') throw new TypeError('canonicalCommitConvergence must be a boolean');
     if (typeof followProposerHeaderImmediately !== 'boolean') throw new TypeError('followProposerHeaderImmediately must be a boolean');
+    if (typeof pauseViewTimeoutWithoutQuorum !== 'boolean') throw new TypeError('pauseViewTimeoutWithoutQuorum must be a boolean');
+    this.pauseViewTimeoutWithoutQuorum = pauseViewTimeoutWithoutQuorum;
+    this._lastQuorumWaitGossipAt = -Infinity;
+    this._hbSeenSinceStart = new Map();
+    this._quorumPaused = false;
+    this._lastVoteRaw = null;
     this.followProposerHeaderImmediately = followProposerHeaderImmediately;
     this.maxFutureCommitBufferEpochs = maxFutureCommitBufferEpochs;
     this.canonicalCommitConvergence = canonicalCommitConvergence;
@@ -229,6 +236,7 @@ export class MinerNode extends ConsensusFinalityMixin {
 
   _resetEpochState() {
     const R = this.playerCount;
+    this._canonPool = { epoch: this.epoch, commits: new Array(R).fill(null), reveals: new Array(R).fill(null) };
     this.commits = new Array(R).fill(null);
     this.directReveals = new Array(R).fill(null);
     this.reveals = new Array(R).fill(null);
@@ -305,6 +313,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
     this.phase = PHASE.Genesis;
     this._beginEpoch();
+    if (this.pauseViewTimeoutWithoutQuorum) this._sendHeartbeat();
   }
 
   expectedProposerId(epoch = this.epoch, view = this.view) {
@@ -413,6 +422,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
     this.pendingExecution = null;
+    this._lastVoteRaw = null;
     return true;
   }
 
@@ -606,6 +616,45 @@ export class MinerNode extends ConsensusFinalityMixin {
    * epoch with a stale `now` and its commit window can expire immediately.
    * @param {number} now
    */
+  _liveMinerCountForQuorum() {
+    const winMs = Math.max(800, Math.min(Number(this.params.heartbeatTimeoutMs) || 1500, 1500));
+    let live = this.started ? 1 : 0;
+    for (const mid of this.minerIds) {
+      if (mid === this.id) continue;
+      const seen = this._hbSeenSinceStart.get(mid);
+      if (seen !== undefined && this.now - seen <= winMs) live += 1;
+    }
+    return live;
+  }
+
+  _tickQuorumLivenessWait() {
+    // Fewer than QUORUM reachable miners cannot vote a view to finality anyway: hold the epoch
+    // pipeline instead of closing half-populated windows or burning views. Keep signed heartbeats
+    // fresh and share known commits/reveals/headers/votes so returning nodes converge immediately.
+    if (this.now - this.lastHeartbeatAt >= 120) {
+      this.lastHeartbeatAt = this.now;
+      this._sendHeartbeat();
+    }
+    if (this.now - this._lastQuorumWaitGossipAt >= 200) {
+      this._lastQuorumWaitGossipAt = this.now;
+      const targets = this.minerIds.filter((mid) => mid !== this.id);
+      const sendToAll = (bytes) => {
+        if (!bytes) return;
+        for (const mid of targets) this.send(bytes, { to: mid });
+      };
+      if (Array.isArray(this.commits)) {
+        for (const c of this.commits) if (c && c.raw) sendToAll(c.raw);
+      }
+      if (Array.isArray(this.earlyReveals)) {
+        for (const raw of this.earlyReveals) if (raw) sendToAll(raw);
+      }
+      if (this.phase === PHASE.VoteCollect) {
+        sendToAll(this.pendingHeaderBytes);
+        sendToAll(this._lastVoteRaw);
+      }
+    }
+  }
+
   syncNow(now) {
     const t = Number(now);
     if (Number.isFinite(t)) this.now = Math.max(this.now, t);
@@ -638,9 +687,31 @@ export class MinerNode extends ConsensusFinalityMixin {
       if (!this.sync.active && this.now >= this._quorumSyncNextAt) this._tryQuorumBlockSync();
       return;
     }
-    if (this.now - this.lastHeartbeatAt >= Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3))) {
+    const hbIntervalMs = this.pauseViewTimeoutWithoutQuorum
+      ? Math.min(120, Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3)))
+      : Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3));
+    if (this.now - this.lastHeartbeatAt >= hbIntervalMs) {
       this.lastHeartbeatAt = this.now;
       this._sendHeartbeat();
+    }
+    if (this.pauseViewTimeoutWithoutQuorum
+      && (this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow
+        || this.phase === PHASE.AwaitHeader || this.phase === PHASE.VoteCollect || this.phase === PHASE.Propose)) {
+      if (this._liveMinerCountForQuorum() < QUORUM) {
+        this._quorumPaused = true;
+        this.phaseDeadline = this.now + Math.max(this.wcMs, this.params.proposeTimeoutMs || 200);
+        this._tickQuorumLivenessWait();
+        return;
+      }
+      if (this._quorumPaused) {
+        this._quorumPaused = false;
+        if (this.phase === PHASE.CommitWindow) this.phaseDeadline = this.now + this.wcMs;
+        else if (this.phase === PHASE.RevealWindow) this.phaseDeadline = this.now + this.wrMs;
+        else if (this.phase === PHASE.VoteCollect) this.phaseDeadline = this.now + this.params.voteTimeoutMs;
+        else this.phaseDeadline = this.now + this.params.proposeTimeoutMs;
+        this.lastHeartbeatAt = this.now;
+        this._sendHeartbeat();
+      }
     }
     if (this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow) this._retransmitGossip();
     if (this.phase === PHASE.CommitWindow && this.now >= this.phaseDeadline) {
@@ -704,12 +775,54 @@ export class MinerNode extends ConsensusFinalityMixin {
     this._startProposal();
   }
 
+  _rebuildCanonicalEpochInputsFromPool() {
+    if (!this.canonicalCommitConvergence || !this.params.commitReveal) return;
+    const pool = this._canonPool;
+    if (!pool || pool.epoch !== this.epoch) return;
+    const R = this.playerCount;
+    for (let pid = 0; pid < R; pid += 1) {
+      const cRaw = pool.commits[pid];
+      this.commits[pid] = cRaw ? { commit: decodeTxCommit(cRaw).commit, raw: cRaw.slice() } : null;
+    }
+    this.effectiveCommits = Array.from({ length: R }, (_, pid) => (
+      this.commits[pid] ? this.commits[pid].commit : computeCommitHash(this.sessionId, this.epoch, pid, EMPTY_PAYLOAD, EMPTY_NONCE)
+    ));
+    this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits, R);
+    for (let pid = 0; pid < R; pid += 1) {
+      const rRaw = pool.reveals[pid];
+      let rTx = null;
+      let actual = null;
+      if (rRaw) {
+        try {
+          rTx = decodeTxReveal(rRaw);
+          actual = computeCommitHash(this.sessionId, this.epoch, pid, rTx.payload, rTx.nonce);
+        } catch { rTx = null; actual = null; }
+      }
+      if (rTx && bytesEqual(actual, this.effectiveCommits[pid])) {
+        this.reveals[pid] = { payload: rTx.payload.slice(), nonce: rTx.nonce.slice() };
+        this.revealProcessed[pid] = true;
+        this._localMissingReveal[pid] = false;
+        this._unverifiedReveals[pid] = null;
+      } else {
+        this.reveals[pid] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
+        this.revealProcessed[pid] = false;
+        this._localMissingReveal[pid] = true;
+        this._unverifiedReveals[pid] = actual ? { epoch: this.epoch, commit: actual.slice() } : null;
+      }
+    }
+    this.effectivePayloads = Array.from({ length: R }, (_, pid) => this.reveals[pid].payload);
+    this.effectiveNonces = Array.from({ length: R }, (_, pid) => this.reveals[pid].nonce);
+    this.revealRoot = computeRevealRoot(this.effectivePayloads, R);
+  }
+
   _startProposal() {
     this.votes = new Map();
     this.pendingHeader = null;
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
     this.pendingExecution = null;
+    this._lastVoteRaw = null;
+    this._rebuildCanonicalEpochInputsFromPool();
     const earlyHeader = this.earlyHeaderBytes;
     const earlyHeaderView = this.earlyHeaderView;
     this.earlyHeaderBytes = null;
@@ -764,6 +877,15 @@ export class MinerNode extends ConsensusFinalityMixin {
   }
 
   _rotateView(reason) {
+    if (this.pauseViewTimeoutWithoutQuorum && !this.finished
+      && (this.phase === PHASE.CommitWindow || this.phase === PHASE.RevealWindow
+        || this.phase === PHASE.AwaitHeader || this.phase === PHASE.VoteCollect || this.phase === PHASE.Propose)
+      && this._liveMinerCountForQuorum() < QUORUM) {
+      this._quorumPaused = true;
+      this.phaseDeadline = this.now + Math.max(40, Math.min(this.params.proposeTimeoutMs || 200, 200));
+      this._tickQuorumLivenessWait();
+      return false;
+    }
     const oldView = this.view;
     this.faults.push({ minerId: this.expectedProposerId(), epoch: this.epoch, view: oldView, kind: reason });
     if (oldView + 1 > this.params.maxView) {
@@ -779,6 +901,8 @@ export class MinerNode extends ConsensusFinalityMixin {
     this.pendingHeaderBytes = null;
     this.pendingHeaderHash = null;
     this.pendingExecution = null;
+    this._lastVoteRaw = null;
+    this._rebuildCanonicalEpochInputsFromPool();
     if (this.isProposer()) {
       this.phase = PHASE.Propose;
       this._propose();
@@ -859,6 +983,7 @@ export class MinerNode extends ConsensusFinalityMixin {
   }
 
   _processHeader(bytes, header, sigOk = true) {
+    this._rebuildCanonicalEpochInputsFromPool();
     this.pendingHeaderBytes = bytes.slice();
     this.pendingHeader = header;
     this.pendingHeaderHash = headerHash(bytes);
@@ -943,6 +1068,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     };
     const sig = this.sign(encodeVotePreimage(fields));
     const raw = encodeVote({ ...fields, sig });
+    if (this.pauseViewTimeoutWithoutQuorum) this._lastVoteRaw = raw;
     const decoded = decodeVote(raw);
     this.votes.set(this.id, decoded);
     this.send(raw);
