@@ -216,6 +216,7 @@ export class LocalMinerSet {
         clock: this.clock,
         autoTick: false,
         replayPeerUpOnStart: true,
+        syncClockOnMessage: true,
         transportOptions: tOpts,
         nodeOptions: {
           startBarrier: false,

@@ -610,12 +610,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
   }
 
-  /**
-   * Advance the wall-clock without stepping phases. Callers inject asynchronous messages
-   * between ticks; without this, a block confirmed inside handleMessage starts the next
-   * epoch with a stale `now` and its commit window can expire immediately.
-   * @param {number} now
-   */
+  /** Count self plus miners with a verified heartbeat received since start() within the liveness window. */
   _liveMinerCountForQuorum() {
     const winMs = Math.max(800, Math.min(Number(this.params.heartbeatTimeoutMs) || 1500, 1500));
     let live = this.started ? 1 : 0;
@@ -655,6 +650,12 @@ export class MinerNode extends ConsensusFinalityMixin {
     }
   }
 
+  /**
+   * Advance the wall-clock without stepping phases. Party callers use this on inbound messages
+   * (MinerRuntime `syncClockOnMessage: true` or local tx injection) so a block confirmed inside
+   * handleMessage starts the next epoch with a fresh `now`; disabled by default on shared runtimes.
+   * @param {number} now
+   */
   syncNow(now) {
     const t = Number(now);
     if (Number.isFinite(t)) this.now = Math.max(this.now, t);

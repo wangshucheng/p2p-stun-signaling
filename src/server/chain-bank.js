@@ -13,6 +13,7 @@ import { verifyBytes, keyPairFromSeed } from '../chain/keys.js';
 import { bytesToHex, hexToBytes, bytesEqual } from '../chain/bytes.js';
 import {
   encodeGenesisPreimage, decodeFeeRecord, decodeEndBlock, decodeBlockHeader, END_RESULT,
+  assembleGenesisFields, computeProposerRewards,
 } from '../chain/protocol.js';
 import { validateChainParams } from '../chain/params.js';
 import { makeEndpointKey } from '../chain/party-router.js';
@@ -110,23 +111,7 @@ export function jsonSafeGenesis(s) {
   };
 }
 
-/** Rebuild the Uint8Array genesis fields from the JSON-safe genesis object. */
-export function assembleGenesisFields(g) {
-  return {
-    sessionId: hexToBytes(g.sessionIdHex),
-    rulesHash: hexToBytes(g.rulesHashHex),
-    players: (g.players || []).map((p) => {
-      const bytes = hexToBytes(p.feeRecordHex);
-      return { pubkey: hexToBytes(p.pubkeyHex), feeRecord: { ...decodeFeeRecord(bytes), bytes } };
-    }),
-    miners: (g.miners || []).map((m) => ({ id: m.id, pubkey: hexToBytes(m.pubkeyHex) })).sort((a, b) => a.id - b.id),
-    initialStateRoot: hexToBytes(g.initialStateRootHex),
-    seed: hexToBytes(g.seedHex),
-    params: g.params,
-    escrowRef: g.escrowRef,
-    initialState: hexToBytes(g.initialStateHex),
-  };
-}
+export { assembleGenesisFields };
 
 export class ChainBank {
   /**
@@ -501,10 +486,7 @@ export class ChainBank {
     const stake = Number(this.cfg.stakePerPlayer);
     const rewardBudget = BigInt(rewardPerEpoch) * BigInt(PARTY_DEFAULTS.maxEpochs);
     const escrowRef = `chain-bank:${sessionIdHex}`;
-    const feePlan = plannedPubkeys.map((pk, pid) => ({
-      pid, pubkeyHex: pk, kind: pid === 0 ? 0 : 1,
-      amount: (pid === 0 ? feeCreate + stake : stake).toString(), nonce: expectedFeeNonces[pid], sessionIdHex,
-    }));
+    const feePlan = buildFeePlan({ sessionIdHex, feeCreate, stakePerPlayer: stake, expectedFeeNonces, plannedPubkeys });
     const meta = {
       roomId, profile, settings: cleanSettings, botCount: bc, seatPlayerIds: [...seatPlayerIds], roster,
       genesisSeedHex: bytesToHex(genesisSeed), initialStateHex, initialStateRootHex,
@@ -817,9 +799,7 @@ export class ChainBank {
     }
     const params = (s.meta && s.meta.params) || s.params;
     const rewardPerEpoch = BigInt(params.rewardPerEpoch);
-    const expectedRewards = [...proposerCounts.entries()].sort((a, b) => a[0] - b[0]).map(([minerId, epochs]) => ({
-      minerId, epochs, amount: (BigInt(epochs) * rewardPerEpoch).toString(),
-    }));
+    const expectedRewards = computeProposerRewards(proposerCounts, rewardPerEpoch);
     const reqRewards = (Array.isArray(rewards) ? rewards : []).map((r) => ({
       minerId: Number(r && r.minerId), epochs: Number(r && r.epochs !== undefined ? r.epochs : -1), amount: String(r && r.amount),
     })).sort((a, b) => a.minerId - b.minerId);
@@ -920,9 +900,9 @@ export class ChainBank {
     if (curPs.core.phase === 'finished') throw bankError(409, 'ALREADY_FINISHED_SETTLE_INSTEAD', 'chain already finished; settle instead of continuing');
     const oldParams = (s.meta && s.meta.params) || s.params;
     const rewardPerEpochOld = BigInt(oldParams.rewardPerEpoch);
-    const prevCredits = [...proposerCounts.entries()].sort((a, b) => a[0] - b[0]).map(([minerId, epochs]) => {
-      const m = (s.miners || []).find((x) => Number(x.id) === Number(minerId));
-      return { minerId: Number(minerId), pubkey: m.pubkey, epochs, amount: (BigInt(epochs) * rewardPerEpochOld).toString() };
+    const prevCredits = computeProposerRewards(proposerCounts, rewardPerEpochOld).map((r) => {
+      const m = (s.miners || []).find((x) => Number(x.id) === Number(r.minerId));
+      return { minerId: r.minerId, pubkey: m.pubkey, epochs: r.epochs, amount: r.amount };
     });
     const newSid = crypto.randomBytes(16).toString('hex');
     const newSeedHex = crypto.randomBytes(32).toString('hex');

@@ -819,34 +819,13 @@ class App {
     if (sess.status !== 'active' && sess.status !== 'pending') return false;
     const sid = typeof sess.sessionIdHex === 'string' ? sess.sessionIdHex.toLowerCase() : '';
     if (!sid) return false;
-    let mod = null;
-    try {
-      mod = await import('./game/chain-party-session.js');
-    } catch (err) {
-      this.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
-      return false;
-    }
+    const mod = await this._importChainPartyModule();
+    if (!mod) return false;
     if (this._chainResumeToken !== token || this.lobby !== lobby || this.mesh !== mesh || this.session) return false;
     if (!mod.shouldUseChainParty()) return false;
-    const isHost = lobby.hostPeerId === lobby.peerId || this._isHost();
     let session = null;
     try {
-      session = new mod.ChainPartySession({
-        mode: isHost ? 'host' : 'guest',
-        mesh,
-        myPeerId: lobby.peerId,
-        peers: lobby.peers,
-        api: this.api,
-        playerId: this.me ? this.me.playerId : null,
-        playerSecret: this.me && this.me.secret ? this.me.secret : null,
-        roomId: lobby.roomId,
-        sessionIdHex: sid,
-        autoPrepare: false,
-      });
-      lobby.chainNativeSessionId = sid;
-      this._attachSession(session);
-      this.showParty(session);
-      this._patchResume({ inParty: true });
+      session = this._mountChainPartyFacade(mod, sid, lobby, mesh);
       await session.joinFromNotice(sid);
       return true;
     } catch (err) {
@@ -857,6 +836,36 @@ class App {
       }
       return false;
     }
+  }
+
+  async _importChainPartyModule() {
+    try {
+      return await import('./game/chain-party-session.js');
+    } catch (err) {
+      this.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
+      return null;
+    }
+  }
+
+  _mountChainPartyFacade(mod, sid, lobby, mesh) {
+    const isHost = lobby.hostPeerId === lobby.peerId || this._isHost();
+    const session = new mod.ChainPartySession({
+      mode: isHost ? 'host' : 'guest',
+      mesh,
+      myPeerId: lobby.peerId,
+      peers: lobby.peers,
+      api: this.api,
+      playerId: this.me ? this.me.playerId : null,
+      playerSecret: this.me && this.me.secret ? this.me.secret : null,
+      roomId: lobby.roomId,
+      sessionIdHex: sid,
+      autoPrepare: false,
+    });
+    lobby.chainNativeSessionId = sid;
+    this._attachSession(session);
+    this.showParty(session);
+    this._patchResume({ inParty: true });
+    return session;
   }
 
   _onMeshEvent(type, payload) {
@@ -1079,45 +1088,28 @@ class App {
     const session = this.session;
     if (session && session.isChainNative) {
       if (this.screen !== 'party') return;
-      if (subtype === 'prepare') {
-        // Same session as ours: idempotent. A newer prepare while we are still preparing
-        // (e.g. a previous pending expired) lets the facade re-join the fresh session.
+      if (!['prepare', 'activated', 'continued', 'continue-prepare', 'settled', 'cancelled', 'expired'].includes(subtype)) return;
+      const known = (session.sessionIdHex || lobby.chainNativeSessionId || '').toLowerCase();
+      if (subtype === 'activated' && known && known !== sid) return;
+      if (subtype === 'prepare' || subtype === 'activated') {
+        // Same session prepare is idempotent; a newer prepare lets the facade re-join fresh session.
         lobby.chainNativeSessionId = sid;
-        await session.handleBankNotice(data);
-        return;
       }
-      if (subtype === 'activated') {
-        const known = (session.sessionIdHex || lobby.chainNativeSessionId || '').toLowerCase();
-        if (known && known !== sid) return;
-        lobby.chainNativeSessionId = sid;
-        await session.handleBankNotice(data);
-        return;
-      }
+      const preparing = session.phaseLabel === 'preparing'
+        || (session.chainStatus && session.chainStatus.phaseLabel === 'preparing');
+      await session.handleBankNotice(data);
       if (subtype === 'continued') {
-        await session.handleBankNotice(data);
         const now = typeof session.sessionIdHex === 'string' ? session.sessionIdHex.toLowerCase() : '';
         if (now === sid) lobby.chainNativeSessionId = sid;
-        return;
-      }
-      if (subtype === 'continue-prepare' || subtype === 'settled') {
-        await session.handleBankNotice(data);
-        if (subtype === 'settled') {
-          if (data.balance !== undefined && data.balance !== null) {
-            this.chainAccount = { ...(this.chainAccount || {}), balance: String(data.balance) };
-          }
-          this._refreshChainAccount();
+      } else if (subtype === 'settled') {
+        if (data.balance !== undefined && data.balance !== null) {
+          this.chainAccount = { ...(this.chainAccount || {}), balance: String(data.balance) };
         }
-        return;
-      }
-      if (subtype === 'cancelled' || subtype === 'expired') {
-        const preparing = session.phaseLabel === 'preparing'
-          || (session.chainStatus && session.chainStatus.phaseLabel === 'preparing');
-        await session.handleBankNotice(data);
-        if (preparing && this.session === session && this.lobby === lobby && this.screen === 'party') {
-          lobby.chainNativeSessionId = null;
-          this._endPartyToLobby('链对局准备已取消或超时');
-        }
-        return;
+        this._refreshChainAccount();
+      } else if ((subtype === 'cancelled' || subtype === 'expired')
+        && preparing && this.session === session && this.lobby === lobby && this.screen === 'party') {
+        lobby.chainNativeSessionId = null;
+        this._endPartyToLobby('链对局准备已取消或超时');
       }
       return;
     }
@@ -1133,34 +1125,13 @@ class App {
     const lobby = this.lobby;
     const mesh = this.mesh;
     if (!lobby || !mesh || this.session || this.screen !== 'lobby') return;
-    let mod = null;
-    try {
-      mod = await import('./game/chain-party-session.js');
-    } catch (err) {
-      this.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
-      return;
-    }
+    const mod = await this._importChainPartyModule();
+    if (!mod) return;
     if (this.lobby !== lobby || this.mesh !== mesh || this.session || this.screen !== 'lobby') return;
     if (!mod.shouldUseChainParty()) return;
-    const isHost = lobby.hostPeerId === lobby.peerId || this._isHost();
     let session = null;
     try {
-      session = new mod.ChainPartySession({
-        mode: isHost ? 'host' : 'guest',
-        mesh,
-        myPeerId: lobby.peerId,
-        peers: lobby.peers,
-        api: this.api,
-        playerId: this.me ? this.me.playerId : null,
-        playerSecret: this.me && this.me.secret ? this.me.secret : null,
-        roomId: lobby.roomId,
-        sessionIdHex: sid,
-        autoPrepare: false,
-      });
-      lobby.chainNativeSessionId = sid;
-      this._attachSession(session);
-      this.showParty(session);
-      this._patchResume({ inParty: true });
+      session = this._mountChainPartyFacade(mod, sid, lobby, mesh);
       await session.joinFromNotice(sid);
     } catch (err) {
       console.warn('chain session notice join failed', err);

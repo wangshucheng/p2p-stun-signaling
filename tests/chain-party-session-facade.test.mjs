@@ -991,3 +991,42 @@ test('preparation progress tracks fee x/R and miner y/4 and polling refreshes it
   assert.equal(info.balanceDelta, '90');
   s.destroy();
 });
+
+test('shared chain-party-gate module is single source and home/lobby hold no duplicate private gate copy', async () => {
+  const fs = await import('node:fs');
+  const gate = await import('../public/js/game/chain-party-gate.js');
+  assert.equal(typeof gate.chainPartyDefaultEnabled, 'function');
+  for (const [search, storage, want] of [
+    ['', null, true],
+    ['?chain=1', null, false],
+    ['?chain=1&duel=1', null, false],
+    ['?chain=0', null, false],
+    ['?fx=off', null, true],
+    ['', memoryStorage({ pummel_chain_disabled: '1' }), false],
+  ]) {
+    assert.equal(gate.chainPartyDefaultEnabled({ search, storage }), want);
+    assert.equal(shouldUseChainParty({ search, storage }), want, 'shouldUseChainParty delegates to the same gate semantics');
+  }
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  for (const rel of ['public/js/ui/home.js', 'public/js/ui/lobby.js']) {
+    const src = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    assert.equal(src.includes('function chainPartyDefaultEnabled'), false, `${rel} must import the shared gate rather than defining a private copy`);
+    assert.ok(src.includes('chain-party-gate.js'), `${rel} imports chain-party-gate.js`);
+  }
+});
+
+test('facade caches last minerDebug across snapshots that omit it and exposes minerDebug in debugStats', () => {
+  const s = new ChainPartySession({
+    mode: 'local',
+    localCfg: { humans: ['甲', '乙'], bots: 1, settings: {} },
+    getInput: () => ({}),
+    WorkerCtor: FakeWorker,
+    storage: memoryStorage(),
+    api: null,
+  });
+  s._handleWorkerUpdate(baseSnapshot({ minerDebug: [{ id: 0, phase: 2, view: 0 }], localMinerStarted: true, localMinerRuntimeCount: 4 }));
+  s._handleWorkerUpdate(baseSnapshot({ localMinerStarted: true, localMinerRuntimeCount: 4 }));
+  assert.deepEqual(s._snapshot.minerDebug, [{ id: 0, phase: 2, view: 0 }], 'snapshot without minerDebug keeps previous cached array');
+  assert.deepEqual(s.debugStats().minerDebug, [{ id: 0, phase: 2, view: 0 }]);
+  s.destroy();
+});

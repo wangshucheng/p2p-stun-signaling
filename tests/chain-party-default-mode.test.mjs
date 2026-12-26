@@ -208,6 +208,9 @@ test('chain-native fault domain tooltip, ladder skip text, banner model and sett
   const tip = party.formatChainFaultDomainTooltip({ independentMiners: 3, fallbackMiners: 1 }, 'host');
   assert.ok(tip.includes('在线独立矿工 3 个') && tip.includes('房主本机补位 1 个') && tip.includes('同机故障域'), `tooltip: ${tip}`);
   assert.ok(party.formatChainFaultDomainTooltip({}, 'local').includes('本地同屏'));
+  const tipWithBal = party.formatChainHudTitleTooltip({ independentMiners: 3, fallbackMiners: 1 }, 'host', { balance: '12345' });
+  assert.ok(tipWithBal.includes('同机故障域') && tipWithBal.includes('我的积分余额 12345'), `tooltip with balance: ${tipWithBal}`);
+  assert.equal(party.formatChainHudTitleTooltip({ independentMiners: 3, fallbackMiners: 1 }, 'host', null), party.formatChainFaultDomainTooltip({ independentMiners: 3, fallbackMiners: 1 }, 'host'));
   assert.ok(party.formatChainFaultDomainTooltip({ independentMiners: 4, fallbackMiners: 0 }, 'guest').includes('独立'));
 
   for (const code of ['MIN_HUMANS', 'BOT_OR_DRAW', 'MIN_MATCH_DURATION', 'LADDER_DISABLED', 'LADDER_ERROR']) {

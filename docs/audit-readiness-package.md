@@ -19,8 +19,8 @@
 **证据复现命令**（本机 2026-12-25 实测，Node ≥ 22 + Foundry `forge`/`anvil`/`cast`）：
 
 ```bash
-npm test                                        # 707 项全过（79 个测试文件，56 个链测试文件 491 项）
-npm run test:chain                              # 491 项（56 文件）
+npm test                                        # 712 项全过（79 个测试文件，56 个链测试文件 496 项）
+npm run test:chain                              # 496 项（56 文件）
 forge test --match-path "test/foundry/*" -vv    # 79 项 = 77 个 test 函数（含 fuzz）+ 2 个状态机 invariant 函数
 forge test --match-contract "Invariant" --fuzz-runs 512  # 2 个 invariant 函数 512 runs 通过
 npm run lint                                    # OK（文件/导入数以实跑输出为准，全部通过）
@@ -94,7 +94,7 @@ npm run evm:preflight:base-mainnet              # Base 主网只读预检（2026
 | 证据层 | 覆盖内容 | 结果 |
 | --- | --- | --- |
 | Foundry 单元/模糊/不变量（`test/foundry/PummelSettlement.t.sol`） | v4 多座位（`seatWallets[8]` 校验/host 座位/部分 join/空 bot 座位/按人数计费/`playerPool` 胜者与退款/`BadSeatWallets`/`BadPrizePool`/`BadWinner`）+ v3 既有的 open/join 校验、quorum/重复/非验证者/low-s/长度、透支/坏费用/奖励预算、重复结算、过期退款、挑战两阶段与争议裁决、冻结仲裁、验证者轮换快照、治理 setter、digest 绑定、两步 owner 迁移、fuzz 守恒、Disputed/Frozen 超时兜底、2 个状态机 invariant | **79 项 = 77 个 test 函数（含 fuzz）+ 2 个状态机 invariant 函数**全过（2026-12-25 v4 实跑；invariant 默认 256 runs 与 `--fuzz-runs 512` 均 0 revert） |
-| node:test 链下单元/集成 | `tests/chain-evm-v4-encoding.test.mjs`（`cast calldata` 交叉校验 516B/196B、`decodeSessionReturn` 33 字、99B/95B 摘要、descriptor 往返）、gate/relayer/settlement/tx/indexer/queue/points-bridge 等：摘要编码、calldata、mock RPC、dryRun/revert/timeout、治理/仲裁/treasury Safe calldata、`sync-record`、主网拦截、门禁字段失配、索引对账、队列确认/重试、桥差额计划 | 合计 707 项全过（79 文件，56 链文件 / 491 链测试） |
+| node:test 链下单元/集成 | `tests/chain-evm-v4-encoding.test.mjs`（`cast calldata` 交叉校验 516B/196B、`decodeSessionReturn` 33 字、99B/95B 摘要、descriptor 往返）、gate/relayer/settlement/tx/indexer/queue/points-bridge 等：摘要编码、calldata、mock RPC、dryRun/revert/timeout、治理/仲裁/treasury Safe calldata、`sync-record`、主网拦截、门禁字段失配、索引对账、队列确认/重试、桥差额计划 | 合计 712 项全过（79 文件，56 链文件 / 496 链测试） |
 | 本地 E2E | `e2e:evm:admin-dispute`（部署 CLI、mint/points、治理、参数快照、Pending/challenge/resolveDispute 拆分退款、resolveFrozen、expire、withdraw、幂等续跑/漂移、积分守恒）184 断言；`e2e:evm:presigned`（独立随机验证者密钥分进程 `sign --validator-key-env` 签名 + 纯 gas daemon 预收 `settle` + 两步 owner/`sync-record` + 仲裁离线 `expire-disputed`/`expire-frozen` 超时 + 全阶段 indexer `reconcile` + v4 Phase E 三人座位赢家结算 / Phase F 空 bot 座位退款）117 断言；`e2e:chain:evm:local`（4 个真实 Chrome 页面走 `--evm` 结算与 dev-only 签名面板、settle/withdraw + v4 非零质押多座位正常真人胜/bot 空座位退款/draw `winner=255`/冻结后 `resolveFrozen` 守恒）162 断言 | 全过（2026-12-27 v4 本地 anvil 复跑） |
 | 主网门禁演练 | 本地 `anvil --chain-id 8453`：无 ack/缺 attestation/模板 attestation 均在广播前拒绝且 nonce 不变；完整门禁部署+治理成功、`mainnetGate` 哈希写入、幂等续跑；relayer/daemon 主网拦截；Safe calldata selector 对照 `cast sig` | 28 项断言全过（临时脚本，未入库；见 `docs/mainnet-readiness.md` §6.1） |
 | 只读真网预检 | Base Sepolia 与 Base 主网 `--preflight`（不签名不广播） | Base 主网 2026-12-19 旧 v3 字节码历史 `ready:true`（dataBytes 12,603、gasEstimate 2,804,943）；v3 历史本地 preflight `dataBytes 14,154 / gasEstimate 3,115,561`；当前 v4 artifact 未重跑真网预检，本地 anvil deploy 实测 `gasUsed 3,472,947` |

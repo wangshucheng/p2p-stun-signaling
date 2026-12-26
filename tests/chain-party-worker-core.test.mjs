@@ -1275,3 +1275,38 @@ test('Worker signFee signs valid feeRecord inside Worker and refuses invalid kin
     assert.equal(JSON.stringify(box).includes(bytesToHex(playerSeed)), false, 'seed never in Worker output');
   });
 });
+
+test('Worker snapshots include minerDebug on dirty updates and throttled diagnostic cadence, scalars always', () => {
+  const { sessionIdHex, genesisHashHex } = buildThirtyValidRecords(1);
+  const { host, clock, outbox } = makeIsolatedHost(sessionIdHex, genesisHashHex);
+  const updates = () => outbox.filter((m) => m.t === 'update').map((m) => m.snapshot);
+
+  // Dirty update -> includes minerDebug array.
+  outbox.length = 0;
+  host._markDirty();
+  clock.now += 20;
+  host.pump(clock.now);
+  const dirtyUpdates = updates();
+  assert.ok(dirtyUpdates.length >= 1);
+  const lastDirty = dirtyUpdates[dirtyUpdates.length - 1];
+  assert.ok(Array.isArray(lastDirty.minerDebug), 'dirty snapshot carries minerDebug');
+  assert.ok('localMinerStarted' in lastDirty && 'localMinerRuntimeCount' in lastDirty && 'frozenReason' in lastDirty);
+
+  // Clean 50ms heartbeat tick within diagnostic interval -> omits minerDebug array, keeps scalars.
+  outbox.length = 0;
+  clock.now += 50;
+  host.pump(clock.now);
+  const cleanUpdates = updates();
+  assert.equal(cleanUpdates.length, 1, 'clean 50ms tick emits one periodic snapshot');
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanUpdates[0], 'minerDebug'), false, 'periodic non-dirty snapshot within diag interval omits minerDebug array');
+  assert.ok('localMinerStarted' in cleanUpdates[0] && 'localMinerRuntimeCount' in cleanUpdates[0] && 'frozenReason' in cleanUpdates[0]);
+
+  // Another clean tick at diagnostic cadence (>= 500ms since last minerDebug snapshot) -> refreshes minerDebug.
+  outbox.length = 0;
+  clock.now += 500;
+  host.pump(clock.now);
+  const diagUpdates = updates();
+  assert.equal(diagUpdates.length, 1);
+  assert.ok(Array.isArray(diagUpdates[0].minerDebug), 'diagnostic interval refresh re-attaches minerDebug');
+  host.handleMainMessage({ t: 'destroy' });
+});

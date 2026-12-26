@@ -3,21 +3,8 @@ import { mountScreen, staggerIn } from './motion.js';
 import { LocalSession } from '../game/local-session.js';
 import { SCHEME_LABELS } from '../game/input.js';
 import { BOARD_IDS } from '/shared/constants.js';
-
-/**
- * Synchronous URL/storage gate mirroring `shouldUseChainParty()` so legacy
- * `?chain=0` / `?chain=1` pages keep using LocalSession without loading chain code.
- */
-function chainPartyDefaultEnabled() {
-  try {
-    const params = new URLSearchParams(typeof location !== 'undefined' && location ? String(location.search || '') : '');
-    if (params.get('chain') === '1' || params.get('chain') === '0') return false;
-    const st = typeof localStorage !== 'undefined' ? localStorage : null;
-    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
-  } catch { return true; }
-  return true;
-}
 import { describeLadderRules } from '/shared/ladder.js';
+import { chainPartyDefaultEnabled } from '../game/chain-party-gate.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 

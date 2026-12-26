@@ -747,4 +747,61 @@ export function sniffMessage(bytes) {
   return null;
 }
 
+/** Rebuild the Uint8Array genesis fields from the JSON-safe genesis object (shared Worker + ChainBank). */
+export function assembleGenesisFields(genesisJson) {
+  if (!genesisJson || typeof genesisJson !== 'object') throw new TypeError('genesis must be an object');
+  const players = (Array.isArray(genesisJson.players) ? genesisJson.players : []).map((p) => {
+    const bytes = hexToBytes(p.feeRecordHex);
+    const decoded = decodeFeeRecord(bytes);
+    return { pubkey: hexToBytes(p.pubkeyHex), feeRecord: { ...decoded, bytes } };
+  });
+  const miners = (Array.isArray(genesisJson.miners) ? genesisJson.miners : [])
+    .map((m) => ({ id: Number(m.id), pubkey: hexToBytes(m.pubkeyHex) }))
+    .sort((a, b) => a.id - b.id);
+  return {
+    sessionId: hexToBytes(genesisJson.sessionIdHex),
+    rulesHash: hexToBytes(genesisJson.rulesHashHex),
+    players,
+    miners,
+    initialStateRoot: hexToBytes(genesisJson.initialStateRootHex),
+    seed: hexToBytes(genesisJson.seedHex),
+    params: genesisJson.params,
+    escrowRef: genesisJson.escrowRef,
+    initialState: hexToBytes(genesisJson.initialStateHex),
+  };
+}
+
+/**
+ * Aggregate proposer epoch counts into minerId-sorted reward rows.
+ * Accepts a Map (minerId -> epochs) or an iterable of proposerId numbers / `{ proposerId }` headers /
+ * `{ header: { proposerId } }` blocks. Pure and non-mutating.
+ * @param {Map<number, number>|Iterable<any>} source
+ * @param {bigint|number|string} rewardPerEpoch
+ * @returns {Array<{ minerId: number, epochs: number, amount: string }>}
+ */
+export function computeProposerRewards(source, rewardPerEpoch) {
+  const counts = new Map();
+  const bump = (pid) => {
+    if (!Number.isInteger(pid) || pid < 0) return;
+    counts.set(pid, (counts.get(pid) || 0) + 1);
+  };
+  if (source instanceof Map) {
+    for (const [k, v] of source) {
+      const n = Number(k);
+      const epochs = Number(v);
+      if (Number.isInteger(n) && epochs > 0) counts.set(n, epochs);
+    }
+  } else if (source && typeof source[Symbol.iterator] === 'function') {
+    for (const item of source) {
+      if (typeof item === 'number') bump(item);
+      else if (item && typeof item.proposerId === 'number') bump(item.proposerId);
+      else if (item && item.header && typeof item.header.proposerId === 'number') bump(item.header.proposerId);
+    }
+  }
+  const rpe = BigInt(rewardPerEpoch);
+  return [...counts.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([minerId, epochs]) => ({ minerId, epochs, amount: (BigInt(epochs) * rpe).toString() }));
+}
+
 export { bytesEqual, bytesToHex, hexToBytes };

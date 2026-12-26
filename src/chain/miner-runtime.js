@@ -66,6 +66,7 @@ export class MinerRuntime {
       autoTick = false,
       tickIntervalMs = 50,
       replayPeerUpOnStart = true,
+      syncClockOnMessage = false,
       tickerFactory = null,
     } = options;
 
@@ -81,6 +82,7 @@ export class MinerRuntime {
       throw new RangeError('tickIntervalMs must be a finite number >= 1');
     }
     if (typeof replayPeerUpOnStart !== 'boolean') throw new TypeError('replayPeerUpOnStart must be a boolean');
+    if (typeof syncClockOnMessage !== 'boolean') throw new TypeError('syncClockOnMessage must be a boolean');
     if (tickerFactory !== null && tickerFactory !== undefined && typeof tickerFactory !== 'function') {
       throw new TypeError('tickerFactory must be a function or null');
     }
@@ -106,6 +108,7 @@ export class MinerRuntime {
     this.autoTick = autoTick;
     this.tickIntervalMs = tickIntervalMs;
     this.replayPeerUpOnStart = replayPeerUpOnStart;
+    this.syncClockOnMessage = syncClockOnMessage;
     this.tickerFactory = tickerFactory || null;
     this._tickerStop = null;
     this.started = false;
@@ -162,7 +165,7 @@ export class MinerRuntime {
       localPeerId,
       now: clock,
       onMessage: (bytes, fromId) => {
-        this.node.syncNow(this._clockNow());
+        if (this.syncClockOnMessage) this.node.syncNow(this._clockNow());
         this.node.handleMessage(bytes, fromId);
       },
       onEvent: (type, payload) => {

@@ -89,6 +89,13 @@ export function chainBannerModel(s) {
   return { anomalyText, statusText, statusKind };
 }
 
+export function formatChainHudTitleTooltip(chainStatus, mode, chainAccount = null) {
+  const base = formatChainFaultDomainTooltip(chainStatus, mode);
+  const bal = chainAccount && chainAccount.balance !== undefined && chainAccount.balance !== null
+    ? String(chainAccount.balance) : null;
+  return bal !== null ? `${base} · 我的积分余额 ${bal} 积分` : base;
+}
+
 /** Pure view model for the ChainBank settlement detail card. */
 export function chainSettlementViewModel(s, app) {
   const info = (s && s.settlementInfo) || (s && s.chainStatus && s.chainStatus.settlement) || null;
@@ -143,6 +150,9 @@ export function renderChainStatusExtras(app, els) {
   if (anomEl) {
     anomEl.classList.toggle('hidden', !model.anomalyText);
     anomEl.textContent = model.anomalyText || '';
+  }
+  if (els.chainNativeHud && typeof els.chainNativeHud.setAttribute === 'function') {
+    els.chainNativeHud.setAttribute('title', formatChainHudTitleTooltip(s.chainStatus || {}, s.mode, app.chainAccount || null));
   }
   const statusEl = els.chainStatusBanner;
   if (statusEl) {

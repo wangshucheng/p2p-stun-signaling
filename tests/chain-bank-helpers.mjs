@@ -11,7 +11,7 @@ import { createPartyEngine, PARTY_DEFAULTS } from '../src/chain/party-engine.js'
 import { encodePartyBoardPayload, encodePartyMgPayload, PARTY_OP, SHOP_CLOSE_ARG } from '../src/chain/party-payload.js';
 import {
   computeCommitRoot, computeRevealRoot, computeCommitHash, signBlockHeader, signEndBlock, computeRewardsRoot, headerHash,
-  PROTOCOL_VERSION, END_RESULT, EMPTY_PAYLOAD, EMPTY_NONCE,
+  PROTOCOL_VERSION, END_RESULT, EMPTY_PAYLOAD, EMPTY_NONCE, computeProposerRewards,
 } from '../src/chain/protocol.js';
 
 /** Temporary directory with automatic cleanup. */
@@ -138,9 +138,7 @@ export function buildPartyChain({ session, minerKeyPairs, proposerSeq = [0, 1, 2
   if (!lastExec || !lastExec.finished) throw new Error('buildPartyChain: chain did not finish within cap');
   const lastEpoch = blocks.length - 1;
   const lastBlockHash = headerHash(hexToBytes(blocks[blocks.length - 1].headerHex));
-  const rewards = [...proposerCounts.entries()].sort((a, b) => a[0] - b[0]).map(([minerId, epochs]) => ({
-    minerId, epochs, amount: (BigInt(epochs) * BigInt(params.rewardPerEpoch)).toString(),
-  }));
+  const rewards = computeProposerRewards(proposerCounts, params.rewardPerEpoch);
   const totalFee = (session.feeCreate + session.playerPool).toString();
   const buildEnd = (result, winnerSeat, signerIdx = [0, 1, 2, 3]) => {
     const preimageFields = {

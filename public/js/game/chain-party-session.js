@@ -24,6 +24,7 @@ import { decodeBlockHeader } from '/chain/protocol.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { makeEndpointKey, isChainEnvelope } from '/chain/party-router.js';
 import { ITEM_ORDER } from '/shared/items.js';
+import { chainPartyDefaultEnabled } from './chain-party-gate.js';
 
 /** @typedef {{ id: number, ownerPeerId?: string, isFallback?: boolean, endpointKey: string }} MinerSlot */
 
@@ -58,32 +59,10 @@ const MG_INPUT_THROTTLE_MS = 45;
  * @returns {boolean}
  */
 export function shouldUseChainParty({ search, storage } = {}) {
-  let s = search;
-  if (s === undefined) {
-    try {
-      s = typeof location !== 'undefined' && location ? String(location.search || '') : '';
-    } catch {
-      s = '';
-    }
-  }
-  let st = storage;
-  if (st === undefined) {
-    try {
-      st = typeof localStorage !== 'undefined' ? localStorage : null;
-    } catch {
-      return true;
-    }
-  }
-  try {
-    const params = new URLSearchParams(String(s || ''));
-    if (params.get('chain') === '1') return false;
-    if (params.get('chain') === '0') return false;
-    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
-  } catch {
-    return true;
-  }
-  return true;
+  return chainPartyDefaultEnabled({ search, storage });
 }
+
+export { chainPartyDefaultEnabled };
 
 /**
  * Derive the per-identity 32-byte Ed25519 chain seed from the login playerSecret.
@@ -450,6 +429,9 @@ export class ChainPartySession {
 
   /** @param {any} snap */
   _handleWorkerUpdate(snap) {
+    if (snap && typeof snap === 'object' && snap.minerDebug === undefined && this._snapshot && Array.isArray(this._snapshot.minerDebug)) {
+      snap = { ...snap, minerDebug: this._snapshot.minerDebug };
+    }
     this._snapshot = snap;
     if (snap && typeof snap === 'object') {
       if (snap.phaseLabel === 'done') this.phaseLabel = 'done';
@@ -1504,15 +1486,14 @@ export class ChainPartySession {
     const advancedEnough = confirmed - this._lastSyncedEpoch >= 10;
     const staleEnough = this._lastUploadAtMs > 0 && now - this._lastUploadAtMs >= 5000;
     if (!advancedEnough && !staleEnough) return;
-    this._uploadSyncBlocks(snap, false);
+    this._uploadSyncBlocks(snap);
   }
 
   /**
    * @param {any} snap
-   * @param {boolean} force
    * @returns {Promise<void>}
    */
-  _uploadSyncBlocks(snap, force) {
+  _uploadSyncBlocks(snap) {
     if (this._destroyed || this.mode === 'local' || !this.api || !this.sessionIdHex) return Promise.resolve();
     if (this._syncUploadInFlight) return this._syncUploadInFlight;
     const recent = snap && Array.isArray(snap.recentBlocks) ? snap.recentBlocks : [];
@@ -1559,7 +1540,7 @@ export class ChainPartySession {
     this._continuing = true;
     this._lastContinueAttemptAt = Date.now();
     try {
-      await this._uploadSyncBlocks(this._snapshot, true);
+      await this._uploadSyncBlocks(this._snapshot);
     } catch { /* ignore */ }
     if (this._destroyed) return;
     try {
@@ -1760,6 +1741,7 @@ export class ChainPartySession {
       localMinerCount: snap && Number.isInteger(snap.localMinerCount) ? snap.localMinerCount : 0,
       localMinerStarted: !!(snap && snap.localMinerStarted),
       localMinerRuntimeCount: snap && Number.isInteger(snap.localMinerRuntimeCount) ? snap.localMinerRuntimeCount : 0,
+      minerDebug: snap && Array.isArray(snap.minerDebug) ? snap.minerDebug : [],
       minerSlots: this.minerSlots,
     };
   }

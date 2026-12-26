@@ -9,6 +9,7 @@ import { LedgerService } from '../src/chain/ledger.js';
 import { createInitialPartyState, serializePartyState, partyStateRoot } from '../src/chain/party-engine.js';
 import {
   signFeeRecord, signEndBlock, computeRewardsRoot, signBlockHeader, headerHash, END_RESULT, PROTOCOL_VERSION,
+  computeProposerRewards,
 } from '../src/chain/protocol.js';
 
 export function totalLedgerValueV4(ledger) {
@@ -44,9 +45,7 @@ export function buildHeaders({ sessionIdHex, initialStateRootHex, minerKeys, pro
 }
 
 export function rewardsFromProposerSeq(proposerSeq, rewardPerEpoch = 2n) {
-  const counts = new Map();
-  for (const id of proposerSeq) counts.set(id, (counts.get(id) || 0) + 1);
-  return [...counts.entries()].sort((a, b) => a[0] - b[0]).map(([minerId, epochs]) => ({ minerId, epochs, amount: (BigInt(epochs) * rewardPerEpoch).toString() }));
+  return computeProposerRewards(proposerSeq, rewardPerEpoch);
 }
 
 export function makePartyEndBlock({

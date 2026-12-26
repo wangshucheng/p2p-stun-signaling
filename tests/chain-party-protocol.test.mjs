@@ -237,3 +237,50 @@ test('sameEndBlockFields compares winnerSeat/outcomeCommit and handles legacy ob
   assert.equal(sameEndBlockFields(legacyA, { ...legacyB, outcomeCommit: true, winnerSeat: 0 }), false);
   assert.equal(sameEndBlockFields(null, legacyA), false);
 });
+test('shared assembleGenesisFields and computeProposerRewards pure helpers match byte-level protocol output', async () => {
+  const proto = await import('../src/chain/protocol.js');
+  const bankMod = await import('../src/server/chain-bank.js');
+  const { keyPairFromSeed: kpFromSeed } = await import('../src/chain/keys-pure.js');
+  const { bytesToHex: b2h, hexToBytes: h2b } = await import('../src/chain/bytes.js');
+
+  assert.equal(typeof proto.assembleGenesisFields, 'function', 'protocol.js exports assembleGenesisFields');
+  assert.equal(typeof proto.computeProposerRewards, 'function', 'protocol.js exports computeProposerRewards');
+  assert.equal(bankMod.assembleGenesisFields, proto.assembleGenesisFields, 'chain-bank re-uses the exact shared protocol.js function (no duplicate copy)');
+
+  const sidHex = 'ab'.repeat(16);
+  const seed0 = new Uint8Array(32).fill(71);
+  const seed1 = new Uint8Array(32).fill(72);
+  const p0 = kpFromSeed(seed0);
+  const p1 = kpFromSeed(seed1);
+  const fee0 = proto.signFeeRecord({ sessionId: h2b(sidHex), pubkey: p0.publicKey, playerId: 0, kind: 0, amount: 60n, nonce: 1 }, (m) => signBytes(seed0, m));
+  const fee1 = proto.signFeeRecord({ sessionId: h2b(sidHex), pubkey: p1.publicKey, playerId: 1, kind: 1, amount: 50n, nonce: 2 }, (m) => signBytes(seed1, m));
+  const jsonG = {
+    sessionIdHex: sidHex, rulesHashHex: '33'.repeat(32),
+    players: [
+      { pubkeyHex: b2h(p0.publicKey), feeRecordHex: b2h(fee0.bytes) },
+      { pubkeyHex: b2h(p1.publicKey), feeRecordHex: b2h(fee1.bytes) },
+    ],
+    miners: [
+      { id: 2, pubkeyHex: '22'.repeat(32) },
+      { id: 0, pubkeyHex: '00'.repeat(32) },
+    ],
+    initialStateRootHex: '44'.repeat(32), seedHex: '55'.repeat(32),
+    params: { k: 4, rewardPerEpoch: 2 }, escrowRef: 'chain-bank:' + sidHex, initialStateHex: '7b7d',
+  };
+  const fields = proto.assembleGenesisFields(jsonG);
+  assert.equal(fields.sessionId.length, 16);
+  assert.equal(fields.miners[0].id, 0);
+  assert.equal(fields.miners[1].id, 2);
+  assert.ok(fields.players[0].feeRecord.bytes.length === 109);
+  assert.equal(b2h(proto.encodeGenesisPreimage(fields)), b2h(proto.encodeGenesisPreimage(bankMod.assembleGenesisFields(jsonG))));
+
+  // computeProposerRewards: Map, block objects, header objects and numeric proposerId arrays all converge sorted.
+  const expected = [{ minerId: 0, epochs: 1, amount: '2' }, { minerId: 2, epochs: 3, amount: '6' }];
+  assert.deepEqual(proto.computeProposerRewards(new Map([[2, 3], [0, 1]]), 2n), expected);
+  assert.deepEqual(proto.computeProposerRewards([
+    { header: { proposerId: 2 } }, { header: { proposerId: 2 } }, { header: { proposerId: 0 } }, { header: { proposerId: 2 } },
+  ], 2), expected);
+  assert.deepEqual(proto.computeProposerRewards([{ proposerId: 2 }, { proposerId: 0 }, { proposerId: 2 }, { proposerId: 2 }], '2'), expected);
+  assert.deepEqual(proto.computeProposerRewards([2, 0, 2, 2], 2n), expected);
+  assert.deepEqual(proto.computeProposerRewards(new Map(), 2n), []);
+});

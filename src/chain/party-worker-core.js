@@ -21,7 +21,7 @@ import {
 } from './party-payload.js';
 import {
   encodeGenesis, decodeGenesis, verifyGenesis, encodeGenesisPreimage, signFeeRecord,
-  decodeFeeRecord, decodeEndBlock, computeRewardsRoot, decodeBlockHeader,
+  decodeEndBlock, computeRewardsRoot, decodeBlockHeader, assembleGenesisFields, computeProposerRewards,
 } from './protocol.js';
 import { keyPairFromSeed, signBytes, verifyBytes } from './keys-pure.js';
 import { makeCachedVerify } from './verify-cache.js';
@@ -48,6 +48,7 @@ const SYNC_RESPONSE_MAX_CHARS = 24000;
 const SYNC_MAX_RECORDS = 24;
 const SYNC_MAX_PULL_ROUNDS = 32;
 const SYNC_HEARTBEAT_INTERVAL_MS = 2000;
+const DIAG_SNAPSHOT_INTERVAL_MS = 500;
 const GENESIS_SIG_RESEND_MS = 500;
 const SETTLE_RESEND_MS = 3000;
 
@@ -56,30 +57,6 @@ function randomBytes(n) {
   const out = new Uint8Array(n);
   globalThis.crypto.getRandomValues(out);
   return out;
-}
-
-/** @param {any} genesisJson @returns {any} */
-function assembleGenesisFields(genesisJson) {
-  if (!genesisJson || typeof genesisJson !== 'object') throw new TypeError('genesis must be an object');
-  const players = (Array.isArray(genesisJson.players) ? genesisJson.players : []).map((p) => {
-    const bytes = hexToBytes(p.feeRecordHex);
-    const decoded = decodeFeeRecord(bytes);
-    return { pubkey: hexToBytes(p.pubkeyHex), feeRecord: { ...decoded, bytes } };
-  });
-  const miners = (Array.isArray(genesisJson.miners) ? genesisJson.miners : [])
-    .map((m) => ({ id: Number(m.id), pubkey: hexToBytes(m.pubkeyHex) }))
-    .sort((a, b) => a.id - b.id);
-  return {
-    sessionId: hexToBytes(genesisJson.sessionIdHex),
-    rulesHash: hexToBytes(genesisJson.rulesHashHex),
-    players,
-    miners,
-    initialStateRoot: hexToBytes(genesisJson.initialStateRootHex),
-    seed: hexToBytes(genesisJson.seedHex),
-    params: genesisJson.params,
-    escrowRef: genesisJson.escrowRef,
-    initialState: hexToBytes(genesisJson.initialStateHex),
-  };
 }
 
 /** @param {any} block @returns {{ epoch: number, view: number, headerHex: string, payloadsHex: string[], commitsHex: string[] }} */
@@ -163,6 +140,7 @@ export class PartyWorkerHost {
     this._announcedStartedAtMs = null;
     this._dirty = true;
     this._lastUpdateAt = -Infinity;
+    this._lastDiagSnapshotAtMs = -Infinity;
     this._destroyed = false;
     this.preparedContinue = null;
     this._timer = null;
@@ -631,17 +609,6 @@ export class PartyWorkerHost {
     const engineSidHex = this.partyEngine && this.partyEngine.sessionId ? bytesToHex(this.partyEngine.sessionId) : null;
     if (!this.partyEngine || engineSidHex !== this.sessionIdHex) {
       this.partyEngine = createPartyEngine({ sessionId: g.sessionId });
-    }
-    if (!this.chainClient) {
-      const minerPubKeys = {};
-      for (const m of g.miners || []) minerPubKeys[m.id] = m.pubkey;
-      this.chainClient = new ChainClient({
-        genesis: g,
-        verify: this.verify,
-        minerPubKeys,
-        engine: this.partyEngine,
-        onAnomaly: (rec) => this._toast(`链分歧：epoch ${rec && rec.epoch} ${rec && rec.reason ? rec.reason : ''}`),
-      });
     }
     this._ensureChainClientAndDrivers(g);
     if (this.localMiners.slots.size > 0 && !this.localMiners.started) {
@@ -1224,10 +1191,7 @@ export class PartyWorkerHost {
       counts.set(proposerId, (counts.get(proposerId) || 0) + 1);
     }
     const rpeRaw = this.params && this.params.rewardPerEpoch !== undefined ? this.params.rewardPerEpoch : 0;
-    const rpe = BigInt(rpeRaw);
-    const rewards = [...counts.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([minerId, epochs]) => ({ minerId, epochs, amount: (BigInt(epochs) * rpe).toString() }));
+    const rewards = computeProposerRewards(counts, rpeRaw);
     let rootHex;
     try {
       rootHex = bytesToHex(computeRewardsRoot(rewards));
@@ -1299,7 +1263,8 @@ export class PartyWorkerHost {
     };
   }
 
-  _buildSnapshot() {
+  /** @param {{ includeMinerDebug?: boolean }} [opts] */
+  _buildSnapshot(opts = {}) {
     const cc = this.chainClient;
     const rv = this._computeRenderView();
     const blocks = cc ? cc.blocks : [];
@@ -1316,18 +1281,25 @@ export class PartyWorkerHost {
       commitsHex: (b.commits || []).map((c) => bytesToHex(c)),
     }));
     const lastBlock = blocks.length ? blocks[blocks.length - 1] : null;
+    const includeMinerDebug = !opts || opts.includeMinerDebug !== false;
     let minerPhase = null;
     let frozenReason = null;
-    const minerDebug = [];
+    let minerDebug = null;
+    if (includeMinerDebug) {
+      minerDebug = [];
+      this._lastDiagSnapshotAtMs = this.clock();
+    }
     for (const rt of this.localMiners.runtimes.values()) {
       if (rt && rt.node && rt.node.phase) {
         if (!minerPhase) minerPhase = rt.node.phase;
         if (!frozenReason && rt.node.frozenReason) frozenReason = rt.node.frozenReason;
-        minerDebug.push({
-          id: rt.id, phase: rt.node.phase, view: rt.node.view, epoch: rt.node.epoch,
-          chainLen: rt.node.chain.length, lastRejectReason: rt.node.lastRejectReason || null,
-          frozenReason: rt.node.frozenReason || null, finished: !!rt.node.finished,
-        });
+        if (minerDebug) {
+          minerDebug.push({
+            id: rt.id, phase: rt.node.phase, view: rt.node.view, epoch: rt.node.epoch,
+            chainLen: rt.node.chain.length, lastRejectReason: rt.node.lastRejectReason || null,
+            frozenReason: rt.node.frozenReason || null, finished: !!rt.node.finished,
+          });
+        }
       }
     }
     let phaseLabel = 'preparing';
@@ -1345,7 +1317,7 @@ export class PartyWorkerHost {
       view: lastBlock ? (lastBlock.view || 0) : 0,
       minerPhase,
       frozenReason,
-      minerDebug,
+      ...(includeMinerDebug && minerDebug ? { minerDebug } : {}),
       isPredicted: rv.isPredicted,
       confirmedRootHex: cc ? cc.getStateRoot() : null,
       finished: rv.finished,
@@ -1416,9 +1388,11 @@ export class PartyWorkerHost {
     }
     const since = nowMs - this._lastUpdateAt;
     if (this._dirty || since >= 50) {
+      const wasDirty = this._dirty;
       this._lastUpdateAt = nowMs;
       this._dirty = false;
-      this._post({ t: 'update', snapshot: this._buildSnapshot() });
+      const includeMinerDebug = wasDirty || nowMs - this._lastDiagSnapshotAtMs >= DIAG_SNAPSHOT_INTERVAL_MS;
+      this._post({ t: 'update', snapshot: this._buildSnapshot({ includeMinerDebug }) });
     }
   }
 }
