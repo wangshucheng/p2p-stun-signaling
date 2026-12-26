@@ -469,12 +469,14 @@ test('host fallback miners (3 on host + 1 on guest) and local startLocal (4 loca
     roster: [
       { id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }, { id: 'bot0', name: 'Bot', isBot: true },
     ],
-    settings: {},
+    settings: { boardId: 'volcano', trophiesToWin: 5, minigameEveryRounds: 1 },
     maxEpochs: 99999,
   });
   await flush();
   await flush();
   assert.ok(lh.chainClient, 'local chainClient ready');
+  assert.equal(lh.chainClient.confirmedState.core.settings.boardId, 'volcano');
+  assert.equal(lh.chainClient.confirmedState.core.settings.trophiesToWin, 5);
   assert.equal(lh.localMiners.slots.size, 4);
   assert.equal(lh.localMiners.independentCount, 0);
   assert.equal(lh.localMiners.fallbackCount, 4);

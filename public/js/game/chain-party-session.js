@@ -163,7 +163,10 @@ export class ChainPartySession {
     this._peers = Array.isArray(peers) ? peers : [];
     this.botCount = Number.isFinite(Number(botCount)) ? Number(botCount) : 0;
     this.localCfg = localCfg || null;
-    this.settings = settings && typeof settings === 'object' ? { ...settings } : {};
+    const localSettings = localCfg && typeof localCfg === 'object' && localCfg.settings && typeof localCfg.settings === 'object'
+      ? localCfg.settings : {};
+    const topSettings = settings && typeof settings === 'object' ? settings : {};
+    this.settings = { ...(this.mode === 'local' ? localSettings : {}), ...topSettings };
     this.getInput = typeof getInput === 'function' ? getInput : (() => null);
     this.api = api || null;
     this.playerId = typeof playerId === 'string' && playerId ? playerId : null;

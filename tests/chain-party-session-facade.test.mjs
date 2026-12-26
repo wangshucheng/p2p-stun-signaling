@@ -116,8 +116,7 @@ test('local ChainPartySession boots via fake Worker, maps UI surface and dismiss
   const storage = memoryStorage();
   const s = new ChainPartySession({
     mode: 'local',
-    localCfg: { humans: ['甲', '乙'], bots: 1 },
-    settings: { trophiesToWin: 1 },
+    localCfg: { humans: ['甲', '乙'], bots: 1, settings: { boardId: 'volcano', trophiesToWin: 5, minigameEveryRounds: 1 } },
     getInput: (scheme) => ({ left: scheme === 0, right: scheme === 1 }),
     WorkerCtor: FakeWorker,
     storage,
@@ -157,6 +156,7 @@ test('local ChainPartySession boots via fake Worker, maps UI surface and dismiss
   assert.equal(startLocal.roster[0].name, '甲');
   assert.equal(startLocal.roster[2].name, '机器人1');
   assert.equal(startLocal.seedHex32.length, 64);
+  assert.deepEqual(startLocal.settings, { boardId: 'volcano', trophiesToWin: 5, minigameEveryRounds: 1 });
   assert.match(storage.getItem('pummel_local_chain_root_v1') || '', /^[0-9a-f]{64}$/);
 
   // controlledIds falls back to local humans before any snapshot, then follows the state seats.
@@ -516,4 +516,26 @@ test('online guest join submits fee/miner key, samples minigame input and activa
   assert.equal(s.chainStatus.bankSettled, true);
   assert.equal(s.debugStats().bankSettled, true);
   s.destroy();
+});
+test('local settings merge localCfg.settings with explicit settings precedence and default fallback', () => {
+  const s1 = new ChainPartySession({
+    mode: 'local',
+    localCfg: { humans: ['A'], bots: 1, settings: { boardId: 'space', trophiesToWin: 4, minigameEveryRounds: 2 } },
+    settings: { trophiesToWin: 7 },
+    WorkerCtor: FakeWorker,
+    storage: memoryStorage(),
+  });
+  const start1 = s1.worker.sent.find((m) => m.t === 'startLocal');
+  assert.deepEqual(start1.settings, { boardId: 'space', trophiesToWin: 7, minigameEveryRounds: 2 });
+  s1.destroy();
+
+  const s2 = new ChainPartySession({
+    mode: 'local',
+    localCfg: { humans: ['A'], bots: 1 },
+    WorkerCtor: FakeWorker,
+    storage: memoryStorage(),
+  });
+  const start2 = s2.worker.sent.find((m) => m.t === 'startLocal');
+  assert.deepEqual(start2.settings, {});
+  s2.destroy();
 });
