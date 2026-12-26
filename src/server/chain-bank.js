@@ -350,7 +350,12 @@ export class ChainBank {
         pendingMinerIds: [0, 1, 2, 3].filter((id) => !pendingMinerKeys[String(id)]),
       },
       continuePlanSummary,
+      settlement: null,
     };
+    if (s.settledKey) {
+      const stl = this.ledger.getSettlement(s.settledKey);
+      if (stl) out.settlement = { ...stl };
+    }
     if (s.genesisHash && meta && meta.initialStateRootHex && (s.feeRecordBytesList || []).length === R && R > 0) {
       const gJson = jsonSafeGenesis(s);
       const preimage = encodeGenesisPreimage(assembleGenesisFields(gJson));
@@ -435,14 +440,29 @@ export class ChainBank {
     if (stakePerPlayer !== undefined && Number(stakePerPlayer) !== Number(this.cfg.stakePerPlayer)) {
       throw bankError(400, 'STAKE_MISMATCH', 'stakePerPlayer does not match server configuration');
     }
+    if (settings !== undefined && settings !== null && (typeof settings !== 'object' || Array.isArray(settings))) {
+      throw bankError(400, 'BAD_SETTINGS', 'settings must be an object');
+    }
     const cleanSettings = {};
-    if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
-      if (typeof settings.boardId === 'string' && BOARD_IDS.includes(settings.boardId)) cleanSettings.boardId = settings.boardId;
-      if (Number.isInteger(Number(settings.trophiesToWin)) && Number(settings.trophiesToWin) >= 1 && Number(settings.trophiesToWin) <= 10) {
-        cleanSettings.trophiesToWin = Number(settings.trophiesToWin);
+    const rawSettings = settings && typeof settings === 'object' ? settings : {};
+    if (rawSettings.boardId !== undefined) {
+      if (typeof rawSettings.boardId !== 'string' || !BOARD_IDS.includes(rawSettings.boardId)) {
+        throw bankError(400, 'BAD_SETTINGS', 'settings.boardId must be a whitelisted board id');
       }
-      const mer = Number(settings.minigameEveryRounds);
-      if (settings.minigameEveryRounds !== undefined && Number.isInteger(mer) && mer >= 0 && mer <= 5) cleanSettings.minigameEveryRounds = mer;
+      cleanSettings.boardId = rawSettings.boardId;
+    }
+    if (rawSettings.trophiesToWin !== undefined) {
+      if (!Number.isInteger(rawSettings.trophiesToWin) || rawSettings.trophiesToWin < 1 || rawSettings.trophiesToWin > 10) {
+        throw bankError(400, 'BAD_SETTINGS', 'settings.trophiesToWin must be an integer in 1..10');
+      }
+      cleanSettings.trophiesToWin = rawSettings.trophiesToWin;
+    }
+    if (rawSettings.minigameEveryRounds !== undefined) {
+      const mer = rawSettings.minigameEveryRounds;
+      if (!Number.isInteger(mer) || mer < 0 || mer > 5) {
+        throw bankError(400, 'BAD_SETTINGS', 'settings.minigameEveryRounds must be an integer in 0..5');
+      }
+      cleanSettings.minigameEveryRounds = mer;
     }
     const missingPlayerIds = seatPlayerIds.filter((pid) => !this.ledger.accountBindings.get(pid));
     if (missingPlayerIds.length) {
@@ -756,11 +776,11 @@ export class ChainBank {
     try { decodedEnd = decodeEndBlock(rawEnd); } catch (err) { throw bankError(400, 'BAD_END_BLOCK', err.message); }
     const roomId = s.meta && s.meta.roomId;
     if (s.status === 'settled') {
-      const r = this.ledger.settleSession(sid, { endBlock: rawEnd, rewards: Array.isArray(rewards) ? rewards : [], headers: [] });
+      const r = this.ledger.settleSession(sid, { endBlock: rawEnd, rewards: Array.isArray(rewards) ? rewards : [], headers: [], nowMs: this.now() });
       const st = r.settlement || {};
       this.onRoomEvent(roomId, 'chain-bank', {
         subtype: 'settled', sessionIdHex: sid, status: 'settled', result: st.result, winnerSeat: st.winnerSeat,
-        poolPayouts: st.poolPayouts || [], ladderRecorded: false,
+        poolPayouts: st.poolPayouts || [], ladderRecorded: false, ladderSkipped: null,
       });
       return {
         ok: true, duplicate: true, settlement: r.settlement, session: this.ledger.getSession(sid),
@@ -821,7 +841,7 @@ export class ChainBank {
       if (!lastRes || lastRes.finished !== true) throw bankError(400, 'REPLAY_NOT_FINISHED', 'replay state is not finished for a DRAW EndBlock');
     }
     const ledgerRewards = Array.isArray(rewards) ? rewards : [];
-    const res = this.ledger.settleSession(sid, { endBlock: rawEnd, rewards: ledgerRewards, headers: normBlocks.map((b) => b.headerHex) });
+    const res = this.ledger.settleSession(sid, { endBlock: rawEnd, rewards: ledgerRewards, headers: normBlocks.map((b) => b.headerHex), nowMs: this.now() });
     let ladderRecorded = false;
     let ladderSkipped = null;
     if (!res.duplicate) {
@@ -834,7 +854,7 @@ export class ChainBank {
     const st = res.settlement || {};
     this.onRoomEvent(roomId, 'chain-bank', {
       subtype: 'settled', sessionIdHex: sid, status: 'settled', result: st.result,
-      winnerSeat: st.winnerSeat, poolPayouts: st.poolPayouts || [], ladderRecorded,
+      winnerSeat: st.winnerSeat, poolPayouts: st.poolPayouts || [], ladderRecorded, ladderSkipped,
     });
     return {
       ok: true, duplicate: !!res.duplicate, settlement: st, session: this.ledger.getSession(sid),
@@ -989,7 +1009,7 @@ export class ChainBank {
     for (const [sid, prefix] of [...this.verifiedPrefixes.entries()]) {
       const s = this.ledger.sessions.get(sid);
       if (s && (s.status === 'settled' || s.status === 'cancelled' || s.status === 'continued')) {
-        const endAt = Number(s.cancelledAtMs ?? s.continuedAtMs ?? 0);
+        const endAt = Number(s.settledAtMs ?? s.cancelledAtMs ?? s.continuedAtMs ?? 0) || Number(prefix.lastBlockAtMs || 0);
         if (endAt && this.now() - endAt > 600000) this.verifiedPrefixes.delete(sid);
       } else if (prefix.ctx && !s) {
         this.verifiedPrefixes.delete(sid);

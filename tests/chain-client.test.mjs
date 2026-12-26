@@ -5,6 +5,7 @@ import { bytesToHex, utf8 } from '../src/chain/bytes.js';
 import { verifyBytes } from '../src/chain/keys.js';
 import { signBlockHeader, PROTOCOL_VERSION } from '../src/chain/protocol.js';
 import { ChainClient } from '../src/chain/client.js';
+import { MinerNode } from '../src/chain/consensus.js';
 import { duelStateRoot } from '../src/chain/core.js';
 import {
   makeSim, submitEpochZeroLatency, runEpochPlanned, finishPlannedGame,
@@ -291,4 +292,21 @@ test('client rejects missing, empty, wrong-length or malformed commits with a va
     assert.equal(res.mismatch, true);
     assert.equal(client.confirmedEpoch, -1);
   }
+});
+
+test('MinerNode constructor rejects negative feeRecord.amount in genesis players', () => {
+  const sim = makeSim();
+  const g = sim.genesis;
+  const baseOpts = {
+    id: 0,
+    sign: (m) => sim.miners[0].signer.sign(m),
+    verify: verifyBytes,
+    engine: sim.nodes[0].engine,
+    send: () => {},
+  };
+  const negGenesis = {
+    ...g,
+    players: g.players.map((p, i) => (i === 0 ? { ...p, feeRecord: { ...p.feeRecord, amount: -5n } } : p)),
+  };
+  assert.throws(() => new MinerNode({ ...baseOpts, genesis: negGenesis }), /amount.*non-negative|non-negative.*amount|amount/i);
 });

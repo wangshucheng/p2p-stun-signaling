@@ -6,6 +6,7 @@ import { blake3 } from '../src/chain/blake3.js';
 import { bytesToHex, hexToBytes, utf8 } from '../src/chain/bytes.js';
 import { keyPairFromSeed, signBytes } from '../src/chain/keys.js';
 import { LedgerService } from '../src/chain/ledger.js';
+import { createInitialPartyState, serializePartyState, partyStateRoot } from '../src/chain/party-engine.js';
 import {
   signFeeRecord, signEndBlock, computeRewardsRoot, signBlockHeader, headerHash, END_RESULT, PROTOCOL_VERSION,
 } from '../src/chain/protocol.js';
@@ -63,7 +64,7 @@ export function makePartyEndBlock({
 
 export function makePartyFixture(t, {
   R = 3, N = 5, stake = 50n, feeCreate = 10n, rewardPerEpoch = 2n, rewardBudget = 4800n, initialMint = 1_000_000n,
-  playerBalance = 500n, sessionIdHex = 'ab'.repeat(16), initialStateRootHex = 'cd'.repeat(32), autoActivate = true,
+  playerBalance = 500n, sessionIdHex = 'ab'.repeat(16), initialStateRootHex = null, autoActivate = true,
   dir: existingDir = null, walPath: existingWal = null, ledger: existingLedger = null,
 } = {}) {
   let dir = existingDir;
@@ -86,6 +87,21 @@ export function makePartyFixture(t, {
   }
   const minerKeys = [kp(21), kp(22), kp(23), kp(24)];
   for (const m of minerKeys) if (!ledger.getAccount(m.publicKeyHex)) ledger.createAccount(m.publicKeyHex, { balance: 0n });
+  const params = {
+    k: 24, wcMs: 3000, wrMs: 3000, maxView: 3, rewardPerEpoch: Number(rewardPerEpoch), proposeTimeoutMs: 4000, voteTimeoutMs: 4000,
+    heartbeatTimeoutMs: 1500, commitReveal: true, turnBased: false, tExecMs: 0, marginMs: 0,
+  };
+  const roster = Array.from({ length: N }, (_, i) => (i < R
+    ? { id: 'p' + (i + 1), name: 'P' + (i + 1), isBot: false }
+    : { id: 'bot:' + i, name: 'Bot' + (i - R + 1), isBot: true }));
+  const initPs = createInitialPartyState({
+    seed32: blake3(utf8('fixture-init:' + sessionIdHex)), sessionIdHex, roster,
+    rules: { settings: {}, maxEpochs: 2400 },
+  });
+  const computedInitHex = bytesToHex(serializePartyState(initPs));
+  const computedRootHex = bytesToHex(partyStateRoot(initPs));
+  const effInitHex = computedInitHex;
+  const effRootHex = initialStateRootHex || computedRootHex;
   if (!ledger.sessions.has(sessionIdHex)) {
     ledger.requestSession({
       hostPubkey: players[0].publicKeyHex, rulesHash: new Uint8Array(32).fill(7), rewardBudget, feeCreate, feeJoin: 0n,
@@ -93,7 +109,8 @@ export function makePartyFixture(t, {
       stakePerPlayer: stake, seatCount: N, seatIsBot: Array.from({ length: N }, (_, i) => i >= R),
       expectedFeeNonces: nonces, plannedPubkeys: players.map((k) => k.publicKeyHex),
       meta: {
-        roomId: 'room-1', seatPlayerIds: players.map((_, i) => 'p' + (i + 1)), initialStateRootHex, initialStateHex: '7b7d',
+        roomId: 'room-1', seatPlayerIds: players.map((_, i) => 'p' + (i + 1)), initialStateRootHex: effRootHex, initialStateHex: effInitHex,
+        params,
         minerSlots: [{ id: 0, ownerPeerId: 'peer-a', endpointKey: 'm:peer-a:s0', isFallback: false }, { id: 1 }, { id: 2 }, { id: 3 }],
       },
     });
@@ -110,21 +127,17 @@ export function makePartyFixture(t, {
     }, (m) => signBytes(k.privateKey, m));
     feeRecords.push({ ...rec });
   }
-  const params = {
-    k: 24, wcMs: 3000, wrMs: 3000, maxView: 3, rewardPerEpoch: Number(rewardPerEpoch), proposeTimeoutMs: 4000, voteTimeoutMs: 4000,
-    heartbeatTimeoutMs: 1500, commitReveal: true, turnBased: false, tExecMs: 0, marginMs: 0,
-  };
   const miners = minerKeys.map((k, id) => ({ id, pubkey: k.publicKeyHex }));
   const genesisHash = bytesToHex(blake3(utf8('genesis:' + sessionIdHex)));
   const fixture = {
     dir, ledger, walPath, funder, players, minerKeys, miners, feeRecords, nonces, params, sessionIdHex,
-    initialStateRootHex, genesisHash, stake, feeCreate, rewardBudget, R, N, initialMint, rewardPerEpoch,
+    initialStateRootHex: effRootHex, initialStateHex: effInitHex, genesisHash, stake, feeCreate, rewardBudget, R, N, initialMint, rewardPerEpoch,
     initialTotal: BigInt(initialMint) + BigInt(R) * BigInt(playerBalance),
   };
   if (autoActivate && ledger.sessions.get(sessionIdHex).status === 'pending') {
     const res = ledger.activateSession(sessionIdHex, {
       players: feeRecords.map((rec, pid) => ({ playerId: pid, pubkey: players[pid].publicKeyHex, feeRecord: rec })),
-      miners, params, genesisHash, initialStateRoot: initialStateRootHex, initialStateHex: '7b7d', nowMs: 1000,
+      miners, params, genesisHash, initialStateRoot: effRootHex, initialStateHex: effInitHex, nowMs: 1000,
     });
     fixture.activated = res;
   }

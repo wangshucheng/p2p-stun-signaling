@@ -592,3 +592,38 @@ test('submitBlocks rejects missing/empty/malformed commitsHex and never caches t
   assert.throws(() => bank.settleSessionWithReplay({ sessionIdHex: sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: badReplay }),
     (e) => e.status === 400 && (e.code === 'REPLAY_VERIFICATION_FAILED' || e.code === 'BAD_BLOCKS'));
 });
+
+test('settled broadcast carries ladderSkipped, session JSON exposes settlement, _sweep clears settled prefixes by settledAtMs', (t) => {
+  mockDeterministicRandom(t, 'sweep-settled-label');
+  const s = setupSession(t, { botCount: 0 });
+  const { bank, clock, sid } = s;
+  const session = bank.ledger.sessions.get(sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  bank.submitBlocks({ sessionIdHex: sid, blocks: chain.blocks.slice(0, 3) });
+  assert.equal(bank.verifiedPrefixes.has(sid), true);
+  clock.advance(5000);
+  const res = bank.settleSessionWithReplay({ sessionIdHex: sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks });
+  assert.equal(res.ok, true);
+  const settledEvents = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.ok(settledEvents.length >= 1, 'settled broadcast emitted');
+  const lastPayload = settledEvents[settledEvents.length - 1].payload;
+  assert.ok(Object.prototype.hasOwnProperty.call(lastPayload, 'ladderSkipped'), 'settled broadcast carries ladderSkipped field');
+  assert.equal(typeof lastPayload.ladderRecorded, 'boolean');
+
+  const info = bank.getSessionJson(sid);
+  assert.ok(info.settlement && typeof info.settlement === 'object', 'getSessionJson exposes settlement detail');
+  assert.ok(Array.isArray(info.settlement.credits) && Array.isArray(info.settlement.poolPayouts));
+  assert.equal(typeof info.settlement.platformFee, 'string');
+
+  assert.equal(bank.ledger.getSession(sid).settledAtMs, clock.t, 'settledAtMs recorded at settle time');
+  const bankReload = makeBank({ dir: s.dir, clock, identity: s.identity });
+  assert.equal(bankReload.ledger.getSession(sid).settledAtMs, clock.t, 'settledAtMs persisted across WAL restart');
+
+  // Before 10 minutes prefix kept; after 10 minutes sweep frees verifiedPrefixes from memory.
+  clock.advance(599000);
+  bank._sweep();
+  assert.equal(bank.verifiedPrefixes.has(sid), true, 'prefix retained within 10 minutes after settle');
+  clock.advance(2000);
+  bank._sweep();
+  assert.equal(bank.verifiedPrefixes.has(sid), false, 'settled prefix evicted after 10 minutes');
+});

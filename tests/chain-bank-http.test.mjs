@@ -124,6 +124,13 @@ test('HTTP full chain-bank flow: register-key, faucet, session request, miner ke
   assert.equal(dupReg.data.duplicate, true);
   assert.equal(dupReg.data.welcomeGranted, '0');
   assert.equal(dupReg.data.account.balance, '10000');
+  // KEY_REBIND_BLOCKED maps to 409 (spec §10.6), not 400: h1 tries rebinding within cooldown to a fresh key.
+  const rebindBlocked = await call('POST', '/api/chain/bank/register-key', {
+    token: h1.token,
+    body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeyPair(199).publicKeyHex },
+  });
+  assert.equal(rebindBlocked.status, 409, `expected 409 KEY_REBIND_BLOCKED, got ${rebindBlocked.status} ${JSON.stringify(rebindBlocked.data)}`);
+  assert.equal(rebindBlocked.data.error.code, 'KEY_REBIND_BLOCKED');
   // my-account / public account
   const my1 = await call('GET', '/api/chain/bank/my-account', { token: h1.token });
   assert.equal(my1.status, 200);

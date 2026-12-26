@@ -119,7 +119,7 @@ export function applyEnv(cfg, env) {
   if (has('P2P_CHAIN_BANK_WAL')) out.chainBank.walFile = String(env.P2P_CHAIN_BANK_WAL);
   num('P2P_CHAIN_STAKE_PER_PLAYER', (v) => { out.chainBank.stakePerPlayer = v; }, { min: 1, max: 100000 });
   num('P2P_CHAIN_FEE_CREATE', (v) => { out.chainBank.feeCreate = v; }, { min: 0, max: 100000 });
-  num('P2P_CHAIN_REWARD_PER_EPOCH', (v) => { out.chainBank.rewardPerEpoch = v; }, { min: 0, max: 1000000 });
+  num('P2P_CHAIN_REWARD_PER_EPOCH', (v) => { out.chainBank.rewardPerEpoch = v; }, { min: 0, max: 1000 });
   num('P2P_CHAIN_FAUCET_DAILY', (v) => { out.chainBank.faucetDaily = v; }, { min: 0, max: 1000000000 });
   num('P2P_CHAIN_WELCOME_GRANT', (v) => { out.chainBank.welcomeGrant = v; }, { min: 0, max: 1000000000 });
   if (has('P2P_STUN_PORT')) out.stun.port = toInt(env.P2P_STUN_PORT, 'P2P_STUN_PORT', { min: 0, max: 65535 });
@@ -141,7 +141,7 @@ export function validateConfig(cfg) {
   toInt(cb.faucetDaily, 'chainBank.faucetDaily', { min: 0, max: 1000000000000 });
   toInt(cb.stakePerPlayer, 'chainBank.stakePerPlayer', { min: 1, max: 100000 });
   toInt(cb.feeCreate, 'chainBank.feeCreate', { min: 0, max: 100000 });
-  toInt(cb.rewardPerEpoch, 'chainBank.rewardPerEpoch', { min: 0, max: 1000000 });
+  toInt(cb.rewardPerEpoch, 'chainBank.rewardPerEpoch', { min: 0, max: 1000 });
   toInt(cb.rebindCooldownMs, 'chainBank.rebindCooldownMs', { min: 1, max: 86400000 });
   toInt(cb.pendingTtlMs, 'chainBank.pendingTtlMs', { min: 1, max: 86400000 });
   toInt(cb.activeTtlMs, 'chainBank.activeTtlMs', { min: 1, max: 864000000 });

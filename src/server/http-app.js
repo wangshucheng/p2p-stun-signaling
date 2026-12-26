@@ -644,7 +644,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       const code = err.code || 'BANK_ERROR';
       let status = 400;
       if (['ALREADY_SETTLED', 'KEY_ALREADY_BOUND', 'SESSION_EXISTS', 'FEE_ALREADY_SUBMITTED', 'MINER_KEY_LOCKED',
-        'INSUFFICIENT_BALANCE', 'BAD_STATUS', 'ALREADY_CONTINUED', 'ROOM_CHAIN_SESSION_ACTIVE'].includes(code)) status = 409;
+        'INSUFFICIENT_BALANCE', 'BAD_STATUS', 'ALREADY_CONTINUED', 'ROOM_CHAIN_SESSION_ACTIVE', 'KEY_REBIND_BLOCKED'].includes(code)) status = 409;
       else if (code === 'BAD_FEE_SIG') status = 401;
       return new RoomError(status, code, err.message);
     }

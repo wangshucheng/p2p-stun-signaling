@@ -63,6 +63,9 @@ test('config: chainBank defaults merge, env overrides, ranges and default.json',
   assert.throws(bad({ stakePerPlayer: 100001 }));
   assert.throws(bad({ feeCreate: -1 }));
   assert.throws(bad({ rewardPerEpoch: -1 }));
+  assert.throws(bad({ rewardPerEpoch: 1001 }), 'config rewardPerEpoch max is 1000 per spec');
+  assert.equal(applyEnv(structuredClone(raw), { P2P_CHAIN_REWARD_PER_EPOCH: '1000' }).chainBank.rewardPerEpoch, 1000);
+  assert.throws(() => applyEnv(structuredClone(raw), { P2P_CHAIN_REWARD_PER_EPOCH: '1001' }), 'env rewardPerEpoch above 1000 rejected');
   assert.throws(bad({ initialTreasuryBalance: -1 }));
   assert.throws(bad({ maxSettleBodyBytes: 1024 }));
   assert.throws(bad({ maxSyncBodyBytes: 99999999 }));
@@ -352,14 +355,27 @@ test('input normalization: seat mismatch, bot bounds, profile/stake/whitelist se
   assert.equal(ok.plan.params.proposeTimeoutMs, 600);
   assert.equal(ok.plan.roster.length, 4);
   assert.equal(ok.plan.roster[3].name, '机器人1');
-  // invalid settings values are dropped, not persisted
-  // (fresh ledger for each room; settle by cancelling the pending session first)
+  // invalid values of whitelisted settings keys are explicitly rejected with 400 (never silently defaulted)
   bank.cancelSession({ sessionIdHex: ok.sessionIdHex, requesterPeerId: 'peer-a', hostPeerId: 'peer-a', reason: 'test' });
+  const badSettings = [
+    { boardId: 'not-a-board' },
+    { trophiesToWin: 99 },
+    { trophiesToWin: 0 },
+    { trophiesToWin: 1.5 },
+    { minigameEveryRounds: -1 },
+    { minigameEveryRounds: 6 },
+  ];
+  for (const s of badSettings) {
+    assert.throws(() => bank.createSessionRequest({
+      ...base, roomId: 'room-bad-s', seatPlayerIds, botCount: 0, settings: s,
+    }), (e) => e.status === 400 && e.code === 'BAD_SETTINGS', `settings ${JSON.stringify(s)} -> 400 BAD_SETTINGS`);
+  }
+  // omitted whitelisted keys are not written into cleanSettings (engine defaults apply); unknown keys ignored.
   const ok2 = bank.createSessionRequest({
     ...base, roomId: 'room-n2', seatPlayerIds, botCount: 0,
-    settings: { boardId: 'not-a-board', trophiesToWin: 99, minigameEveryRounds: -1 },
+    settings: { boardId: 'candy', unknownKey: 'ignored' },
   });
-  assert.deepEqual(ok2.plan.settings, {});
+  assert.deepEqual(ok2.plan.settings, { boardId: 'candy' });
   assert.equal(ok2.plan.roster.length, 3);
   bank.cancelSession({ sessionIdHex: ok2.sessionIdHex, requesterPeerId: 'peer-a', hostPeerId: 'peer-a' });
   // unbound human player -> 409 PLAYER_KEY_NOT_BOUND with details

@@ -149,7 +149,11 @@ export class MinerNode extends ConsensusFinalityMixin {
       throw new Error('genesis player pubkeys must be distinct');
     }
     this.genesisHash = blake3(genesis.preimage);
-    this.totalFee = genesis.players.reduce((acc, p) => acc + BigInt(p.feeRecord.amount), 0n);
+    this.totalFee = genesis.players.reduce((acc, p) => {
+      const amt = BigInt(p && p.feeRecord ? p.feeRecord.amount : 0);
+      if (amt < 0n) throw new RangeError('feeRecord.amount must be non-negative');
+      return acc + amt;
+    }, 0n);
     if (this.engine.rulesHash instanceof Uint8Array && !bytesEqual(genesis.rulesHash, this.engine.rulesHash)) {
       throw new Error('genesis rulesHash mismatch with engine');
     }
