@@ -3,23 +3,20 @@
  * Party 1000-game determinism gate (Node). Prints the digest and asserts it equals the
  * pinned EXPECTED_PARTY_DIGEST constant (or --expect=<hex> override).
  *
- * Usage: node scripts/party-determinism.mjs [--games=1000] [--expect=<64-hex>] [--print]
+ * Usage: node scripts/party-determinism.mjs [--games=1000 | --games 1000] [--expect=<64-hex> | --expect <64-hex>] [--print]
  */
 import { pathToFileURL } from 'node:url';
 import { EXPECTED_PARTY_DIGEST, runPartyDeterminism } from './lib/party-determinism-harness.js';
+import { getArg } from './lib/cli-args.mjs';
 
 export { EXPECTED_PARTY_DIGEST, runPartyDeterminism };
 
 const isMain = !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const args = process.argv.slice(2);
-  const getArg = (name, def) => {
-    const hit = args.find((a) => a.startsWith(`--${name}=`));
-    return hit ? hit.slice(name.length + 3) : def;
-  };
-  const games = Number(getArg('games', '1000'));
+  const games = Number(getArg(args, 'games', '1000'));
   const printOnly = args.includes('--print');
-  const expect = getArg('expect', null);
+  const expect = getArg(args, 'expect', null);
   if (!Number.isInteger(games) || games < 1 || games > 100000) { console.error('invalid --games'); process.exit(2); }
   const started = Date.now();
   const result = runPartyDeterminism({ games });

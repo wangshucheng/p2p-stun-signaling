@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { CDP_READY_TIMEOUT_MS, launchChromeCdp } from './lib/cdp-chrome.mjs';
+import { getArg } from './lib/cli-args.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHAIN_DIR = path.join(ROOT, 'src', 'chain');
@@ -201,16 +202,12 @@ export async function runBrowserDeterminism({
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const args = process.argv.slice(2);
-  const getArg = (name, def) => {
-    const hit = args.find((a) => a.startsWith(`--${name}=`));
-    return hit ? hit.slice(name.length + 3) : def;
-  };
-  const games = Number(getArg('games', '1000'));
-  const k = Number(getArg('k', '4'));
-  const salt = getArg('salt', 'default');
-  const expect = getArg('expect', null);
-  const chromePath = getArg('chrome', null);
-  const timeoutMs = Number(getArg('timeout-ms', '120000'));
+  const games = Number(getArg(args, 'games', '1000'));
+  const k = Number(getArg(args, 'k', '4'));
+  const salt = getArg(args, 'salt', 'default');
+  const expect = getArg(args, 'expect', null);
+  const chromePath = getArg(args, 'chrome', null);
+  const timeoutMs = Number(getArg(args, 'timeout-ms', '120000'));
   if (!Number.isInteger(games) || games < 1 || games > 100000 || !Number.isInteger(k) || k < 1 || k > 64) {
     console.error('invalid --games/--k');
     process.exit(2);

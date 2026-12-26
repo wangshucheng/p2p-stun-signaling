@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { CDP_READY_TIMEOUT_MS, launchChromeCdp } from './lib/cdp-chrome.mjs';
 import { EXPECTED_PARTY_DIGEST } from './lib/party-determinism-harness.js';
+import { getArg } from './lib/cli-args.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -209,14 +210,10 @@ export async function runPartyBrowserDeterminism({
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const args = process.argv.slice(2);
-  const getArg = (name, def) => {
-    const hit = args.find((a) => a.startsWith(`--${name}=`));
-    return hit ? hit.slice(name.length + 3) : def;
-  };
-  const games = Number(getArg('games', '1000'));
-  const expect = getArg('expect', null);
-  const chromePath = getArg('chrome', null);
-  const timeoutMs = Number(getArg('timeout-ms', '180000'));
+  const games = Number(getArg(args, 'games', '1000'));
+  const expect = getArg(args, 'expect', null);
+  const chromePath = getArg(args, 'chrome', null);
+  const timeoutMs = Number(getArg(args, 'timeout-ms', '180000'));
   if (!Number.isInteger(games) || games < 1 || games > 100000) {
     console.error('invalid --games');
     process.exit(2);
