@@ -166,19 +166,52 @@ export class ChainBank {
     this.timer = null;
     this.funderPubkey = null;
     this._initTreasury();
-    // Rebuild room -> active session index from the WAL-replayed ledger.
+    // Rebuild room -> pending/active session index from the WAL-replayed ledger.
     for (const s of this.ledger.sessions.values()) {
-      if (s.kind !== 'party' || s.status !== 'active') continue;
+      if (s.kind !== 'party') continue;
       const roomId = s.meta && s.meta.roomId;
-      if (!roomId) continue;
-      const cur = this.ledger.sessions.get(this.activeRoomSession.get(roomId));
-      if (!cur || Number(s.activatedAtMs || 0) >= Number(cur.activatedAtMs || 0)) {
-        this.activeRoomSession.set(roomId, s.sessionIdHex);
-      }
-      if (s.meta && s.meta.continuationGen && Number(s.meta.continuationGen) > Number(this.roomContinuationGen.get(roomId) || 0)) {
+      if (roomId && s.meta.continuationGen && Number(s.meta.continuationGen) > Number(this.roomContinuationGen.get(roomId) || 0)) {
         this.roomContinuationGen.set(roomId, Number(s.meta.continuationGen));
       }
+      if (!this._isRoomBlockingSession(s) || !roomId) continue;
+      const cur = this.ledger.sessions.get(this.activeRoomSession.get(roomId));
+      if (!cur || this._roomSessionRank(s) >= this._roomSessionRank(cur)) {
+        this.activeRoomSession.set(roomId, s.sessionIdHex);
+      }
     }
+  }
+
+  _isRoomBlockingSession(s) {
+    if (!s || s.kind !== 'party') return false;
+    if (s.status === 'active') return true;
+    if (s.status !== 'pending') return false;
+    if (s.createdAtMs === null || s.createdAtMs === undefined) return true;
+    return this.now() - Number(s.createdAtMs) < Number(this.cfg.pendingTtlMs);
+  }
+
+  _roomSessionRank(s) {
+    return (s.status === 'active' ? 1e15 : 0) + Number(s.createdAtSeq || 0);
+  }
+
+  _findRoomBlockingSessionId(roomId) {
+    const rid = String(roomId ?? '');
+    if (!rid) return null;
+    const indexed = this.activeRoomSession.get(rid);
+    if (indexed) {
+      const s = this.ledger.sessions.get(indexed);
+      if (this._isRoomBlockingSession(s) && s.meta && s.meta.roomId === rid) return indexed;
+      this.activeRoomSession.delete(rid);
+    }
+    let found = null;
+    for (const s of this.ledger.sessions.values()) {
+      if (!this._isRoomBlockingSession(s) || !s.meta || s.meta.roomId !== rid) continue;
+      if (!found || this._roomSessionRank(s) >= this._roomSessionRank(found)) found = s;
+    }
+    if (found) {
+      this.activeRoomSession.set(rid, found.sessionIdHex);
+      return found.sessionIdHex;
+    }
+    return null;
   }
 
   _initTreasury() {
@@ -333,13 +366,10 @@ export class ChainBank {
 
   activeSessionForRoom(roomId) {
     const rid = String(roomId ?? '');
-    const sid = this.activeRoomSession.get(rid);
+    const sid = this._findRoomBlockingSessionId(rid);
     if (sid) {
       const s = this.ledger.sessions.get(sid);
-      if (s && (s.status === 'active' || s.status === 'pending')) {
-        return { ok: true, session: this.ledger.getSession(sid), continuedFrom: s.parentSessionId || null };
-      }
-      this.activeRoomSession.delete(rid);
+      return { ok: true, session: this.ledger.getSession(sid), continuedFrom: s.parentSessionId || null };
     }
     const last = this.lastSettledByRoom.get(rid);
     if (last && this.now() - last.atMs <= 600000) {
@@ -378,13 +408,9 @@ export class ChainBank {
   } = {}) {
     if (typeof roomId !== 'string' || !roomId) throw bankError(400, 'BAD_FIELD', 'roomId required');
     const peers = Array.isArray(onlinePeers) ? onlinePeers.filter((p) => p && typeof p.peerId === 'string') : [];
-    const existingSid = this.activeRoomSession.get(roomId);
+    const existingSid = this._findRoomBlockingSessionId(roomId);
     if (existingSid) {
-      const ex = this.ledger.sessions.get(existingSid);
-      if (ex && (ex.status === 'pending' || ex.status === 'active')) {
-        throw bankError(409, 'ROOM_CHAIN_SESSION_ACTIVE', 'room already has a pending or active chain session');
-      }
-      this.activeRoomSession.delete(roomId);
+      throw bankError(409, 'ROOM_CHAIN_SESSION_ACTIVE', 'room already has a pending or active chain session', { sessionIdHex: existingSid });
     }
     const hostPeer = peers.find((p) => p.peerId === hostPeerId);
     if (!hostPeer || hostPeer.playerId !== hostPlayerId || hostPeer.role === 'spectator') {

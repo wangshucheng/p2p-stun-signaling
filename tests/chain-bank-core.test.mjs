@@ -376,3 +376,92 @@ test('input normalization: seat mismatch, bot bounds, profile/stake/whitelist se
   // cancelled pending session frees the room for a new request
   assert.equal(bank.activeSessionForRoom('room-n').session, null);
 });
+test('restart restores pending room session index and prevents double session / double debit', (t) => {
+  const dir = makeTmpDir(t);
+  const clock = makeClock(1_700_000_000_000);
+  const { identity, accounts } = makeIdentities(dir, clock, 2);
+  const bank = makeBank({ dir, clock, identity });
+  const chainKeys = [chainKeyPair(140), chainKeyPair(141)];
+  for (let i = 0; i < 2; i += 1) bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex });
+  const peers = makePeers([accounts[0], accounts[1], accounts[0], accounts[0]]).slice(0, 2);
+  const others = [accounts[1].playerId].sort();
+  const seatPlayerIds = [accounts[0].playerId, ...others];
+  const seatAccounts = seatPlayerIds.map((pid) => accounts.find((a) => a.playerId === pid));
+  const seatKeys = seatAccounts.map((a) => chainKeys[accounts.indexOf(a)]);
+
+  const req = bank.createSessionRequest({
+    roomId: 'room-pending', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a',
+    seatPlayerIds, botCount: 0, settings: { boardId: 'town', trophiesToWin: 3 }, profile: 'online',
+  });
+  const sid1 = req.sessionIdHex;
+  const mk = minerKeys(70);
+  for (const id of [0, 1, 2]) {
+    const slot = req.minerSlots.find((m) => m.id === id);
+    bank.submitMinerKey({ sessionIdHex: sid1, peerId: slot.ownerPeerId, minerId: id, pubkeyHex: mk[id].publicKeyHex });
+  }
+  const f0 = req.plan.feePlan[0];
+  bank.submitFee({
+    sessionIdHex: sid1, playerId: seatAccounts[0].playerId, pid: 0,
+    feeRecordHex: signFeeFor(seatKeys[0], sid1, 0, f0.kind, f0.amount, f0.nonce),
+  });
+  assert.equal(bank.ledger.sessions.get(sid1).status, 'pending');
+
+  // Simulate server restart from the same WAL + treasury file.
+  const bank2 = makeBank({ dir, clock, identity });
+  assert.equal(bank2.ledger.sessions.get(sid1).status, 'pending');
+  const activeAfterRestart = bank2.activeSessionForRoom('room-pending').session;
+  assert.ok(activeAfterRestart, 'activeSessionForRoom returns pending session after restart');
+  assert.equal(activeAfterRestart.sessionIdHex, sid1);
+  assert.equal(activeAfterRestart.status, 'pending');
+  const json2 = bank2.getSessionJson(sid1);
+  assert.deepEqual(json2.plan.pendingMinerIds, [3]);
+  assert.deepEqual(json2.plan.feeSubmittedPids, [0]);
+
+  // Second createSessionRequest must be rejected while pending session exists.
+  const reqArgs = {
+    roomId: 'room-pending', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a',
+    seatPlayerIds, botCount: 0, settings: {}, profile: 'online',
+  };
+  assert.throws(() => bank2.createSessionRequest(reqArgs), (e) => e.status === 409 && e.code === 'ROOM_CHAIN_SESSION_ACTIVE');
+  // Even if the in-memory index map lost the entry, ledger scan still blocks a duplicate session.
+  bank2.activeRoomSession.clear();
+  assert.throws(() => bank2.createSessionRequest(reqArgs), (e) => e.status === 409 && e.code === 'ROOM_CHAIN_SESSION_ACTIVE');
+  assert.equal(bank2.activeSessionForRoom('room-pending').session.sessionIdHex, sid1, 'activeSessionForRoom self-heals index from ledger');
+
+  // Late key/fee submissions on the restarted bank complete and activate the ORIGINAL session once.
+  const rM3 = bank2.submitMinerKey({
+    sessionIdHex: sid1, peerId: req.minerSlots.find((m) => m.id === 3).ownerPeerId, minerId: 3, pubkeyHex: mk[3].publicKeyHex,
+  });
+  assert.equal(rM3.activated, false);
+  const f1 = req.plan.feePlan[1];
+  const rFee1 = bank2.submitFee({
+    sessionIdHex: sid1, playerId: seatAccounts[1].playerId, pid: 1,
+    feeRecordHex: signFeeFor(seatKeys[1], sid1, 1, f1.kind, f1.amount, f1.nonce),
+  });
+  assert.equal(rFee1.activated, true);
+  assert.equal(bank2.ledger.sessions.get(sid1).status, 'active');
+  assert.equal(bank2.ledger.getAccount(seatKeys[0].publicKeyHex).balance, 10000n - 60n, 'host debited exactly once');
+  assert.equal(bank2.ledger.getAccount(seatKeys[1].publicKeyHex).balance, 10000n - 50n, 'guest debited exactly once');
+  assert.equal([...bank2.ledger.sessions.values()].filter((s) => s.kind === 'party' && s.meta?.roomId === 'room-pending').length, 1, 'only one party session exists for room');
+
+});
+
+test('expired pending session does not block room lookup or new session after restart', (t) => {
+  const dir = makeTmpDir(t);
+  const clock = makeClock(1_700_000_000_000);
+  const { identity, accounts } = makeIdentities(dir, clock, 2);
+  const bank = makeBank({ dir, clock, identity });
+  const chainKeys = [chainKeyPair(142), chainKeyPair(143)];
+  for (let i = 0; i < 2; i += 1) bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex });
+  const peers = [{ peerId: 'peer-a', playerId: accounts[0].playerId, role: 'player', name: 'P1' }, { peerId: 'peer-b', playerId: accounts[1].playerId, role: 'player', name: 'P2' }];
+  const seatPlayerIds = [accounts[0].playerId, accounts[1].playerId].sort();
+  const base = { roomId: 'room-exp', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a', botCount: 0, settings: {}, profile: 'online' };
+  const seatIdsOrdered = [accounts[0].playerId, ...seatPlayerIds.filter((p) => p !== accounts[0].playerId)];
+  const req1 = bank.createSessionRequest({ ...base, seatPlayerIds: seatIdsOrdered });
+  clock.advance(121000); // > pendingTtlMs (120000)
+  const bank2 = makeBank({ dir, clock, identity });
+  assert.equal(bank2.activeSessionForRoom('room-exp').session, null, 'expired pending is not returned as active room session after restart');
+  const req2 = bank2.createSessionRequest({ ...base, seatPlayerIds: seatIdsOrdered });
+  assert.notEqual(req2.sessionIdHex, req1.sessionIdHex);
+  assert.equal(req2.status, 'pending');
+});
