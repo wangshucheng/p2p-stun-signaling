@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { bytesToHex, hexToBytes } from '../src/chain/bytes.js';
 import { blake3 } from '../src/chain/blake3.js';
 import { signBytes } from '../src/chain/keys.js';
@@ -73,6 +74,23 @@ function setupSession(t, { humanCount = 3, botCount = 1, settings = { boardId: '
 }
 
 function R0(feePlan) { return feePlan.length; }
+
+// Pin server-generated sessionId/genesisSeed/nonces for tests that assert a specific game outcome,
+// avoiding crypto.randomBytes-driven seed flakes (t.mock restores randomBytes after the test).
+function mockDeterministicRandom(t, label) {
+  let counter = 0;
+  t.mock.method(crypto, 'randomBytes', (size) => {
+    const out = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const chunk = crypto.createHash('sha256').update(`${label}:${counter++}`).digest();
+      const n = Math.min(chunk.length, size - offset);
+      chunk.copy(out, offset, 0, n);
+      offset += n;
+    }
+    return out;
+  });
+}
 
 function balancesOf(bank, addrs) {
   return addrs.map((a) => bank.ledger.accounts.get(a)?.balance ?? null);
@@ -198,6 +216,7 @@ test('settle: tampered payloads / rewards / winnerSeat rejected with ledger unto
 });
 
 test('settle: minMatchMs gate -> MIN_MATCH_DURATION; bot champion -> BOT_OR_DRAW and pool refunded to humans', (t) => {
+  mockDeterministicRandom(t, 'bot-label-0');
   // (a) human-hosted 3-human game with a 60s minimum match duration recorded after only a few ms
   const s1 = setupSession(t, { ladderMinMatchMs: 60000 });
   const chain1 = buildPartyChain({ session: s1.bank.ledger.sessions.get(s1.sid), minerKeyPairs: s1.mk });
@@ -233,6 +252,7 @@ test('settle: minMatchMs gate -> MIN_MATCH_DURATION; bot champion -> BOT_OR_DRAW
 });
 
 test('verified prefix -> continuePrepare/continueSession: new active session, no double charge, old session continued, new chain settles once, ladder once', (t) => {
+  mockDeterministicRandom(t, 'cont-label-0');
   const s = setupSession(t, { humanCount: 3, botCount: 0, settings: { boardId: 'town', trophiesToWin: 1 }, ladderMinMatchMs: 0, roomId: 'room-c' });
   const { bank, clock, sid, ladder, roomId } = s;
   const oldSession = bank.ledger.sessions.get(sid);

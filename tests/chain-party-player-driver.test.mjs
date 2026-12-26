@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computePartyTxPair, PartyPlayerDriver } from '../src/chain/party-player-driver.js';
 import {
-  decodeTxCommit, decodeTxReveal, computeCommitHash, TX_COMMIT_SIZE, TX_REVEAL_OVERHEAD,
+  decodeTxCommit, decodeTxReveal, computeCommitHash, TX_COMMIT_SIZE, TX_REVEAL_OVERHEAD, signFeeRecord,
 } from '../src/chain/protocol.js';
+import { blake3 } from '../src/chain/blake3.js';
 import { keyPairFromSeed, verifyBytes } from '../src/chain/keys-pure.js';
 import { bytesEqual, bytesToHex, utf8 } from '../src/chain/bytes.js';
 
@@ -57,7 +58,7 @@ function makeStubChain(overrides = {}) {
   };
 }
 
-test('driver timing: commit cadence within wcMs, reveal after revealDelay, commit cap', () => {
+test('driver timing: commit cadence, reveal after revealDelay, explicit count caps and bounded retryWindowMs', () => {
   const chain = makeStubChain();
   const sent = [];
   const driver = new PartyPlayerDriver({
@@ -67,6 +68,8 @@ test('driver timing: commit cadence within wcMs, reveal after revealDelay, commi
     buildPayload: (epoch) => ({ payloadBytes: utf8(`p-${epoch}`), takenOps: [] }),
     sendTx: (bytes, kind, meta) => sent.push({ bytes: new Uint8Array(bytes), kind, meta }),
     params: { wcMs: 100, wrMs: 60, k: 4 },
+    maxCommitSends: 2,
+    maxRevealSends: 3,
   });
   assert.equal(driver.nextEpoch, 0);
   driver.tick(0);
@@ -79,7 +82,6 @@ test('driver timing: commit cadence within wcMs, reveal after revealDelay, commi
   assert.equal(sent.length, 2);
   assert.equal(sent[1].kind, 'commit');
   assert.equal(bytesToHex(sent[1].bytes), bytesToHex(sent[0].bytes), 'commit retries are byte-identical');
-  // revealDelay default = max(30, round(100 * 0.55)) = 55
   assert.equal(sent.filter((s) => s.kind === 'reveal').length, 0);
   driver.tick(60);
   const reveals = sent.filter((s) => s.kind === 'reveal');
@@ -91,16 +93,36 @@ test('driver timing: commit cadence within wcMs, reveal after revealDelay, commi
     Array.from(computeCommitHash(chain.sessionId, 0, 3, reveal.payload, reveal.nonce)),
     Array.from(commit.commit),
   );
-  driver.tick(100); // commit window [0, 100) closed
-  assert.equal(sent.filter((s) => s.kind === 'commit').length, 2);
-  driver.tick(120);
-  assert.equal(sent.filter((s) => s.kind === 'reveal').length, 2);
-  driver.tick(180);
-  assert.equal(sent.filter((s) => s.kind === 'reveal').length, 3);
+  driver.tick(150);
+  assert.equal(sent.filter((s) => s.kind === 'commit').length, 2, 'explicit maxCommitSends=2 caps commits even inside retryWindowMs');
   driver.tick(300);
-  assert.equal(sent.filter((s) => s.kind === 'reveal').length, 3, 'maxRevealSends caps reveal retries');
+  assert.equal(sent.filter((s) => s.kind === 'reveal').length, 3, 'explicit maxRevealSends=3 caps reveals');
+  driver.tick(900);
+  assert.equal(sent.filter((s) => s.kind === 'reveal').length, 3, 'reveal cap holds');
 
-  // maxCommitSends cap even when the commit window is still open.
+  // Default driver keeps re-sending frozen commit/reveal past wcMs until bounded retryWindowMs, then stops.
+  const lateSent = [];
+  const lateDriver = new PartyPlayerDriver({
+    pid: 1,
+    seed: new Uint8Array(32).fill(6),
+    chainClient: makeStubChain(),
+    buildPayload: (epoch) => ({ payloadBytes: utf8(`late-${epoch}`), takenOps: [] }),
+    sendTx: (bytes, kind) => lateSent.push(kind),
+    params: { wcMs: 80, wrMs: 80, k: 4, proposeTimeoutMs: 100, voteTimeoutMs: 100, maxView: 3 },
+  });
+  for (let t = 0; t <= 300; t += 20) lateDriver.tick(t); // well past wcMs=80, still inside retryWindowMs (800ms)
+  assert.ok(lateSent.filter((k) => k === 'commit').length > 3, 'commits continue past wcMs to reach late-opening miner windows');
+  assert.ok(lateSent.filter((k) => k === 'reveal').length > 3, 'reveals continue past wcMs to reach late-opening miner windows');
+  lateSent.length = 0;
+  for (let t = 250; t <= 2000; t += 25) lateDriver.tick(t);
+  const countAfterBudget = lateSent.length;
+  assert.ok(countAfterBudget > 0, 'sends occurred inside retryWindowMs');
+  lateSent.length = 0;
+  lateDriver.tick(5000);
+  assert.equal(lateSent.length, 0, 'unconfirmed epoch retries stop after bounded retryWindowMs (no infinite spam)');
+});
+
+test('maxCommitSends explicit cap inside open window and stop immediately on epoch advance', () => {
   const capSent = [];
   const capped = new PartyPlayerDriver({
     pid: 0,
@@ -108,7 +130,7 @@ test('driver timing: commit cadence within wcMs, reveal after revealDelay, commi
     chainClient: makeStubChain(),
     buildPayload: () => ({ payloadBytes: new Uint8Array(0), takenOps: [] }),
     sendTx: (bytes, kind) => capSent.push(kind),
-    params: { wcMs: 1000, k: 4 },
+    params: { wcMs: 1000, k: 4, proposeTimeoutMs: 300, voteTimeoutMs: 300 },
     retryIntervalMs: 10,
     maxCommitSends: 3,
     revealDelayMs: 500,
@@ -257,4 +279,92 @@ test('enqueueBoardOps caps at 16 by dropping the oldest; maskRing keeps last 32'
   assert.equal(driver.maskRing.length, 32);
   assert.equal(driver.maskRing[0].atMs, 8);
   assert.equal(driver.maskRing[31].atMs, 39);
+});
+test('disjoint CommitWindows (miner startup skew > wcMs) all receive player commits/reveals and confirm epoch 0', async () => {
+  const { MinerNode, PHASE } = await import('../src/chain/consensus.js');
+  const { createPartyEngine, createInitialPartyState, serializePartyState, partyStateRoot, PARTY_RULES_HASH_HEX } = await import('../src/chain/party-engine.js');
+  const { encodePartyBoardPayload } = await import('../src/chain/party-payload.js');
+  const { encodeGenesisPreimage, encodeGenesis, decodeGenesis, verifyGenesis } = await import('../src/chain/protocol.js');
+  const { bytesToHex, hexToBytes } = await import('../src/chain/bytes.js');
+  const { signBytes, verifyBytes, keyPairFromSeed } = await import('../src/chain/keys.js');
+
+  const params = { k: 4, wcMs: 80, wrMs: 80, maxView: 3, rewardPerEpoch: 0, proposeTimeoutMs: 120, voteTimeoutMs: 120, heartbeatTimeoutMs: 1000, commitReveal: true, turnBased: false, tExecMs: 20, marginMs: 10 };
+  const sessionIdHex = 'b7'.repeat(16);
+  const sessionId = hexToBytes(sessionIdHex);
+  const pSeeds = [blake3(utf8('disjoint:p0')), blake3(utf8('disjoint:p1'))];
+  const mKps = [0, 1, 2, 3].map((id) => keyPairFromSeed(blake3(utf8(`disjoint:m${id}`))));
+  const pKps = pSeeds.map((sd) => keyPairFromSeed(sd));
+  const engine = createPartyEngine({ sessionId });
+  const ps = createInitialPartyState({ seed32: blake3(utf8('disjoint:seed')), sessionIdHex, roster: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], rules: { settings: {}, maxEpochs: 9999 } });
+  const psBytes = serializePartyState(ps);
+  const gFields = {
+    version: 1, sessionId, rulesHash: hexToBytes(PARTY_RULES_HASH_HEX),
+    players: pKps.map((kp, pid) => {
+      const rec = signFeeRecord({ sessionId, pubkey: kp.publicKey, playerId: pid, kind: pid, amount: 0, nonce: pid + 1 }, (m) => signBytes(kp.privateKey, m));
+      return { pubkey: kp.publicKey, feeRecord: rec };
+    }),
+    miners: mKps.map((kp, id) => ({ id, pubkey: kp.publicKey })),
+    initialStateRoot: partyStateRoot(ps), seed: blake3(utf8('disjoint:seed')), params, escrowRef: 'e', initialState: psBytes,
+  };
+  const pre = encodeGenesisPreimage(gFields);
+  const genesis = decodeGenesis(encodeGenesis({ ...gFields, minerSigs: mKps.map((kp, id) => ({ minerId: id, sig: signBytes(kp.privateKey, pre) })) }));
+  assert.equal(verifyGenesis(genesis, verifyBytes, 3).ok, true);
+
+  // Two groups with completely disjoint CommitWindows: group {0,1} at [0,80), group {2,3} at [260,340) (skew 260 > wcMs 80).
+  const queue = [];
+  const nodes = mKps.map((kp, id) => new MinerNode({
+    id, sign: (m) => signBytes(kp.privateKey, m), verify: verifyBytes, genesis, engine,
+    now: 0, startBarrier: false, maxFutureCommitBufferEpochs: 64, canonicalCommitConvergence: true,
+    followProposerHeaderImmediately: true,
+    send: (bytes, opts) => {
+      const targets = opts && opts.to !== undefined ? [opts.to] : [0, 1, 2, 3].filter((x) => x !== id);
+      for (const to of targets) queue.push({ to, bytes: bytes.slice(), from: id });
+    },
+  }));
+  const startAt = [0, 0, 260, 260];
+  let now = 0;
+  const started = [false, false, false, false];
+  // Direct player delivery simulation: each tick of PartyPlayerDriver fans out to miners (like _sendPlayerTx).
+  const clients = [0, 1].map((pid) => ({
+    sessionId, nextEpoch: 0, confirmedState: engine.deserializeState(psBytes), blocks: [],
+  }));
+  const drivers = clients.map((cc, pid) => new PartyPlayerDriver({
+    pid, seed: pSeeds[pid], chainClient: cc,
+    buildPayload: () => ({ payloadBytes: encodePartyBoardPayload([]), takenOps: [] }),
+    sendTx: (bytes) => {
+      for (const n of nodes) queue.push({ to: n.id, bytes: bytes.slice(), from: 'player' });
+    },
+    params,
+  }));
+  const stepMs = 20;
+  let frozeBeforeBlock0 = false;
+  for (let iter = 0; iter < 150; iter += 1) {
+    now += stepMs;
+    for (let id = 0; id < 4; id += 1) {
+      if (!started[id] && now >= startAt[id]) { nodes[id].start(startAt[id]); started[id] = true; }
+    }
+    for (const d of drivers) d.tick(now);
+    let g = 0;
+    while (queue.length && g < 5000) {
+      g += 1;
+      const m = queue.shift();
+      const target = nodes[m.to];
+      try { target.handleMessage(m.bytes, typeof m.from === 'number' ? m.from : null); } catch { /* ignore */ }
+    }
+    for (const n of nodes) if (started[n.id]) n.tick(now);
+    for (const cc of clients) {
+      const ref = nodes[0].chain.length >= nodes[1].chain.length ? nodes[0].chain : nodes[1].chain;
+      while (cc.blocks.length < ref.length) cc.blocks.push(ref[cc.blocks.length]);
+      cc.nextEpoch = cc.blocks.length;
+    }
+    for (const n of nodes) if (n.chain.length === 0 && n.frozenReason) frozeBeforeBlock0 = true;
+    if (nodes.every((n) => n.chain.length >= 1)) break;
+  }
+  assert.equal(frozeBeforeBlock0, false, 'no miner froze at height 0 before confirming block 0');
+  assert.ok(nodes.every((n) => n.chain.length >= 1), `all 4 miners confirmed epoch 0 despite disjoint windows: lens=${nodes.map((n) => n.chain.length).join(',')} phases=${nodes.map((n) => n.phase + ':' + n.frozenReason).join(',')}`);
+  const blockHashes = nodes.map((n) => bytesToHex(n.chain[0].hash || n.chain[0].headerBytes.slice(0, 16)));
+  assert.equal(new Set(blockHashes).size, 1, `all 4 miners agree on block 0 hash: ${blockHashes.join(',')}`);
+  assert.equal(bytesToHex(nodes[0].chain[0].commits[0]), bytesToHex(drivers[0]._pair.commit32), 'block 0 carries real pid 0 commit, not emptyCommit');
+  assert.equal(bytesToHex(nodes[0].chain[0].commits[1]), bytesToHex(drivers[1]._pair.commit32), 'block 0 carries real pid 1 commit, not emptyCommit');
+  void PHASE;
 });

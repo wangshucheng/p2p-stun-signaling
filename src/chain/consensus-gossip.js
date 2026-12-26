@@ -8,19 +8,181 @@
  */
 import {
   PROTOCOL_VERSION, decodeTxCommit, decodeTxReveal, computeCommitHash,
-  EMPTY_PAYLOAD, EMPTY_NONCE, bytesEqual,
+  EMPTY_PAYLOAD, EMPTY_NONCE, bytesEqual, bytesToHex,
 } from './protocol.js';
 import { PHASE } from './consensus-config.js';
 import { ConsensusSyncMixin } from './consensus-sync.js';
 
 const MAX_PAYLOAD_BYTES = 16384;
 
+function cmpBytes32(a, b) {
+  for (let i = 0; i < 32; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
 export class ConsensusGossipMixin extends ConsensusSyncMixin {
   // -------------------------------------------------------------------------
   // Player transactions
   // -------------------------------------------------------------------------
 
+  _broadcastCanonTx(bytes, keyBytes, prefix) {
+    if (!this._canonBroadcastKeys) this._canonBroadcastKeys = new Set();
+    const key = `${prefix}:${bytesToHex(keyBytes)}`;
+    if (this._canonBroadcastKeys.has(key)) return;
+    if (this._canonBroadcastKeys.size >= 8192) return;
+    this._canonBroadcastKeys.add(key);
+    for (const mid of this.minerIds) {
+      if (mid !== this.id) this.send(bytes, { to: mid });
+    }
+  }
+
+  _onCommitCanonical(bytes) {
+    if (!this.params.commitReveal || this.phase === PHASE.FrozenAudit || this.phase === PHASE.Done) {
+      this.dropped.stale += 1;
+      return;
+    }
+    let tx;
+    try { tx = decodeTxCommit(bytes); } catch { this.dropped.invalid += 1; return; }
+    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId)) {
+      this.dropped.stale += 1;
+      return;
+    }
+    const maxAhead = this.maxFutureCommitBufferEpochs || 1;
+    const baseEpoch = maxAhead > 1 && this.chain && this.chain.length > this.epoch ? this.chain.length : this.epoch;
+    const isCurrent = tx.epoch === this.epoch;
+    const isNext = tx.epoch > this.epoch && tx.epoch <= baseEpoch + maxAhead;
+    if (!isCurrent && !isNext) {
+      this.dropped.stale += 1;
+      return;
+    }
+    if (!Number.isInteger(tx.playerId) || tx.playerId < 0 || tx.playerId >= this.playerCount) { this.dropped.invalid += 1; return; }
+    const pub = this.playerPubKeys[tx.playerId];
+    if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
+
+    this._broadcastCanonTx(bytes, tx.commit, 'c');
+
+    if (isNext) {
+      if (!this._nextCommits.has(tx.epoch) && this._nextCommits.size >= 256) { this.dropped.stale += 1; return; }
+      const arr = this._nextCommits.get(tx.epoch) || new Array(this.playerCount).fill(null);
+      const prevRaw = arr[tx.playerId];
+      if (!prevRaw) {
+        arr[tx.playerId] = bytes.slice();
+        this._nextCommits.set(tx.epoch, arr);
+      } else {
+        let prevCommit = null;
+        try { prevCommit = decodeTxCommit(prevRaw).commit; } catch { prevCommit = null; }
+        if (!prevCommit || cmpBytes32(tx.commit, prevCommit) < 0) {
+          arr[tx.playerId] = bytes.slice();
+          this._nextCommits.set(tx.epoch, arr);
+        } else {
+          this.dropped.duplicates += 1;
+          return;
+        }
+      }
+      return;
+    }
+    if (this.phase === PHASE.Genesis) {
+      const prevRaw = this.earlyCommits[tx.playerId];
+      if (!prevRaw) {
+        this.earlyCommits[tx.playerId] = bytes.slice();
+        return;
+      }
+      let prevCommit = null;
+      try { prevCommit = decodeTxCommit(prevRaw).commit; } catch { prevCommit = null; }
+      if (!prevCommit || cmpBytes32(tx.commit, prevCommit) < 0) this.earlyCommits[tx.playerId] = bytes.slice();
+      else this.dropped.duplicates += 1;
+      return;
+    }
+    if (this.phase !== PHASE.CommitWindow) { this.dropped.stale += 1; return; }
+    const cur = this.commits[tx.playerId];
+    if (cur && cmpBytes32(tx.commit, cur.commit) >= 0) { this.dropped.duplicates += 1; return; }
+    this.commits[tx.playerId] = { commit: tx.commit, raw: bytes.slice() };
+  }
+
+  _onRevealCanonical(bytes) {
+    if (!this.params.commitReveal || this.phase === PHASE.FrozenAudit || this.phase === PHASE.Done) {
+      this.dropped.stale += 1;
+      return;
+    }
+    let tx;
+    try { tx = decodeTxReveal(bytes); } catch { this.dropped.invalid += 1; return; }
+    if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId)) {
+      this.dropped.stale += 1;
+      return;
+    }
+    const maxAhead = this.maxFutureCommitBufferEpochs || 1;
+    const baseEpoch = maxAhead > 1 && this.chain && this.chain.length > this.epoch ? this.chain.length : this.epoch;
+    const isCurrent = tx.epoch === this.epoch;
+    const isNext = tx.epoch > this.epoch && tx.epoch <= baseEpoch + maxAhead;
+    if (!isCurrent && !isNext) {
+      this.dropped.stale += 1;
+      return;
+    }
+    if (!Number.isInteger(tx.playerId) || tx.playerId < 0 || tx.playerId >= this.playerCount || tx.payload.length > MAX_PAYLOAD_BYTES) { this.dropped.invalid += 1; return; }
+    const pub = this.playerPubKeys[tx.playerId];
+    if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
+
+    const actualCommit = computeCommitHash(this.sessionId, tx.epoch, tx.playerId, tx.payload, tx.nonce);
+    this._broadcastCanonTx(bytes, actualCommit, 'r');
+
+    if (isNext) {
+      if (!this._nextReveals.has(tx.epoch) && this._nextReveals.size >= 256) { this.dropped.stale += 1; return; }
+      const arr = this._nextReveals.get(tx.epoch) || new Array(this.playerCount).fill(null);
+      const prevRaw = arr[tx.playerId];
+      let keepNew = !prevRaw;
+      if (prevRaw) {
+        try {
+          const prev = decodeTxReveal(prevRaw);
+          const prevC = computeCommitHash(this.sessionId, tx.epoch, tx.playerId, prev.payload, prev.nonce);
+          keepNew = cmpBytes32(actualCommit, prevC) < 0;
+        } catch { keepNew = true; }
+      }
+      if (keepNew) {
+        arr[tx.playerId] = bytes.slice();
+        this._nextReveals.set(tx.epoch, arr);
+      } else {
+        this.dropped.duplicates += 1;
+      }
+      return;
+    }
+    if (this.phase === PHASE.Genesis || this.phase === PHASE.CommitWindow) {
+      const prevRaw = this.earlyReveals[tx.playerId];
+      let keepNew = !prevRaw;
+      if (prevRaw) {
+        try {
+          const prev = decodeTxReveal(prevRaw);
+          const prevC = computeCommitHash(this.sessionId, this.epoch, tx.playerId, prev.payload, prev.nonce);
+          keepNew = cmpBytes32(actualCommit, prevC) < 0;
+        } catch { keepNew = true; }
+      }
+      if (keepNew) this.earlyReveals[tx.playerId] = bytes.slice();
+      else this.dropped.duplicates += 1;
+      return;
+    }
+    if (this.phase !== PHASE.RevealWindow) { this.dropped.stale += 1; return; }
+    const expectedCommit = this.effectiveCommits[tx.playerId];
+    if (expectedCommit && bytesEqual(actualCommit, expectedCommit)) {
+      const prev = this.reveals[tx.playerId];
+      this.revealProcessed[tx.playerId] = true;
+      this._unverifiedReveals[tx.playerId] = null;
+      this.reveals[tx.playerId] = { payload: tx.payload.slice(), nonce: tx.nonce.slice() };
+      if (prev && prev.payload && bytesEqual(prev.payload, tx.payload)) this.dropped.duplicates += 1;
+      return;
+    }
+    // Non-canonical reveal: leave room for the reveal matching the canonical commit; canonical
+    // block confirmation reconciles any real missing-reveal without penalizing transient duplicates.
+    if (!this.commits[tx.playerId] && !this._unverifiedReveals[tx.playerId]) {
+      this._unverifiedReveals[tx.playerId] = { epoch: this.epoch, commit: actualCommit.slice() };
+    }
+    this.dropped.stale += 1;
+  }
+
   _onCommit(bytes) {
+    if (this.canonicalCommitConvergence && this.params.commitReveal) {
+      return this._onCommitCanonical(bytes);
+    }
     if (!this.params.commitReveal || this.phase === PHASE.FrozenAudit || this.phase === PHASE.Done) {
       this.dropped.stale += 1;
       return;
@@ -108,6 +270,9 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
   }
 
   _onReveal(bytes) {
+    if (this.canonicalCommitConvergence && this.params.commitReveal) {
+      return this._onRevealCanonical(bytes);
+    }
     let tx;
     try { tx = decodeTxReveal(bytes); } catch { this.dropped.invalid += 1; return; }
     if (tx.version !== PROTOCOL_VERSION || !bytesEqual(tx.sessionId, this.sessionId)) {

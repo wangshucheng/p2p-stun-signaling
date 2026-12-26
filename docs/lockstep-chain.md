@@ -440,9 +440,9 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken, linearizableReads=false
 ## 运行命令
 
 ```bash
-# 全量测试（非链 216 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 445 项 = 661 项）
+# 全量测试（非链 216 项（含 PartyMesh ICE 重探测与 guest→host 自动重连、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 467 项 = 683 项）
 npm test
-npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（445 项 / 56 个测试文件）
+npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（467 项 / 56 个测试文件）
 
 # 静态站点（含 39 个浏览器安全链模块复制到 deploy-site/chain/）
 node scripts/build-site.mjs
@@ -590,7 +590,7 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 
 - `public/js/chain-party-worker.js` 为 module Worker，`src/chain/party-worker-core.js` + `party-router.js` 在每个页面 Worker 内为本页持有的矿工槽位建立独立 `MinerNode`/`MinerRuntime` + `MeshChainTransport` + `VirtualMinerMesh`；`MinerBusRouter` 以 `endpointKey` 唯一路由分片：在线 peer `m:<peerId>:s<slot>`、房主本机补位 `m:<hostPeerId>:local:<n>`、续链追加 `:r<continuationGen>`。
 - 矿工槽位 `ChainBank.computeMinerSlots(peerIds, hostPeerId, gen)`：在线 peer 按 `peerId` 字典序取前 4 名各 1 席；不足 4 席时由房主 Chain Worker 补位（补位矿工仍以房主提供的槽位公钥参与 3-of-4 共识）；UI 分别显示独立矿工数与补位数，不把同机补位表述为分布式节点。
-- 玩家链私钥 seed 由主线程从本地 `playerSecret` 域分离派生并经 `postMessage` 只发给本页 Worker，Worker 内签名（含 `feeRecord` 的 Worker 内核对与签名）且不回传密钥材料，主线程不缓存链私钥；`PartyEngine` 状态重放与预测 overlay 在 Worker 内执行，主线程 `ChainPartySession`（`public/js/game/chain-party-session.js`）负责输入采样、HTTP 链银行业务（含 `sync-blocks` 前缀贡献）、刷新恢复（`sessionStorage` 矿工 seed 恢复）与 UI 徽标/状态分发、`?chain=0`/`?chain=1` 分流以及 UI 徽标（已确认 epoch / 本地预测帧 / 链延迟 / 独立矿工数 / 补位数）。
+- 玩家链私钥 seed 由主线程从本地 `playerSecret` 域分离派生并经 `postMessage` 只发给本页 Worker，Worker 内签名（含 `feeRecord` 的 Worker 内核对与签名）且不回传密钥材料，主线程不缓存链私钥；`PartyEngine` 状态重放与预测 overlay 在 Worker 内执行，主线程 `ChainPartySession`（`public/js/game/chain-party-session.js`）负责输入采样、HTTP 链银行业务（含 `sync-blocks` 前缀贡献）、刷新恢复（`sessionStorage` 矿工 seed 恢复）与 UI 徽标/状态分发。Party `LocalMinerSet` 矿工开启 `maxFutureCommitBufferEpochs=64`、`canonicalCommitConvergence=true`（commit 取字典序最小哈希并去重广播全委员会，reveal 仅收匹配已收敛 `effectiveCommits` 者且不抢占 `revealProcessed`）与 `followProposerHeaderImmediately=true`（收到已验签合法 proposer header 立即结算本地窗口跟随处理），且 `LocalMinerSet` 不开 `startBarrier`；Party `PartyPlayerDriver` 在未确认且有界 `retryWindowMs`（`max(wcMs*2,(maxView+1)*(proposeTimeoutMs+voteTimeoutMs))`，`maxCommitSends/maxRevealSends` 默认上限 64）内持续重传同一冻结 commit/reveal——共同避免刷新/窗口错开时的 `emptyCommit` 死锁与投票超时错拍；上述 `MinerNode` 开关默认关闭/默认值保持 Duel 旧行为逐字节不变、`?chain=0`/`?chain=1` 分流以及 UI 徽标（已确认 epoch / 本地预测帧 / 链延迟 / 独立矿工数 / 补位数）。
 
 ### 23.5 ChainBank 生命周期、WAL 与续链守恒
 
@@ -603,4 +603,4 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 ### 23.6 共识边界与测试验收
 
 - 3-of-4 边界：任一矿工离线/作恶仍可确认；≥2 席离线或对同一块无法达成 3 票时链停止确认（不牺牲一致性出坏块），由 `ChainBank` 验证连续前缀后走 `continue` 续链（新委员会、新信任假设，不改变已确认历史）。房主本机若控制 ≥3 矿工槽位，理论上可审查/扣留玩家输入或拒绝出块（活性攻击），但 `ChainBank` 逐块重放 `PartyEngine` 会拒绝任何与输入不符的状态根/`winnerSeat`，且 `EndBlock` 需 ≥3 签名 + 服务端重放才派奖，无法伪造结果或盗取 `playerPool`。
-- 验收：`npm test` 661 项 / 79 个测试文件（链 56 个测试文件 445 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/113/117 断言）覆盖 EVM v4 互斥后端。
+- 验收：`npm test` 683 项 / 79 个测试文件（链 56 个测试文件 467 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/113/117 断言）覆盖 EVM v4 互斥后端。

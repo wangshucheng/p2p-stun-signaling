@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LocalMinerSet } from '../src/chain/party-miner-host.js';
 import { MinerBusRouter, makeEndpointKey } from '../src/chain/party-router.js';
-import { partyTestParams, makeMockNEngine } from './chain-party-helpers.mjs';
+import { partyTestParams, makeMockNEngine, MeshNet, buildPartyGenesis, advance } from './chain-party-helpers.mjs';
+import { MinerNode, PHASE } from '../src/chain/consensus.js';
 import {
   PROTOCOL_VERSION, signFeeRecord, encodeGenesisPreimage, encodeGenesis, decodeGenesis, verifyGenesis,
+  signTxCommit, signTxReveal, computeCommitHash,
 } from '../src/chain/protocol.js';
 import { keyPairFromSeed as nodeKeyPairFromSeed, signBytes as nodeSignBytes, verifyBytes as nodeVerifyBytes } from '../src/chain/keys.js';
 import { keyPairFromSeed, verifyBytes } from '../src/chain/keys-pure.js';
@@ -317,4 +319,73 @@ test('startRuntimes refuses local miner keys that do not match genesis miner pub
   assert.equal(set.started, true);
   assert.equal(set.runtimes.size, 1);
   set.closeAll();
+});
+
+test('canonical commit/reveal convergence resolves split double-commit and early non-matching reveal without freeze', () => {
+  const params = partyTestParams({ wcMs: 80, wrMs: 80, proposeTimeoutMs: 120, voteTimeoutMs: 120, maxView: 3, heartbeatTimeoutMs: 1000 });
+  const R = 2;
+  const engine = makeMockNEngine(R, { finishEpoch: 9999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const info = buildPartyGenesis({ R, engine, initialState, params, seedLabel: 'canon-converge' });
+  const { genesis, playerKeys, minerKeys, sessionId } = info;
+  const net = new MeshNet();
+  const nodes = minerKeys.map((kp, i) => {
+    const node = new MinerNode({
+      id: i, sign: (m) => nodeSignBytes(kp.privateKey, m), verify: verifyBytes,
+      genesis, engine, send: (bytes, opts) => net.send(i, bytes, opts || {}),
+      now: 0, finalityPush: false,
+      canonicalCommitConvergence: true, maxFutureCommitBufferEpochs: 64,
+    });
+    net.add(node);
+    return node;
+  });
+  for (const n of nodes) n.start(0);
+  net.deliver();
+  for (const n of nodes) assert.equal(n.phase, PHASE.CommitWindow);
+
+  const mkPair = (pid, payload, tag) => {
+    const nonce = blake3(utf8(`canon:${tag}:${pid}`)).slice(0, 16);
+    const commit = computeCommitHash(sessionId, 0, pid, payload, nonce);
+    const c = signTxCommit({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: pid, commit }, (m) => nodeSignBytes(playerKeys[pid].privateKey, m));
+    const r = signTxReveal({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: pid, payload, nonce }, (m) => nodeSignBytes(playerKeys[pid].privateKey, m));
+    return { c, r, commit, payload };
+  };
+  const a0 = mkPair(0, Uint8Array.of(11, 1), 'A');
+  const b0 = mkPair(0, Uint8Array.of(99, 2), 'B');
+  const p1 = mkPair(1, Uint8Array.of(5, 3), 'P1');
+  const canon = Buffer.compare(Buffer.from(a0.commit), Buffer.from(b0.commit)) <= 0 ? a0 : b0;
+  const nonCanon = canon === a0 ? b0 : a0;
+
+  // Split initial view: miners 0,1 only see commit A; miners 2,3 only see commit B.
+  nodes[0].handleMessage(a0.c, 0);
+  nodes[1].handleMessage(a0.c, 1);
+  nodes[2].handleMessage(b0.c, 2);
+  nodes[3].handleMessage(b0.c, 3);
+  for (const n of nodes) n.handleMessage(p1.c, 'player');
+  advance(net, nodes, 30, 5);
+
+  // Non-canonical reveal arrives EARLY (before window closes); canonical reveal arrives LATE in RevealWindow.
+  for (const n of nodes) n.handleMessage(nonCanon.r, 'player');
+  advance(net, nodes, 55, 5);
+  for (const n of nodes) n.handleMessage(canon.r, 'player');
+  for (const n of nodes) n.handleMessage(p1.r, 'player');
+
+  for (let i = 0; i < 60 && !nodes.every((n) => n.chain.length >= 1); i += 1) {
+    advance(net, nodes, 10, 5);
+  }
+
+  for (const n of nodes) {
+    assert.ok(n.chain.length >= 1, `miner ${n.id} confirmed epoch 0 (chainLen=${n.chain.length}, phase=${n.phase}, view=${n.view})`);
+  }
+  const commitsHex = nodes.map((n) => (n.chain[0].commits[0] ? bytesToHex(n.chain[0].commits[0]) : null));
+  assert.deepEqual(commitsHex, new Array(4).fill(bytesToHex(canon.commit)), 'all 4 miners converged on canonical min commit');
+  for (const n of nodes) {
+    assert.equal(n.frozenReason, null, `miner ${n.id} must not freeze: ${n.frozenReason}`);
+  }
+  const expectedStateRoot = engine.execute(engine.deserializeState(genesis.initialState), {
+    epoch: 0, k: params.k, playerPayloads: [canon.payload, Uint8Array.of(5, 3)],
+  }).stateRoot;
+  for (const n of nodes) {
+    assert.equal(bytesToHex(n.chain[0].stateRoot), bytesToHex(expectedStateRoot), `miner ${n.id} block state root matches canonical payload`);
+  }
 });

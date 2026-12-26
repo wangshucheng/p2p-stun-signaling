@@ -56,6 +56,8 @@ export class MinerNode extends ConsensusFinalityMixin {
     startBarrier = false, barrierSettleMs = 120,
     barrierHeartbeatMs = 50, barrierTimeoutMs = 1500,
     maxFutureCommitBufferEpochs = 1,
+    canonicalCommitConvergence = false,
+    followProposerHeaderImmediately = false,
   }) {
     super();
     if (!genesis) throw new Error('genesis required');
@@ -82,7 +84,12 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (!Number.isInteger(maxFutureCommitBufferEpochs) || maxFutureCommitBufferEpochs < 1 || maxFutureCommitBufferEpochs > 256) {
       throw new RangeError('maxFutureCommitBufferEpochs must be an integer in 1..256');
     }
+    if (typeof canonicalCommitConvergence !== 'boolean') throw new TypeError('canonicalCommitConvergence must be a boolean');
+    if (typeof followProposerHeaderImmediately !== 'boolean') throw new TypeError('followProposerHeaderImmediately must be a boolean');
+    this.followProposerHeaderImmediately = followProposerHeaderImmediately;
     this.maxFutureCommitBufferEpochs = maxFutureCommitBufferEpochs;
+    this.canonicalCommitConvergence = canonicalCommitConvergence;
+    this._canonBroadcastKeys = new Set();
     this.id = id;
     this.sign = sign;
     this.verify = verify;
@@ -832,6 +839,14 @@ export class MinerNode extends ConsensusFinalityMixin {
         this.dropped.stale += 1;
         return;
       }
+      if (this.followProposerHeaderImmediately && candidateView >= this.view) {
+        if (candidateView > this.view) this._switchToView(candidateView);
+        this.earlyHeaderBytes = bytes.slice();
+        this.earlyHeaderView = candidateView;
+        if (this.phase === PHASE.CommitWindow) this._closeCommitWindow();
+        if (this.phase === PHASE.RevealWindow) this._closeRevealWindow();
+        return;
+      }
       this.earlyHeaderBytes = bytes.slice();
       this.earlyHeaderView = candidateView;
       return;
@@ -861,6 +876,11 @@ export class MinerNode extends ConsensusFinalityMixin {
     const stateMatch = !!(exec && bytesEqual(exec.stateRoot, header.newStateRoot));
     const localOk = sigOk && rootsMatch && prevOk && !!exec && stateMatch;
     this.pendingLocalOk = localOk;
+    this.lastRejectReason = localOk
+      ? null
+      : (!sigOk ? 'sig' : (!prevOk ? 'prev_root' : (!rootsMatch
+        ? (!bytesEqual(header.commitRoot, this.commitRoot) ? 'commit_root' : 'reveal_root')
+        : (!exec ? 'exec_error' : 'state_root'))));
 
     if (!localOk) {
       const missingMessages = !rootsMatch && this._localInputsIncomplete();

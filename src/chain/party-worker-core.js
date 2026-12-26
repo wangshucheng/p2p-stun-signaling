@@ -1325,6 +1325,7 @@ export class PartyWorkerHost {
         if (!frozenReason && rt.node.frozenReason) frozenReason = rt.node.frozenReason;
         minerDebug.push({
           id: rt.id, phase: rt.node.phase, view: rt.node.view, epoch: rt.node.epoch,
+          chainLen: rt.node.chain.length, lastRejectReason: rt.node.lastRejectReason || null,
           frozenReason: rt.node.frozenReason || null, finished: !!rt.node.finished,
         });
       }

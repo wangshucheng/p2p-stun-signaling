@@ -220,6 +220,8 @@ export class LocalMinerSet {
         nodeOptions: {
           startBarrier: false,
           maxFutureCommitBufferEpochs: 64,
+          canonicalCommitConvergence: true,
+          followProposerHeaderImmediately: true,
           engine: engineFactory(),
           finalityStorage: null,
           onBlock: (b) => { if (onBlock) onBlock(b, slot.id); },
