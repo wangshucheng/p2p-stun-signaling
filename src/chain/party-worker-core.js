@@ -139,6 +139,7 @@ export class PartyWorkerHost {
     this._announcedStarted = false;
     this._genesisSigMap = new Map();
     this._lastGenesisSigSentAt = 0;
+    this._minerKeyMismatchWarned = false;
 
     this._broadcastedBlockKeys = new Set();
     this._blockKeyOrder = [];
@@ -221,6 +222,7 @@ export class PartyWorkerHost {
     this.bankSessionIdHex = typeof msg.bankSessionIdHex === 'string' ? msg.bankSessionIdHex.toLowerCase() : null;
     this.sessionIdHex = this.bankSessionIdHex || null;
     this.router.sessionIdHex = this.sessionIdHex;
+    this._minerKeyMismatchWarned = false;
     this.myPids = Array.isArray(msg.myPids)
       ? msg.myPids.map((x) => Number(x)).filter((x) => Number.isInteger(x))
       : [];
@@ -239,7 +241,9 @@ export class PartyWorkerHost {
   /** @param {any} msg */
   _handleAssignMiners(msg) {
     const slots = Array.isArray(msg.slots) ? msg.slots : [];
-    const miners = this.localMiners.assignMiners(slots, { reset: !!msg.reset });
+    const minerSeeds = msg.minerSeeds && typeof msg.minerSeeds === 'object' && !Array.isArray(msg.minerSeeds)
+      ? msg.minerSeeds : null;
+    const miners = this.localMiners.assignMiners(slots, { reset: !!msg.reset, minerSeeds });
     this.endpointOwners = { ...(msg.endpointOwners || {}) };
     this.endpointMap = { ...(msg.endpointMap || {}) };
     this.router.setEndpointOwners(this.endpointOwners);
@@ -342,8 +346,12 @@ export class PartyWorkerHost {
     const seeds = new Map();
     /** @type {any[]} */
     const minersPub = [];
+    const minerSeeds = msg.minerSeeds && typeof msg.minerSeeds === 'object' && !Array.isArray(msg.minerSeeds)
+      ? msg.minerSeeds : {};
     for (const slot of slots) {
-      const seed = randomBytes(32);
+      const custom = minerSeeds[slot.id];
+      const seed = typeof custom === 'string' && /^[0-9a-fA-F]{64}$/.test(custom)
+        ? hexToBytes(custom.toLowerCase()) : randomBytes(32);
       const pubkeyHex = bytesToHex(keyPairFromSeed(seed).publicKey);
       seeds.set(slot.id, seed);
       minersPub.push({ id: slot.id, pubkeyHex, endpointKey: slot.endpointKey, isFallback: !!slot.isFallback });
@@ -391,6 +399,7 @@ export class PartyWorkerHost {
       this.genesisPreimageHex = null;
       this._genesisSigMap = new Map();
       this._lastGenesisSigSentAt = 0;
+      this._minerKeyMismatchWarned = false;
       this._announcedStarted = false;
       this.bankSettled = false;
       this.remoteEndBlockHex = null;
@@ -461,6 +470,7 @@ export class PartyWorkerHost {
     this._announcedStarted = false;
     this._genesisSigMap = new Map();
     this._lastGenesisSigSentAt = 0;
+    this._minerKeyMismatchWarned = false;
     this._lastBroadcastEndBlockHex = null;
     this.localEndBlockHex = null;
     this.remoteEndBlockHex = null;
@@ -471,11 +481,42 @@ export class PartyWorkerHost {
     const clientGenesis = { ...fields, minerSigs: [], preimage };
     this._ensureChainClientAndDrivers(clientGenesis);
     this._announceStarted();
+    this._requestChainSync();
     if (this.localMiners.slots.size > 0 && !this.localMiners.started) {
-      this._sendLocalGenesisSigs();
-      this._tryAssembleAndStartMiners();
+      if (this._localMinerKeysMatchGenesis()) {
+        this._sendLocalGenesisSigs();
+        this._tryAssembleAndStartMiners();
+      } else {
+        this._warnMinerKeyMismatch();
+      }
     }
     this._markDirty();
+  }
+
+  _localMinerKeysMatchGenesis() {
+    if (this.localMiners.slots.size === 0) return true;
+    const list = (this.genesis && Array.isArray(this.genesis.miners) && this.genesis.miners.length > 0)
+      ? this.genesis.miners
+      : (this.genesisFields && Array.isArray(this.genesisFields.miners) ? this.genesisFields.miners : null);
+    if (!list) return false;
+    const byId = new Map();
+    for (const m of list) {
+      if (!m) continue;
+      const pkHex = m.pubkey instanceof Uint8Array
+        ? bytesToHex(m.pubkey).toLowerCase()
+        : (typeof m.pubkeyHex === 'string' ? m.pubkeyHex.toLowerCase() : null);
+      byId.set(Number(m.id), pkHex);
+    }
+    for (const [id, pubHex] of this.localMiners.pubkeys) {
+      if (byId.get(Number(id)) !== String(pubHex).toLowerCase()) return false;
+    }
+    return true;
+  }
+
+  _warnMinerKeyMismatch() {
+    if (this._minerKeyMismatchWarned) return;
+    this._minerKeyMismatchWarned = true;
+    this._toast('本页矿工密钥与创世不一致，已保持只读同步（不启动本地矿工；请在原标签页恢复会话）');
   }
 
   _sendLocalGenesisSigs() {
@@ -529,12 +570,22 @@ export class PartyWorkerHost {
   /** @param {any} g @param {Uint8Array} gBytes */
   _startLocalMiners(g, gBytes) {
     if (this.localMiners.started || this.localMiners.slots.size === 0) return;
-    this.localMiners.startRuntimes(g, gBytes, {
-      engineFactory: () => createPartyEngine({ sessionId: g.sessionId }),
-      endpointMap: this.endpointMap,
-      onBlock: (b) => this._onLocalMinerBlock(b),
-      onEndBlock: () => {},
-    });
+    if (!this.genesis) this.genesis = g;
+    if (!this.genesisBytes) this.genesisBytes = gBytes;
+    if (!this._localMinerKeysMatchGenesis()) {
+      this._warnMinerKeyMismatch();
+      return;
+    }
+    try {
+      this.localMiners.startRuntimes(g, gBytes, {
+        engineFactory: () => createPartyEngine({ sessionId: g.sessionId }),
+        endpointMap: this.endpointMap,
+        onBlock: (b) => this._onLocalMinerBlock(b),
+        onEndBlock: () => {},
+      });
+    } catch (err) {
+      this._toast(`本地矿工启动失败：${err && err.message ? err.message : err}`);
+    }
   }
 
   /**
@@ -564,6 +615,7 @@ export class PartyWorkerHost {
     this.expectedGenesisHashHex = this.genesisHashHex;
     this.sessionIdHex = bytesToHex(g.sessionId);
     this._candidateSid = null;
+    this._minerKeyMismatchWarned = false;
     this.router.sessionIdHex = this.sessionIdHex;
     const engineSidHex = this.partyEngine && this.partyEngine.sessionId ? bytesToHex(this.partyEngine.sessionId) : null;
     if (!this.partyEngine || engineSidHex !== this.sessionIdHex) {
@@ -690,6 +742,10 @@ export class PartyWorkerHost {
       return;
     }
     if (!this.verify(miner.pubkey, this._genesisPreimage, sigBytes)) return;
+    if (this.localMiners.slots.size > 0 && !this.localMiners.started && !this._localMinerKeysMatchGenesis()) {
+      this._warnMinerKeyMismatch();
+      return;
+    }
     if (this.localMiners.started) {
       // A peer that reloaded/rejoined has lost its collected genesis signatures and is asking
       // again for quorum signatures so its local miner runtimes can (re)start. Reply once
@@ -746,6 +802,19 @@ export class PartyWorkerHost {
   _handleChainSyncRes(data) {
     if (this.chainClient) {
       for (const rec of (Array.isArray(data.records) ? data.records : [])) this._applyClientRecord(rec);
+      if (typeof data.genesisHex === 'string' && this.localMiners.slots.size > 0 && !this.localMiners.started) {
+        try {
+          const gBytes = hexToBytes(data.genesisHex);
+          const g = decodeGenesis(gBytes);
+          const vg = verifyGenesis(g, this.verify, 3);
+          const hashHex = bytesToHex(blake3(g.preimage));
+          const expected = this.expectedGenesisHashHex || this.genesisHashHex;
+          if (vg && vg.ok && (!expected || hashHex === expected)
+            && (!this.sessionIdHex || bytesToHex(g.sessionId) === this.sessionIdHex)) {
+            this._startLocalMiners(g, gBytes);
+          }
+        } catch { /* malformed genesisHex ignored */ }
+      }
       return;
     }
     if (typeof data.genesisHex !== 'string') return;
@@ -1179,6 +1248,8 @@ export class PartyWorkerHost {
       winnerId: rv.winnerId,
       winnerSeat: rv.winnerSeat,
       localMinerCount: this.localMiners.slots.size,
+      localMinerStarted: !!this.localMiners.started,
+      localMinerRuntimeCount: this.localMiners.runtimes.size,
       localIndependentMinerCount: this.localMiners.independentCount,
       localFallbackMinerCount: this.localMiners.fallbackCount,
       anomaly: cc ? !!cc.anomaly : false,
@@ -1216,7 +1287,7 @@ export class PartyWorkerHost {
       this._maybeRequestSettle();
     }
     if (this.genesisFields && this._genesisPreimage && this.localMiners.slots.size > 0
-      && !this.localMiners.started && this.sessionIdHex
+      && !this.localMiners.started && this.sessionIdHex && this._localMinerKeysMatchGenesis()
       && nowMs - this._lastGenesisSigSentAt >= GENESIS_SIG_RESEND_MS) {
       this._sendLocalGenesisSigs();
     }

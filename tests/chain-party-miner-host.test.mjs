@@ -216,6 +216,7 @@ test('3 local miners on peer A + 1 on peer B converge over VirtuanMinerMesh isol
   assert.equal(setB.inboundErrors, 0);
 
   // closeAll wipes seeds, runtimes and router registrations.
+  const seed0HexBeforeClose = bytesToHex(setA.seeds.get(0));
   const seedRefs = [...setA.seeds.values(), ...setB.seeds.values()];
   setA.closeAll();
   setB.closeAll();
@@ -229,8 +230,91 @@ test('3 local miners on peer A + 1 on peer B converge over VirtuanMinerMesh isol
   assert.equal(routerB.localEndpointKeys().length, 0);
 
   // adoptPreparedMiners refuses while runtimes are live.
-  setA.assignMiners([{ id: 0, isFallback: false, endpointKey: ep0 }]);
+  setA.assignMiners([{ id: 0, isFallback: false, endpointKey: ep0 }], { minerSeeds: { 0: seed0HexBeforeClose } });
   setA.startRuntimes(genesis, genesisBytes, { engineFactory, endpointMap });
   assert.throws(() => setA.adoptPreparedMiners([]), /close all runtimes/);
   setA.closeAll();
+});
+test('assignMiners honors explicit minerSeeds deterministically and rejects malformed seeds', () => {
+  const routerA = new MinerBusRouter();
+  const routerB = new MinerBusRouter();
+  const clock = clockBox();
+  const seedA = blake3(utf8('explicit-miner-seed:A'));
+  const seedB = blake3(utf8('explicit-miner-seed:B'));
+  const slots = [
+    { id: 0, isFallback: false, endpointKey: makeEndpointKey({ ownerPeerId: 'p', minerId: 0, isFallback: false }) },
+    { id: 2, isFallback: true, endpointKey: makeEndpointKey({ ownerPeerId: 'p', minerId: 2, isFallback: true, hostPeerId: 'p' }) },
+  ];
+  const minerSeeds = { 0: bytesToHex(seedA), 2: bytesToHex(seedB) };
+  const setA = new LocalMinerSet({ router: routerA, verify: verifyBytes, clock: clock.t });
+  const setB = new LocalMinerSet({ router: routerB, verify: verifyBytes, clock: clock.t });
+  const viewsA = setA.assignMiners(slots, { minerSeeds });
+  const viewsB = setB.assignMiners(slots, { minerSeeds });
+  assert.equal(viewsA[0].pubkeyHex, bytesToHex(keyPairFromSeed(seedA).publicKey));
+  assert.equal(viewsA[1].pubkeyHex, bytesToHex(keyPairFromSeed(seedB).publicKey));
+  assert.deepEqual(viewsA, viewsB);
+  const outJson = JSON.stringify(viewsA);
+  assert.equal(outJson.includes(minerSeeds[0]), false, 'seed hex never appears in public views');
+  assert.throws(() => setA.assignMiners([slots[0]], { reset: true, minerSeeds: { 0: 'zz' } }), /minerSeeds|seed/i);
+  assert.throws(() => setB.assignMiners([slots[0]], { reset: true, minerSeeds: { 0: 123 } }), /minerSeeds|seed/i);
+  setA.closeAll();
+  setB.closeAll();
+});
+
+test('startRuntimes refuses local miner keys that do not match genesis miner pubkeys', () => {
+  const router = new MinerBusRouter();
+  const clock = clockBox(2000);
+  const set = new LocalMinerSet({ router, verify: verifyBytes, clock: clock.t });
+  const wrongSeed = blake3(utf8('wrong-miner-key'));
+  const rightSeed0 = blake3(utf8('right-miner-key:0'));
+  const rightSeed1 = blake3(utf8('right-miner-key:1'));
+  const rightSeed2 = blake3(utf8('right-miner-key:2'));
+  const rightSeed3 = blake3(utf8('right-miner-key:3'));
+  const rightSeeds = [rightSeed0, rightSeed1, rightSeed2, rightSeed3];
+  const endpointMap = {};
+  for (let id = 0; id < 4; id += 1) {
+    endpointMap[id] = makeEndpointKey({ ownerPeerId: id === 1 ? 'b' : 'a', minerId: id, isFallback: false, hostPeerId: 'a' });
+  }
+  router.setEndpointOwners(Object.fromEntries(Object.entries(endpointMap).map(([id, ep]) => [ep, id === 1 ? 'b' : 'a'])));
+
+  const sessionId = Uint8Array.from({ length: 16 }, (_, i) => 0x31 + i);
+  const engine = makeMockNEngine(2, { finishEpoch: 99999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const stateBytes = utf8(JSON.stringify(initialState));
+  const kp = nodeKeyPairFromSeed(blake3(utf8('mismatch-fee-player')));
+  const rec = signFeeRecord({ sessionId, playerId: 0, pubkey: kp.publicKey, kind: 0, amount: 5n, nonce: 1 }, (m) => nodeSignBytes(kp.privateKey, m));
+  const genesisFields = {
+    version: PROTOCOL_VERSION,
+    sessionId,
+    rulesHash: blake3(utf8('mismatch-rules')),
+    players: [{ pubkey: kp.publicKey, feeRecord: rec }],
+    miners: rightSeeds.map((sd, id) => ({ id, pubkey: keyPairFromSeed(sd).publicKey })),
+    initialStateRoot: engine.stateRoot(initialState),
+    seed: blake3(utf8('mismatch-seed')),
+    params: { ...partyTestParams(), rewardPerEpoch: 0 },
+    escrowRef: 'escrow-mismatch',
+    initialState: stateBytes,
+  };
+  const preimage = encodeGenesisPreimage(genesisFields);
+  const minerSigs = rightSeeds.map((sd, id) => ({ minerId: id, sig: nodeSignBytes(nodeKeyPairFromSeed(sd).privateKey, preimage) }));
+  const genesisBytes = encodeGenesis({ ...genesisFields, minerSigs });
+  const genesis = decodeGenesis(genesisBytes);
+
+  // Wrong key for slot 0 -> must refuse cleanly with zero runtimes started.
+  set.assignMiners([{ id: 0, isFallback: false, endpointKey: endpointMap[0] }], { minerSeeds: { 0: bytesToHex(wrongSeed) } });
+  assert.throws(() => set.startRuntimes(genesis, genesisBytes, {
+    engineFactory: () => makeMockNEngine(2, { finishEpoch: 99999 }), endpointMap,
+  }), /pubkey|genesis/i);
+  assert.equal(set.started, false);
+  assert.equal(set.runtimes.size, 0);
+
+  // Reassign with matching key after closeAll -> starts normally.
+  set.closeAll();
+  set.assignMiners([{ id: 0, isFallback: false, endpointKey: endpointMap[0] }], { minerSeeds: { 0: bytesToHex(rightSeed0) } });
+  set.startRuntimes(genesis, genesisBytes, {
+    engineFactory: () => makeMockNEngine(2, { finishEpoch: 99999 }), endpointMap,
+  });
+  assert.equal(set.started, true);
+  assert.equal(set.runtimes.size, 1);
+  set.closeAll();
 });

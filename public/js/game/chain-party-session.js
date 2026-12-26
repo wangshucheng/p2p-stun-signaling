@@ -45,6 +45,7 @@ const LOCAL_CHAIN_PARAMS = Object.freeze({
 });
 
 const LOCAL_CHAIN_ROOT_KEY = 'pummel_local_chain_root_v1';
+const MINER_SEED_STORAGE_PREFIX = 'pummel_miner_seeds_v1:';
 const BIND_NUDGE_RETRY_MS = 800;
 const BIND_NUDGE_TIMEOUT_MS = 12000;
 const MG_INPUT_THROTTLE_MS = 45;
@@ -132,6 +133,7 @@ function mgResultKeyOf(r) {
  * @property {boolean} [autoPrepare]
  * @property {any} [WorkerCtor]
  * @property {Storage | null} [storage]
+ * @property {Storage | null} [sessionStorage]
  */
 
 export class ChainPartySession {
@@ -153,6 +155,7 @@ export class ChainPartySession {
     autoPrepare = true,
     WorkerCtor = null,
     storage = undefined,
+    sessionStorage = undefined,
   } = /** @type {any} */ ({})) {
     this.mode = mode === 'local' ? 'local' : (mode === 'host' ? 'host' : 'guest');
     this.sourceMode = this.mode;
@@ -183,6 +186,15 @@ export class ChainPartySession {
       }
     } else {
       this.storage = storage || null;
+    }
+    if (sessionStorage !== undefined) {
+      this._sessionStorage = sessionStorage || null;
+    } else {
+      try {
+        this._sessionStorage = typeof globalThis.sessionStorage !== 'undefined' ? globalThis.sessionStorage : null;
+      } catch {
+        this._sessionStorage = null;
+      }
     }
 
     this._destroyed = false;
@@ -817,6 +829,80 @@ export class ChainPartySession {
     return { slots: localSlots, endpointMap, endpointOwners };
   }
 
+  _minerSeedStoreKey(sid) {
+    return `${MINER_SEED_STORAGE_PREFIX}${String(sid || '').toLowerCase()}:${this.myPeerId || ''}`;
+  }
+
+  _readMinerSeedMap(raw) {
+    try {
+      const obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  _findStoredSeedByEndpoint(endpointKey) {
+    const st = this._sessionStorage;
+    if (!st || typeof st.getItem !== 'function') return null;
+    try {
+      const keys = [];
+      if (typeof st.length === 'number' && typeof st.key === 'function') {
+        for (let i = 0; i < st.length; i += 1) {
+          const k = st.key(i);
+          if (typeof k === 'string' && k.startsWith(MINER_SEED_STORAGE_PREFIX)) keys.push(k);
+        }
+      } else if (typeof st.dump === 'function') {
+        for (const k of Object.keys(st.dump() || {})) {
+          if (k.startsWith(MINER_SEED_STORAGE_PREFIX)) keys.push(k);
+        }
+      }
+      for (const k of keys) {
+        const v = this._readMinerSeedMap(st.getItem(k))[endpointKey];
+        if (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v)) return v.toLowerCase();
+      }
+    } catch { /* sessionStorage may be disabled */ }
+    return null;
+  }
+
+  /**
+   * Return { [minerId]: hexSeed } for locally hosted miner slots, reusing this tab's persisted
+   * seeds (keyed by endpointKey in sessionStorage so continuation slots also match across reload).
+   * Seeds only travel main -> Worker and are never sent to HTTP or mesh peers.
+   */
+  _getOrCreateMinerSeeds(sid, localSlots) {
+    const out = {};
+    const own = (() => {
+      try {
+        const st = this._sessionStorage;
+        if (st && typeof st.getItem === 'function') return this._readMinerSeedMap(st.getItem(this._minerSeedStoreKey(sid)));
+      } catch { /* ignore */ }
+      return {};
+    })();
+    const nextMap = { ...own };
+    for (const slot of Array.isArray(localSlots) ? localSlots : []) {
+      const id = Number(slot && slot.id);
+      const ep = slot && slot.endpointKey;
+      if (!Number.isInteger(id) || typeof ep !== 'string' || !ep) continue;
+      const cand = own[ep];
+      let hex = typeof cand === 'string' && /^[0-9a-fA-F]{64}$/.test(cand) ? cand.toLowerCase() : null;
+      if (!hex) hex = this._findStoredSeedByEndpoint(ep);
+      if (!hex) {
+        const raw = new Uint8Array(32);
+        globalThis.crypto.getRandomValues(raw);
+        hex = bytesToHex(raw);
+      }
+      out[String(id)] = hex;
+      nextMap[ep] = hex;
+    }
+    try {
+      if (this._sessionStorage && typeof this._sessionStorage.setItem === 'function') {
+        this._sessionStorage.setItem(this._minerSeedStoreKey(sid), JSON.stringify(nextMap));
+      }
+    } catch { /* sessionStorage may be full/disabled: Worker still gets seeds for this page */ }
+    return out;
+  }
+
   /**
    * Join an existing chain session (host after request, guest/spectator via notice).
    * @param {string | any | null} [arg]
@@ -882,6 +968,7 @@ export class ChainPartySession {
       slots: assignment.slots,
       endpointMap: assignment.endpointMap,
       endpointOwners: assignment.endpointOwners,
+      minerSeeds: this._getOrCreateMinerSeeds(ownSid, assignment.slots),
     });
     this._joinedSid = ownSid;
     this._ensureInputTimer();
@@ -1096,28 +1183,15 @@ export class ChainPartySession {
       .join('|');
     if (this._preparedContinueKey === key) return;
     this._preparedContinueKey = key;
-    /** @type {Record<string, string>} */
-    const endpointMap = {};
-    /** @type {Record<string, string>} */
-    const endpointOwners = {};
-    /** @type {MinerSlot[]} */
-    const localSlots = [];
-    for (const raw of minerSlots) {
-      if (!raw || typeof raw !== 'object') continue;
-      const id = Number(raw.id);
-      if (!Number.isInteger(id) || typeof raw.endpointKey !== 'string' || !raw.endpointKey) continue;
-      endpointMap[String(id)] = raw.endpointKey;
-      if (typeof raw.ownerPeerId === 'string' && raw.ownerPeerId) endpointOwners[raw.endpointKey] = raw.ownerPeerId;
-      if (this.myPeerId && raw.ownerPeerId === this.myPeerId) {
-        localSlots.push({ id, isFallback: !!raw.isFallback, endpointKey: raw.endpointKey });
-      }
-    }
+    const assignment = this._buildMinerAssignment(minerSlots);
+    const localSlots = assignment.slots;
     this._post({
       t: 'prepareContinue',
       sessionIdHex: this.sessionIdHex,
       slots: localSlots,
-      endpointOwners,
-      endpointMap,
+      endpointOwners: assignment.endpointOwners,
+      endpointMap: assignment.endpointMap,
+      minerSeeds: this._getOrCreateMinerSeeds(this.sessionIdHex, localSlots),
     });
   }
 
@@ -1485,6 +1559,8 @@ export class ChainPartySession {
       nonEmptyPayloadCounts: snap && Array.isArray(snap.confirmedNonEmptyPayloadCounts) ? snap.confirmedNonEmptyPayloadCounts : [],
       bankSettled: !!(this._bankSettled || (snap && snap.bankSettled)),
       localMinerCount: snap && Number.isInteger(snap.localMinerCount) ? snap.localMinerCount : 0,
+      localMinerStarted: !!(snap && snap.localMinerStarted),
+      localMinerRuntimeCount: snap && Number.isInteger(snap.localMinerRuntimeCount) ? snap.localMinerRuntimeCount : 0,
       minerSlots: this.minerSlots,
     };
   }

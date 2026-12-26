@@ -32,7 +32,9 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
       return;
     }
     const isCurrent = tx.epoch === this.epoch;
-    const isNext = this.params.commitReveal && tx.epoch === this.epoch + 1;
+    const maxAhead = this.maxFutureCommitBufferEpochs || 1;
+    const baseEpoch = maxAhead > 1 && this.chain && this.chain.length > this.epoch ? this.chain.length : this.epoch;
+    const isNext = this.params.commitReveal && tx.epoch > this.epoch && tx.epoch <= baseEpoch + maxAhead;
     if (!isCurrent && !isNext) {
       this.dropped.stale += 1;
       return;
@@ -41,6 +43,7 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     if (isNext) {
+      if (!this._nextCommits.has(tx.epoch) && this._nextCommits.size >= 256) { this.dropped.stale += 1; return; }
       const buffered = this._nextCommits.get(tx.epoch) || new Array(this.playerCount).fill(null);
       if (buffered[tx.playerId]) { this.dropped.duplicates += 1; return; }
       buffered[tx.playerId] = bytes.slice();
@@ -112,7 +115,9 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
       return;
     }
     const isCurrent = tx.epoch === this.epoch;
-    const isNext = this.params.commitReveal && tx.epoch === this.epoch + 1
+    const maxAhead = this.maxFutureCommitBufferEpochs || 1;
+    const baseEpoch = maxAhead > 1 && this.chain && this.chain.length > this.epoch ? this.chain.length : this.epoch;
+    const isNext = this.params.commitReveal && tx.epoch > this.epoch && tx.epoch <= baseEpoch + maxAhead
       && this.phase !== PHASE.FrozenAudit && this.phase !== PHASE.Done;
     if (!isCurrent && !isNext) {
       this.dropped.stale += 1;
@@ -122,6 +127,7 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
     const pub = this.playerPubKeys[tx.playerId];
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
     if (isNext) {
+      if (!this._nextReveals.has(tx.epoch) && this._nextReveals.size >= 256) { this.dropped.stale += 1; return; }
       const buffered = this._nextReveals.get(tx.epoch) || new Array(this.playerCount).fill(null);
       if (buffered[tx.playerId]) { this.dropped.duplicates += 1; return; }
       buffered[tx.playerId] = bytes.slice();

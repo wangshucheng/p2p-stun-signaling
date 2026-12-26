@@ -7,6 +7,7 @@
 //               ChainBank (key prebind, signed fees, 4 miner slots, non-empty pid payloads,
 //               confirmed root convergence, NORMAL settlement + payout conservation + ladder
 //               matchId uniqueness + idempotent duplicate settle).
+//   Scenario 2a: reload the host page (2 local miner slots) mid-match, restore miner runtimes/quorum.
 //   Scenario 2: reload the non-host human page mid-match and rejoin the same chain session.
 //   Scenario 3: background a miner tab (document.hidden) for 20s; consensus keeps advancing.
 //   Scenario 4: URL gates: ?chain=0 legacy local, default / local chain-native (2 humans), ?chain=1 demo.
@@ -414,7 +415,11 @@ async function debugStats(pg) {
       mode: d.mode, sessionIdHex: d.sessionIdHex, phaseLabel: d.phaseLabel,
       confirmedEpoch: d.confirmedEpoch, confirmedRootHex: d.confirmedRootHex,
       nonEmptyPayloadCounts: d.nonEmptyPayloadCounts, bankSettled: d.bankSettled,
-      localMinerCount: d.localMinerCount, hidden: document.hidden,
+      localMinerCount: d.localMinerCount,
+      localMinerStarted: !!(snap.localMinerStarted || d.localMinerStarted),
+      localMinerRuntimeCount: Number.isInteger(snap.localMinerRuntimeCount)
+        ? snap.localMinerRuntimeCount : (d.localMinerRuntimeCount || 0),
+      hidden: document.hidden,
       minerPhase: snap.minerPhase, view: snap.view,
       anomaly: snap.anomaly, needsSync: snap.needsSync, resultCode: snap.resultCode,
       frozenReason: snap.frozenReason, minerDebug: snap.minerDebug,
@@ -543,6 +548,38 @@ async function runScenario1(ctx) {
       return !!(ds && dh && ds.confirmedEpoch >= dh.confirmedEpoch - 1);
     }, { timeout: 30000, interval: 300, label: 'restored miner tab catches up to chain height' });
     assert(true, 'restored miner tab caught up to the chain tip and rejoined');
+
+    // ---------- Scenario 2a: reload the HOST page (owns 2 miner slots incl. fallback) ----------
+    // Host owns 2 of 4 miners, so remaining pages hold only 2 miners (< quorum 3): chain can only
+    // resume if the reloaded host recovers the exact genesis miner keys from this tab's sessionStorage
+    // and restarts its local miner runtimes. No driver is running yet, and trophiesToWin=20 keeps
+    // the match far from finishing on its own during the reload window.
+    console.log('--- Scenario 2a: reload host page (multi-miner slots) and restore BFT quorum + runtime miners ---');
+    const beforeHostReloadHost = await debugStats(host);
+    const beforeHostReloadGuest = await debugStats(guest);
+    const hostSlotCount = beforeHostReloadHost.localMinerCount;
+    assert(hostSlotCount === 2, `host owns 2 miner slots before reload (got ${hostSlotCount})`);
+    await host.reload();
+    await muteAudio(host);
+    await host.waitFor(`(() => {
+      const s = window.__p2pApp.session;
+      return !!(s && s.isChainNative === true && s.sessionIdHex === ${JSON.stringify(sid)} && s.mode === 'host');
+    })()`, 'host reload auto-resumes same chain session as host', 45000);
+    await captureSettlePayload(host);
+    await waitFor(async () => {
+      const dh = await debugStats(host);
+      return !!(dh && dh.localMinerCount === hostSlotCount && dh.localMinerStarted === true
+        && dh.localMinerRuntimeCount === hostSlotCount);
+    }, { timeout: 30000, interval: 300, label: 'reloaded host restarts all its local miner runtimes with genesis-matching keys' });
+    assert(true, 'reloaded host restarted its 2 local miner runtimes (pubkeys match genesis)');
+    await waitFor(async () => {
+      const ds = await Promise.all(pages.map((pg) => debugStats(pg)));
+      if (!ds.every((d) => d && d.confirmedEpoch >= beforeHostReloadGuest.confirmedEpoch + 2 && !d.anomaly)) return false;
+      return ds.every((d) => d.confirmedRootHex && d.confirmedRootHex === ds[0].confirmedRootHex);
+    }, { timeout: 45000, interval: 300, label: 'chain resumes and converges on all 3 pages after host miner recovery' });
+    const afterHostReload = await debugStats(host);
+    assert(afterHostReload.confirmedEpoch >= beforeHostReloadGuest.confirmedEpoch + 2 && !afterHostReload.anomaly,
+      `chain progressed past pre-reload tip after host recovery (${beforeHostReloadGuest.confirmedEpoch} -> ${afterHostReload.confirmedEpoch})`);
 
     driver = startDriver([host, guest], { intervalMs: 240, label: 's1' });
     await waitFor(async () => {

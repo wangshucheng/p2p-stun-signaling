@@ -1,7 +1,8 @@
 /**
  * LocalMinerSet: hosts several virtual miners inside one browser Worker/page.
  *
- * Every miner gets its own random Ed25519 seed (never leaves this object), its own
+ * Every miner gets an Ed25519 seed (fresh random or caller-supplied minerSeeds, never leaves
+ * this object), its own
  * VirtualMinerMesh registered on the shared MinerBusRouter, and its own MinerRuntime
  * with isolated MeshChainTransport. Seeds are only ever exposed through signatures or
  * an explicitly prepared continuation bundle (used by the ChainBank continue flow to
@@ -11,7 +12,7 @@ import { MinerRuntime } from './miner-runtime.js';
 import { VirtualMinerMesh } from './party-router.js';
 import { PHASE } from './consensus-config.js';
 import { keyPairFromSeed, signBytes } from './keys-pure.js';
-import { bytesToHex } from './bytes.js';
+import { bytesToHex, hexToBytes } from './bytes.js';
 
 /**
  * @typedef {{ id: number, isFallback: boolean, endpointKey: string }} MinerSlot
@@ -69,16 +70,29 @@ export class LocalMinerSet {
    * Assign (or keep) the miner slots hosted locally. Idempotent for existing ids.
    * Returns the public key view only - seeds never appear in the return value.
    * @param {MinerSlot[]} slots
-   * @param {{ reset?: boolean }} [options]
+   * @param {{ reset?: boolean, minerSeeds?: Record<string | number, string> | null }} [options]
    * @returns {MinerKeyView[]}
    */
-  assignMiners(slots, { reset = false } = {}) {
+  assignMiners(slots, { reset = false, minerSeeds = null } = {}) {
     if (!Array.isArray(slots)) throw new TypeError('slots must be an array');
-    if (reset) this.closeAll();
     for (const slot of slots) validateSlot(slot);
+    const hasCustom = minerSeeds !== null && minerSeeds !== undefined;
+    if (hasCustom && (typeof minerSeeds !== 'object' || Array.isArray(minerSeeds))) {
+      throw new TypeError('minerSeeds must be an object mapping miner id to 64-hex seed');
+    }
+    if (hasCustom) {
+      for (const slot of slots) {
+        const v = minerSeeds[slot.id];
+        if (v !== undefined && (typeof v !== 'string' || !/^[0-9a-fA-F]{64}$/.test(v))) {
+          throw new TypeError(`minerSeeds[${slot.id}] must be a 64-char hex string`);
+        }
+      }
+    }
+    if (reset) this.closeAll();
     for (const slot of slots) {
       if (this.slots.has(slot.id)) continue;
-      const seed = randomSeed();
+      const custom = hasCustom ? minerSeeds[slot.id] : undefined;
+      const seed = custom !== undefined ? hexToBytes(custom.toLowerCase()) : randomSeed();
       const pubkeyHex = bytesToHex(keyPairFromSeed(seed).publicKey);
       const stored = { id: slot.id, isFallback: !!slot.isFallback, endpointKey: slot.endpointKey };
       this.slots.set(slot.id, stored);
@@ -165,6 +179,19 @@ export class LocalMinerSet {
         throw new Error(`endpointMap[${slot.id}] does not match slot endpointKey`);
       }
     }
+    const genPubById = new Map();
+    for (const m of (genesis && Array.isArray(genesis.miners) ? genesis.miners : [])) {
+      if (!m) continue;
+      const pkHex = m.pubkey instanceof Uint8Array
+        ? bytesToHex(m.pubkey).toLowerCase()
+        : (typeof m.pubkeyHex === 'string' ? m.pubkeyHex.toLowerCase() : null);
+      if (pkHex) genPubById.set(Number(m.id), pkHex);
+    }
+    for (const [id, pubHex] of this.pubkeys) {
+      if (genPubById.get(Number(id)) !== String(pubHex).toLowerCase()) {
+        throw new Error(`local miner ${id} pubkey does not match genesis miner pubkey`);
+      }
+    }
     const tOpts = {
       useHostBroadcast: false,
       reliable: true,
@@ -191,10 +218,8 @@ export class LocalMinerSet {
         replayPeerUpOnStart: true,
         transportOptions: tOpts,
         nodeOptions: {
-          startBarrier: true,
-          barrierSettleMs: 120,
-          barrierHeartbeatMs: 50,
-          barrierTimeoutMs: 8000,
+          startBarrier: false,
+          maxFutureCommitBufferEpochs: 64,
           engine: engineFactory(),
           finalityStorage: null,
           onBlock: (b) => { if (onBlock) onBlock(b, slot.id); },

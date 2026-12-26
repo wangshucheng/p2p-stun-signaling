@@ -9,7 +9,7 @@ import {
   partyStateRoot,
 } from '../src/chain/party-engine.js';
 import {
-  signFeeRecord, encodeGenesisPreimage, decodeFeeRecord,
+  signFeeRecord, encodeGenesisPreimage, encodeGenesis, decodeFeeRecord,
 } from '../src/chain/protocol.js';
 import { keyPairFromSeed, signBytes } from '../src/chain/keys-pure.js';
 import { blake3 } from '../src/chain/blake3.js';
@@ -847,4 +847,186 @@ test('prepareContinue keeps old chain running; switchChain adopts pre-reported k
   // New chain blocks are all from epoch 0 of the new session.
   assert.equal(hosts.get('p').chainClient.blocks[0].epoch, 0);
   assert.equal(bytesToHex(hosts.get('p').chainClient.sessionId), newSid);
+});
+async function startTwoPeerClusterWithMiners(label, minerSeedHexById) {
+  const cluster = createCluster();
+  const hosts = cluster.hosts;
+  const peerIds = ['h', 'g'];
+  for (const p of peerIds) cluster.attach(p);
+  const sessionIdHex = bytesToHex(blake3(utf8(label)).slice(0, 16));
+  const playerSeeds = [makeSeed(label + ':p0'), makeSeed(label + ':p1')];
+  const ep0 = makeEndpointKey({ ownerPeerId: 'h', minerId: 0, isFallback: false });
+  const ep1 = makeEndpointKey({ ownerPeerId: 'g', minerId: 1, isFallback: false });
+  const ep2 = makeEndpointKey({ ownerPeerId: 'h', minerId: 2, isFallback: true, hostPeerId: 'h' });
+  const ep3 = makeEndpointKey({ ownerPeerId: 'h', minerId: 3, isFallback: true, hostPeerId: 'h' });
+  const endpointMap = { 0: ep0, 1: ep1, 2: ep2, 3: ep3 };
+  const endpointOwners = { [ep0]: 'h', [ep1]: 'g', [ep2]: 'h', [ep3]: 'h' };
+
+  hosts.get('h').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(playerSeeds[0]) }, myPids: [0],
+    memberPeerIds: peerIds, myPeerId: 'h', params: T_PARAMS,
+  });
+  hosts.get('h').handleMainMessage({
+    t: 'assignMiners',
+    slots: [
+      { id: 0, isFallback: false, endpointKey: ep0 },
+      { id: 2, isFallback: true, endpointKey: ep2 },
+      { id: 3, isFallback: true, endpointKey: ep3 },
+    ],
+    endpointOwners, endpointMap, minerSeeds: minerSeedHexById,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeeds[1]) }, myPids: [1],
+    memberPeerIds: peerIds, myPeerId: 'g', params: T_PARAMS,
+  });
+  hosts.get('g').handleMainMessage({
+    t: 'assignMiners', slots: [{ id: 1, isFallback: false, endpointKey: ep1 }],
+    endpointOwners, endpointMap, minerSeeds: { 1: minerSeedHexById[1] },
+  });
+  await flush();
+
+  const minerPubById = {};
+  for (const p of peerIds) {
+    for (const k of minerKeysFrom(cluster.outbox.get(p))) minerPubById[k.id] = k.pubkeyHex;
+  }
+  const roster = [{ id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }, { id: 'bot0', name: 'Bot', isBot: true }];
+  const built = buildGenesis({
+    sessionIdHex, params: T_PARAMS, roster, playerSeeds, minerPubById, seedLabel: label + ':genesis',
+  });
+  for (const p of peerIds) {
+    hosts.get(p).handleMainMessage({
+      t: 'setGenesisContext', genesis: built.genesis,
+      genesisHashHex: built.genesisHashHex, genesisPreimageHex: built.genesisPreimageHex,
+    });
+  }
+  await flush();
+  await flush();
+  await runCluster(cluster, {
+    pidHostMap: { 0: 'h', 1: 'g' }, R: 2, maxIter: 1200,
+    until: (c) => peerIds.every((p) => c.hosts.get(p).chainClient && c.hosts.get(p).chainClient.confirmedEpoch >= 4
+      && c.hosts.get(p).localMiners.started),
+  });
+  return {
+    cluster, hosts, sessionIdHex, playerSeeds, minerPubById, endpointMap, endpointOwners, built,
+    hSlots: [
+      { id: 0, isFallback: false, endpointKey: ep0 },
+      { id: 2, isFallback: true, endpointKey: ep2 },
+      { id: 3, isFallback: true, endpointKey: ep3 },
+    ],
+  };
+}
+
+test('reloaded miner with persisted minerSeeds restarts its runtimes and restores quorum', { timeout: 120000 }, async () => {
+  const minerSeedHexById = {};
+  for (let id = 0; id < 4; id += 1) minerSeedHexById[id] = bytesToHex(makeSeed(`reload-miner:seed:${id}`));
+  const ctx = await startTwoPeerClusterWithMiners('reload-miner:happy', minerSeedHexById);
+  const { cluster, hosts, sessionIdHex, built, hSlots, endpointMap, endpointOwners } = ctx;
+  assert.ok(hosts.get('h').chainClient.confirmedEpoch >= 4, 'chain advanced before reload');
+  assert.equal(hosts.get('h').localMiners.runtimes.size, 3);
+  for (let id = 0; id < 4; id += 1) {
+    assert.equal(ctx.minerPubById[id], bytesToHex(keyPairFromSeed(hexToBytes(minerSeedHexById[id])).publicKey));
+  }
+
+  // Reload host page h: destroy old Worker host and attach a fresh one at the same peerId.
+  const epochBeforeReload = hosts.get('g').chainClient.confirmedEpoch;
+  hosts.get('h').handleMainMessage({ t: 'destroy' });
+  cluster.hosts.delete('h');
+  const h2 = cluster.attach('h');
+  h2.__testMessages = cluster.outbox.get('h');
+  h2.handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(ctx.playerSeeds[0]) }, myPids: [0],
+    memberPeerIds: ['h', 'g'], myPeerId: 'h', params: T_PARAMS, expectedGenesisHashHex: built.genesisHashHex,
+  });
+  h2.handleMainMessage({
+    t: 'assignMiners', slots: hSlots, endpointMap, endpointOwners,
+    minerSeeds: Object.fromEntries(hSlots.map((s) => [s.id, minerSeedHexById[s.id]])),
+  });
+  await flush();
+  assert.deepEqual(h2.localMiners.pubkeys.get(0), ctx.minerPubById[0], 'reloaded miner pubkey restored from minerSeeds');
+  h2.handleMainMessage({
+    t: 'setGenesisContext', genesis: built.genesis,
+    genesisHashHex: built.genesisHashHex, genesisPreimageHex: built.genesisPreimageHex,
+  });
+  await flush();
+  await flush();
+
+  await runCluster(cluster, {
+    pidHostMap: { 0: 'h', 1: 'g' }, R: 2, maxIter: 2500,
+    until: (c) => {
+      const hh = c.hosts.get('h');
+      const gg = c.hosts.get('g');
+      return hh.localMiners.started && hh.localMiners.runtimes.size === 3
+        && hh.chainClient && hh.chainClient.confirmedEpoch >= epochBeforeReload + 4
+        && gg.chainClient && gg.chainClient.confirmedEpoch >= hh.chainClient.confirmedEpoch
+        && hh.chainClient.getStateRoot() === gg.chainClient.getStateRoot();
+    },
+  });
+  assert.equal(h2.localMiners.started, true, `reloaded miner runtimes started; toasts=${JSON.stringify(h2.__testMessages.filter((m) => m.t === 'toast'))}`);
+  assert.equal(h2.localMiners.runtimes.size, 3);
+  assert.ok(h2.chainClient.confirmedEpoch >= epochBeforeReload + 4, `chain kept advancing after host reload (${epochBeforeReload} -> ${h2.chainClient.confirmedEpoch})`);
+  assert.equal(h2.chainClient.getStateRoot(), hosts.get('g').chainClient.getStateRoot());
+
+  const allOutbound = collectAllOutbound(cluster);
+  assert.equal(findKeyLeak(allOutbound), null);
+  const serialized = JSON.stringify(allOutbound);
+  for (const hex of Object.values(minerSeedHexById)) {
+    assert.equal(serialized.includes(hex), false, 'miner seed hex never leaked outbound');
+  }
+  for (const host of [h2, hosts.get('g')]) {
+    assert.deepEqual(host.__testMessages.filter((m) => m.t === 'toast'), [], 'no unexpected toasts');
+  }
+});
+
+test('reloaded miner with mismatched minerSeeds stays read-only, starts no runtimes and sends no bad gsig', { timeout: 120000 }, async () => {
+  const minerSeedHexById = {};
+  for (let id = 0; id < 4; id += 1) minerSeedHexById[id] = bytesToHex(makeSeed(`mismatch-miner:seed:${id}`));
+  const ctx = await startTwoPeerClusterWithMiners('reload-miner:mismatch', minerSeedHexById);
+  const { cluster, hosts, sessionIdHex, built, hSlots, endpointMap, endpointOwners } = ctx;
+  assert.ok(hosts.get('h').chainClient.confirmedEpoch >= 4);
+  const epochBeforeReload = hosts.get('g').chainClient.confirmedEpoch;
+
+  hosts.get('h').handleMainMessage({ t: 'destroy' });
+  cluster.hosts.delete('h');
+  const h2 = cluster.attach('h');
+  h2.__testMessages = cluster.outbox.get('h');
+  const wrongSeeds = Object.fromEntries(hSlots.map((s) => [s.id, bytesToHex(makeSeed(`wrong-key:${s.id}`))]));
+  h2.handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(ctx.playerSeeds[0]) }, myPids: [0],
+    memberPeerIds: ['h', 'g'], myPeerId: 'h', params: T_PARAMS, expectedGenesisHashHex: built.genesisHashHex,
+  });
+  h2.handleMainMessage({ t: 'assignMiners', slots: hSlots, endpointMap, endpointOwners, minerSeeds: wrongSeeds });
+  await flush();
+  h2.handleMainMessage({
+    t: 'setGenesisContext', genesis: built.genesis,
+    genesisHashHex: built.genesisHashHex, genesisPreimageHex: built.genesisPreimageHex,
+  });
+  await flush();
+
+  // Also feed a valid csyncRes with full signed genesisHex to try to trigger miner start from sync.
+  const preimage = encodeGenesisPreimage(genesisFieldsFromJson(built.genesis));
+  const minerSigs = [0, 1, 2, 3].map((id) => ({ minerId: id, sig: signBytes(hexToBytes(minerSeedHexById[id]), preimage) }));
+  const genesisHex = bytesToHex(encodeGenesis({ ...genesisFieldsFromJson(built.genesis), minerSigs }));
+  h2.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'g',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: [] },
+  });
+
+  for (let i = 0; i < 400; i += 1) {
+    cluster.clock.now += 50;
+    for (const host of cluster.hosts.values()) host.pump(cluster.clock.now);
+    await flush();
+  }
+
+  assert.equal(h2.localMiners.started, false, 'mismatched miner must not start runtimes');
+  assert.equal(h2.localMiners.runtimes.size, 0, 'zero local miner runtimes');
+  assert.ok(h2.chainClient && h2.chainClient.confirmedEpoch >= epochBeforeReload && epochBeforeReload >= 4, `read-only chain client caught up to chain tip (${h2.chainClient && h2.chainClient.confirmedEpoch} vs ${epochBeforeReload})`);
+  assert.equal(h2.chainClient.getStateRoot(), hosts.get('g').chainClient.getStateRoot());
+  const badGsigs = [];
+  for (const m of h2.__testMessages) {
+    if (m.t === 'sendTo' && m.msg && m.msg.k === 'gsig') badGsigs.push(m.msg);
+    if (m.t === 'sendMany' && m.msg && m.msg.k === 'gsig') badGsigs.push(m.msg);
+  }
+  assert.equal(badGsigs.length, 0, 'mismatched miner never broadcasts invalid gsig');
+  assert.ok(h2.__testMessages.some((m) => m.t === 'toast' && /矿工|创世/.test(m.text)), 'user informed miner keys do not match genesis');
+  assert.equal(hosts.get('g').localMiners.started, true, 'other peer miner unaffected');
 });

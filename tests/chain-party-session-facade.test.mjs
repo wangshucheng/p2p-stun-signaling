@@ -49,6 +49,8 @@ class FakeWorker {
 function memoryStorage(init = {}) {
   const map = new Map(Object.entries(init));
   return {
+    get length() { return map.size; },
+    key(i) { return [...map.keys()][i] ?? null; },
     getItem(k) { return map.has(k) ? map.get(k) : null; },
     setItem(k, v) { map.set(k, String(v)); },
     removeItem(k) { map.delete(k); },
@@ -538,4 +540,111 @@ test('local settings merge localCfg.settings with explicit settings precedence a
   const start2 = s2.worker.sent.find((m) => m.t === 'startLocal');
   assert.deepEqual(start2.settings, {});
   s2.destroy();
+});
+
+test('online minerSeeds persist per tab in sessionStorage across simulated reload and continue', async () => {
+  const sid = 'ab'.repeat(16);
+  const newSid = 'bc'.repeat(16);
+  const minerSlots = [
+    { id: 0, ownerPeerId: 'peerHost', isFallback: false, endpointKey: 'm:peerHost:s0' },
+    { id: 1, ownerPeerId: 'peerGuest', isFallback: false, endpointKey: 'm:peerGuest:s1' },
+    { id: 2, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:f2' },
+    { id: 3, ownerPeerId: 'peerGuest', isFallback: true, endpointKey: 'm:peerGuest:f3' },
+  ];
+  const contSlots = [
+    { id: 0, ownerPeerId: 'peerHost', isFallback: false, endpointKey: 'm:peerHost:gen1:s0' },
+    { id: 1, ownerPeerId: 'peerGuest', isFallback: false, endpointKey: 'm:peerGuest:gen1:s1' },
+    { id: 2, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:gen1:f2' },
+    { id: 3, ownerPeerId: 'peerHost', isFallback: true, endpointKey: 'm:peerHost:gen1:f3' },
+  ];
+  const plan = {
+    seatPlayerIds: ['p_host', 'p_guest'],
+    params: { k: 4, wcMs: 100, wrMs: 60, maxView: 3, rewardPerEpoch: 10, commitReveal: true, turnBased: false },
+    feePlan: [{ pid: 0, pubkeyHex: '11'.repeat(32), kind: 0, amount: '60', nonce: 7, sessionIdHex: sid }],
+    feeSubmittedPids: [0],
+    feeRecords: [null],
+  };
+  const sessionApiJson = (id, slots, extra = {}) => ({
+    ok: true, sessionIdHex: id, status: 'pending',
+    session: { sessionIdHex: id, status: 'pending', playerPool: '100', stakePerPlayer: '50', ...extra },
+    minerSlots: slots, plan,
+    continuePlanSummary: extra.continuePlanSummary || null,
+  });
+  const api = {
+    requests: [],
+    async request(method, p, opts) {
+      this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+      if (method === 'GET' && p === `/api/chain/bank/session/${newSid}`) {
+        return sessionApiJson(newSid, contSlots, { status: 'active' });
+      }
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return sessionApiJson(sid, minerSlots);
+      return { ok: true };
+    },
+  };
+  const tabStorage = memoryStorage();
+
+  const s1 = new ChainPartySession({
+    mode: 'host', myPeerId: 'peerHost', peers: [], api, playerId: 'p_host', playerSecret: 'host-secret-abcdefghijklmno',
+    roomId: 'r1', sessionIdHex: sid, autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: tabStorage,
+  });
+  await s1.ready();
+  await flush(5);
+  const a1 = s1.worker.sent.find((m) => m.t === 'assignMiners');
+  assert.ok(a1 && a1.minerSeeds, 'assignMiners carries minerSeeds');
+  assert.deepEqual(Object.keys(a1.minerSeeds).sort(), ['0', '2']);
+  for (const v of Object.values(a1.minerSeeds)) assert.match(v, /^[0-9a-f]{64}$/);
+  assert.equal(JSON.stringify(api.requests).includes(Object.values(a1.minerSeeds)[0]), false, 'miner seed never sent to HTTP API');
+
+  // Prepare continuation stores the continuation miner seeds under endpointKey in tab sessionStorage.
+  const contJson = {
+    ...sessionApiJson(sid, minerSlots),
+    continuePlanSummary: { continuationGen: 1, minerSlots: contSlots, submittedMinerIds: [], missingMinerIds: [0, 1, 2, 3] },
+  };
+  const origRequest = api.request.bind(api);
+  api.request = async (method, p, opts) => {
+    api.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+    if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return contJson;
+    return origRequest(method, p, opts);
+  };
+  await s1.handleBankNotice({ subtype: 'continue-prepare', sessionIdHex: sid });
+  await flush(5);
+  const prepMsg = s1.worker.sent.find((m) => m.t === 'prepareContinue');
+  assert.ok(prepMsg && prepMsg.minerSeeds, 'prepareContinue carries minerSeeds');
+  assert.deepEqual(Object.keys(prepMsg.minerSeeds).sort(), ['0', '2', '3']);
+
+  s1.destroy();
+  api.request = origRequest;
+
+  // Same tab reload -> exact same miner seeds for the same miner slots.
+  const s2 = new ChainPartySession({
+    mode: 'host', myPeerId: 'peerHost', peers: [], api, playerId: 'p_host', playerSecret: 'host-secret-abcdefghijklmno',
+    roomId: 'r1', sessionIdHex: sid, autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: tabStorage,
+  });
+  await s2.ready();
+  await flush(5);
+  const a2 = s2.worker.sent.find((m) => m.t === 'assignMiners');
+  assert.deepEqual(a2.minerSeeds, a1.minerSeeds, 'reloaded tab recovers identical miner seeds');
+
+  // Same tab joining the continued session recovers pre-registered continuation seeds by endpointKey.
+  const s3 = new ChainPartySession({
+    mode: 'host', myPeerId: 'peerHost', peers: [], api, playerId: 'p_host', playerSecret: 'host-secret-abcdefghijklmno',
+    roomId: 'r1', sessionIdHex: newSid, autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: tabStorage,
+  });
+  await s3.ready();
+  await flush(5);
+  const a3 = s3.worker.sent.find((m) => m.t === 'assignMiners');
+  assert.deepEqual(a3.minerSeeds, prepMsg.minerSeeds, 'continued session rejoin reuses pre-registered miner seeds');
+  s2.destroy();
+  s3.destroy();
+
+  // Different tab (fresh sessionStorage) -> fresh miner seeds.
+  const s4 = new ChainPartySession({
+    mode: 'host', myPeerId: 'peerHost', peers: [], api, playerId: 'p_host', playerSecret: 'host-secret-abcdefghijklmno',
+    roomId: 'r1', sessionIdHex: sid, autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  await s4.ready();
+  await flush(5);
+  const a4 = s4.worker.sent.find((m) => m.t === 'assignMiners');
+  assert.notDeepEqual(a4.minerSeeds, a1.minerSeeds, 'a different tab does not share miner seeds');
+  s4.destroy();
 });

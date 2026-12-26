@@ -55,6 +55,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     finalityStorage = null, finalityStorageKey = null,
     startBarrier = false, barrierSettleMs = 120,
     barrierHeartbeatMs = 50, barrierTimeoutMs = 1500,
+    maxFutureCommitBufferEpochs = 1,
   }) {
     super();
     if (!genesis) throw new Error('genesis required');
@@ -78,6 +79,10 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (!Number.isInteger(barrierSettleMs) || barrierSettleMs < 0) throw new RangeError('barrierSettleMs must be a non-negative integer');
     if (!Number.isInteger(barrierHeartbeatMs) || barrierHeartbeatMs < 1) throw new RangeError('barrierHeartbeatMs must be a positive integer');
     if (!Number.isInteger(barrierTimeoutMs) || barrierTimeoutMs < 1) throw new RangeError('barrierTimeoutMs must be a positive integer');
+    if (!Number.isInteger(maxFutureCommitBufferEpochs) || maxFutureCommitBufferEpochs < 1 || maxFutureCommitBufferEpochs > 256) {
+      throw new RangeError('maxFutureCommitBufferEpochs must be an integer in 1..256');
+    }
+    this.maxFutureCommitBufferEpochs = maxFutureCommitBufferEpochs;
     this.id = id;
     this.sign = sign;
     this.verify = verify;
