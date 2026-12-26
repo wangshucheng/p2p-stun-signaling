@@ -11,10 +11,10 @@ import {
 } from '../src/chain/party-engine.js';
 import { encodePartyBoardPayload } from '../src/chain/party-payload.js';
 import {
-  signFeeRecord, encodeGenesisPreimage, encodeGenesis, decodeFeeRecord,
+  signFeeRecord, encodeGenesisPreimage, encodeGenesis, decodeFeeRecord, verifyFeeRecord,
   computeCommitHash, computeCommitRoot, computeRevealRoot, signBlockHeader, PROTOCOL_VERSION,
 } from '../src/chain/protocol.js';
-import { keyPairFromSeed, signBytes } from '../src/chain/keys-pure.js';
+import { keyPairFromSeed, signBytes, verifyBytes } from '../src/chain/keys-pure.js';
 import { blake3 } from '../src/chain/blake3.js';
 import { utf8, bytesToHex, hexToBytes } from '../src/chain/bytes.js';
 
@@ -1191,4 +1191,87 @@ test('pump issues csyncReq heartbeat every 2s while behind/needsSync and stays q
     host.pump(clock.now);
   }
   assert.equal(syncReqs().length, 0, 'no csyncReq spam once chain is caught up and healthy');
+});
+
+test('Worker signFee signs valid feeRecord inside Worker and refuses invalid kind/amount/nonce/stateRoot/pubkey', () => {
+  const sid = '5e'.repeat(16);
+  const playerSeed = makeSeed('worker-sign-fee:p1-seed');
+  const kp = keyPairFromSeed(playerSeed);
+  const playerPubHex = bytesToHex(kp.publicKey);
+  const built = buildGenesis({
+    sessionIdHex: sid, params: T_PARAMS, roster: [{ id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }],
+    playerSeeds: [makeSeed('worker-sign-fee:p0-seed'), playerSeed],
+    minerPubById: { 0: '01'.repeat(32), 1: '02'.repeat(32), 2: '03'.repeat(32), 3: '04'.repeat(32) },
+    seedLabel: 'worker-sign-fee:genesis',
+  });
+  const outbox = [];
+  const host = new PartyWorkerHost({
+    postToMain: (m) => { outbox.push(m); }, clock: () => 10000, autoLoop: false,
+  });
+  host.handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeed) }, myPids: [1],
+    memberPeerIds: ['p0', 'p1'], myPeerId: 'p1', params: T_PARAMS, bankSessionIdHex: sid,
+  });
+  const context = {
+    feeCreate: '10', stakePerPlayer: '50', expectedFeeNonces: [12345, 67890],
+    initialStateHex: built.genesis.initialStateHex, initialStateRootHex: built.genesis.initialStateRootHex,
+  };
+  const baseMsg = {
+    t: 'signFee', requestId: 'req-1', sessionIdHex: sid, pid: 1,
+    entry: { pubkeyHex: playerPubHex, kind: 1, amount: '50', nonce: 67890 },
+    context,
+  };
+  host.handleMainMessage(baseMsg);
+  const okMsg = outbox.find((m) => m.t === 'feeSignResult' && m.requestId === 'req-1');
+  assert.ok(okMsg, 'feeSignResult posted back');
+  assert.equal(okMsg.ok, true, `expected valid fee to be signed: ${JSON.stringify(okMsg)}`);
+  assert.match(okMsg.feeRecordHex, /^[0-9a-f]{218}$/);
+  const bytes = hexToBytes(okMsg.feeRecordHex);
+  const dec = decodeFeeRecord(bytes);
+  assert.equal(dec.kind, 1);
+  assert.equal(dec.amount, 50n);
+  assert.equal(dec.nonce, 67890);
+  assert.equal(bytesToHex(dec.pubkey), playerPubHex);
+  assert.equal(verifyFeeRecord({ ...dec, bytes }, hexToBytes(sid), 1, verifyBytes), true, 'Ed25519 signature verifies');
+
+  // Host seat pid 0 (kind 0, amount feeCreate + stake) also valid when owned.
+  const seed0 = makeSeed('worker-sign-fee:p0-own-seed');
+  const kp0 = keyPairFromSeed(seed0);
+  const host0Msgs = [];
+  const host0 = new PartyWorkerHost({ postToMain: (m) => host0Msgs.push(m), clock: () => 10000, autoLoop: false });
+  host0.handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 0: bytesToHex(seed0) }, myPids: [0],
+    memberPeerIds: ['p0'], myPeerId: 'p0', params: T_PARAMS, bankSessionIdHex: sid,
+  });
+  host0.handleMainMessage({
+    t: 'signFee', requestId: 'h0-ok', sessionIdHex: sid, pid: 0,
+    entry: { pubkeyHex: bytesToHex(kp0.publicKey), kind: 0, amount: '60', nonce: 12345 }, context,
+  });
+  assert.equal(host0Msgs.find((m) => m.t === 'feeSignResult').ok, true, 'pid 0 kind 0 amount 60 accepted');
+
+  const badCases = [
+    { entry: { ...baseMsg.entry, amount: '60' } }, // pid 1 must pay stake only (50), not 60
+    { entry: { ...baseMsg.entry, amount: '51' } },
+    { entry: { ...baseMsg.entry, kind: 0 } }, // pid 1 must be kind 1
+    { entry: { ...baseMsg.entry, nonce: 999 } }, // wrong expected nonce
+    { entry: { ...baseMsg.entry, pubkeyHex: '33'.repeat(32) } }, // not this slot's pubkey
+    { context: { ...context, initialStateRootHex: '00'.repeat(32) } }, // local partyStateRoot recompute mismatch
+    { sessionIdHex: 'ff'.repeat(16) }, // different session
+    { pid: 0, entry: { pubkeyHex: bytesToHex(kp0.publicKey), kind: 0, amount: '60', nonce: 12345 } }, // pid 0 seed not owned by this host
+  ];
+  badCases.forEach((patch, idx) => {
+    const box = [];
+    const h = new PartyWorkerHost({ postToMain: (m) => box.push(m), clock: () => 10000, autoLoop: false });
+    h.handleMainMessage({
+      t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeed) }, myPids: [1],
+      memberPeerIds: ['p1'], myPeerId: 'p1', params: T_PARAMS, bankSessionIdHex: sid,
+    });
+    const req = { ...baseMsg, requestId: `bad-${idx}`, ...patch };
+    h.handleMainMessage(req);
+    const res = box.find((m) => m.t === 'feeSignResult' && m.requestId === req.requestId);
+    assert.ok(res, `bad case ${idx} got feeSignResult`);
+    assert.equal(res.ok, false, `bad case ${idx} must refuse signing: ${JSON.stringify(res)}`);
+    assert.equal(typeof res.error === 'string' && res.error.length > 0, true);
+    assert.equal(JSON.stringify(box).includes(bytesToHex(playerSeed)), false, 'seed never in Worker output');
+  });
 });

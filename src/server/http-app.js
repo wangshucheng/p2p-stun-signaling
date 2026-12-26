@@ -688,15 +688,15 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     }
     if (route === prefix + '/register-key' && method === 'POST') {
       const body = await readJsonBody(req);
-      const playerId = typeof body.playerId === 'string' ? body.playerId : '';
+      const auth = authenticateForApi(req, res, { body });
+      if (!auth) return true;
+      if (typeof body.playerId !== 'string' || auth.peer.playerId !== body.playerId) {
+        throw new RoomError(401, 'UNAUTHORIZED', 'token does not match playerId');
+      }
+      const playerId = body.playerId;
       const playerSecret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
       const rec = identities.authenticate(playerId, playerSecret);
       if (!rec) throw new RoomError(401, 'UNAUTHORIZED', 'invalid player credentials');
-      const token = bearerFromHeader(req.headers.authorization) || (typeof body.token === 'string' ? body.token : null);
-      if (token) {
-        const auth = authenticate(req, { body });
-        if (auth.peer.playerId !== playerId) throw new RoomError(401, 'UNAUTHORIZED', 'token does not match playerId');
-      }
       if (!checkRate(req, res, 'ip')) return true;
       if (!checkRate(req, res, 'chainBank', 'bind:' + playerId)) return true;
       const bank = getChainBank();

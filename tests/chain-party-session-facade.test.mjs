@@ -30,8 +30,9 @@ const {
   deriveChainSeedFromSecret,
 } = await import('../public/js/game/chain-party-session.js');
 const { REPLAY_MAX_FRAMES } = await import('/shared/replay.js');
-const { keyPairFromSeed } = await import('/chain/keys-pure.js');
-const { bytesToHex } = await import('/chain/bytes.js');
+const { keyPairFromSeed, signBytes, verifyBytes } = await import('/chain/keys-pure.js');
+const { signFeeRecord, decodeFeeRecord, verifyFeeRecord } = await import('/chain/protocol.js');
+const { bytesToHex, hexToBytes } = await import('/chain/bytes.js');
 
 class FakeWorker {
   constructor() {
@@ -40,8 +41,35 @@ class FakeWorker {
     /** @type {((ev: any) => void) | null} */
     this.onmessage = null;
     this.terminated = false;
+    this.playerSeeds = {};
+    this.feeSignReject = false;
   }
-  postMessage(m) { this.sent.push(m); }
+  postMessage(m) {
+    this.sent.push(m);
+    if (m && m.t === 'init' && m.myPlayerSeeds) this.playerSeeds = { ...m.myPlayerSeeds };
+    if (m && m.t === 'signFee') {
+      queueMicrotask(() => {
+        if (this.terminated) return;
+        if (this.feeSignReject) {
+          this.emitToMain({ t: 'feeSignResult', requestId: m.requestId, pid: m.pid, ok: false, error: '模拟 Worker 拒签' });
+          return;
+        }
+        const seedHex = this.playerSeeds[String(m.pid)];
+        if (!seedHex) {
+          this.emitToMain({ t: 'feeSignResult', requestId: m.requestId, pid: m.pid, ok: false, error: 'Worker 内无此座位私钥' });
+          return;
+        }
+        const seed = hexToBytes(seedHex);
+        const kp = keyPairFromSeed(seed);
+        const rec = signFeeRecord({
+          sessionId: hexToBytes(m.sessionIdHex), pubkey: kp.publicKey, playerId: m.pid,
+          kind: Number(m.entry.kind), amount: BigInt(m.entry.amount), nonce: Number(m.entry.nonce),
+        }, (buf) => signBytes(seed, buf));
+        seed.fill(0);
+        this.emitToMain({ t: 'feeSignResult', requestId: m.requestId, pid: m.pid, ok: true, feeRecordHex: bytesToHex(rec.bytes) });
+      });
+    }
+  }
   emitToMain(m) { if (this.onmessage) this.onmessage({ data: m }); }
   terminate() { this.terminated = true; }
 }
@@ -267,8 +295,10 @@ test('local ChainPartySession boots via fake Worker, maps UI surface and dismiss
   assert.equal(debug.phaseLabel, 'playing');
   assert.equal(debug.minerSlots.length, 4);
   assert.equal(debug.nonEmptyPayloadCounts.length, 2);
+  assert.equal(s._localChainSeeds, null, 'local seeds are not retained on main-thread facade');
 
   s.destroy();
+  assert.equal(s._localChainSeeds, null);
   assert.equal(s.worker.terminated, true);
   assert.equal(s.worker.sent.some((m) => m.t === 'destroy'), true);
   assert.equal(s.act('roll'), false);
@@ -359,7 +389,7 @@ test('online guest join submits fee/miner key, samples minigame input and activa
     ok: true,
     sessionIdHex: sid,
     status: 'pending',
-    session: { sessionIdHex: sid, status: 'pending', playerPool: '100', stakePerPlayer: '50' },
+    session: { sessionIdHex: sid, status: 'pending', playerPool: '100', stakePerPlayer: '50', feeCreate: '10', expectedFeeNonces: [1, 2] },
     minerSlots,
     plan: {
       seatPlayerIds: ['p_host', 'p_guest'],
@@ -441,6 +471,16 @@ test('online guest join submits fee/miner key, samples minigame input and activa
   assert.ok(feeReq, 'fee record submitted');
   assert.equal(feeReq.body.pid, 1);
   assert.match(feeReq.body.feeRecordHex, /^[0-9a-f]{218}$/);
+  assert.ok(w.sent.some((m) => m.t === 'signFee' && m.pid === 1), 'facade delegates fee signing to Worker');
+  const feeBytes = hexToBytes(feeReq.body.feeRecordHex);
+  const feeDec = decodeFeeRecord(feeBytes);
+  assert.equal(feeDec.kind, 1);
+  assert.equal(feeDec.amount, 50n);
+  assert.equal(feeDec.nonce, 2);
+  assert.equal(bytesToHex(feeDec.pubkey), guestPub);
+  assert.equal(verifyFeeRecord({ ...feeDec, bytes: feeBytes }, hexToBytes(sid), 1, verifyBytes), true);
+  assert.equal(s._myChainSeed, null, 'main thread does not retain chain seed');
+  assert.equal(s._myChainKey, null, 'main thread does not retain chain keypair');
   assert.equal(api.requests.filter((r) => r.path === '/api/chain/bank/register-key').length, 1);
 
   // Worker reports its local miner pubkey -> facade submits miner-key once.
@@ -517,6 +557,53 @@ test('online guest join submits fee/miner key, samples minigame input and activa
   assert.equal(s.phaseLabel, 'done');
   assert.equal(s.chainStatus.bankSettled, true);
   assert.equal(s.debugStats().bankSettled, true);
+  s.destroy();
+  assert.equal(s._myChainSeed, null);
+  assert.equal(s._myChainKey, null);
+  assert.equal(s.playerSecret, null, 'destroy clears cached playerSecret reference');
+});
+
+test('online fee signing refuses HTTP submission when Worker declines and toast surfaces reason', async () => {
+  const sid = 'de'.repeat(16);
+  const guestSecret = 'guest-secret-for-refuse-abcdefgh';
+  const guestPub = keyPairFromSeed(deriveChainSeedFromSecret(guestSecret)).publicKeyHex;
+  const pendingJson = {
+    ok: true, sessionIdHex: sid, status: 'pending',
+    session: { sessionIdHex: sid, status: 'pending', playerPool: '100', stakePerPlayer: '50', feeCreate: '10', expectedFeeNonces: [11, 22] },
+    minerSlots: [],
+    plan: {
+      seatPlayerIds: ['p_host', 'p_guest'],
+      params: { k: 4 },
+      feePlan: [
+        { pid: 0, pubkeyHex: 'aa'.repeat(32), kind: 0, amount: '60', nonce: 11, sessionIdHex: sid },
+        { pid: 1, pubkeyHex: guestPub, kind: 1, amount: '50', nonce: 22, sessionIdHex: sid },
+      ],
+      feeSubmittedPids: [],
+    },
+  };
+  const api = {
+    requests: [],
+    async request(method, p, opts) {
+      this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+      if (method === 'POST' && p === '/api/chain/bank/register-key') return { ok: true, balance: '10000' };
+      if (method === 'GET' && p === `/api/chain/bank/session/${sid}`) return pendingJson;
+      return { ok: true };
+    },
+  };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerGuest',
+    peers: [{ peerId: 'peerHost', playerId: 'p_host' }, { peerId: 'peerGuest', playerId: 'p_guest' }],
+    api, playerId: 'p_guest', playerSecret: guestSecret, roomId: 'r', sessionIdHex: sid,
+    autoPrepare: false, WorkerCtor: FakeWorker, storage: memoryStorage(),
+  });
+  s.worker.feeSignReject = true;
+  const toasts = [];
+  s.on('toast', (t) => toasts.push(t));
+  await s.ready();
+  await flush(20);
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/submit-fee')).length, 0, 'refused fee is never posted to bank');
+  assert.ok(toasts.some((t) => /费用|拒签/.test(t)), `refusal toast emitted: ${JSON.stringify(toasts)}`);
+  assert.equal(s._feeSubmittingPid, null, 'in-flight fee flag cleared after refusal');
   s.destroy();
 });
 test('local settings merge localCfg.settings with explicit settings precedence and default fallback', () => {

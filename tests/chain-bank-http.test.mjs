@@ -91,20 +91,35 @@ test('HTTP full chain-bank flow: register-key, faucet, session request, miner ke
   const humans = [h1, h2, h3];
   const chainKeys = humans.map((_, i) => chainKeyPair(100 + i));
   const mk = minerKeys(60);
-  // register-key: wrong secret 401, success 200 with welcome grant, duplicate does not mint again
-  const badReg = await call('POST', '/api/chain/bank/register-key', { body: { playerId: h1.playerId, playerSecret: 'nope-wrong', chainPubkey: chainKeys[0].publicKeyHex } });
+  // register-key: dual factor required (playerSecret + Bearer token bound to same playerId).
+  // Valid secret without any token -> 401, no binding and no welcome grant.
+  const noTokReg = await call('POST', '/api/chain/bank/register-key', { body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeys[0].publicKeyHex } });
+  assert.equal(noTokReg.status, 401);
+  assert.equal(noTokReg.data.error.code, 'UNAUTHORIZED');
+  const badTokReg = await call('POST', '/api/chain/bank/register-key', { token: 'invalid.token.value', body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeys[0].publicKeyHex } });
+  assert.equal(badTokReg.status, 401);
+  // Another room member's valid token must not bind h1 (token playerId != body playerId).
+  const otherTokReg = await call('POST', '/api/chain/bank/register-key', { token: h2.token, body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeys[0].publicKeyHex } });
+  assert.equal(otherTokReg.status, 401);
+  assert.equal(otherTokReg.data.error.code, 'UNAUTHORIZED');
+  const outsiderTokReg = await call('POST', '/api/chain/bank/register-key', { token: outsider.token, body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeys[0].publicKeyHex } });
+  assert.equal(outsiderTokReg.status, 401);
+  assert.equal((await call('GET', `/api/chain/bank/account?playerId=${encodeURIComponent(h1.playerId)}`)).data.bound, false, 'rejected register-key attempts never bind key');
+
+  // register-key: valid token + wrong secret 401, valid token + right secret 200 with welcome grant, duplicate does not mint again
+  const badReg = await call('POST', '/api/chain/bank/register-key', { token: h1.token, body: { playerId: h1.playerId, playerSecret: 'nope-wrong', chainPubkey: chainKeys[0].publicKeyHex } });
   assert.equal(badReg.status, 401);
   assert.equal(badReg.data.ok, false);
   assert.equal(badReg.data.error.code, 'UNAUTHORIZED');
   for (let i = 0; i < 3; i += 1) {
-    const reg = await call('POST', '/api/chain/bank/register-key', { body: { playerId: humans[i].playerId, playerSecret: humans[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex } });
+    const reg = await call('POST', '/api/chain/bank/register-key', { token: humans[i].token, body: { playerId: humans[i].playerId, playerSecret: humans[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex } });
     assert.equal(reg.status, 200, JSON.stringify(reg.data));
     assert.equal(reg.data.duplicate, false);
     assert.equal(reg.data.welcomeGranted, '10000');
     assert.equal(reg.data.account.balance, '10000');
     assert.equal(reg.data.chainPubkey, chainKeys[i].publicKeyHex);
   }
-  const dupReg = await call('POST', '/api/chain/bank/register-key', { body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeys[0].publicKeyHex, token: h1.token } });
+  const dupReg = await call('POST', '/api/chain/bank/register-key', { token: h1.token, body: { playerId: h1.playerId, playerSecret: h1.playerSecret, chainPubkey: chainKeys[0].publicKeyHex } });
   assert.equal(dupReg.status, 200, JSON.stringify(dupReg.data));
   assert.equal(dupReg.data.duplicate, true);
   assert.equal(dupReg.data.welcomeGranted, '0');
@@ -315,7 +330,7 @@ test('HTTP rate limit: chainBank bucket returns 429 with Retry-After for repeate
   const cr = await call('POST', '/api/rooms', { body: { name: a.name, playerId: a.playerId, playerSecret: a.playerSecret } });
   a.token = cr.data.token;
   const ck = chainKeyPair(130);
-  const reg = await call('POST', '/api/chain/bank/register-key', { body: { playerId: a.playerId, playerSecret: a.playerSecret, chainPubkey: ck.publicKeyHex } });
+  const reg = await call('POST', '/api/chain/bank/register-key', { token: a.token, body: { playerId: a.playerId, playerSecret: a.playerSecret, chainPubkey: ck.publicKeyHex } });
   assert.equal(reg.status, 200);
   const r1 = await call('POST', '/api/chain/bank/faucet', { token: a.token });
   assert.equal(r1.status, 200);

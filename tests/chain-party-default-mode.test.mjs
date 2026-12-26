@@ -185,3 +185,14 @@ test('default-mode integration source contracts: mesh/main/lobby/home/party/styl
   assert.match(styles, /\.chain-native-hud\.hidden\s*\{\s*display:\s*none;/);
   assert.match(styles, /\.chain-native-hud\.preparing\s*\{/);
 });
+test('docs key-handling red lines are consistent (playerSecret HTTPS auth vs chainSeed never uploaded; Bearer register-key; Worker fee signing)', () => {
+  const positioning = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/positioning.md'), 'utf8');
+  const protocol = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/protocol.md'), 'utf8');
+  const architecture = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/architecture.md'), 'utf8');
+  assert.ok(positioning.includes('chainSeed'), 'positioning names chainSeed as the never-uploaded derived key');
+  assert.equal(/playerSecret[^\n]{0,40}不得上传/.test(positioning), false, 'positioning must not forbid HTTPS auth upload of playerSecret');
+  assert.equal(/\/register-key[^\n]*若附房间 Bearer/.test(protocol), false, 'protocol must not mark register-key Bearer token optional');
+  assert.ok(/\/register-key[^\n]*Bearer[^\n]*playerId/.test(protocol), 'protocol register-key requires Bearer matching playerId');
+  assert.ok(protocol.includes('feeSignResult') || protocol.includes('signFee'), 'protocol documents Worker fee-signing message');
+  assert.ok(architecture.includes('双因子'), 'architecture retains dual-factor register-key statement');
+});

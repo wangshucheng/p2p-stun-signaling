@@ -14,13 +14,13 @@ import { appendReplayFrame, REPLAY_MAX_FRAMES } from '/shared/replay.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { partyInputMask } from '/chain/party-input.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { keyPairFromSeed, signBytes } from '/chain/keys-pure.js';
+import { keyPairFromSeed } from '/chain/keys-pure.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { blake3 } from '/chain/blake3.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { utf8, bytesToHex, hexToBytes, concatBytes } from '/chain/bytes.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { signFeeRecord, decodeBlockHeader } from '/chain/protocol.js';
+import { decodeBlockHeader } from '/chain/protocol.js';
 // @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { makeEndpointKey, isChainEnvelope } from '/chain/party-router.js';
 import { ITEM_ORDER } from '/shared/items.js';
@@ -240,6 +240,8 @@ export class ChainPartySession {
     this._minerKeyInFlight = new Set();
     this._feeSubmittedPid = null;
     this._feeSubmittingPid = null;
+    this._feeSignRequests = new Map();
+    this._feeSignSeq = 0;
     this._keyRegistered = false;
     this._keyPromise = null;
     this._myChainSeed = null;
@@ -427,6 +429,7 @@ export class ChainPartySession {
         this._emit('update');
         break;
       case 'settleRequest': this._handleSettleRequest(msg); break;
+      case 'feeSignResult': this._onFeeSignResult(msg); break;
       default: break;
     }
   }
@@ -517,9 +520,6 @@ export class ChainPartySession {
 
   /* ------------------------------- chain keys ------------------------------- */
 
-  /** @param {Uint8Array} seed */
-  _seedHex(seed) { return bytesToHex(seed); }
-
   /** Build local same-device chain seeds for pids 0..R-1 from pummel_local_chain_root_v1. */
   _buildLocalChainSeeds() {
     let rootHex = null;
@@ -547,22 +547,22 @@ export class ChainPartySession {
   }
 
   /**
-   * Ensure this page's chain identity key exists and is bound on the bank.
-   * Local mode returns Map<pid, seed>; online mode returns { seed, key }.
-   * @returns {Promise<any>}
+   * Ensure this page's chain identity public key is bound on the bank.
+   * Only the public key / binding promise is cached; the derived seed is zeroized immediately.
+   * @returns {Promise<{ publicKeyHex: string } | null>}
    */
   _ensureMyChainKey() {
-    if (this.mode === 'local') {
-      if (!this._localChainSeeds) this._localChainSeeds = this._buildLocalChainSeeds();
-      return Promise.resolve(this._localChainSeeds);
-    }
+    if (this.mode === 'local') return Promise.resolve(null);
     if (this._keyPromise) return this._keyPromise;
     this._keyPromise = (async () => {
       if (!this.playerSecret) throw new Error('需要先注册身份（缺少 playerSecret）');
       if (!this.playerId) throw new Error('缺少玩家身份（playerId）');
-      if (!this._myChainSeed) {
-        this._myChainSeed = deriveChainSeedFromSecret(this.playerSecret);
-        this._myChainKey = keyPairFromSeed(this._myChainSeed);
+      const seed = deriveChainSeedFromSecret(this.playerSecret);
+      let publicKeyHex = '';
+      try {
+        publicKeyHex = keyPairFromSeed(seed).publicKeyHex;
+      } finally {
+        seed.fill(0);
       }
       if (!this._keyRegistered) {
         if (!this.api || typeof this.api.request !== 'function') throw new Error('缺少服务端 API');
@@ -570,12 +570,13 @@ export class ChainPartySession {
           body: {
             playerId: this.playerId,
             playerSecret: this.playerSecret,
-            chainPubkey: this._myChainKey.publicKeyHex,
+            chainPubkey: publicKeyHex,
           },
         });
         this._keyRegistered = true;
       }
-      return { seed: this._myChainSeed, key: this._myChainKey };
+      this._myChainPubkeyHex = publicKeyHex;
+      return { publicKeyHex };
     })().catch((err) => {
       this._keyPromise = null;
       throw err;
@@ -609,13 +610,16 @@ export class ChainPartySession {
     }
 
     const seeds = this._buildLocalChainSeeds();
-    this._localChainSeeds = seeds;
     /** @type {Record<string, string>} */
     const myPlayerSeeds = {};
-    for (let pid = 0; pid < R; pid += 1) {
-      const seed = seeds.get(pid);
-      if (!seed) throw new Error('missing local chain seed for pid ' + pid);
-      myPlayerSeeds[String(pid)] = bytesToHex(seed);
+    try {
+      for (let pid = 0; pid < R; pid += 1) {
+        const seed = seeds.get(pid);
+        if (!seed) throw new Error('missing local chain seed for pid ' + pid);
+        myPlayerSeeds[String(pid)] = bytesToHex(seed);
+      }
+    } finally {
+      for (const seed of seeds.values()) seed.fill(0);
     }
     this._myPids = [];
     for (let pid = 0; pid < R; pid += 1) this._myPids.push(pid);
@@ -936,7 +940,7 @@ export class ChainPartySession {
     this._absorbSessionJson(json);
     const ownSid = this.sessionIdHex || sid;
     this.sessionIdHex = ownSid;
-    const keyInfo = await this._ensureMyChainKey();
+    await this._ensureMyChainKey();
     if (this._destroyed) return;
     const plan = this._plan || {};
     const seatIds = Array.isArray(plan.seatPlayerIds) ? plan.seatPlayerIds : [];
@@ -944,7 +948,10 @@ export class ChainPartySession {
     const myPids = idx >= 0 ? [idx] : [];
     /** @type {Record<string, string>} */
     const myPlayerSeeds = {};
-    if (idx >= 0 && keyInfo && keyInfo.seed) myPlayerSeeds[String(idx)] = bytesToHex(keyInfo.seed);
+    if (idx >= 0 && this.playerSecret) {
+      const seed = deriveChainSeedFromSecret(this.playerSecret);
+      try { myPlayerSeeds[String(idx)] = bytesToHex(seed); } finally { seed.fill(0); }
+    }
     this._myPids = myPids;
     this._memberPeerIds = this._collectMemberPeerIds();
     const params = plan.params || json.params || null;
@@ -992,40 +999,68 @@ export class ChainPartySession {
       this._emit('toast', '链会话费用参数缺失，无法签名');
       return;
     }
-    let keyInfo;
-    try {
-      keyInfo = await this._ensureMyChainKey();
-    } catch (err) {
-      this._emit('toast', '链身份绑定失败：' + this._errorText(err));
+    const sid = this.sessionIdHex;
+    if (typeof entry.sessionIdHex === 'string' && entry.sessionIdHex.toLowerCase() !== sid) {
+      this._emit('toast', '链会话费用记录会话号不一致，已拒绝签名');
       return;
     }
-    if (this._destroyed) return;
-    const key = keyInfo && keyInfo.key ? keyInfo.key : this._myChainKey;
-    const seed = keyInfo && keyInfo.seed ? keyInfo.seed : this._myChainSeed;
-    if (!key || !seed) return;
-    if (typeof entry.pubkeyHex === 'string' && entry.pubkeyHex.toLowerCase() !== key.publicKeyHex.toLowerCase()) {
-      this._emit('toast', '链会话费用公钥与本机身份不一致，已拒绝签名');
-      return;
-    }
+    const sess = (json && json.session) || this._rawSession || {};
+    const meta = sess.meta && typeof sess.meta === 'object' ? sess.meta : {};
+    const context = {
+      feeCreate: sess.feeCreate !== undefined ? String(sess.feeCreate) : String(meta.feeCreate ?? ''),
+      stakePerPlayer: sess.stakePerPlayer !== undefined ? String(sess.stakePerPlayer) : String(meta.stakePerPlayer ?? ''),
+      expectedFeeNonces: Array.isArray(sess.expectedFeeNonces) ? sess.expectedFeeNonces.slice() : null,
+      initialStateHex: plan.initialStateHex || meta.initialStateHex || sess.initialStateHex || null,
+      initialStateRootHex: plan.initialStateRootHex || meta.initialStateRootHex || sess.initialStateRoot || null,
+    };
     this._feeSubmittingPid = pid;
     try {
-      const rec = signFeeRecord({
-        sessionId: hexToBytes(this.sessionIdHex),
-        pubkey: key.publicKey,
-        playerId: pid,
-        kind: Number(entry.kind),
-        amount: BigInt(entry.amount),
-        nonce: Number(entry.nonce),
-      }, (/** @type {Uint8Array} */ m) => signBytes(seed, m));
-      const res = await this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(this.sessionIdHex)}/submit-fee`, {
-        body: { pid, feeRecordHex: bytesToHex(rec.bytes) },
+      const feeRecordHex = await this._requestWorkerFeeSign({
+        pid,
+        sessionIdHex: sid,
+        entry: {
+          pubkeyHex: typeof entry.pubkeyHex === 'string' ? entry.pubkeyHex.toLowerCase() : '',
+          kind: Number(entry.kind), amount: String(entry.amount), nonce: Number(entry.nonce),
+        },
+        context,
+      });
+      if (this._destroyed) return;
+      const res = await this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(sid)}/submit-fee`, {
+        body: { pid, feeRecordHex },
       });
       this._feeSubmittedPid = pid;
       if (res && res.activated === true) this._activateJoin();
     } catch (err) {
-      this._emit('toast', '费用签名上报失败：' + this._errorText(err));
+      if (!this._destroyed) this._emit('toast', '费用签名上报失败：' + this._errorText(err));
     } finally {
       if (this._feeSubmittingPid === pid) this._feeSubmittingPid = null;
+    }
+  }
+
+  _requestWorkerFeeSign(payload) {
+    if (this._destroyed) return Promise.reject(new Error('会话已销毁'));
+    if (!this.worker || typeof this.worker.postMessage !== 'function') return Promise.reject(new Error('链 Worker 不可用'));
+    const requestId = `fee-${++this._feeSignSeq}-${Date.now().toString(36)}`;
+    return new Promise((resolve, reject) => {
+      const timer = unrefTimer(setTimeout(() => {
+        if (this._feeSignRequests.delete(requestId)) reject(new Error('链 Worker 签费超时'));
+      }, 15000));
+      this._feeSignRequests.set(requestId, { resolve, reject, timer });
+      this._post({ t: 'signFee', requestId, ...payload });
+    });
+  }
+
+  /** @param {any} msg */
+  _onFeeSignResult(msg) {
+    const id = msg && typeof msg.requestId === 'string' ? msg.requestId : '';
+    const pending = id ? this._feeSignRequests.get(id) : null;
+    if (!pending) return;
+    this._feeSignRequests.delete(id);
+    clearTimeout(pending.timer);
+    if (msg.ok && typeof msg.feeRecordHex === 'string' && /^[0-9a-fA-F]{218}$/.test(msg.feeRecordHex)) {
+      pending.resolve(msg.feeRecordHex.toLowerCase());
+    } else {
+      pending.reject(new Error(String(msg.error || 'Worker 拒绝签署费用记录')));
     }
   }
 
@@ -1568,6 +1603,16 @@ export class ChainPartySession {
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
+    for (const p of this._feeSignRequests.values()) {
+      clearTimeout(p.timer);
+      try { p.reject(new Error('链会话已销毁')); } catch { /* ignore */ }
+    }
+    this._feeSignRequests.clear();
+    this._myChainSeed = null;
+    this._myChainKey = null;
+    this._localChainSeeds = null;
+    this._myChainPubkeyHex = null;
+    this.playerSecret = null;
     if (this._mgTimer) { clearInterval(this._mgTimer); this._mgTimer = null; }
     if (this._statusTimer) { clearInterval(this._statusTimer); this._statusTimer = null; }
     this._stopContinuePolling();

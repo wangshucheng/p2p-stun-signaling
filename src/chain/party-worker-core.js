@@ -207,6 +207,7 @@ export class PartyWorkerHost {
       case 'switchChain': this._handleSwitchChain(msg); break;
       case 'inChainEnvelope': this._handleInChainEnvelope(msg); break;
       case 'act': this._handleAct(msg); break;
+      case 'signFee': this._handleSignFee(msg); break;
       case 'mgInput':
       case 'maskSample': this._handleMaskInput(msg); break;
       case 'requestSync': this._handleRequestSync(msg); break;
@@ -1069,6 +1070,57 @@ export class PartyWorkerHost {
       opObj = { op: PARTY_OP.SELF_HOST, argA: 0, argB: 0 };
     }
     if (opObj) slot.driver.enqueueBoardOps([opObj]);
+  }
+
+  /** @param {any} msg */
+  _handleSignFee(msg) {
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+    const pid = Number(msg.pid);
+    const reply = (ok, extra) => {
+      this._post({ t: 'feeSignResult', requestId, pid, ...extra, ok });
+    };
+    try {
+      if (!Number.isInteger(pid) || pid < 0 || !this.myPids.includes(pid)) throw new Error('非本页真人座位，拒绝签费');
+      const slot = this.players.get(pid);
+      if (!slot || !(slot.seed instanceof Uint8Array) || slot.seed.length !== 32) throw new Error('本页缺少该座位的链签名私钥');
+      const sidHex = typeof msg.sessionIdHex === 'string' ? msg.sessionIdHex.toLowerCase() : '';
+      const ownSid = (this.sessionIdHex || this.bankSessionIdHex || '').toLowerCase();
+      if (!sidHex || sidHex !== ownSid) throw new Error('费用会话 ID 与本机当前会话不一致');
+      const entry = msg.entry && typeof msg.entry === 'object' ? msg.entry : {};
+      const ctx = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      const kp = keyPairFromSeed(slot.seed);
+      const pubHex = bytesToHex(kp.publicKey).toLowerCase();
+      if (typeof entry.pubkeyHex !== 'string' || entry.pubkeyHex.toLowerCase() !== pubHex) {
+        throw new Error('待签公钥与本座位链公钥不一致');
+      }
+      const expectedKind = pid === 0 ? 0 : 1;
+      if (Number(entry.kind) !== expectedKind) throw new Error('feeRecord kind 与座位规则不符');
+      const feeCreate = BigInt(String(ctx.feeCreate));
+      const stake = BigInt(String(ctx.stakePerPlayer));
+      const expectedAmount = pid === 0 ? feeCreate + stake : stake;
+      const amount = BigInt(String(entry.amount));
+      if (amount !== expectedAmount) throw new Error('feeRecord amount 与规则金额不符');
+      const nonce = Number(entry.nonce);
+      if (!Number.isInteger(nonce) || nonce < 0 || nonce > 0xffffffff) throw new Error('feeRecord nonce 非法');
+      if (Array.isArray(ctx.expectedFeeNonces) && ctx.expectedFeeNonces.length > pid
+        && Number(ctx.expectedFeeNonces[pid]) !== nonce) {
+        throw new Error('feeRecord nonce 与服务端期望值不符');
+      }
+      if (typeof ctx.initialStateHex !== 'string' || typeof ctx.initialStateRootHex !== 'string'
+        || !/^[0-9a-fA-F]{64}$/.test(ctx.initialStateRootHex)) {
+        throw new Error('缺少初始状态承诺参数');
+      }
+      const engine = createPartyEngine({ sessionId: hexToBytes(sidHex) });
+      const st = engine.deserializeState(hexToBytes(ctx.initialStateHex));
+      const rootHex = bytesToHex(partyStateRoot(st)).toLowerCase();
+      if (rootHex !== ctx.initialStateRootHex.toLowerCase()) throw new Error('本地重算 initialStateRoot 与创世承诺不符');
+      const rec = signFeeRecord({
+        sessionId: hexToBytes(sidHex), pubkey: kp.publicKey, playerId: pid, kind: expectedKind, amount, nonce,
+      }, (m) => signBytes(slot.seed, m));
+      reply(true, { feeRecordHex: bytesToHex(rec.bytes) });
+    } catch (err) {
+      reply(false, { error: String(err && err.message ? err.message : err) });
+    }
   }
 
   /** @param {any} msg */

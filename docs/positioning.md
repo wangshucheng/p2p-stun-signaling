@@ -9,7 +9,7 @@
 - **矿工拓扑与故障域**：4 个矿工席位与玩家座位解耦。在线 peer 按 `peerId` 字典序最多各任 1 席（`independentMiners`）；不足 4 席时由房主同页面的 Chain Web Worker 内补位矿工（`isFallback`，`endpointKey` 形如 `m:host:local:<id>`）补足。UI 显示独立矿工数与补位数，绝不把同机补位冒充独立分布式节点。
 - **状态与结算权威**：矿工执行 `PartyEngine` 并产出 99B `EndBlock`（`outcomeCommit/winnerSeat`）与 ≥3 矿工签名；`ChainBank` 在服务端独立重放整条 `blocks` 链校验 `newStateRoot`、终局与 `winnerSeat`，再原子结算积分与天梯（`rootMatchId` 家族幂等），不信任客户端自报状态根或名册。
 - **旧模式**：`?chain=0` 回退旧房主权威 WebRTC/本地会话；`?chain=1` 为旧 `DuelCore` 锁步链演示（`&duel=1` 自动对局，`&crossInput=1` 跨端输入，见 [docs/lockstep-chain.md](lockstep-chain.md)），默认不再启用。
-- **账户与密钥**：玩家链 Ed25519 私钥由浏览器本地 `playerSecret` 域分离派生，可恢复；服务端只保存 `playerId ↔ chainPubkey` 绑定关系与 WAL 账本，不接触玩家私钥。本地同屏 4 矿工在同一浏览器页面 Worker 内运行，各有独立密钥与 `MinerNode` 状态机。
+- **账户与密钥**：玩家链 Ed25519 私钥由浏览器本地 `playerSecret` 域分离派生，可恢复；服务端只保存 `playerId ↔ chainPubkey` 绑定关系与 WAL 账本，不接触链私钥 `chainSeed`。本地同屏 4 矿工在同一浏览器页面 Worker 内运行，各有独立密钥与 `MinerNode` 状态机。
 
 **“双硬标准”的准确含义（CI 验收门禁）**：
 
@@ -24,7 +24,7 @@
 | 链原生派对（默认） | 2–8 座位派对（至少 1 名真人、其余 bot），4 矿工在浏览器 Chain Worker 内直接执行棋盘与 9 个小游戏；真人与 bot 输入经 `PartyEngine` 纯状态模拟，链上每 24 逻辑帧确认状态根 | `npm test` 661 项；`npm run e2e:chain-party`（3 页默认模式完整对局、刷新恢复、后台矿工、静态子路径 Worker） |
 | 多矿工与混合拓扑 | 在线 peer 各任 1 独立矿工；不足 4 席由房主页面补位矿工补齐；`MinerBusRouter` 按 `endpointKey` 路由，每个矿工独立 `MinerRuntime`/`MeshChainTransport`/`VirtualMinerMesh`，私钥留在 Worker 内 | `tests/chain-party-router.test.mjs`、`chain-party-worker-core.test.mjs`、`e2e:chain-party` 非房主输入/补位断言 |
 | 确定性跨运行时 | Duel 与 Party 各一套 1000 局同 digest：Node 跨 OS 与无头 Chrome 同值；Party 固定 digest `ac8be4ed95bd185020edaa6f3cc30738187beedac59b2a0427a4d544f4e7fdff`（`maxEpochs=120,k=24`） | `npm run chain:determinism` / `chain:determinism:browser`、`npm run chain:party-determinism` / `chain:party-determinism:browser` |
-| `ChainBank` 账本与自动派奖 | 服务端 WAL 事件溯源：入金/欢迎金/每日水龙头、注册绑钥（身份 `playerId + playerSecret` 认证，可附房间 token 一致性校验）、激活时托管扣款（房主付 `stakePerPlayer + feeCreate`、其他真人付 `stakePerPlayer`；奖励预算由金库按 `rewardPerEpoch × maxEpochs` 出资）、`settle` 全链重放校验后自动派奖与天梯记录（真人冠军得 `playerPool`、bot 胜/平局退真人本金、`feeCreate` 计平台费、未用奖励预算退金库、`frozen` 不入账）、TTL 过期/取消退款、3-of-4 不足时 `continue` 托管责任结转续链（旧会话一次性 `continued`，单条复合 WAL 事件原子结转） | `tests/chain-bank-*.test.mjs`、`chain-ledger-party-*.test.mjs`、`e2e:chain-party` |
+| `ChainBank` 账本与自动派奖 | 服务端 WAL 事件溯源：入金/欢迎金/每日水龙头、注册绑钥（双因子：身份 `playerId + playerSecret` 认证 + 房间 Bearer token 且 `peer.playerId` 与 `playerId` 一致）、激活时托管扣款（房主付 `stakePerPlayer + feeCreate`、其他真人付 `stakePerPlayer`；奖励预算由金库按 `rewardPerEpoch × maxEpochs` 出资）、`settle` 全链重放校验后自动派奖与天梯记录（真人冠军得 `playerPool`、bot 胜/平局退真人本金、`feeCreate` 计平台费、未用奖励预算退金库、`frozen` 不入账）、TTL 过期/取消退款、3-of-4 不足时 `continue` 托管责任结转续链（旧会话一次性 `continued`，单条复合 WAL 事件原子结转） | `tests/chain-bank-*.test.mjs`、`chain-ledger-party-*.test.mjs`、`e2e:chain-party` |
 | 天梯与身份防冒用 | 链上结算与既有天梯打通（`rootMatchId` 家族幂等），`playerId ↔ chainPubkey` 绑定防冒领；身份码可跨设备恢复同一身份与链私钥派生 | `tests/chain-bank-http.test.mjs`、`tests/chain-identity*.test.mjs`、`e2e:chain-party` |
 | EVM 积分结算（可选后端） | `PummelSettlement.sol` v4 多座位（`seatWallets[8]`、`stakePerPlayer/playerPool`、`VERSION=4` 域隔离、`winner 0..7|255`、`prize==playerPool`、`totalFee=feeCreate+(popcount(joinedMask)-1)*feeJoin`）；链下 relayer/CLI、预收签名队列守护、索引对账与积分桥；与 `ChainBank` 为**互斥后端**，不双派 | Foundry 79 项；三条本地 anvil E2E（184/113/117 断言）；`tests/chain-evm-*.test.mjs` |
 | 旧房主权威 / 旧 Duel（回退） | `?chain=0` 保留原 8 人线上联机、房主恢复/迁移、观战、回放、触控与音效；`?chain=1` 保留 `DuelCore` 链演示与 dev-only 签名面板 | `e2e:browser`（链原生 + `?chain=0`）、`e2e:chain`、`e2e:chain:cross-input`、`e2e:chain-ticker` |
@@ -58,6 +58,6 @@
 
 1. **未审计即不接真资产**：不充值、不对内/对外托管、不以任何演示密钥签名。`ChainBank` 与 `PummelSettlement` 只操作内部不可转让积分（无 ETH、无 ERC-20），积分无经济价值；文档里的「预检就绪」只表示只读预检脚本可跑通，不等于可上线。
 2. **真实部署的前置条件**：独立安全评审 + 外部审计完成 + 独立密钥管理 + 当前 v4 `artifact` 对应的 Base Sepolia 真实部署记录（v4 改动后旧 v3 测试网记录与旧审计绑定全部失效，必须重部署彩排与重审）。`PummelSettlement` 主网广播有代码级硬门禁：`EvmRelayer` 默认 `allowMainnet=false`；deploy CLI 另要求 `--mainnet-ack` + `--record` + readiness attestation（绑定外部审计/独立评审/独立密钥管理与当前 `artifact.sourceSha256`）+ Base Sepolia 真实部署记录文件 sha256。门禁只校验格式与哈希绑定，不等于审计通过；不得伪造外部审计报告、评审报告或测试网部署记录。
-3. **禁止把仓库内的 dev 密钥或 fixture 证书当生产凭据**：由 `roomId` 推导的创世/玩家/矿工/结算密钥、`tests/fixtures/tls/*` 证书仅用于演示与测试；relayer/队列守护进程在主网上禁止配置验证者私钥（只用预收签名提交），非主网也需显式开关才允许本地持验证者钥签名。玩家 `playerSecret` 由服务端签发并只在浏览器本地使用，不得上传或写日志。
+3. **禁止把仓库内的 dev 密钥或 fixture 证书当生产凭据**：由 `roomId` 推导的创世/玩家/矿工/结算密钥、`tests/fixtures/tls/*` 证书仅用于演示与测试；relayer/队列守护进程在主网上禁止配置验证者私钥（只用预收签名提交），非主网也需显式开关才允许本地持验证者钥签名。玩家 `playerSecret` 由服务端签发，与建房/入房一致地作为登录身份凭证仅经 HTTPS 提交服务端 `IdentityStore` 鉴权（不写日志、不经 P2P 发给 peer）；**绝不上传**的是域分离派生的链私钥 seed `chainSeed` 与矿工私钥 seed（玩家费用记录 `feeRecord` 与链上签名都只在 Chain Worker 内完成，服务端与对端 peer 永不接触链私钥）。
 4. **改动即门禁**：任何 EVM / 合约 / relayer 相关改动必须通过 CI `evm-contract-and-e2e`（Foundry + 本地 anvil E2E）与 `npm run docs:check`；任何 `src/chain/**` 改动必须通过 `npm test`（含链测试 445 项）、Duel/Party 两套 1000 局确定性门禁、`e2e:chain-party` 与 `e2e:chain*`；所有改动必须通过 `npm run lint`、`npm run typecheck`。
 5. **表述不越界**：对外介绍本项目时，既要讲清默认已是链原生统一派对，也要如实说明 epoch 级确认 + 60fps 本地预测、补位矿工同机故障域与房主可审查输入的残余边界、积分不可转让、账本与链上互斥、**未审计即不接真资产**；不得用「完全去信任」「已审计」「主网就绪」等不实措辞拔高完成度。

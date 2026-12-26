@@ -300,8 +300,13 @@ class App {
           import('/chain/keys-pure.js'),
         ]);
         const seed = mod.deriveChainSeedFromSecret(me.secret);
-        const kp = keys.keyPairFromSeed(seed);
-        const chainPubkey = kp && kp.publicKeyHex ? kp.publicKeyHex : '';
+        let chainPubkey = '';
+        try {
+          const kp = keys.keyPairFromSeed(seed);
+          chainPubkey = kp && kp.publicKeyHex ? kp.publicKeyHex : '';
+        } finally {
+          seed.fill(0);
+        }
         if (!chainPubkey) return;
         await api.request('POST', '/api/chain/bank/register-key', {
           body: { playerId: me.playerId, playerSecret: me.secret, chainPubkey },

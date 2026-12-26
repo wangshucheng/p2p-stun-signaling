@@ -211,14 +211,14 @@ createSim({ players: [{id, isBot}], seed }) -> {
 - `PartyState` 为纯 JSON 11 字段：`v`（1）、`seatMap`（座位→玩家索引，bot 座位 `-1`）、`logicFrame`、`turnFrames`、`rngS`（精确整数状态，不截断）、`mgQueue`、`mgSim`（小游戏纯状态或 `null`）、`maxEpochs`、`botDelayFrames`（默认 12）、`turnTimeoutFrames`（默认 360）、`core`（`GameCore.state` 的纯 JSON 快照）。状态根 = canonical JSON（精确 IEEE-754 数字规范化、`-0 → 0`、拒绝非有限数）字节的 BLAKE3。
 - 输入负载（`src/chain/party-payload.js`）：棋盘操作最多 4 个 op（`PASS=0/ROLL=1/USE_ITEM=2/SHOP_BUY=3/SELF_HOST=4`），`SELF_HOST` 只能操作本人座位；小游戏负载为每帧 5-bit 输入掩码（`LEFT=1/RIGHT=2/UP=4/DOWN=8/ACTION=16`）打包数组；解码失败或规则层 `GameError` 按“跳过候选/空输入”处理，只对字节畸形记 `inputErrors`，不误罚玩家。
 - 每逻辑帧 `dt=1/60s`；`PartyEngine` 每 epoch 执行 `k=24` 帧（0.4s 逻辑时间），在 `f=0` 前决策、`f=k-1` 后汇总 `events/mgResults/winnerSeat`；`maxEpochs` 到期或无合法输入时按 `turnTimeoutFrames` 进入 bot/托管；终局 `winnerSeat`：正常胜负为胜者座位 `0..7`，平局 `255`，与 99B `EndBlock.winnerSeat` 一致。
-- 浏览器 Chain Worker 消息（`public/js/game/chain-party-session.js` ↔ `public/js/chain-party-worker.js`）：仅传递会话/genesis/矿工槽位、玩家公钥与签名请求/响应、`cblock`/`csyncReq`/`csyncRes`/`cfrag`、已确认区块与状态根、UI 统计；玩家链私钥 seed 仅从主线程发往本页 Worker，Worker 不回传私钥或密钥材料。
+- 浏览器 Chain Worker 消息（`public/js/game/chain-party-session.js` ↔ `public/js/chain-party-worker.js`）：仅传递会话/genesis/矿工槽位、玩家公钥与签名请求/响应（`signFee` / `feeSignResult`：`feeRecord` 由主线程把 `feePlan` 参数与 `feeCreate`/`stakePerPlayer`/`expectedFeeNonces`/`initialStateHex`/`initialStateRootHex` 发给 Worker，Worker 核对 `kind`/`amount`/`nonce`/本座位公钥并重算 `partyStateRoot` 等于 `initialStateRootHex` 后才在 Worker 内签名，仅回传 `feeRecordHex`，拒签回 `error` 不签名）、矿工槽位 seed（`minerSeeds` 仅随 `assignMiners`/`prepareContinue` 由主线程发往本页 Worker：主线程把矿工 seed 按 `endpointKey` 保存在本标签页 `sessionStorage` 以在刷新后恢复原矿工公钥；Worker 启动矿工前强校验本地矿工公钥与 `genesis.miners` 一致，不符则只读同步、不启动矿工、不发 `gsig`）、`cblock`/`csyncReq`/`csyncRes`/`cfrag`、已确认区块与状态根、UI 统计；玩家链私钥 seed 仅从主线程发往本页 Worker（临时派生缓冲用后清零，门面不缓存 seed/私钥对象），Worker 不回传私钥或密钥材料。
 
 ### 8.3 ChainBank HTTP 路由（`/api/chain/bank/*`）
 
 | 路由 | 方法与鉴权 | 语义 |
 | --- | --- | --- |
 | `/account`、`/my-account`、`/active-session` | GET（`/account?playerId=` 与 `/active-session?roomId=` 为按 IP 限流的公开只读；`/my-account` 需 Bearer） | 查询账户绑定与余额（`bound`/`chainPubkey`/`balance`，不含累计与水龙头状态）、当前房间 pending/active 链会话摘要 |
-| `/register-key` | POST（`playerId + playerSecret` 身份认证；若附房间 Bearer token 还须与 `playerId` 一致） | 首次绑定 `playerId ↔ chainPubkey` 并发放欢迎金；换钥受托管锁与 `rebindCooldownMs` 冷却期约束 |
+| `/register-key` | POST（双因子：`playerId + playerSecret` 身份认证 + 必须携带有效房间 Bearer token 且 `peer.playerId === playerId`） | 首次绑定 `playerId ↔ chainPubkey` 并发放欢迎金；换钥受托管锁与 `rebindCooldownMs` 冷却期约束 |
 | `/faucet` | POST（Bearer） | 领取每日水龙头（`chainBank.faucetDaily`，每玩家每 UTC 日一次，重复领取返回 `duplicate:true, amount:"0"`；需先绑钥） |
 | `/session/request` | POST（Bearer，仅房主） | 创建 pending 链会话：校验 profile 白名单（`online` / `online-far`）、房主+全部在线非观战真人的座位表（至少 1 真人、总座位 2..8、bot 在后）与全员已绑钥，生成 seeds/roster/初始 `PartyState`；返回会话参数、矿工槽位与逐座位 `feePlan`（此时尚未扣款，激活时一次性扣款） |
 | `/session/:sid` | GET（按 IP 限流的公开只读） | 查询会话（state、events、`minerSlots`、genesis 字段、超时）；`roomId` 用于跨房访问校验 |
@@ -230,4 +230,4 @@ createSim({ players: [{id, isBot}], seed }) -> {
 | `/session/:sid/cancel` | POST（Bearer，会话须属于调用者房间） | 手动取消仅允许 `pending` 会话（此时尚未扣款；`active` 会话返回 `409 ACTIVE_CANCEL_DISABLED`，不可手动取消）；`active` 过期由 TTL 清扫按 `expireSessions` 退还全部真人质押、房主 `feeCreate` 与未消耗奖励预算 |
 
 - 写接口（POST）需 `Authorization: Bearer <token>` 且会话路径必须在调用者所在房间（`SESSION_ROOM_MISMATCH` 防越权）；`/account`、`/active-session`、`/session/:sid`、`/session/:sid/blocks` 为按 IP 限流公开只读；`rateLimit.chainBank`（默认 120 突发 / 2 次每秒）限制绑钥、水龙头、`session/request`、`settle`，其余写路由按 IP/peer 限流；`settle`/`sync-blocks` 分别受 `maxSettleBodyBytes`/`maxSyncBodyBytes` 上限约束（超限 `413 BODY_TOO_LARGE`）。
-- 账本 WAL 事件（`LedgerService`）覆盖：账户开户/欢迎金、水龙头、绑钥/换钥、Party 会话请求/激活/区块/结算/取消/继续（`session_continue` 单事件原子结转）、冻结与人工仲裁；重启时由 WAL 重放恢复 `ChainBank` 的 `room → active session` 索引，`treasuryKeyFile` 必须与 WAL 的 `bankFunderPubkey` 一致否则拒绝启动。
+- 账本 WAL 事件（`LedgerService`）覆盖：账户开户/欢迎金、水龙头、绑钥/换钥、Party 会话请求/激活/区块/结算/取消/继续（`session_continue` 单事件原子结转）、冻结与人工仲裁；重启时由 WAL 重放恢复 `ChainBank` 的 `room → pending/active session` 索引（含未过期 `pending` 会话，并扫描 `ledger.sessions` 兜底防同房双 `pending` 会话重复扣款），`treasuryKeyFile` 必须与 WAL 的 `bankFunderPubkey` 一致否则拒绝启动。

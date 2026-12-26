@@ -188,6 +188,15 @@ const positioning = exists('docs/positioning.md') ? read('docs/positioning.md') 
 for (const needle of ['Phase 1 网络指标', '能做什么', '不能做什么', '红线']) {
   check(positioning.includes(needle), `positioning.md covers "${needle}"`);
 }
+const protocolDocForKeys = read('docs/protocol.md');
+check(
+  positioning.includes('chainSeed') && !/playerSecret[^\n]{0,40}不得上传/.test(positioning),
+  'positioning.md distinguishes playerSecret login credential (HTTPS auth) from never-uploaded chainSeed',
+);
+check(
+  !/\/register-key[^\n]*若附房间 Bearer/.test(protocolDocForKeys) && /\/register-key[^\n]*Bearer[^\n]*playerId/.test(protocolDocForKeys),
+  'protocol.md register-key row requires Bearer token matching playerId (not optional)',
+);
 
 // ---- 5. package scripts referenced by docs / CI actually exist --------------
 const scriptRefs = new Map();

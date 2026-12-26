@@ -590,7 +590,7 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 
 - `public/js/chain-party-worker.js` 为 module Worker，`src/chain/party-worker-core.js` + `party-router.js` 在每个页面 Worker 内为本页持有的矿工槽位建立独立 `MinerNode`/`MinerRuntime` + `MeshChainTransport` + `VirtualMinerMesh`；`MinerBusRouter` 以 `endpointKey` 唯一路由分片：在线 peer `m:<peerId>:s<slot>`、房主本机补位 `m:<hostPeerId>:local:<n>`、续链追加 `:r<continuationGen>`。
 - 矿工槽位 `ChainBank.computeMinerSlots(peerIds, hostPeerId, gen)`：在线 peer 按 `peerId` 字典序取前 4 名各 1 席；不足 4 席时由房主 Chain Worker 补位（补位矿工仍以房主提供的槽位公钥参与 3-of-4 共识）；UI 分别显示独立矿工数与补位数，不把同机补位表述为分布式节点。
-- 玩家链私钥 seed 由主线程从本地 `playerSecret` 域分离派生并经 `postMessage` 只发给本页 Worker，Worker 内签名且不回传密钥材料；主线程 `ChainPartySession`（`public/js/game/chain-party-session.js`）负责 60fps 本地 `PartyEngine` 预测与输入采样、预测回滚重放、已确认状态核对、`?chain=0`/`?chain=1` 分流以及 UI 徽标（已确认 epoch / 本地预测帧 / 链延迟 / 独立矿工数 / 补位数）。
+- 玩家链私钥 seed 由主线程从本地 `playerSecret` 域分离派生并经 `postMessage` 只发给本页 Worker，Worker 内签名（含 `feeRecord` 的 Worker 内核对与签名）且不回传密钥材料，主线程不缓存链私钥；`PartyEngine` 状态重放与预测 overlay 在 Worker 内执行，主线程 `ChainPartySession`（`public/js/game/chain-party-session.js`）负责输入采样、HTTP 链银行业务（含 `sync-blocks` 前缀贡献）、刷新恢复（`sessionStorage` 矿工 seed 恢复）与 UI 徽标/状态分发、`?chain=0`/`?chain=1` 分流以及 UI 徽标（已确认 epoch / 本地预测帧 / 链延迟 / 独立矿工数 / 补位数）。
 
 ### 23.5 ChainBank 生命周期、WAL 与续链守恒
 

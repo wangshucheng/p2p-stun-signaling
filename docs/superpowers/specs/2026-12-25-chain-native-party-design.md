@@ -7,6 +7,14 @@
 
 ---
 
+> **实施对齐勘误（2026-12-27，独立评审后收口）**：
+> 1. **`register-key` 强制双因子**：必须同时满足 `IdentityStore.authenticate(playerId, playerSecret)` 与有效房间 Bearer token 且 `peer.playerId === playerId`（§10.6 原文“可附 token”以本勘误与 `docs/protocol.md` 为准），与 `architecture.md`、`game-design.md` 和 §16.4 双因子模型一致。
+> 2. **刷新矿工身份恢复与公钥强校验**：Web Worker 无法访问 `sessionStorage`，因此矿工 seed 由主线程按 `endpointKey` 持久化在本标签页 `sessionStorage` 并经 `assignMiners`/`prepareContinue` 的 `minerSeeds` **单向从主线程发往本页 Worker**（Worker 出站与网络/HTTP 消息绝不携带 seed）；`LocalMinerSet` 启动 runtime 前强校验本地矿工公钥等于 `genesis.miners` 对应公钥，不符则只读同步、不启动矿工、不发 `gsig`。Party `LocalMinerSet` 运行时不启用 Genesis `startBarrier`（避免追赶节点卡在 Genesis 屏障错过 commit 窗口），改用 `MinerNode` 内建 `requestSync` 追赶与 `maxFutureCommitBufferEpochs=64` 远期 commit/reveal 缓冲（Duel 默认 `1` 不变）。
+> 3. **`feeRecord` 在 Worker 内签名并做签前独立核对**：门面不再在主线程调 `signBytes` 签 `feeRecord`，也不常驻缓存 `_myChainSeed`/`_localChainSeeds`；主线程发送 `signFee` 给 Worker，Worker 核对 `pid` 归属、本座位公钥、`kind`（`0/1`）、`amount`（`feeCreate+stake`/`stake`）、`nonce`（对 `expectedFeeNonces`）与本地重算 `partyStateRoot(initialStateHex) === initialStateRootHex` 后才签名，经 `feeSignResult` 只回传 `feeRecordHex`（拒签回 `error` 并 toast）；`destroy()` 清空私钥相关引用并零化临时派生 seed 缓冲。
+> 4. **区块 `commits` 与同步拉取严格化**：`applyVerifiedBlockToState` 强制 `commits` 为 `playerCount` 个 32B（64 hex）且 `payloads` 数量为 `playerCount`；`csyncRes` 满批（24 块）自动续拉 `csyncReq`（连续上限 32 轮后由 2s `pump` 心跳兜底）并处理 `cend` 落后补块。
+
+---
+
 ## 1. 目标、已批准决策与红线
 
 ### 1.1 目标
@@ -1083,7 +1091,7 @@ for s of sessions:
 **HTTP 路由表（全部挂在 `src/server/http-app.js` 的 `/api/chain/bank/` 前缀下，直接复用闭包内 `authenticateForApi`、`authenticate`、`checkRate(req, res, 'chainBank', peerKey(peer))`、`sendJson`、`RoomError`）**：
 
 1. `POST /api/chain/bank/register-key`
-   - 鉴权：`playerId`+`playerSecret` 经 `identity.authenticate(playerId, playerSecret)` 校验（`identity` 为 `http-app.js` 已有 `IdentityStore` 实例）；若请求带 Bearer token 则 `authenticate` 校验 `peer.playerId === body.playerId`。
+   - 鉴权（2026-12-27 勘误强制双因子）：`playerId`+`playerSecret` 经 `identity.authenticate(playerId, playerSecret)` 校验（`identity` 为 `http-app.js` 已有 `IdentityStore` 实例），且必须携带有效房间 Bearer token 经 `authenticate` 校验 `peer.playerId === body.playerId`（缺一返回 401）。
    - 限流：`checkRate(req, res, 'chainBank', 'bind:' + body.playerId)`。
    - body：`{ playerId, playerSecret, chainPubkey }`。响应：`{ ok, duplicate, chainPubkey, welcomeGranted, account }`（`account` 含 `balance` 字符串）。错误：401 无效 secret/身份、409 公钥已被他人绑定或在途托管禁止换绑、400 格式错误。
 2. `GET /api/chain/bank/account?playerId=...`
