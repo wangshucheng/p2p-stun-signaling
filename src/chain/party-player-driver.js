@@ -3,9 +3,10 @@
  *
  * Each player packs deterministic payload bytes for the next epoch, derives a deterministic
  * 16-byte nonce, and emits signed TX_COMMIT / TX_REVEAL envelopes on a fixed retry cadence.
- * Plans are frozen per epoch (never changing payload/nonce mid-epoch) and unincorporated board
- * ops are returned to the head of the pending queue when the confirmed block did not include
- * our payload (for example when a reveal was lost or timed out).
+ * Plans are frozen per epoch (never changing payload/nonce mid-epoch). Unincorporated board ops are
+ * returned to the head of the pending queue only when the confirmed block did not include our payload
+ * AND the board is still in the same turn context (round/currentSeat/turn.phase, not minigame/finished);
+ * stale queued ops from an earlier turn context are pruned before planning.
  */
 import { blake3 } from './blake3.js';
 import { utf8, bytesToHex, bytesEqual } from './bytes.js';
@@ -75,6 +76,8 @@ export class PartyPlayerDriver {
     this.maxRevealSends = Number.isFinite(Number(maxRevealSends)) && Number(maxRevealSends) > 0 ? Number(maxRevealSends) : null;
     /** @type {any[]} */
     this.pendingBoardOps = [];
+    /** @type {WeakMap<object, string | null>} */
+    this._opContexts = new WeakMap();
     /** @type {Array<{ atMs: number, mask: number }>} */
     this.maskRing = [];
     this.finished = false;
@@ -99,10 +102,33 @@ export class PartyPlayerDriver {
     return this.chainClient.nextEpoch;
   }
 
+  /** @returns {string | null} */
+  _boardContextKey() {
+    const ps = this.chainClient && this.chainClient.confirmedState;
+    const core = ps && ps.core ? ps.core : null;
+    if (!core || !core.turn || typeof core.turn.phase !== 'string') return null;
+    if (!Number.isInteger(core.currentSeat) || !Number.isInteger(core.round)) return null;
+    return `${core.round}:${core.currentSeat}:${core.turn.phase}`;
+  }
+
+  _pruneStaleBoardOps() {
+    const ctx = this._boardContextKey();
+    if (ctx === null || this.pendingBoardOps.length === 0) return;
+    for (let i = this.pendingBoardOps.length - 1; i >= 0; i -= 1) {
+      const op = this.pendingBoardOps[i];
+      const opCtx = op && typeof op === 'object' ? this._opContexts.get(op) : undefined;
+      if (opCtx !== undefined && opCtx !== null && opCtx !== ctx) this.pendingBoardOps.splice(i, 1);
+    }
+  }
+
   /** @param {any[]} ops */
   enqueueBoardOps(ops) {
     if (!Array.isArray(ops)) return;
-    for (const op of ops) this.pendingBoardOps.push(op);
+    const ctx = this._boardContextKey();
+    for (const op of ops) {
+      this.pendingBoardOps.push(op);
+      if (op && typeof op === 'object') this._opContexts.set(op, ctx);
+    }
     if (this.pendingBoardOps.length > 16) {
       this.pendingBoardOps.splice(0, this.pendingBoardOps.length - 16);
     }
@@ -126,6 +152,7 @@ export class PartyPlayerDriver {
       this.finished = true;
       return;
     }
+    this._pruneStaleBoardOps();
     const epoch = this.chainClient.nextEpoch;
     if (this._plannedEpoch !== epoch) {
       const built = this.buildPayload(epoch, this.chainClient.confirmedState, this) || {};
@@ -176,7 +203,10 @@ export class PartyPlayerDriver {
 
   /**
    * Reconcile a confirmed block with the frozen plan: if the block's payload for our seat matches
-   * the planned payload the ops are consumed; otherwise requeue the taken ops at the queue head.
+   * the planned payload the ops are consumed; otherwise requeue only taken ops that still belong to
+   * the current board turn context (round, currentSeat, turn.phase). Ops are never requeued once the
+   * turn closed or entered minigame/finished, and stale queued ops from an older context are pruned.
+   * When chainClient.confirmedState has no core.turn metadata (unit-test stubs), legacy requeue applies.
    * @param {any} block
    */
   notifyConfirmedBlock(block) {
@@ -185,8 +215,20 @@ export class PartyPlayerDriver {
     const payload = payloads ? payloads[this.pid] : undefined;
     const matched = payload instanceof Uint8Array && this._lastPayloadBytes instanceof Uint8Array
       && bytesEqual(payload, this._lastPayloadBytes);
+    this._pruneStaleBoardOps();
     if (!matched && this._takenOps.length > 0) {
-      this.pendingBoardOps = this._takenOps.concat(this.pendingBoardOps).slice(0, 16);
+      const ps = this.chainClient && this.chainClient.confirmedState;
+      const core = ps && ps.core ? ps.core : null;
+      const ctx = this._boardContextKey();
+      const closedTurn = !!(core && (core.phase !== 'playing' || (core.turn && core.turn.phase === 'minigame')));
+      if (!closedTurn) {
+        const requeue = this._takenOps.filter((op) => {
+          if (ctx === null) return true;
+          const opCtx = op && typeof op === 'object' ? this._opContexts.get(op) : undefined;
+          return opCtx === undefined || opCtx === null || opCtx === ctx;
+        });
+        if (requeue.length > 0) this.pendingBoardOps = requeue.concat(this.pendingBoardOps).slice(0, 16);
+      }
     }
     this._plannedEpoch = null;
   }

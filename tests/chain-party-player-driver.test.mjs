@@ -385,3 +385,101 @@ test('disjoint CommitWindows (miner startup skew > wcMs) all receive player comm
   assert.equal(bytesToHex(nodes[0].chain[0].commits[1]), bytesToHex(drivers[1]._pair.commit32), 'block 0 carries real pid 1 commit, not emptyCommit');
   void PHASE;
 });
+
+function makeBoardCoreChain({ phase = 'playing', turnPhase = 'roll', currentSeat = 0, round = 1, nextEpoch = 0 } = {}) {
+  return {
+    sessionId: new Uint8Array(16).fill(0x33),
+    nextEpoch,
+    confirmedState: { core: { phase, turn: { phase: turnPhase }, currentSeat, round } },
+    blocks: [],
+  };
+}
+
+function makeContextAwareDriver(chain) {
+  const sent = [];
+  const lastBuilt = { taken: null };
+  const driver = new PartyPlayerDriver({
+    pid: 0,
+    seed: new Uint8Array(32).fill(9),
+    chainClient: chain,
+    buildPayload: (epoch, base, d) => {
+      const core = base && base.core;
+      if (core && core.turn && core.turn.phase === 'minigame') {
+        lastBuilt.taken = [];
+        return { payloadBytes: utf8(`mg:${epoch}`), takenOps: null };
+      }
+      const taken = d.pendingBoardOps.slice(0, 2);
+      lastBuilt.taken = taken.slice();
+      return { payloadBytes: utf8(`board:${epoch}:${taken.map((o) => o.op).join(',')}`), takenOps: taken };
+    },
+    sendTx: (bytes, kind) => sent.push({ bytes, kind }),
+    params: { wcMs: 200, k: 4 },
+    retryIntervalMs: 50,
+    revealDelayMs: 80,
+  });
+  return { driver, sent, lastBuilt };
+}
+
+test('B1-A: notifyConfirmedBlock does not requeue takenOps when confirmed block already entered minigame', () => {
+  const chain = makeBoardCoreChain({ turnPhase: 'roll' });
+  const { driver } = makeContextAwareDriver(chain);
+  const opA = { op: 1 }, opB = { op: 2 }, opC = { op: 3 };
+  driver.enqueueBoardOps([opA, opB, opC]);
+  driver.tick(0);
+  assert.deepEqual(driver.pendingBoardOps, [opC]);
+
+  // Confirmed block did not include our payload and advanced the game into a minigame.
+  chain.confirmedState = { core: { phase: 'playing', turn: { phase: 'minigame' }, currentSeat: 0, round: 1 } };
+  chain.nextEpoch = 1;
+  driver.notifyConfirmedBlock({ epoch: 0, payloads: [utf8('other-payload')] });
+  assert.equal(driver._plannedEpoch, null);
+  assert.deepEqual(driver.pendingBoardOps, [], 'neither requeued taken ops nor pre-existing roll leftovers survive into minigame');
+});
+
+test('B1-A: notifyConfirmedBlock requeues same-context ops but drops stale-context ops after turn phase change', () => {
+  const chain = makeBoardCoreChain({ turnPhase: 'roll', currentSeat: 0, round: 1 });
+  const { driver, lastBuilt } = makeContextAwareDriver(chain);
+  const op0 = { op: 1 }, op1 = { op: 1 }, op2 = { op: 2 };
+  driver.enqueueBoardOps([op0, op1, op2]);
+  driver.tick(0);
+  assert.deepEqual(driver.pendingBoardOps, [op2]);
+
+  // Mismatch while still in identical roll context -> all requeued at head in original order.
+  driver.notifyConfirmedBlock({ epoch: 0, payloads: [utf8('mismatch')] });
+  assert.deepEqual(driver.pendingBoardOps, [op0, op1, op2], 'same board turn context still requeues taken ops');
+
+  // New epoch plan consumes nothing (simulate mismatch on epoch 1 too), then turn moves to shop on another path.
+  chain.nextEpoch = 1;
+  driver.tick(50);
+  const opsBeforeShop = driver.pendingBoardOps.slice();
+  chain.confirmedState = { core: { phase: 'playing', turn: { phase: 'shop' }, currentSeat: 0, round: 1 } };
+  chain.nextEpoch = 2;
+  driver.notifyConfirmedBlock({ epoch: 1, payloads: [utf8('still-mismatch')] });
+  assert.deepEqual(driver.pendingBoardOps, [], 'ops tagged with roll context are stale once turn.phase became shop');
+  lastBuilt.taken = null;
+  driver.tick(100);
+  assert.deepEqual(lastBuilt.taken, [], 'next payload built in shop phase contains no stale roll ops');
+  assert.ok(opsBeforeShop.length > 0);
+});
+
+test('B1-A: tick prunes untaken queued ops when turn context advances before they are packed', () => {
+  const chain = makeBoardCoreChain({ turnPhase: 'roll', currentSeat: 0, round: 1 });
+  const { driver, lastBuilt } = makeContextAwareDriver(chain);
+  driver.enqueueBoardOps([{ op: 1 }, { op: 2 }, { op: 3 }]);
+  driver.tick(0);
+  assert.equal(driver.pendingBoardOps.length, 1, 'one op left untaken after 2-op pack');
+
+  chain.confirmedState = { core: { phase: 'playing', turn: { phase: 'minigame' }, currentSeat: 0, round: 1 } };
+  chain.nextEpoch = 1;
+  driver.tick(200);
+  assert.deepEqual(driver.pendingBoardOps, [], 'untaken roll ops pruned on entering minigame before buildPayload');
+  assert.deepEqual(lastBuilt.taken, []);
+
+  const chain2 = makeBoardCoreChain({ turnPhase: 'roll', currentSeat: 0, round: 1 });
+  const d2 = makeContextAwareDriver(chain2);
+  d2.driver.enqueueBoardOps([{ op: 2 }, { op: 1 }]);
+  chain2.confirmedState = { core: { phase: 'playing', turn: { phase: 'roll' }, currentSeat: 1, round: 1 } };
+  chain2.nextEpoch = 1;
+  d2.driver.tick(50);
+  assert.deepEqual(d2.driver.pendingBoardOps, [], 'ops enqueued for seat 0 roll do not leak into seat 1 turn');
+});
