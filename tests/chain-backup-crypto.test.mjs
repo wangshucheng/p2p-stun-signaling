@@ -15,7 +15,7 @@ import {
 } from '../src/chain/backup-crypto.js';
 import { ChainBank } from '../src/server/chain-bank.js';
 import {
-  makeClock, makeIdentities, makeBank, makeLadder, minerKeys, chainKeyPair, buildPartyChain,
+  makeClock, makeIdentities, makeBank, makeLadder, minerKeys, chainKeyPair, buildPartyChain, mockDeterministicRandom,
 } from './chain-bank-helpers.mjs';
 import { totalLedgerValueV4 } from './chain-ledger-party-helpers.mjs';
 import { signFeeRecord } from '../src/chain/protocol.js';
@@ -159,7 +159,8 @@ test('chain-ledger-backup CLI: --encrypt backup, verify/restore, rekey key rotat
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
-test('ledger backup with all new Party/ChainBank WAL events: plain + encrypted + rekey + restore round-trip', () => {
+test('ledger backup with all new Party/ChainBank WAL events: plain + encrypted + rekey + restore round-trip', (t) => {
+  mockDeterministicRandom(t, 'bank-backup-party-wal-continue');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-bank-wal-backup-'));
   const passphrase = 'bank-backup-pass-one';
   try {
@@ -213,6 +214,7 @@ test('ledger backup with all new Party/ChainBank WAL events: plain + encrypted +
     // Session B continues into a new active session (produces session_continue + second session_activate).
     const sb = activateRoomSession('room-bak-B', 'pB', [1, 2], 61, 0);
     const chainB = buildPartyChain({ session: bank.ledger.sessions.get(sb.sid), minerKeyPairs: sb.mks });
+    assert.ok(chainB.blocks.length >= 10, `session B chain must exceed prefix length (got ${chainB.blocks.length})`);
     const upB = bank.submitBlocks({ sessionIdHex: sb.sid, blocks: chainB.blocks.slice(0, 10) });
     assert.equal(upB.accepted, 10);
     const prep = bank.continuePrepare({ sessionIdHex: sb.sid, onlinePeerIds: sb.peers.map((p) => p.peerId), requesterPeerId: sb.hostPeerId, hostPeerId: sb.hostPeerId });
