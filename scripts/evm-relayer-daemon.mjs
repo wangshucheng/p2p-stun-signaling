@@ -10,14 +10,18 @@
 //        --spool DIR [--state FILE] [--validator-key 0x<k> ...] \
 //        [--confirmations 2] [--max-attempts 3] [--interval-ms 5000] [--chain-id N] \
 //        [--once]
-//   --key-env VAR | --key-file PATH may replace --key (keeps the key out of argv).
-//   Mainnet chains (e.g. Base mainnet 8453) additionally require --mainnet-ack; without it the
-//   daemon refuses to start before reading any job (see docs/mainnet-readiness.md).
+//   --key-env VAR | --key-file PATH may replace --key (keeps the gas key out of argv).
+//   Mainnet chains (e.g. Base mainnet 8453) require --mainnet-ack and REFUSE --validator-key
+//   outright: validators sign off-chain and jobs carry pre-collected `sigs` (daemon holds only
+//   a gas key). On non-mainnet chains --validator-key is dev-only and also requires explicit
+//   --allow-validator-keys. Both checks run before reading any spool job.
 //
 // Job file:
-//   settle:    { "id": "…", "type": "settle", "sid": "<32hex>", "settlement": { … }, "sigs": ["0x…", …] }
-//   challenge: { "id": "…", "type": "challenge", "sid": "<32hex>", "evidenceHash": "0x<64hex>" }
-//   expire:    { "id": "…", "type": "expire", "sid": "<32hex>" }
+//   settle:         { "id": "…", "type": "settle", "sid": "<32hex>", "settlement": { … }, "sigs": ["0x…", …] }
+//   challenge:      { "id": "…", "type": "challenge", "sid": "<32hex>", "evidenceHash": "0x<64hex>" }
+//   expire:         { "id": "…", "type": "expire", "sid": "<32hex>" }
+//   expire-frozen:  { "id": "…", "type": "expire-frozen", "sid": "<32hex>" }
+//   expire-disputed:{ "id": "…", "type": "expire-disputed", "sid": "<32hex>", "settlement": { … } }
 //
 // State file (default: <spool>/../relayer-queue-state.json) is the authoritative record of
 // txHash / blockNumber / status per job id; keep it on persistent storage.
@@ -33,7 +37,7 @@ import { EvmSettlementQueue } from '../src/chain/evm-settlement-queue.js';
 const USAGE = `usage: evm-relayer-daemon.mjs --rpc URL --contract 0x.. --key 0x.. --spool DIR
        [--key-env VAR | --key-file PATH] [--state FILE] [--validator-key 0x.. ...]
        [--confirmations 2] [--max-attempts 3] [--interval-ms 5000] [--chain-id N]
-       [--mainnet-ack] [--once]`;
+       [--mainnet-ack] [--allow-validator-keys] [--once]`;
 
 function fail(message) {
   console.error(`[evm-relayer-daemon] ${message}\n\n${USAGE}`);
@@ -89,6 +93,7 @@ async function main() {
         spool: { type: 'string' },
         state: { type: 'string' },
         'validator-key': { type: 'string', multiple: true, default: [] },
+        'allow-validator-keys': { type: 'boolean', default: false },
         confirmations: { type: 'string' },
         'max-attempts': { type: 'string' },
         'interval-ms': { type: 'string' },
@@ -120,12 +125,23 @@ async function main() {
     if (isMainnetChainId(resolvedChainId) && !mainnetAck) {
       fail(`refusing to run on mainnet chainId ${resolvedChainId} without --mainnet-ack (see docs/mainnet-readiness.md)`);
     }
+    const validatorKeys = values['validator-key'] || [];
+    const allowValidatorKeys = Boolean(values['allow-validator-keys']);
+    if (isMainnetChainId(resolvedChainId) && validatorKeys.length > 0) {
+      fail(`refusing to run daemon with --validator-key on mainnet chainId ${resolvedChainId}: collect validator signatures off-chain and put pre-collected sigs in spool jobs (daemon holds only a gas key)`);
+    }
+    if (validatorKeys.length > 0 && !allowValidatorKeys) {
+      fail('refusing to run daemon with --validator-key without explicit --allow-validator-keys (dev-only; prefer pre-collected sigs in spool jobs)');
+    }
+    if (validatorKeys.length > 0) {
+      console.error(`[evm-relayer-daemon] WARNING: running with ${validatorKeys.length} validator private key(s) in process (--allow-validator-keys dev-only mode); prefer pre-collected sigs in spool jobs`);
+    }
     const relayer = new EvmRelayer({ client, contract, privateKey: key, chainId: resolvedChainId, allowMainnet: mainnetAck });
     const queue = new EvmSettlementQueue({
       relayer,
       spoolDir,
       statePath,
-      validatorKeys: values['validator-key'],
+      validatorKeys,
       confirmations,
       maxAttempts,
     });
@@ -133,7 +149,7 @@ async function main() {
     for (;;) {
       try {
         const summary = await queue.processOnce();
-        console.log(JSON.stringify({ ts: new Date().toISOString(), spoolDir, statePath, ...summary }));
+        console.log(JSON.stringify({ ts: new Date().toISOString(), spoolDir, statePath, validatorKeyCount: validatorKeys.length, ...summary }));
       } catch (err) {
         console.error(`[evm-relayer-daemon] pass failed: ${err && err.message ? err.message : String(err)}`);
         if (values.once) process.exit(1);

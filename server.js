@@ -18,6 +18,9 @@ export async function startServer(config = loadConfig()) {
   logger.info(`pummel-p2p signaling listening on http://${shownHost}:${address.port} (ws-free HTTP long-poll, max ${config.limits.maxPeersPerRoom} peers/room)`);
   const turn = config.ice?.turn || {};
   logger.info(`ice: stun=${(config.ice?.stunUrls || []).length} turn=${turn.urls?.length ? 'configured' : 'none'}`);
+  if ((turn.urls || []).length && !(turn.secret && String(turn.secret).length >= 8) && !(turn.staticUsername && turn.staticCredential)) {
+    logger.warn('TURN urls are configured without a usable credential (need turn.secret >= 8 chars or staticUsername+staticCredential); TURN will not be advertised to clients');
+  }
   return { ...app, address, logger };
 }
 

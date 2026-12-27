@@ -8,7 +8,6 @@ import {
   headerHash, headerPreimageFromBytes, computeCommitRoot, computeRevealRoot,
   encodeEndBlock, bytesToHex, hexToBytes, bytesEqual,
 } from './protocol.js';
-import { cloneDuelState } from './core.js';
 import { PHASE } from './consensus-config.js';
 
 export class ConsensusSyncMixin {
@@ -271,25 +270,26 @@ export class ConsensusSyncMixin {
       if (epoch !== this.chain.length) { blockError = 'block_epoch_gap'; break; }
       let headerBytes, header, payloads, commits;
       try {
-        if (!Array.isArray(rec.payloads) || rec.payloads.length !== 2 || !Array.isArray(rec.commits) || rec.commits.length !== 2) {
+        if (!Array.isArray(rec.payloads) || rec.payloads.length !== this.playerCount
+          || !Array.isArray(rec.commits) || rec.commits.length !== this.playerCount) {
           blockError = 'malformed_block';
           break;
         }
         headerBytes = hexToBytes(rec.header);
         header = decodeBlockHeader(headerBytes);
-        payloads = [hexToBytes(rec.payloads[0] || ''), hexToBytes(rec.payloads[1] || '')];
-        commits = [hexToBytes(rec.commits[0] || ''), hexToBytes(rec.commits[1] || '')];
+        payloads = rec.payloads.map((p) => hexToBytes(p || ''));
+        commits = rec.commits.map((c) => hexToBytes(c || ''));
       } catch { blockError = 'malformed_block'; break; }
       if (header.epoch !== epoch || !bytesEqual(header.sessionId, this.sessionId)) { blockError = 'bad_block_header'; break; }
       const proposer = this.minerIds[(epoch + Number(rec.view || 0)) % this.minerIds.length];
       if (header.proposerId !== proposer) { blockError = 'bad_block_proposer'; break; }
       if (!this.verify(this.minerPubKeys[proposer], headerPreimageFromBytes(headerBytes), header.sig)) { blockError = 'bad_block_signature'; break; }
       if (!bytesEqual(header.prevStateRoot, this.tipStateRoot)) { blockError = 'block_prev_root_mismatch'; break; }
-      if (!bytesEqual(header.commitRoot, computeCommitRoot(this.sessionId, epoch, commits))) { blockError = 'block_commit_root_mismatch'; break; }
-      if (!bytesEqual(header.revealRoot, computeRevealRoot(payloads))) { blockError = 'block_reveal_root_mismatch'; break; }
+      if (!bytesEqual(header.commitRoot, computeCommitRoot(this.sessionId, epoch, commits, this.playerCount))) { blockError = 'block_commit_root_mismatch'; break; }
+      if (!bytesEqual(header.revealRoot, computeRevealRoot(payloads, this.playerCount))) { blockError = 'block_reveal_root_mismatch'; break; }
       let exec;
       try {
-        exec = this.engine.execute(cloneDuelState(this.coreState), { epoch, k: this.k, playerPayloads: payloads });
+        exec = this.engine.execute(this._cloneCoreState(this.coreState), { epoch, k: this.k, playerPayloads: payloads });
       } catch { blockError = 'block_execution_failed'; break; }
       if (!bytesEqual(exec.stateRoot, header.newStateRoot)) { blockError = 'block_state_root_mismatch'; break; }
       const block = {
@@ -306,14 +306,14 @@ export class ConsensusSyncMixin {
       }
       let skipPlayers = null;
       if (localMissing) {
-        skipPlayers = [false, false];
-        for (let pid = 0; pid < 2; pid += 1) {
+        skipPlayers = new Array(this.playerCount).fill(false);
+        for (let pid = 0; pid < this.playerCount; pid += 1) {
           skipPlayers[pid] = localMissing[pid] && (!payloads[pid] || payloads[pid].length === 0);
         }
       }
       this._collectExecutionViolations(exec, {
         skipPlayers,
-        skipMalformedPlayers: [payloads[0].length === 0, payloads[1].length === 0],
+        skipMalformedPlayers: payloads.map((p) => p.length === 0),
         epoch,
       });
       this.chain.push(block);

@@ -12,7 +12,9 @@
  * Env (raft mode):
  *   P2P_LEDGER_MODE (default raft; wal for legacy single-instance WAL)
  *   P2P_LEDGER_PORT (default 8790), P2P_LEDGER_HOST (default 127.0.0.1)
- *   P2P_LEDGER_ADMIN_TOKEN (optional; admin routes require X-Ledger-Admin-Token)
+ *   P2P_LEDGER_ADMIN_TOKEN (whitespace-only treated as unset; optional on loopback: when unset, an ephemeral per-process token is
+ *     generated and printed once in the startup banner; non-loopback bind without mTLS client
+ *     cert auth requires an explicit token. Admin routes require X-Ledger-Admin-Token.)
  *   P2P_LEDGER_SEED (optional 32-byte hex Ed25519 seed for ledger identity)
  *   P2P_RAFT_ID (default raft-0)
  *   P2P_RAFT_PEERS (comma list `id=http://host:port`; bare self id uses P2P_LEDGER_ADVERTISE_URL)
@@ -155,6 +157,30 @@ function logBanner(payload) {
   console.log(JSON.stringify(payload));
 }
 
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1') return true;
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return Boolean(m) && m.slice(1).every((n) => Number(n) <= 255);
+}
+
+function assertAdminBindingAllowed({ host, explicitAdminToken, tlsConfig }) {
+  if (isLoopbackHost(host) || explicitAdminToken) return;
+  const mtls = Boolean(tlsConfig && tlsConfig.serverTls.requestCert && tlsConfig.serverTls.rejectUnauthorized !== false && tlsConfig.serverTls.ca);
+  if (mtls) return;
+  throw new Error(`refusing to bind non-loopback host '${host}' with a generated ephemeral admin token; set P2P_LEDGER_ADMIN_TOKEN (and share it across Raft nodes for proxied admin writes) or enable mTLS with explicit P2P_LEDGER_TLS_CA`);
+}
+
+function adminBannerFields({ adminToken, explicitAdminToken }) {
+  if (explicitAdminToken) return { adminTokenSet: true, adminTokenSource: 'env' };
+  return {
+    adminTokenSet: false,
+    adminTokenSource: 'generated-ephemeral',
+    adminToken,
+    adminTokenNotice: 'ephemeral admin token for this process only; set P2P_LEDGER_ADMIN_TOKEN to pin a persistent token and share it across Raft nodes when proxying admin writes',
+  };
+}
+
 /**
  * The port actually bound, which differs from the requested one when the caller
  * asked for `0` and let the OS pick. Callers that spawn this CLI have no race-free
@@ -185,10 +211,11 @@ function failOnListenError(server, mode) {
   });
 }
 
-async function startWalMode({ port, host, adminToken, seedHex }) {
+async function startWalMode({ port, host, adminToken, explicitAdminToken, seedHex }) {
+  const tlsConfig = buildLedgerTlsConfig();
+  assertAdminBindingAllowed({ host, explicitAdminToken, tlsConfig });
   const walPath = process.env.P2P_LEDGER_WAL || path.join(ROOT, 'data', 'ledger.wal.jsonl');
   const ledger = new LedgerService({ walPath, ledgerSeed: seedHex });
-  const tlsConfig = buildLedgerTlsConfig();
   const server = createLedgerHttpServer({
     ledger,
     adminToken,
@@ -202,7 +229,7 @@ async function startWalMode({ port, host, adminToken, seedHex }) {
       scheme: tlsConfig ? 'https' : 'http',
       tls: Boolean(tlsConfig),
       mtls: Boolean(tlsConfig && tlsConfig.serverTls.requestCert),
-      walPath, adminTokenSet: !!process.env.P2P_LEDGER_ADMIN_TOKEN,
+      walPath, ...adminBannerFields({ adminToken, explicitAdminToken }),
       ledgerPubkey: ledger.ledgerKey.publicKeyHex,
       events: ledger.events.length,
     });
@@ -215,13 +242,14 @@ async function startWalMode({ port, host, adminToken, seedHex }) {
   process.on('SIGTERM', shutdown);
 }
 
-async function startRaftMode({ port, host, adminToken, seed }) {
+async function startRaftMode({ port, host, adminToken, explicitAdminToken, seed }) {
   const id = process.env.P2P_RAFT_ID || 'raft-0';
   const advertiseUrl = process.env.P2P_LEDGER_ADVERTISE_URL || null;
   const { ids: peers, urls: peerUrls } = parseRaftPeerList(process.env.P2P_RAFT_PEERS || '', {
     selfId: id, selfUrl: advertiseUrl,
   });
   const tlsConfig = buildLedgerTlsConfig();
+  assertAdminBindingAllowed({ host, explicitAdminToken, tlsConfig });
   if (tlsConfig) {
     for (const [peerId, peerUrl] of Object.entries(peerUrls)) {
       if (!peerUrl.startsWith('https://')) throw new Error(`P2P_LEDGER_TLS_CERT/KEY requires https peer URL for ${peerId}`);
@@ -396,7 +424,7 @@ async function startRaftMode({ port, host, adminToken, seed }) {
       clientCertAllowlist: tlsConfig && tlsConfig.allowedClientFingerprints ? tlsConfig.allowedClientFingerprints.length : 0,
       rpcRetries,
       proxyRetries,
-      adminTokenSet: !!process.env.P2P_LEDGER_ADMIN_TOKEN,
+      ...adminBannerFields({ adminToken, explicitAdminToken }),
       raftId: id,
       peers,
       peerUrls,
@@ -439,13 +467,14 @@ async function main() {
   const mode = String(process.env.P2P_LEDGER_MODE || 'raft').trim().toLowerCase();
   const port = Number(process.env.P2P_LEDGER_PORT || 8790);
   const host = process.env.P2P_LEDGER_HOST || '127.0.0.1';
-  const adminToken = process.env.P2P_LEDGER_ADMIN_TOKEN || crypto.randomBytes(16).toString('hex');
+  const explicitAdminToken = typeof process.env.P2P_LEDGER_ADMIN_TOKEN === 'string' && process.env.P2P_LEDGER_ADMIN_TOKEN.trim().length > 0;
+  const adminToken = explicitAdminToken ? process.env.P2P_LEDGER_ADMIN_TOKEN : crypto.randomBytes(24).toString('hex');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('P2P_LEDGER_PORT must be 0..65535');
   const seed = parseSeedHex();
   if (mode === 'wal') {
-    await startWalMode({ port, host, adminToken, seedHex: seed ? seed.hex : null });
+    await startWalMode({ port, host, adminToken, explicitAdminToken, seedHex: seed ? seed.hex : null });
   } else if (mode === 'raft') {
-    await startRaftMode({ port, host, adminToken, seed });
+    await startRaftMode({ port, host, adminToken, explicitAdminToken, seed });
   } else {
     throw new Error(`unsupported P2P_LEDGER_MODE: ${mode}`);
   }

@@ -5,6 +5,9 @@
  * new_state_root. On mismatch: roll back to the previous confirmed state and retry; after
  * `mismatchThreshold` (default 5) consecutive mismatches: mark anomaly and trigger audit.
  * Local prediction is allowed while unconfirmed and is discarded/rebased on confirmation.
+ *
+ * `applyVerifiedBlockToState(stateObj, record, verifyFn, engine)` is the pure shared core used
+ * both by ChainClient and by server-side ChainBank replay (no `node:*` imports here).
  */
 import { bytesToHex, hexToBytes, bytesEqual } from './bytes.js';
 import { blake3 } from './blake3.js';
@@ -12,11 +15,159 @@ import {
   decodeBlockHeader, headerHash, headerPreimageFromBytes, PROTOCOL_VERSION, computeRevealRoot, computeCommitRoot,
 } from './protocol.js';
 import {
-  cloneDuelState, deserializeCoreState, executeDuelEpoch, duelStateRoot, applyDuelFrame,
+  cloneDuelState, deserializeCoreState, duelStateRoot, applyDuelFrame,
 } from './core.js';
 import { defaultEngine } from './consensus.js';
 
 const emptyInput = () => new Uint8Array(0);
+
+function cloneStateFor(engine, state) {
+  return engine && engine.cloneState ? engine.cloneState(state) : cloneDuelState(state);
+}
+
+function stateRootFor(engine, state) {
+  return engine && engine.stateRoot ? engine.stateRoot(state) : duelStateRoot(state);
+}
+
+function recordMismatch(stateObj, epoch, reason, detail) {
+  stateObj.consecutiveMismatches += 1;
+  const rec = { epoch, reason, ...detail, consecutive: stateObj.consecutiveMismatches };
+  stateObj.divergences.push(rec);
+  if (stateObj.consecutiveMismatches >= stateObj.mismatchThreshold && !stateObj.anomaly) {
+    stateObj.anomaly = true;
+    stateObj.auditTriggered = true;
+    if (stateObj.onAnomaly) stateObj.onAnomaly(rec);
+  }
+}
+
+/**
+ * Verify and apply one confirmed block record to a plain state object.
+ *
+ * stateObj fields: { sessionId, playerCount, k, minerIds, minerPubKeys, confirmedState,
+ *   confirmedEpoch, confirmedTipHash, confirmedStateRoot, blocks, consecutiveMismatches,
+ *   anomaly, auditTriggered, needsSync, mismatchThreshold, onAnomaly?, divergences,
+ *   predictedState?, predictedDirty? }
+ * record: { epoch, view?, headerBytes|headerHex, payloads:[Uint8Array|hex,...], commits? }
+ */
+export function applyVerifiedBlockToState(stateObj, record, verifyFn, engine) {
+  const headerBytes = record.headerBytes || hexToBytes(record.headerHex || record.header);
+  let header;
+  try { header = decodeBlockHeader(headerBytes); } catch (err) {
+    return { ok: false, error: `bad header: ${err.message}` };
+  }
+  if (header.version !== PROTOCOL_VERSION || !bytesEqual(header.sessionId, stateObj.sessionId)) {
+    return { ok: false, error: 'wrong session/version' };
+  }
+  if (header.epoch <= stateObj.confirmedEpoch) {
+    return { ok: true, duplicate: true, epoch: stateObj.confirmedEpoch };
+  }
+  if (header.epoch > stateObj.confirmedEpoch + 1) {
+    stateObj.needsSync = true;
+    return { ok: false, gap: true, error: `gap: expected epoch ${stateObj.confirmedEpoch + 1}, got ${header.epoch}` };
+  }
+  const playerCount = stateObj.playerCount;
+  if (!Number.isInteger(playerCount) || playerCount < 1 || playerCount > 8) {
+    return { ok: false, error: 'invalid playerCount' };
+  }
+  const view = record.view || 0;
+  // Proposer rotation is verified cryptographically: any seated miner's fresh signature is
+  // accepted (view is local timeout metadata and is not bound in the header preimage).
+  const seated = Array.isArray(stateObj.minerIds) && stateObj.minerIds.includes(header.proposerId);
+  const pk = seated && stateObj.minerPubKeys ? stateObj.minerPubKeys[header.proposerId] : null;
+  const sigOk = !verifyFn ? seated : (seated && pk ? verifyFn(pk, headerPreimageFromBytes(headerBytes), header.sig) : false);
+  if (!sigOk) {
+    recordMismatch(stateObj, header.epoch, 'invalid_header_signature_or_proposer', {
+      actual: bytesToHex(header.newStateRoot),
+    });
+    return { ok: false, mismatch: true, reason: 'invalid signature/proposer', anomaly: stateObj.anomaly };
+  }
+  if (!bytesEqual(header.prevStateRoot, stateObj.confirmedStateRoot)) {
+    recordMismatch(stateObj, header.epoch, 'prev_state_root_mismatch', {
+      expected: bytesToHex(stateObj.confirmedStateRoot), actual: bytesToHex(header.newStateRoot),
+    });
+    return { ok: false, mismatch: true, reason: 'prev root mismatch', anomaly: stateObj.anomaly };
+  }
+  if (!Array.isArray(record.payloads) || record.payloads.length !== playerCount
+    || !record.payloads.every((p) => (p instanceof Uint8Array) || (typeof p === 'string' && /^(?:[0-9a-fA-F]{2})*$/.test(p)))) {
+    recordMismatch(stateObj, header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: null });
+    return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: stateObj.anomaly };
+  }
+  let payloads;
+  try {
+    payloads = record.payloads.map((p) => (p instanceof Uint8Array ? p : hexToBytes(p)));
+  } catch {
+    recordMismatch(stateObj, header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: null });
+    return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: stateObj.anomaly };
+  }
+  const commitsShapeOk = Array.isArray(record.commits) && record.commits.length === playerCount
+    && record.commits.every((c) => (c instanceof Uint8Array && c.length === 32)
+      || (typeof c === 'string' && /^[0-9a-fA-F]{64}$/.test(c)));
+  if (!commitsShapeOk) {
+    recordMismatch(stateObj, header.epoch, 'commit_root_mismatch', { expected: bytesToHex(header.commitRoot), actual: null });
+    return { ok: false, mismatch: true, reason: 'commit root mismatch', anomaly: stateObj.anomaly };
+  }
+  const commits = record.commits.map((c) => (c instanceof Uint8Array ? c : hexToBytes(c)));
+  const cr = computeCommitRoot(stateObj.sessionId, header.epoch, commits, playerCount);
+  if (!bytesEqual(cr, header.commitRoot)) {
+    recordMismatch(stateObj, header.epoch, 'commit_root_mismatch', { expected: bytesToHex(header.commitRoot), actual: bytesToHex(cr) });
+    return { ok: false, mismatch: true, reason: 'commit root mismatch', anomaly: stateObj.anomaly };
+  }
+  const rr = computeRevealRoot(payloads, playerCount);
+  if (!bytesEqual(rr, header.revealRoot)) {
+    recordMismatch(stateObj, header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: bytesToHex(rr) });
+    return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: stateObj.anomaly };
+  }
+  let exec;
+  try {
+    exec = engine.execute(cloneStateFor(engine, stateObj.confirmedState), {
+      epoch: header.epoch, k: stateObj.k, playerPayloads: payloads,
+    });
+  } catch (err) {
+    recordMismatch(stateObj, header.epoch, 'execution_error', { reason: String(err.message || err) });
+    return { ok: false, mismatch: true, reason: 'execution error', anomaly: stateObj.anomaly };
+  }
+  if (!bytesEqual(exec.stateRoot, header.newStateRoot)) {
+    // Roll back to the last confirmed state and retry; state is untouched.
+    if ('predictedState' in stateObj) {
+      stateObj.predictedState = cloneStateFor(engine, stateObj.confirmedState);
+      stateObj.predictedDirty = false;
+    }
+    recordMismatch(stateObj, header.epoch, 'state_root_mismatch', {
+      expected: bytesToHex(header.newStateRoot), actual: bytesToHex(exec.stateRoot),
+    });
+    return { ok: false, mismatch: true, reason: 'state root mismatch', anomaly: stateObj.anomaly };
+  }
+  // Confirm and rebase: discard prediction, advance confirmed state.
+  stateObj.confirmedState = exec.state;
+  stateObj.confirmedEpoch = header.epoch;
+  stateObj.confirmedTipHash = headerHash(headerBytes).slice();
+  stateObj.confirmedStateRoot = header.newStateRoot.slice();
+  stateObj.consecutiveMismatches = 0;
+  if ('predictedState' in stateObj) {
+    stateObj.predictedState = cloneStateFor(engine, stateObj.confirmedState);
+    stateObj.predictedDirty = false;
+  }
+  stateObj.needsSync = false;
+  const winnerSeat = typeof exec.winnerSeat === 'number' ? exec.winnerSeat : 255;
+  const block = {
+    epoch: header.epoch,
+    view,
+    headerBytes: headerBytes.slice(),
+    header,
+    hash: stateObj.confirmedTipHash.slice(),
+    payloads,
+    commits,
+    stateRoot: header.newStateRoot.slice(),
+    finished: !!exec.finished,
+    winner: exec.winner,
+    winnerSeat,
+    resultCode: exec.resultCode,
+    events: exec.events === undefined ? null : exec.events,
+    mgResults: exec.mgResults === undefined ? null : exec.mgResults,
+  };
+  stateObj.blocks.push(block);
+  return { ok: true, block, finished: !!exec.finished, winner: exec.winner, winnerSeat, resultCode: exec.resultCode };
+}
 
 export class ChainClient {
   constructor({
@@ -27,6 +178,7 @@ export class ChainClient {
     this.verify = verify;
     this.engine = engine;
     this.sessionId = genesis.sessionId;
+    this.playerCount = Array.isArray(genesis.players) && genesis.players.length ? genesis.players.length : 2;
     this.minerPubKeys = minerPubKeys || {};
     if (!this.minerPubKeys || !Object.keys(this.minerPubKeys).length) {
       for (const m of genesis.miners || []) this.minerPubKeys[m.id] = m.pubkey;
@@ -36,8 +188,8 @@ export class ChainClient {
     this.onAnomaly = onAnomaly;
     this.k = genesis.params.k;
     this.genesisHash = blake3(genesis.preimage);
-    this.initialState = deserializeCoreState(genesis.initialState);
-    this.confirmedState = cloneDuelState(this.initialState);
+    this.initialState = engine.deserializeState ? engine.deserializeState(genesis.initialState) : deserializeCoreState(genesis.initialState);
+    this.confirmedState = cloneStateFor(engine, this.initialState);
     this.confirmedEpoch = -1; // last confirmed epoch
     this.confirmedTipHash = this.genesisHash;
     this.confirmedStateRoot = genesis.initialStateRoot.slice();
@@ -64,107 +216,7 @@ export class ChainClient {
    * { epoch, view?, headerBytes|headerHex, payloads:[Uint8Array|hex, ...], commits? }
    */
   applyConfirmedBlock(record) {
-    const headerBytes = record.headerBytes || hexToBytes(record.headerHex || record.header);
-    let header;
-    try { header = decodeBlockHeader(headerBytes); } catch (err) {
-      return { ok: false, error: `bad header: ${err.message}` };
-    }
-    if (header.version !== PROTOCOL_VERSION || !bytesEqual(header.sessionId, this.sessionId)) {
-      return { ok: false, error: 'wrong session/version' };
-    }
-    if (header.epoch <= this.confirmedEpoch) {
-      return { ok: true, duplicate: true, epoch: this.confirmedEpoch };
-    }
-    if (header.epoch > this.confirmedEpoch + 1) {
-      this.needsSync = true;
-      return { ok: false, gap: true, error: `gap: expected epoch ${this.confirmedEpoch + 1}, got ${header.epoch}` };
-    }
-    const view = record.view || 0;
-    const proposer = this.minerIds[(header.epoch + view) % this.minerIds.length];
-    const sigOk = !this.verify || !this.minerPubKeys[header.proposerId]
-      ? true
-      : this.verify(this.minerPubKeys[header.proposerId], headerPreimageFromBytes(headerBytes), header.sig);
-    if (!sigOk || header.proposerId !== proposer) {
-      this._recordMismatch(header.epoch, 'invalid_header_signature_or_proposer', {
-        actual: bytesToHex(header.newStateRoot),
-      });
-      return { ok: false, mismatch: true, reason: 'invalid signature/proposer', anomaly: this.anomaly };
-    }
-    if (!bytesEqual(header.prevStateRoot, this.confirmedStateRoot)) {
-      this._recordMismatch(header.epoch, 'prev_state_root_mismatch', {
-        expected: this.getStateRoot(), actual: bytesToHex(header.newStateRoot),
-      });
-      return { ok: false, mismatch: true, reason: 'prev root mismatch', anomaly: this.anomaly };
-    }
-    const payloads = [0, 1].map((pid) => {
-      const p = record.payloads ? record.payloads[pid] : null;
-      if (p instanceof Uint8Array) return p;
-      if (typeof p === 'string') return hexToBytes(p);
-      return new Uint8Array(0);
-    });
-    if (record.commits) {
-      const commits = [0, 1].map((pid) => {
-        const c = record.commits[pid];
-        return c instanceof Uint8Array ? c : hexToBytes(c || '');
-      });
-      if (commits[0].length === 32 && commits[1].length === 32) {
-        const cr = computeCommitRoot(this.sessionId, header.epoch, commits);
-        if (!bytesEqual(cr, header.commitRoot)) {
-          this._recordMismatch(header.epoch, 'commit_root_mismatch', { expected: bytesToHex(header.commitRoot), actual: bytesToHex(cr) });
-          return { ok: false, mismatch: true, reason: 'commit root mismatch', anomaly: this.anomaly };
-        }
-      }
-    }
-    const rr = computeRevealRoot(payloads);
-    if (!bytesEqual(rr, header.revealRoot)) {
-      this._recordMismatch(header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: bytesToHex(rr) });
-      return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: this.anomaly };
-    }
-    let exec;
-    try {
-      exec = this.engine.execute(cloneDuelState(this.confirmedState), {
-        epoch: header.epoch, k: this.k, playerPayloads: payloads,
-      });
-    } catch (err) {
-      this._recordMismatch(header.epoch, 'execution_error', { reason: String(err.message || err) });
-      return { ok: false, mismatch: true, reason: 'execution error', anomaly: this.anomaly };
-    }
-    if (!bytesEqual(exec.stateRoot, header.newStateRoot)) {
-      // Roll back to the last confirmed state and retry; state is untouched.
-      this.predictedState = cloneDuelState(this.confirmedState);
-      this.predictedDirty = false;
-      this._recordMismatch(header.epoch, 'state_root_mismatch', {
-        expected: bytesToHex(header.newStateRoot), actual: bytesToHex(exec.stateRoot),
-      });
-      return { ok: false, mismatch: true, reason: 'state root mismatch', anomaly: this.anomaly };
-    }
-    // Confirm and rebase: discard prediction, advance confirmed state.
-    this.confirmedState = exec.state;
-    this.confirmedEpoch = header.epoch;
-    this.confirmedTipHash = headerHash(headerBytes).slice();
-    this.confirmedStateRoot = header.newStateRoot.slice();
-    this.consecutiveMismatches = 0;
-    this.predictedState = cloneDuelState(this.confirmedState);
-    this.predictedDirty = false;
-    this.needsSync = false;
-    const block = {
-      epoch: header.epoch, view, headerBytes: headerBytes.slice(), header, hash: this.confirmedTipHash.slice(),
-      payloads, stateRoot: header.newStateRoot.slice(), finished: !!exec.finished, winner: exec.winner,
-      resultCode: exec.resultCode,
-    };
-    this.blocks.push(block);
-    return { ok: true, block, finished: !!exec.finished, winner: exec.winner, resultCode: exec.resultCode };
-  }
-
-  _recordMismatch(epoch, reason, detail) {
-    this.consecutiveMismatches += 1;
-    const rec = { epoch, reason, ...detail, consecutive: this.consecutiveMismatches };
-    this.divergences.push(rec);
-    if (this.consecutiveMismatches >= this.mismatchThreshold && !this.anomaly) {
-      this.anomaly = true;
-      this.auditTriggered = true;
-      if (this.onAnomaly) this.onAnomaly(rec);
-    }
+    return applyVerifiedBlockToState(this, record, this.verify, this.engine);
   }
 
   /** Catch up from a list of confirmed block records; stops at gaps/mismatches. */
@@ -179,17 +231,18 @@ export class ChainClient {
     return { ok: true, applied, needsSync: this.needsSync };
   }
 
-  /** Local prediction for rendering; does not touch confirmed state. */
+  /** Local prediction for rendering; does not touch confirmed state. Duel engine only. */
   predict(frameInputs, { epoch = this.confirmedEpoch + 1, frame = 0 } = {}) {
-    const base = this.predictedState ? cloneDuelState(this.predictedState) : cloneDuelState(this.confirmedState);
-    const res = applyDuelFrame(base, frameInputs, { epoch, frame });
+    const base = this.predictedState ? cloneStateFor(this.engine, this.predictedState) : cloneStateFor(this.engine, this.confirmedState);
+    let res = { applied: false };
+    if (this.engine === defaultEngine) res = applyDuelFrame(base, frameInputs, { epoch, frame });
     this.predictedState = base;
     this.predictedDirty = true;
-    return { applied: res.applied, state: base, stateRoot: bytesToHex(duelStateRoot(base)) };
+    return { applied: res.applied, state: base, stateRoot: bytesToHex(stateRootFor(this.engine, base)) };
   }
 
   rollbackToLastConfirmed() {
-    this.predictedState = cloneDuelState(this.confirmedState);
+    this.predictedState = cloneStateFor(this.engine, this.confirmedState);
     this.predictedDirty = false;
     return { state: this.predictedState, stateRoot: this.getStateRoot(), epoch: this.confirmedEpoch };
   }
@@ -200,7 +253,7 @@ export class ChainClient {
       state: hasPrediction ? this.predictedState : this.confirmedState,
       isPredicted: hasPrediction,
       confirmedRoot: this.getStateRoot(),
-      predictedRoot: hasPrediction ? bytesToHex(duelStateRoot(this.predictedState)) : null,
+      predictedRoot: hasPrediction ? bytesToHex(stateRootFor(this.engine, this.predictedState)) : null,
     };
   }
 

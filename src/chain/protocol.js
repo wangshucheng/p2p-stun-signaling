@@ -59,6 +59,9 @@ export const TX_COMMIT_SIZE = 119;
 export const TX_REVEAL_OVERHEAD = 105;
 export const END_BLOCK_BASE_SIZE = 96;
 export const END_BLOCK_SIG_SIZE = 65;
+export const END_BLOCK_PARTY_PREIMAGE_SIZE = 99;
+export const END_BLOCK_PARTY_BASE_SIZE = 100;
+export const WINNER_SEAT_NONE = 255;
 export const HEARTBEAT_SIZE = 121;
 export const SESSION_FEE_RECORD_SIZE = 109;
 
@@ -284,15 +287,31 @@ export function computeCommitHash(sessionId, epoch, playerId, payload, nonce16) 
 export const EMPTY_PAYLOAD = new Uint8Array(0);
 export const EMPTY_NONCE = new Uint8Array(16);
 
-/** Commitment root = Merkle(commit[0], commit[1]) over effective commits (missing → empty-input commit). */
-export function computeCommitRoot(sessionId, epoch, commitsByPlayer) {
-  const nodes = [0, 1].map((pid) => commitsByPlayer[pid] || computeCommitHash(sessionId, epoch, pid, EMPTY_PAYLOAD, EMPTY_NONCE));
+function derivePlayerCount(list, playerCount) {
+  const n = playerCount === undefined || playerCount === null
+    ? (Array.isArray(list) && list.length ? list.length : 2)
+    : playerCount;
+  if (!Number.isInteger(n) || n < 1 || n > 8) throw new RangeError('playerCount must be an integer in 1..8');
+  return n;
+}
+
+/** Commitment root = Merkle(commit[0..R-1]) over effective commits (missing → empty-input commit). */
+export function computeCommitRoot(sessionId, epoch, commitsByPlayer, playerCount = null) {
+  const r = derivePlayerCount(commitsByPlayer, playerCount);
+  const nodes = [];
+  for (let pid = 0; pid < r; pid += 1) {
+    nodes.push((commitsByPlayer && commitsByPlayer[pid]) || computeCommitHash(sessionId, epoch, pid, EMPTY_PAYLOAD, EMPTY_NONCE));
+  }
   return merkleRootFromNodes(nodes);
 }
 
-/** Reveal root = Merkle(Blake3(effectivePayload[0]), Blake3(effectivePayload[1])). */
-export function computeRevealRoot(effectivePayloads) {
-  const nodes = [0, 1].map((pid) => blake3((effectivePayloads && effectivePayloads[pid]) || EMPTY_PAYLOAD));
+/** Reveal root = Merkle(Blake3(effectivePayload[0..R-1])). */
+export function computeRevealRoot(effectivePayloads, playerCount = null) {
+  const r = derivePlayerCount(effectivePayloads, playerCount);
+  const nodes = [];
+  for (let pid = 0; pid < r; pid += 1) {
+    nodes.push(blake3((effectivePayloads && effectivePayloads[pid]) || EMPTY_PAYLOAD));
+  }
   return merkleRootFromNodes(nodes);
 }
 
@@ -312,20 +331,28 @@ export function encodeEndBlockPreimage(f) {
   w.u8(f.result);
   // miner_sig_count and signatures are excluded from the signed preimage so partial
   // signatures can be merged without invalidating earlier signers.
+  if (f.outcomeCommit === true) {
+    if (!Number.isInteger(f.winnerSeat) || f.winnerSeat < 0 || f.winnerSeat > 255) {
+      throw new RangeError('winnerSeat must be an integer in 0..255');
+    }
+    w.u8(f.winnerSeat).fixed(new Uint8Array(3), 3, 'reserved');
+    return w.finish(); // 99 bytes
+  }
   return w.finish(); // 95 bytes
 }
 
 export function encodeEndBlock(f) {
   const sigs = f.minerSigs || [];
   if (sigs.length > 255) throw new RangeError('too many miner sigs');
+  const pre = encodeEndBlockPreimage(f);
   const w = new ByteWriter();
-  w.bytes(encodeEndBlockPreimage(f));
+  w.bytes(pre);
   w.u8(sigs.length);
   for (const s of sigs) {
     w.u8(s.minerId).fixed(s.sig, 64, 'miner sig');
   }
   const out = w.finish();
-  if (out.length !== END_BLOCK_BASE_SIZE + sigs.length * END_BLOCK_SIG_SIZE) throw new Error('bad EndBlock size');
+  if (out.length !== pre.length + 1 + sigs.length * END_BLOCK_SIG_SIZE) throw new Error('bad EndBlock size');
   return out;
 }
 
@@ -337,6 +364,9 @@ export function signEndBlock(f, signers) {
 
 export function decodeEndBlock(bytes) {
   if (bytes.length < END_BLOCK_BASE_SIZE) throw new RangeError('EndBlock too short');
+  const mod = bytes.length % END_BLOCK_SIG_SIZE;
+  if (mod !== 31 && mod !== 35) throw new RangeError('EndBlock length mismatch');
+  const party = mod === 35;
   const r = new ByteReader(bytes);
   const version = r.u8();
   const type = r.u8();
@@ -347,8 +377,26 @@ export function decodeEndBlock(bytes) {
   const rewardsRoot = r.fixed(32, 'rewardsRoot');
   const totalFee = r.u64();
   const result = r.u8();
+  let outcomeCommit = false;
+  let winnerSeat = WINNER_SEAT_NONE;
+  let base = END_BLOCK_BASE_SIZE;
+  if (party) {
+    outcomeCommit = true;
+    winnerSeat = r.u8();
+    const reserved = r.fixed(3, 'reserved');
+    if (reserved[0] !== 0 || reserved[1] !== 0 || reserved[2] !== 0) throw new RangeError('EndBlock reserved bytes must be zero');
+    base = END_BLOCK_PARTY_BASE_SIZE;
+    if (result === 0) {
+      if (winnerSeat > 7) throw new RangeError('invalid winnerSeat for NORMAL EndBlock');
+    } else if (result === 1 || result === 2) {
+      if (winnerSeat !== WINNER_SEAT_NONE) throw new RangeError('winnerSeat must be 255 for non-normal EndBlock');
+    } else {
+      throw new RangeError('invalid EndBlock result');
+    }
+  }
+  const preimageLen = party ? END_BLOCK_PARTY_PREIMAGE_SIZE : 95;
   const minerSigCount = r.u8();
-  if (bytes.length !== END_BLOCK_BASE_SIZE + minerSigCount * END_BLOCK_SIG_SIZE) throw new RangeError('EndBlock length mismatch');
+  if (bytes.length !== base + minerSigCount * END_BLOCK_SIG_SIZE) throw new RangeError('EndBlock length mismatch');
   const minerSigs = [];
   for (let i = 0; i < minerSigCount; i += 1) {
     const minerId = r.u8();
@@ -356,7 +404,21 @@ export function decodeEndBlock(bytes) {
     minerSigs.push({ minerId, sig });
   }
   r.expectEnd('EndBlock');
-  return { version, type, sessionId, lastEpoch, lastBlockHash, rewardsRoot, totalFee, result, minerSigCount, minerSigs, preimage: bytes.slice(0, 95) };
+  return {
+    version, type, sessionId, lastEpoch, lastBlockHash, rewardsRoot, totalFee, result,
+    minerSigCount, minerSigs, preimage: bytes.slice(0, preimageLen), outcomeCommit, winnerSeat,
+  };
+}
+
+/** Compare the signed fields of two EndBlock objects (legacy EndBlock has no outcomeCommit/winnerSeat keys). */
+export function sameEndBlockFields(a, b) {
+  if (!a || !b) return false;
+  if (a.lastEpoch !== b.lastEpoch || a.totalFee !== b.totalFee || a.result !== b.result) return false;
+  if (!bytesEqual(a.lastBlockHash, b.lastBlockHash) || !bytesEqual(a.rewardsRoot, b.rewardsRoot)) return false;
+  const ocA = a.outcomeCommit === true;
+  const ocB = b.outcomeCommit === true;
+  if (ocA !== ocB) return false;
+  return !ocA || a.winnerSeat === b.winnerSeat;
 }
 
 /** Verify EndBlock has ≥3 valid signatures from distinct listed miner ids (quorum). */
@@ -683,6 +745,52 @@ export function sniffMessage(bytes) {
     if (Object.values(MSG).includes(type)) return type;
   }
   return null;
+}
+
+/** Rebuild the Uint8Array genesis fields from the JSON-safe genesis object (shared Worker + ChainBank). */
+export function assembleGenesisFields(genesisJson) {
+  if (!genesisJson || typeof genesisJson !== 'object') throw new TypeError('genesis must be an object');
+  const players = (Array.isArray(genesisJson.players) ? genesisJson.players : []).map((p) => {
+    const bytes = hexToBytes(p.feeRecordHex);
+    const decoded = decodeFeeRecord(bytes);
+    return { pubkey: hexToBytes(p.pubkeyHex), feeRecord: { ...decoded, bytes } };
+  });
+  const miners = (Array.isArray(genesisJson.miners) ? genesisJson.miners : [])
+    .map((m) => ({ id: Number(m.id), pubkey: hexToBytes(m.pubkeyHex) }))
+    .sort((a, b) => a.id - b.id);
+  return {
+    sessionId: hexToBytes(genesisJson.sessionIdHex),
+    rulesHash: hexToBytes(genesisJson.rulesHashHex),
+    players,
+    miners,
+    initialStateRoot: hexToBytes(genesisJson.initialStateRootHex),
+    seed: hexToBytes(genesisJson.seedHex),
+    params: genesisJson.params,
+    escrowRef: genesisJson.escrowRef,
+    initialState: hexToBytes(genesisJson.initialStateHex),
+  };
+}
+
+/**
+ * Aggregate proposer epoch counts into minerId-sorted reward rows.
+ * Accepts a single `Map<number, number>` (minerId -> confirmed block count). Pure and non-mutating.
+ * @param {Map<number, number>} source
+ * @param {bigint|number|string} rewardPerEpoch
+ * @returns {Array<{ minerId: number, epochs: number, amount: string }>}
+ */
+export function computeProposerRewards(source, rewardPerEpoch) {
+  const counts = new Map();
+  if (source instanceof Map) {
+    for (const [k, v] of source) {
+      const n = Number(k);
+      const epochs = Number(v);
+      if (Number.isInteger(n) && n >= 0 && Number.isInteger(epochs) && epochs > 0) counts.set(n, epochs);
+    }
+  }
+  const rpe = BigInt(rewardPerEpoch);
+  return [...counts.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([minerId, epochs]) => ({ minerId, epochs, amount: (BigInt(epochs) * rpe).toString() }));
 }
 
 export { bytesEqual, bytesToHex, hexToBytes };

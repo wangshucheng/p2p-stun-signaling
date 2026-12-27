@@ -4,9 +4,11 @@
  *
  * Implements the relayer flow of docs/evm-l2-settlement.md §13.2:
  *   funding  : owner mints demo points to participants via mintPoints(to, amount)
- *   pre-game : open(sid, rulesHash, genesisHash, player1, deadline, rewardBudget, prize, feeCreate, feeJoin)
- *              debits rewardBudget + prize + feeCreate points from the host (no ETH is sent)
- *   join     : player1 spends feeJoin points → session becomes Active
+ *   pre-game : open(sid, seatWallets[8], rewardBudget, stakePerPlayer, feeCreate, feeJoin,
+ *              deadline, rulesHash, genesisHash) debits rewardBudget + stakePerPlayer + feeCreate
+ *              points from the host (no ETH is sent)
+ *   join     : each other seat wallet calls join(sid) and spends stakePerPlayer + feeJoin points;
+ *              the session becomes Active once every non-zero seat has joined
  *   post-game: build Settlement from the room-chain settlement payload → collect ≥3 validator
  *              signatures over settlementDigest → settle(sid, s, sigs)
  *   admin    : mintPoints / setValidators / setTreasury / setArbiter / setChallengeConfig /
@@ -35,6 +37,8 @@ import {
   encodeOpenCalldata,
   encodeJoinCalldata,
   encodeSettleCalldata,
+  encodeGetSessionCalldata,
+  decodeSessionReturn,
   encodeChallengeCalldata,
   encodeExpireCalldata,
   encodeWithdrawCalldata,
@@ -45,6 +49,11 @@ import {
   encodeSetArbiterCalldata,
   encodeSetChallengeConfigCalldata,
   encodeSetSettleGraceCalldata,
+  encodeSetDisputeTimeoutCalldata,
+  encodeTransferOwnershipCalldata,
+  encodeAcceptOwnershipCalldata,
+  encodeExpireFrozenCalldata,
+  encodeExpireDisputedCalldata,
   encodeMintPointsCalldata,
   encodeEscrowOfCalldata,
   encodeCreditCalldata,
@@ -58,6 +67,9 @@ import {
   encodeChallengeWindowCalldata,
   encodeChallengeBondCalldata,
   encodeSettleGraceCalldata,
+  encodePendingOwnerCalldata,
+  encodeDisputeTimeoutCalldata,
+  encodeMinDisputeTimeoutCalldata,
   encodeSettlementDeployData,
   computeCreateAddress,
   signEip1559Tx,
@@ -85,6 +97,8 @@ export function toBigInt(value, name = 'value') {
 export function normalizeAddress(address) {
   return '0x' + bytesToHex(addressToBytes(address));
 }
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 /** Normalize bytes to lowercase 0x-hex. */
 export function normalizeHex(value) {
@@ -193,26 +207,30 @@ export class JsonRpcClient {
 // Descriptor JSON (moved to browser-safe evm-descriptor.js; re-exported here)
 // ---------------------------------------------------------------------------
 
-export { descriptorToJson, descriptorFromJson } from './evm-descriptor.js';
+export { descriptorToJson, descriptorFromJson, validateEvmDescriptor, validateEvmDescriptor as validateDescriptor } from './evm-descriptor.js';
 
 // ---------------------------------------------------------------------------
 // Domain helpers: open params, signing
 // ---------------------------------------------------------------------------
 
 /**
- * Build the `open(...)` arguments from a descriptor + host config.
- * rewardBudget defaults to rewardPerEpoch * 120 * rewardScale (points); prize is scaled too.
+ * Build the `open(...)` arguments from a descriptor + host config (v4 multi-seat).
+ * rewardBudget defaults to rewardPerEpoch * 120 * rewardScale (points); stakePerPlayer is scaled too.
+ * `seatWallets` is an explicit 8-address array, or derived as `[hostAddress, player1, 0..0]` when
+ * omitted (both hostAddress and player1 are then required). Non-zero seats must be unique.
  * rewardScale defaults to 1n (1 ledger point == 1 on-chain point).
  * Give `deadline` (unix seconds) or `ttlSecs` (+ optional `nowSec`).
  */
 export function buildOpenParams({
   descriptor,
-  player1,
+  seatWallets = null,
+  hostAddress = null,
+  player1 = null,
   deadline = null,
   ttlSecs = 0,
   nowSec = null,
   rewardBudget = null,
-  prize = 0n,
+  stakePerPlayer = 0n,
   feeCreate = EVM_FEE_CREATE,
   feeJoin = EVM_FEE_JOIN,
   rewardScale = 1n,
@@ -235,7 +253,26 @@ export function buildOpenParams({
   const budget = rewardBudget !== null && rewardBudget !== undefined
     ? toBigInt(rewardBudget, 'rewardBudget')
     : rewardPerEpoch * toBigInt(rewardEpochs, 'rewardEpochs') * scale;
-  const prizeOut = toBigInt(prize, 'prize') * scale;
+  const stakeOut = toBigInt(stakePerPlayer ?? 0n, 'stakePerPlayer') * scale;
+
+  let seats;
+  if (seatWallets !== null && seatWallets !== undefined) {
+    if (!Array.isArray(seatWallets) || seatWallets.length !== 8) {
+      throw new RangeError('seatWallets must be an array of 8 addresses');
+    }
+    seats = seatWallets.map((w) => normalizeAddress(w));
+  } else {
+    if (player1 === null || player1 === undefined || hostAddress === null || hostAddress === undefined) {
+      throw new RangeError('player1 and hostAddress are required when seatWallets is omitted');
+    }
+    seats = [normalizeAddress(hostAddress), normalizeAddress(player1), ...new Array(6).fill(ZERO_ADDRESS)];
+  }
+  const seenNonzero = new Set();
+  for (const addr of seats) {
+    if (addr === ZERO_ADDRESS) continue;
+    if (seenNonzero.has(addr)) throw new RangeError(`duplicate non-zero seat wallet: ${addr}`);
+    seenNonzero.add(addr);
+  }
 
   let deadlineOut;
   if (deadline !== null && deadline !== undefined) deadlineOut = Number(toBigInt(deadline, 'deadline'));
@@ -251,20 +288,20 @@ export function buildOpenParams({
     sid,
     rulesHash: rulesHashHex,
     genesisHash: genesisHashHex,
-    player1: normalizeAddress(player1),
-    deadline: deadlineOut,
+    seatWallets: seats,
     rewardBudget: budget,
-    prize: prizeOut,
+    stakePerPlayer: stakeOut,
     feeCreate: toBigInt(feeCreate, 'feeCreate'),
     feeJoin: toBigInt(feeJoin, 'feeJoin'),
+    deadline: deadlineOut,
     rewardScale: scale,
   };
 }
 
-/** Points required by open(): rewardBudget + prize + feeCreate (debited from the host's points). */
+/** Points required by open(): rewardBudget + host's own stakePerPlayer + feeCreate (debited from host points). */
 export function openValue(params) {
   return toBigInt(params.rewardBudget, 'rewardBudget')
-    + toBigInt(params.prize ?? 0n, 'prize')
+    + toBigInt(params.stakePerPlayer ?? 0n, 'stakePerPlayer')
     + toBigInt(params.feeCreate, 'feeCreate');
 }
 
@@ -511,6 +548,27 @@ export class EvmRelayer {
   }
 
   async settleSession({ sid, settlement, sigs }, opts = {}) {
+    if (!settlement || typeof settlement !== 'object') throw new TypeError('settlement is required');
+    // Fail-fast precheck via read-only getSession(sid) before any gas estimate / sign / broadcast:
+    // session state must allow settle (Active=2 or Pending=3), prize must equal sess.playerPool,
+    // and totalFee must equal sess.feeCreate + (popcount(joinedMask)-1)*sess.feeJoin.
+    const sess = await this.getSession(sid);
+    const st = Number(sess.state);
+    if (st !== 2 && st !== 3) {
+      throw new Error(`settleSession precheck failed: session state ${st} does not allow settle (expected Active=2 or Pending=3, BadState)`);
+    }
+    const pool = BigInt(sess.playerPool);
+    if (toBigInt(settlement.prize, 'settlement.prize') !== pool) {
+      throw new Error(`settleSession precheck failed: settlement.prize ${settlement.prize} != session playerPool ${pool} (BadPrizePool)`);
+    }
+    let mask = BigInt(sess.joinedMask);
+    let pop = 0n;
+    while (mask > 0n) { if (mask & 1n) pop += 1n; mask >>= 1n; }
+    const joinedMinusOne = pop > 0n ? pop - 1n : 0n;
+    const expectedTotalFee = BigInt(sess.feeCreate) + joinedMinusOne * BigInt(sess.feeJoin);
+    if (toBigInt(settlement.totalFee, 'settlement.totalFee') !== expectedTotalFee) {
+      throw new Error(`settleSession precheck failed: settlement.totalFee ${settlement.totalFee} != expectedTotalFee ${expectedTotalFee} (BadFeeTotal)`);
+    }
     return this.send({ data: encodeSettleCalldata({ sid, settlement, sigs }), value: 0n, ...opts });
   }
 
@@ -523,11 +581,15 @@ export class EvmRelayer {
     descriptor,
     payload,
     stateRoot = null,
-    prize = 0n,
+    prize = undefined,
     feeCreate = EVM_FEE_CREATE,
     feeJoin = EVM_FEE_JOIN,
     rewardBudget = null,
     rewardScale = 1n,
+    playerPool = undefined,
+    expectedPlayerPool = undefined,
+    expectedTotalFee = undefined,
+    expectedChainTotalFee = undefined,
     validatorKeys = null,
     sigs = null,
     ...txOpts
@@ -541,6 +603,10 @@ export class EvmRelayer {
       feeJoin,
       rewardBudget,
       rewardScale,
+      playerPool,
+      expectedPlayerPool,
+      expectedTotalFee,
+      expectedChainTotalFee,
     });
     const chainId = await this.resolveChainId();
     let digest = null;
@@ -574,9 +640,9 @@ export class EvmRelayer {
     return this.send({ data: encodeResolveDisputeCalldata({ sid, uphold, settlement }), value: 0n, ...opts });
   }
 
-  /** Arbiter distribution for an AUDIT_FREEZE (Frozen) session. */
-  async resolveFrozenSession({ sid, rewards, prize = 0n, winner = 2 }, opts = {}) {
-    return this.send({ data: encodeResolveFrozenCalldata({ sid, rewards, prize, winner }), value: 0n, ...opts });
+  /** Arbiter distribution for an AUDIT_FREEZE (Frozen) session (winner = seat 0..7 or 255). */
+  async resolveFrozenSession({ sid, rewards, winner = 255 }, opts = {}) {
+    return this.send({ data: encodeResolveFrozenCalldata({ sid, rewards, winner }), value: 0n, ...opts });
   }
 
   async withdraw(opts = {}) {
@@ -608,6 +674,26 @@ export class EvmRelayer {
     return this.send({ data: encodeMintPointsCalldata(to, amount), value: 0n, ...opts });
   }
 
+  async setDisputeTimeout({ timeout } = {}, opts = {}) {
+    return this.send({ data: encodeSetDisputeTimeoutCalldata(timeout), value: 0n, ...opts });
+  }
+
+  async transferOwnership(next, opts = {}) {
+    return this.send({ data: encodeTransferOwnershipCalldata(next), value: 0n, ...opts });
+  }
+
+  async acceptOwnership(opts = {}) {
+    return this.send({ data: encodeAcceptOwnershipCalldata(), value: 0n, ...opts });
+  }
+
+  async expireFrozenSession({ sid } = {}, opts = {}) {
+    return this.send({ data: encodeExpireFrozenCalldata({ sid }), value: 0n, ...opts });
+  }
+
+  async expireDisputedSession({ sid, settlement }, opts = {}) {
+    return this.send({ data: encodeExpireDisputedCalldata({ sid, settlement }), value: 0n, ...opts });
+  }
+
   // ---- read-only helpers --------------------------------------------------
 
   async callView(data) {
@@ -617,6 +703,11 @@ export class EvmRelayer {
 
   async getEscrow(sid) {
     return decodeUintWord(await this.callView(encodeEscrowOfCalldata({ sid })));
+  }
+
+  /** Read-only getSession(sid) decoded into the 33-field Session object (used by settle precheck). */
+  async getSession(sid) {
+    return decodeSessionReturn(await this.callView(encodeGetSessionCalldata({ sid })));
   }
 
   async getCredit(address) {
@@ -666,5 +757,18 @@ export class EvmRelayer {
 
   async getSettleGrace() {
     return Number(decodeUintWord(await this.callView(encodeSettleGraceCalldata())));
+  }
+
+  async getPendingOwner() {
+    const word = String(await this.callView(encodePendingOwnerCalldata())).replace(/^0x/, '').padStart(64, '0');
+    return '0x' + word.slice(-40).toLowerCase();
+  }
+
+  async getDisputeTimeout() {
+    return Number(decodeUintWord(await this.callView(encodeDisputeTimeoutCalldata())));
+  }
+
+  async getMinDisputeTimeout() {
+    return Number(decodeUintWord(await this.callView(encodeMinDisputeTimeoutCalldata())));
   }
 }

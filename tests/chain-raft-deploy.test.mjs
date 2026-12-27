@@ -892,8 +892,10 @@ test('3-node Raft deployment over HTTP: transport, 421 auto redirect, backup CLI
         P2P_RAFT_STORAGE: 'file',
         P2P_RAFT_DATA_DIR: path.join(dir, `raft-try${attempt}`),
         P2P_RAFT_TICK_MS: '15',
-        P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
-        P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
+        // Generous election/heartbeat margins so a busy CI runner cannot force a mid-test
+        // re-election (which would legitimately reject an in-flight follower proxy write).
+        P2P_RAFT_ELECTION_TIMEOUT_MS: '600',
+        P2P_RAFT_HEARTBEAT_INTERVAL_MS: '80',
         P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
         P2P_RAFT_PROXY_TO_LEADER: '0',
         P2P_RAFT_RPC_TIMEOUT_MS: '1500',
@@ -1027,8 +1029,10 @@ test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and
           P2P_RAFT_STORAGE: 'file',
           P2P_RAFT_DATA_DIR: path.join(dir, `raft-try${attempt}`),
           P2P_RAFT_TICK_MS: '15',
-          P2P_RAFT_ELECTION_TIMEOUT_MS: '220',
-          P2P_RAFT_HEARTBEAT_INTERVAL_MS: '40',
+          // Generous election/heartbeat margins so a busy CI runner cannot force a mid-test
+          // re-election (which would legitimately reject an in-flight follower proxy write).
+          P2P_RAFT_ELECTION_TIMEOUT_MS: '600',
+          P2P_RAFT_HEARTBEAT_INTERVAL_MS: '80',
           P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
           P2P_RAFT_PROXY_TO_LEADER: '1',
           P2P_RAFT_RPC_TIMEOUT_MS: '1500',
@@ -1187,3 +1191,193 @@ test('3-node Raft deployment over HTTPS mTLS: CLI TLS env, proxy, backup CLI and
 function bannerPubkey(healths) {
   return healths[0].health.ledgerPubkey;
 }
+test('ledger CLI prints a usable ephemeral admin token only when generated and never logs an explicit token', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-admin-token-'));
+  const handles = [];
+  try {
+    const walHandle = startLedger({
+      P2P_LEDGER_MODE: 'wal',
+      P2P_LEDGER_HOST: '127.0.0.1',
+      P2P_LEDGER_PORT: '0',
+      P2P_LEDGER_ADMIN_TOKEN: '',
+      P2P_LEDGER_WAL: path.join(dir, 'gen.wal.jsonl'),
+    });
+    handles.push(walHandle);
+    const wb = await walHandle.banner;
+    assert.equal(wb.ok, true);
+    assert.equal(wb.mode, 'wal');
+    assert.equal(wb.adminTokenSet, false);
+    assert.equal(wb.adminTokenSource, 'generated-ephemeral');
+    assert.match(String(wb.adminToken || ''), /^[0-9a-f]{48}$/);
+    assert.equal(typeof wb.adminTokenNotice, 'string');
+    const walUrl = `http://127.0.0.1:${wb.port}`;
+    const denied = await requestJson(`${walUrl}/accounts`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pubkey: 'ab'.repeat(32), balance: '100' }),
+    });
+    assert.equal(denied.status, 403);
+    const allowed = await requestJson(`${walUrl}/accounts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ledger-admin-token': wb.adminToken },
+      body: JSON.stringify({ pubkey: 'ab'.repeat(32), balance: '100' }),
+    });
+    assert.equal(allowed.status, 201, `generated token authorizes admin writes: ${allowed.text}`);
+    await stopLedger(walHandle);
+
+    const explicit = 'explicit-admin-secret-9f8e7d6c5b4a';
+    const raftHandle = startLedger({
+      P2P_LEDGER_MODE: 'raft',
+      P2P_LEDGER_HOST: '127.0.0.1',
+      P2P_LEDGER_PORT: '0',
+      P2P_LEDGER_ADMIN_TOKEN: explicit,
+      P2P_RAFT_DATA_DIR: path.join(dir, 'raft-data'),
+      P2P_RAFT_PEERS: '',
+      P2P_RAFT_STORAGE: 'file',
+      P2P_RAFT_TICK_MS: '10',
+      P2P_RAFT_ELECTION_TIMEOUT_MS: '80',
+      P2P_RAFT_HEARTBEAT_INTERVAL_MS: '20',
+      P2P_RAFT_SNAPSHOT_INTERVAL_MS: '0',
+    });
+    handles.push(raftHandle);
+    const rb = await raftHandle.banner;
+    assert.equal(rb.ok, true);
+    assert.equal(rb.mode, 'raft');
+    assert.equal(rb.adminTokenSet, true);
+    assert.equal(rb.adminTokenSource, 'env');
+    assert.equal(rb.adminToken, undefined);
+    assert.ok(!JSON.stringify(rb).includes(explicit), 'explicit admin token never appears in startup logs');
+    await stopLedger(raftHandle);
+  } finally {
+    for (const h of handles) await stopLedger(h);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ledger CLI refuses non-loopback bind with generated ephemeral admin token before touching storage', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-nonloop-admin-'));
+  try {
+    const walPath = path.join(dir, 'sub', 'ledger.wal.jsonl');
+    const child = spawn(process.execPath, [LEDGER_SERVER], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        P2P_LEDGER_MODE: 'wal',
+        P2P_LEDGER_HOST: '0.0.0.0',
+        P2P_LEDGER_PORT: '0',
+        P2P_LEDGER_ADMIN_TOKEN: '',
+        P2P_LEDGER_WAL: walPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c.toString(); });
+    child.stderr.on('data', (c) => { stderr += c.toString(); });
+    let exitedEarly = true;
+    const code = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        exitedEarly = false;
+        try { child.kill('SIGKILL'); } catch {}
+      }, 3000);
+      child.once('exit', (c) => { clearTimeout(timer); resolve(c); });
+    });
+    assert.equal(exitedEarly, true, `must exit promptly instead of listening on 0.0.0.0 without explicit admin token; stdout=${stdout} stderr=${stderr}`);
+    assert.notEqual(code, 0, `must exit non-zero instead of listening without auth on 0.0.0.0; stdout=${stdout} stderr=${stderr}`);
+    assert.match(stderr, /non-loopback|P2P_LEDGER_ADMIN_TOKEN/);
+    assert.equal(fs.existsSync(walPath), false, 'refuses before creating WAL files');
+
+    const allowed = startLedger({
+      P2P_LEDGER_MODE: 'wal',
+      P2P_LEDGER_HOST: '0.0.0.0',
+      P2P_LEDGER_PORT: '0',
+      P2P_LEDGER_ADMIN_TOKEN: 'explicit-nonloop-token-123456',
+      P2P_LEDGER_WAL: path.join(dir, 'ok.wal.jsonl'),
+    });
+    try {
+      const b = await allowed.banner;
+      assert.equal(b.ok, true);
+      assert.equal(b.adminTokenSource, 'env');
+      assert.equal(b.adminToken, undefined);
+      const health = await requestJson(`http://127.0.0.1:${b.port}/health`);
+      assert.equal(health.status, 200);
+    } finally {
+      await stopLedger(allowed);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ledger CLI treats whitespace-only P2P_LEDGER_ADMIN_TOKEN as unset and issues usable ephemeral token', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-ws-token-'));
+  const h = startLedger({
+    P2P_LEDGER_MODE: 'wal', P2P_LEDGER_HOST: '127.0.0.1', P2P_LEDGER_PORT: '0',
+    P2P_LEDGER_ADMIN_TOKEN: '   ', P2P_LEDGER_WAL: path.join(dir, 'ws.wal.jsonl'),
+  });
+  try {
+    const b = await h.banner;
+    assert.equal(b.adminTokenSource, 'generated-ephemeral');
+    assert.equal(b.adminTokenSet, false);
+    assert.match(String(b.adminToken || ''), /^[0-9a-f]{48}$/);
+    const res = await requestJson(`http://127.0.0.1:${b.port}/accounts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ledger-admin-token': b.adminToken },
+      body: JSON.stringify({ pubkey: 'cd'.repeat(32), balance: '50' }),
+    });
+    assert.equal(res.status, 201, `generated token works: ${res.text}`);
+  } finally {
+    await stopLedger(h);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ledger CLI non-loopback mTLS exemption requires explicit CA when no explicit admin token', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-nonloop-mtls-'));
+  const baseEnv = {
+    ...process.env,
+    P2P_LEDGER_MODE: 'wal', P2P_LEDGER_HOST: '0.0.0.0', P2P_LEDGER_PORT: '0',
+    P2P_LEDGER_ADMIN_TOKEN: '',
+    P2P_LEDGER_TLS_CERT: tlsCertPath('peer-a'), P2P_LEDGER_TLS_KEY: tlsKeyPath('peer-a'),
+    P2P_LEDGER_TLS_REQUEST_CERT: 'true', P2P_LEDGER_TLS_REJECT_UNAUTHORIZED: 'true',
+    P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS: '',
+  };
+  const runBounded = (extraEnv) => new Promise((resolve, reject) => {
+    const walPath = path.join(dir, `wal-${Math.random().toString(16).slice(2)}.jsonl`);
+    const child = spawn(process.execPath, [LEDGER_SERVER], {
+      cwd: REPO_ROOT, env: { ...baseEnv, P2P_LEDGER_WAL: walPath, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    let exitedEarly = true;
+    child.stdout.on('data', (c) => { stdout += c.toString(); });
+    child.stderr.on('data', (c) => { stderr += c.toString(); });
+    const timer = setTimeout(() => { exitedEarly = false; try { child.kill('SIGKILL'); } catch {} }, 2000);
+    child.once('exit', (code) => { clearTimeout(timer); resolve({ code, exitedEarly, stdout, stderr, walPath }); });
+    child.once('error', reject);
+  });
+  try {
+    const noCa = await runBounded({ P2P_LEDGER_TLS_CA: '' });
+    assert.equal(noCa.exitedEarly, true, `server must exit on its own (not be killed after listening); stderr=${noCa.stderr}`);
+    assert.notEqual(noCa.code, 0, 'system-root CA (no explicit P2P_LEDGER_TLS_CA) must not qualify for non-loopback mTLS exemption');
+    assert.match(noCa.stderr, /non-loopback|P2P_LEDGER_TLS_CA|CA/);
+
+    const fpNoCa = await runBounded({ P2P_LEDGER_TLS_CA: '', P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS: tlsFingerprint('peer-d') });
+    assert.equal(fpNoCa.exitedEarly, true, 'fingerprints without explicit CA must also exit promptly instead of listening');
+    assert.notEqual(fpNoCa.code, 0);
+
+    const withCa = startLedger({
+      P2P_LEDGER_MODE: 'wal', P2P_LEDGER_HOST: '0.0.0.0', P2P_LEDGER_PORT: '0', P2P_LEDGER_ADMIN_TOKEN: '',
+      P2P_LEDGER_TLS_CERT: tlsCertPath('peer-a'), P2P_LEDGER_TLS_KEY: tlsKeyPath('peer-a'),
+      P2P_LEDGER_TLS_CA: TLS_CA_PATH, P2P_LEDGER_TLS_REQUEST_CERT: 'true', P2P_LEDGER_TLS_REJECT_UNAUTHORIZED: 'true',
+      P2P_LEDGER_TLS_ALLOWED_CLIENT_FINGERPRINTS: '',
+      P2P_LEDGER_WAL: path.join(dir, 'with-ca.wal.jsonl'),
+    });
+    try {
+      const b = await withCa.banner;
+      assert.equal(b.ok, true);
+      assert.equal(b.adminTokenSource, 'generated-ephemeral');
+    } finally {
+      await stopLedger(withCa);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

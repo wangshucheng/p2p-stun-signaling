@@ -1,11 +1,11 @@
 /**
  * EVM L2 settlement encoding — zero-dependency, browser & Node safe.
  *
- * Byte-for-byte mirror of contracts/PummelSettlement.sol (docs/evm-l2-settlement.md v3):
+ * Byte-for-byte mirror of contracts/PummelSettlement.sol (docs/evm-l2-settlement.md v4):
  *
  *   digest = keccak256(abi.encode(
  *     keccak256("PummelSettlement"),   // word 0   DOMAIN (bytes32)
- *     uint256(3),                      // word 1   VERSION
+ *     uint256(4),                      // word 1   VERSION
  *     block.chainid,                   // word 2   chainId
  *     address(this),                   // word 3   contract (20B left-padded to 32B)
  *     s                                // words 4..16  Settlement static tuple (13 words)
@@ -26,7 +26,7 @@ import { merkleRootFromNodes } from './state.js';
 // ---------------------------------------------------------------------------
 
 export const SETTLEMENT_DOMAIN = 'PummelSettlement';
-export const SETTLEMENT_VERSION = 3;
+export const SETTLEMENT_VERSION = 4;
 export const SETTLEMENT_WORD_COUNT = 17;
 export const SETTLEMENT_TUPLE_WORDS = 13;
 export const SETTLEMENT_TUPLE_TYPE =
@@ -36,6 +36,7 @@ export const SETTLE_SIGNATURE = `settle(bytes16,${SETTLEMENT_TUPLE_TYPE},bytes[]
 /** Room dev-chain escrow conventions (mirror src/chain/room-ledger.js). */
 export const EVM_FEE_CREATE = 10n;
 export const EVM_FEE_JOIN = 5n;
+export const EVM_STAKE_PER_PLAYER = 25n;
 export const EVM_REWARD_EPOCHS = 120n;
 
 const ZERO32 = zeroBytes(32);
@@ -307,11 +308,17 @@ export function computeHeaderRoot(headers) {
  * @param {object} args.settlement  JSON settlement payload from buildSettlementPayload()
  * @param {object} [args.node]      miner node; node.tipStateRoot supplies stateRoot when `stateRoot` is omitted
  * @param {string|Uint8Array} [args.stateRoot] explicit stateRoot override (32 bytes / 64 hex)
- * @param {bigint|number|string} [args.prize=0n] prize for a normal settlement (winner 0|1)
+ * @param {bigint|number|string} [args.prize] legacy fallback pool when no pool source is supplied; if a pool
+ *   source IS present an explicitly supplied `prize` must equal it (otherwise throws)
+ * @param {bigint|number|string} [args.playerPool] player pool (== humanCount * stakePerPlayer); cross-checked
+ *   for equality against `expectedPlayerPool`, `descriptor.playerPool` and `humanCount*stakePerPlayer`
+ * @param {bigint|number|string} [args.expectedPlayerPool] expected on-chain session playerPool (alias pool source)
  * @param {bigint|number|string} [args.feeCreate=10n] must match the session opened on-chain
  * @param {bigint|number|string} [args.feeJoin=5n]    must match the session opened on-chain
+ * @param {bigint|number|string} [args.expectedTotalFee] EVM platform fee (feeCreate + (humanCount-1)*feeJoin)
+ * @param {bigint|number|string} [args.expectedChainTotalFee] expected decoded EndBlock totalFee (chain-ledger fee)
  * @param {bigint|number|string|null} [args.rewardBudget=null] defaults to rewardPerEpoch * 120 * rewardScale
- * @param {bigint|number|string} [args.rewardScale=1n] multiplier applied to reward amounts, prize and the
+ * @param {bigint|number|string} [args.rewardScale=1n] multiplier applied to reward amounts, playerPool and the
  *   default rewardBudget (points-escrow mode: default 1n keeps 1 ledger point == 1 on-chain point)
  *
  * @returns {{
@@ -325,11 +332,15 @@ export function buildEvmSettlement({
   settlement,
   node = null,
   stateRoot = null,
-  prize = 0n,
+  prize = undefined,
   feeCreate = EVM_FEE_CREATE,
   feeJoin = EVM_FEE_JOIN,
   rewardBudget = null,
   rewardScale = 1n,
+  playerPool = undefined,
+  expectedPlayerPool = undefined,
+  expectedTotalFee = undefined,
+  expectedChainTotalFee = undefined,
 } = {}) {
   if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
   if (typeof descriptor.sessionIdHex !== 'string') throw new TypeError('descriptor.sessionIdHex is required');
@@ -390,10 +401,27 @@ export function buildEvmSettlement({
       : 0) * EVM_REWARD_EPOCHS * scale;
   if (rewardSum > budget) throw new RangeError('settlement rewards exceed rewardBudget (would overdraw escrow)');
 
-  const totalFee = decoded.totalFee;
-  const expectedFee = toBigIntUint(feeCreate, 128, 'feeCreate') + toBigIntUint(feeJoin, 128, 'feeJoin');
-  if (totalFee !== expectedFee) {
-    throw new Error(`EndBlock totalFee ${totalFee} != feeCreate + feeJoin (${expectedFee})`);
+  const hasExpectedTotalFee = expectedTotalFee !== undefined && expectedTotalFee !== null;
+  const descriptorTotalFee = descriptor.totalFee !== undefined && descriptor.totalFee !== null
+    ? descriptor.totalFee
+    : null;
+  let totalFeeOut;
+  if (hasExpectedTotalFee) {
+    totalFeeOut = toBigIntUint(expectedTotalFee, 128, 'expectedTotalFee');
+  } else if (descriptorTotalFee !== null) {
+    totalFeeOut = toBigIntUint(descriptorTotalFee, 128, 'descriptor.totalFee');
+  } else {
+    totalFeeOut = decoded.totalFee;
+    const expectedFee = toBigIntUint(feeCreate, 128, 'feeCreate') + toBigIntUint(feeJoin, 128, 'feeJoin');
+    if (totalFeeOut !== expectedFee) {
+      throw new Error(`EndBlock totalFee ${totalFeeOut} != feeCreate + feeJoin (${expectedFee})`);
+    }
+  }
+  if (expectedChainTotalFee !== undefined && expectedChainTotalFee !== null) {
+    const expectedChainFee = toBigIntUint(expectedChainTotalFee, 128, 'expectedChainTotalFee');
+    if (decoded.totalFee !== expectedChainFee) {
+      throw new Error(`EndBlock totalFee mismatch: ${decoded.totalFee} != expectedChainTotalFee (${expectedChainFee})`);
+    }
   }
 
   const result = decoded.result;
@@ -402,22 +430,61 @@ export function buildEvmSettlement({
   }
 
   let winnerOut;
-  let prizeOut;
-  if (result === 0) {
+  if (decoded.outcomeCommit === true) {
+    const seat = Number(decoded.winnerSeat);
+    if (result === 0) {
+      if (!Number.isInteger(seat) || seat < 0 || seat > 7) {
+        throw new Error('EndBlock winnerSeat must be 0..7 for normal result');
+      }
+      winnerOut = seat;
+    } else {
+      if (seat !== 255) throw new Error('EndBlock winnerSeat must be 255 for non-normal result');
+      winnerOut = 255;
+    }
+    if (settlement.winner !== undefined && settlement.winner !== null) {
+      const sw = Number(settlement.winner);
+      if (!Number.isInteger(sw) || sw !== winnerOut) {
+        throw new Error('settlement winner mismatch with EndBlock winnerSeat');
+      }
+    }
+  } else if (result === 0) {
     const w = settlement.winner === null || settlement.winner === undefined ? null : Number(settlement.winner);
-    if (w !== 0 && w !== 1 && w !== 2) {
-      throw new Error('normal settlement requires winner to be 0, 1 or 2');
+    if (w !== 0 && w !== 1) {
+      throw new Error('normal settlement requires legacy winner 0 or 1');
     }
     winnerOut = w;
-    prizeOut = toBigIntUint(prize, 128, 'prize') * scale;
-    if (prizeOut >= (1n << 128n)) throw new RangeError('prize overflows uint128');
-    if (prizeOut > 0n && winnerOut >= 2) throw new Error('prize > 0 requires winner 0 or 1');
   } else {
-    // result 1 (audit-freeze) and 2 (draw): no winner, no prize on-chain (audit-freeze is
-    // distributed by the arbiter via resolveFrozen; draw refunds the prize to host).
-    winnerOut = 2;
-    prizeOut = 0n;
+    // Legacy 95B Duel EndBlock: v4 uses 255 for draw/audit-freeze (never legacy 2).
+    winnerOut = 255;
   }
+
+  let prizeOut;
+  const poolSources = [];
+  if (playerPool !== undefined && playerPool !== null) poolSources.push(['playerPool', toBigIntUint(playerPool, 128, 'playerPool')]);
+  if (expectedPlayerPool !== undefined && expectedPlayerPool !== null) poolSources.push(['expectedPlayerPool', toBigIntUint(expectedPlayerPool, 128, 'expectedPlayerPool')]);
+  if (descriptor.playerPool !== undefined && descriptor.playerPool !== null) poolSources.push(['descriptor.playerPool', toBigIntUint(descriptor.playerPool, 128, 'descriptor.playerPool')]);
+  if (descriptor.humanCount !== undefined && descriptor.humanCount !== null
+    && descriptor.stakePerPlayer !== undefined && descriptor.stakePerPlayer !== null) {
+    const hc = Number(descriptor.humanCount);
+    if (!Number.isInteger(hc) || hc < 1 || hc > 8) throw new RangeError('descriptor.humanCount must be an integer in 1..8');
+    const stake = toBigIntUint(descriptor.stakePerPlayer, 128, 'descriptor.stakePerPlayer');
+    poolSources.push(['descriptor.humanCount*stakePerPlayer', BigInt(hc) * stake]);
+  }
+
+  if (poolSources.length > 0) {
+    const poolRaw = poolSources[0][1];
+    for (const [label, val] of poolSources) {
+      if (val !== poolRaw) throw new Error(`playerPool mismatch: ${label} (${val}) != expected playerPool (${poolRaw})`);
+    }
+    if (prize !== undefined && prize !== null) {
+      const explicitPrize = toBigIntUint(prize, 128, 'prize');
+      if (explicitPrize !== poolRaw) throw new Error(`prize ${explicitPrize} does not match expected playerPool ${poolRaw}`);
+    }
+    prizeOut = poolRaw * scale;
+  } else {
+    prizeOut = toBigIntUint(prize === undefined || prize === null ? 0n : prize, 128, 'prize') * scale;
+  }
+  if (prizeOut >= (1n << 128n)) throw new RangeError('playerPool overflows uint128');
 
   return {
     sessionId: bytesToHex(sidBytes),
@@ -427,7 +494,7 @@ export function buildEvmSettlement({
     headerRoot: bytesToHex(headerRootBytes),
     rewards,
     prize: prizeOut,
-    totalFee,
+    totalFee: totalFeeOut,
     winner: winnerOut,
     result,
   };

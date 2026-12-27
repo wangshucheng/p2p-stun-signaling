@@ -1,7 +1,11 @@
 export const WORLD = { w: 800, h: 450 };
 
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-export const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+export const dist = (ax, ay, bx, by) => {
+  const dx = ax - bx;
+  const dy = ay - by;
+  return Math.sqrt(dx * dx + dy * dy);
+};
 
 export function blankInput() {
   return { left: false, right: false, up: false, down: false, action: false };

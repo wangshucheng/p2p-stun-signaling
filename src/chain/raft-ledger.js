@@ -94,7 +94,7 @@ export const RAFT_LEDGER_WRITE_METHODS = Object.freeze({
   finalizeArbitration: 1,
   cancelArbitration: 1,
   expireSessions: 0,
-  settleSession: -1,
+  settleSession: 1,
 });
 
 function prepareWriteArgs(method, args, now) {

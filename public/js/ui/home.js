@@ -4,6 +4,8 @@ import { LocalSession } from '../game/local-session.js';
 import { SCHEME_LABELS } from '../game/input.js';
 import { BOARD_IDS } from '/shared/constants.js';
 import { describeLadderRules } from '/shared/ladder.js';
+import { chainPartyDefaultEnabled } from '../game/chain-party-gate.js';
+import { buildChainPartySessionOptions } from '../game/chain-party-options.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 
@@ -312,8 +314,40 @@ export async function loadLadder(app, box) {
   staggerIn(box, '.ladder-row', { step: 30, max: 300 });
 }
 
-export function launchLocal(app) {
+export async function launchLocal(app) {
   app._teardownSession();
+  const cfg = app.localCfg;
+  if (cfg && chainPartyDefaultEnabled()) {
+    let mod = null;
+    try {
+      mod = await import('../game/chain-party-session.js');
+    } catch (err) {
+      app.toast('链对局模块加载失败：' + (err && err.message ? err.message : err));
+      return;
+    }
+    if (app.localCfg !== cfg) return;
+    if (mod.shouldUseChainParty()) {
+      try {
+        const session = new mod.ChainPartySession(buildChainPartySessionOptions({
+          mode: 'local',
+          localCfg: cfg,
+          getInput: (scheme) => app.input.inputFor(scheme),
+          api: app.api,
+        }));
+        app._attachSession(session);
+        app.showParty(session);
+      } catch (err) {
+        app.toast('本地链对局启动失败：' + (err && err.message ? err.message : err));
+        return;
+      }
+      if (cfg.humans.length > 1) {
+        app.toast('本地键位：' + cfg.humans.map((name, i) => `P${i + 1} ${name}：${SCHEME_LABELS[i]}`).join(' ｜ '));
+      } else {
+        app.toast('操作：' + SCHEME_LABELS[0]);
+      }
+      return;
+    }
+  }
   const session = new LocalSession({
     ...app.localCfg,
     getInput: (scheme) => app.input.inputFor(scheme),

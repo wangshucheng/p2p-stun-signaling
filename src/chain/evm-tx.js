@@ -91,19 +91,24 @@ function encodeBytesArray(items) {
 // ---------------------------------------------------------------------------
 
 export const FUNCTION_SIGNATURES = Object.freeze({
-  open: 'open(bytes16,bytes32,bytes32,address,uint32,uint128,uint128,uint128,uint128)',
+  open: 'open(bytes16,address[8],uint128,uint128,uint128,uint128,uint32,bytes32,bytes32)',
   join: 'join(bytes16)',
   settle: `settle(bytes16,${SETTLEMENT_TUPLE_TYPE},bytes[])`,
   challenge: 'challenge(bytes16,bytes32)',
   expire: 'expire(bytes16)',
   withdraw: 'withdraw()',
   resolveDispute: `resolveDispute(bytes16,bool,${SETTLEMENT_TUPLE_TYPE})`,
-  resolveFrozen: 'resolveFrozen(bytes16,uint128[4],uint128,uint8)',
+  resolveFrozen: 'resolveFrozen(bytes16,uint128[4],uint8)',
   setValidators: 'setValidators(address[4])',
   setTreasury: 'setTreasury(address)',
   setArbiter: 'setArbiter(address)',
   setChallengeConfig: 'setChallengeConfig(uint32,uint256)',
   setSettleGrace: 'setSettleGrace(uint32)',
+  setDisputeTimeout: 'setDisputeTimeout(uint32)',
+  transferOwnership: 'transferOwnership(address)',
+  acceptOwnership: 'acceptOwnership()',
+  expireFrozen: 'expireFrozen(bytes16)',
+  expireDisputed: `expireDisputed(bytes16,${SETTLEMENT_TUPLE_TYPE})`,
   mintPoints: 'mintPoints(address,uint256)',
   // read-only views
   escrowOf: 'escrowOf(bytes16)',
@@ -119,35 +124,43 @@ export const FUNCTION_SIGNATURES = Object.freeze({
   challengeWindow: 'challengeWindow()',
   challengeBond: 'challengeBond()',
   settleGrace: 'settleGrace()',
+  pendingOwner: 'pendingOwner()',
+  disputeTimeout: 'disputeTimeout()',
+  MIN_DISPUTE_TIMEOUT: 'MIN_DISPUTE_TIMEOUT()',
 });
 
 export const SELECTORS = Object.freeze(Object.fromEntries(
   Object.entries(FUNCTION_SIGNATURES).map(([name, sig]) => [name, functionSelectorHex(sig)]),
 ));
 
-/** open(bytes16 sid, bytes32 rulesHash, bytes32 genesisHash, address player1, uint32 deadline, uint128 rewardBudget, uint128 prize, uint128 feeCreate, uint128 feeJoin) */
+/** open(bytes16 sid, address[8] seatWallets, uint128 rewardBudget, uint128 stakePerPlayer,
+ *  uint128 feeCreate, uint128 feeJoin, uint32 deadline, bytes32 rulesHash, bytes32 genesisHash)
+ *  Fully static ABI: 1 + 8 + 4 + 1 + 1 + 1 = 16 words, 4 + 512 = 516 bytes. */
 export function encodeOpenCalldata({
   sid,
-  rulesHash,
-  genesisHash,
-  player1,
-  deadline,
+  seatWallets,
   rewardBudget,
-  prize = 0n,
+  stakePerPlayer,
   feeCreate,
   feeJoin,
+  deadline,
+  rulesHash,
+  genesisHash,
 }) {
+  if (!Array.isArray(seatWallets) || seatWallets.length !== 8) {
+    throw new RangeError('seatWallets must be an array of 8 addresses');
+  }
   return concatBytes(
     functionSelector(FUNCTION_SIGNATURES.open),
     rightPad32(fixedBytes(sid, 16, 'sid')),
-    fixedBytes(rulesHash, 32, 'rulesHash'),
-    fixedBytes(genesisHash, 32, 'genesisHash'),
-    addressWord(player1),
-    word(toUint(deadline, 'deadline', 32)),
+    ...seatWallets.map((w, i) => addressWord(w)),
     word(toUint(rewardBudget, 'rewardBudget', 128)),
-    word(toUint(prize, 'prize', 128)),
+    word(toUint(stakePerPlayer, 'stakePerPlayer', 128)),
     word(toUint(feeCreate, 'feeCreate', 128)),
     word(toUint(feeJoin, 'feeJoin', 128)),
+    word(toUint(deadline, 'deadline', 32)),
+    fixedBytes(rulesHash, 32, 'rulesHash'),
+    fixedBytes(genesisHash, 32, 'genesisHash'),
   );
 }
 
@@ -194,6 +207,31 @@ export function encodeWithdrawCalldata() {
   return functionSelector(FUNCTION_SIGNATURES.withdraw);
 }
 
+export function encodeExpireFrozenCalldata({ sid }) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.expireFrozen), rightPad32(fixedBytes(sid, 16, 'sid')));
+}
+
+/** expireDisputed(bytes16 sid, Settlement s) — inline static tuple (4 + 32 + 13*32 = 452 bytes). */
+export function encodeExpireDisputedCalldata({ sid, settlement }) {
+  return concatBytes(
+    functionSelector(FUNCTION_SIGNATURES.expireDisputed),
+    rightPad32(fixedBytes(sid, 16, 'sid')),
+    encodeSettlement(settlement),
+  );
+}
+
+export function encodeTransferOwnershipCalldata(address) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.transferOwnership), addressWord(address));
+}
+
+export function encodeAcceptOwnershipCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.acceptOwnership);
+}
+
+export function encodeSetDisputeTimeoutCalldata(timeout) {
+  return concatBytes(functionSelector(FUNCTION_SIGNATURES.setDisputeTimeout), word(toUint(timeout, 'timeout', 32)));
+}
+
 /**
  * resolveDispute(bytes16 sid, bool uphold, Settlement s) — arbiter only.
  * The Settlement tuple is static → encoded inline (no offset word): 4 + 32 + 32 + 416 = 484 bytes.
@@ -210,19 +248,20 @@ export function encodeResolveDisputeCalldata({ sid, uphold, settlement }) {
 }
 
 /**
- * resolveFrozen(bytes16 sid, uint128[4] rewards, uint128 prize, uint8 winner) — arbiter only,
- * distributes an AUDIT_FREEZE (result == 1) session. Defaults mirror buildEvmSettlement: winner=2, prize=0.
+ * resolveFrozen(bytes16 sid, uint128[4] rewards, uint8 winner) — arbiter only,
+ * distributes an AUDIT_FREEZE (result == 1) session. The prize pool is always the stored
+ * sess.playerPool; winner is a seat 0..7 or 255 (refund every joined seat). 4 + 6*32 = 196 bytes.
  */
-export function encodeResolveFrozenCalldata({ sid, rewards, prize = 0n, winner = 2 }) {
+export function encodeResolveFrozenCalldata({ sid, rewards, winner = 255 }) {
   if (!Array.isArray(rewards) || rewards.length !== 4) {
     throw new RangeError('rewards must be an array of 4 uint128 values');
   }
+  const winnerN = toUint(winner, 'winner', 8);
   return concatBytes(
     functionSelector(FUNCTION_SIGNATURES.resolveFrozen),
     rightPad32(fixedBytes(sid, 16, 'sid')),
     ...rewards.map((r, i) => word(toUint(r, `rewards[${i}]`, 128))),
-    word(toUint(prize, 'prize', 128)),
-    word(toUint(winner, 'winner', 8)),
+    word(winnerN),
   );
 }
 
@@ -274,6 +313,70 @@ export function encodeGetSessionCalldata({ sid }) {
   return concatBytes(functionSelector(FUNCTION_SIGNATURES.getSession), rightPad32(fixedBytes(sid, 16, 'sid')));
 }
 
+/** Parse a 32-byte big-endian word at word index `i`. */
+function readWordBigInt(bytes, i) {
+  let n = 0n;
+  const base = i * 32;
+  for (let j = 0; j < 32; j += 1) n = (n << 8n) | BigInt(bytes[base + j]);
+  return n;
+}
+
+/**
+ * Decode the static Session tuple returned by getSession(bytes16).
+ * Supports the raw 33-word (1056-byte) static tuple and the outer-offset form
+ * (1088 bytes with the leading word equal to 32). Addresses/bytes fields are lowercase
+ * 0x-hex strings; BigInt fields are amounts/masks/bond; Number fields are the 10 small ints.
+ */
+export function decodeSessionReturn(raw) {
+  let bytes;
+  if (raw instanceof Uint8Array) bytes = raw;
+  else if (typeof raw === 'string') bytes = hexToBytes(raw);
+  else throw new TypeError('raw must be a 0x hex string or Uint8Array');
+
+  if (bytes.length === 1088) {
+    const outer = readWordBigInt(bytes, 0);
+    if (outer !== 32n) throw new RangeError('getSession return length 1088 requires leading offset 32');
+    bytes = bytes.slice(32);
+  }
+  if (bytes.length !== 33 * 32) {
+    throw new RangeError(`getSession return must be 33 ABI words (1056 bytes), got ${bytes.length} bytes`);
+  }
+  const wordBytes = (i) => bytes.slice(i * 32, (i + 1) * 32);
+  const wordHex = (i) => '0x' + bytesToHex(wordBytes(i));
+  const addressAt = (i) => '0x' + bytesToHex(wordBytes(i).slice(12));
+  const uintAt = (i) => readWordBigInt(bytes, i);
+  const numAt = (i) => Number(uintAt(i));
+
+  return {
+    host: addressAt(0),
+    seatWallets: [1, 2, 3, 4, 5, 6, 7, 8].map(addressAt),
+    joinedMask: uintAt(9),
+    nonzeroMask: uintAt(10),
+    rewardBudget: uintAt(11),
+    stakePerPlayer: uintAt(12),
+    playerPool: uintAt(13),
+    feeCreate: uintAt(14),
+    feeJoin: uintAt(15),
+    rulesHash: wordHex(16),
+    genesisHash: wordHex(17),
+    deadline: numAt(18),
+    challengeWindowSnap: numAt(19),
+    settleGraceSnap: numAt(20),
+    valEpoch: numAt(21),
+    state: numAt(22),
+    pendingAt: numAt(23),
+    pendingDigest: wordHex(24),
+    pendingValidSigs: numAt(25),
+    challenger: addressAt(26),
+    bond: uintAt(27),
+    challengeBondSnap: uintAt(28),
+    evidenceHash: wordHex(29),
+    disputeTimeoutSnap: numAt(30),
+    disputedAt: numAt(31),
+    frozenAt: numAt(32),
+  };
+}
+
 export function encodeCreditCalldata(address) {
   return concatBytes(functionSelector(FUNCTION_SIGNATURES.credit), addressWord(address));
 }
@@ -320,6 +423,18 @@ export function encodeChallengeBondCalldata() {
 
 export function encodeSettleGraceCalldata() {
   return functionSelector(FUNCTION_SIGNATURES.settleGrace);
+}
+
+export function encodePendingOwnerCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.pendingOwner);
+}
+
+export function encodeDisputeTimeoutCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.disputeTimeout);
+}
+
+export function encodeMinDisputeTimeoutCalldata() {
+  return functionSelector(FUNCTION_SIGNATURES.MIN_DISPUTE_TIMEOUT);
 }
 
 // ---------------------------------------------------------------------------

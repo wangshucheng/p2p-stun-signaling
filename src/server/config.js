@@ -49,11 +49,50 @@ function unionList(base, extra) {
   return out;
 }
 
+export const DEFAULT_CHAIN_BANK_CONFIG = Object.freeze({
+  enabled: true,
+  walFile: 'data/chain-bank.wal.jsonl',
+  treasuryKeyFile: 'data/chain-bank-treasury.json',
+  initialTreasuryBalance: 100000000,
+  welcomeGrant: 10000,
+  faucetDaily: 500,
+  stakePerPlayer: 50,
+  feeCreate: 10,
+  rewardPerEpoch: 2,
+  rebindCooldownMs: 60000,
+  pendingTtlMs: 120000,
+  activeTtlMs: 7200000,
+  maxSettleBodyBytes: 8388608,
+  maxSyncBodyBytes: 2097152,
+  continueMinIdleMs: 15000,
+});
+
+export const DEFAULT_CHAIN_BANK_RATE_LIMIT = Object.freeze({ capacity: 120, refillPerSec: 2 });
+export const DEFAULT_PATH_METRICS_RATE_LIMIT = Object.freeze({ capacity: 120, refillPerSec: 1 });
+
+/** Default NAT traversal path metrics config (docs/nat-traversal-flow.md §7); disabled by default. */
+export const DEFAULT_PATH_METRICS_CONFIG = Object.freeze({ path: Object.freeze({ enabled: false }) });
+
+/** Default NAT traversal path policy (docs/nat-traversal-flow.md); served by GET /api/ice. */
+export const DEFAULT_ICE_PATH_POLICY = Object.freeze({
+  gatherBudgetMs: 3000,
+  directProbeMs: 6000,
+  turnProbeMs: 5000,
+  restartProbeMs: 8000,
+  reprobeBaseMs: 30000,
+  reprobeMaxMs: 300000,
+  relayOnlyAfterFailures: 2,
+  minStableOpenMs: 2000,
+  credentialRefreshMarginMs: 600000,
+});
+
 /** Apply P2P_* environment variable overrides to a raw config object (mutates a copy). */
 export function applyEnv(cfg, env) {
   const out = structuredClone(cfg);
   const has = (k) => env[k] !== undefined && env[k] !== '';
   const num = (k, set, opts) => { if (has(k)) set(toInt(env[k], k, opts)); };
+  out.chainBank = deepMerge(DEFAULT_CHAIN_BANK_CONFIG, out.chainBank || {});
+  out.metrics = deepMerge(DEFAULT_PATH_METRICS_CONFIG, out.metrics || {});
 
   if (has('P2P_HOST')) out.server.host = String(env.P2P_HOST);
   num('P2P_PORT', (v) => { out.server.port = v; }, { min: 0, max: 65535 });
@@ -74,6 +113,12 @@ export function applyEnv(cfg, env) {
   if (has('P2P_TURN_USERNAME')) out.ice.turn.staticUsername = String(env.P2P_TURN_USERNAME);
   if (has('P2P_TURN_CREDENTIAL')) out.ice.turn.staticCredential = String(env.P2P_TURN_CREDENTIAL);
   num('P2P_TURN_TTL_SEC', (v) => { out.ice.turn.ttlSec = v; }, { min: 60, max: 86400 });
+  if (has('P2P_ICE_PATH_POLICY')) {
+    let parsed;
+    try { parsed = JSON.parse(String(env.P2P_ICE_PATH_POLICY)); } catch { throw new Error('config: P2P_ICE_PATH_POLICY must be valid JSON'); }
+    if (!isPlainObject(parsed)) throw new Error('config: P2P_ICE_PATH_POLICY must be a JSON object');
+    out.ice.pathPolicy = deepMerge(out.ice.pathPolicy || DEFAULT_ICE_PATH_POLICY, parsed);
+  }
   if (has('P2P_RATE_LIMIT')) out.rateLimit.enabled = toBool(env.P2P_RATE_LIMIT);
   num('P2P_MAX_PEERS', (v) => { out.limits.maxPeersPerRoom = v; out.limits.defaultMaxPeers = Math.min(out.limits.defaultMaxPeers, v); }, { min: 2, max: 8 });
   num('P2P_MAX_ROOMS', (v) => { out.limits.maxRooms = v; }, { min: 1, max: 100000 });
@@ -94,7 +139,15 @@ export function applyEnv(cfg, env) {
   num('P2P_LADDER_DAILY_POINT_CAP', (v) => { out.ladder.dailyPointCap = v; }, { min: 0, max: 1000000 });
   num('P2P_LADDER_MIN_MATCH_MS', (v) => { out.ladder.minMatchMs = v; }, { min: 0, max: 3600000 });
   if (has('P2P_IDENTITY_FILE')) out.identity.file = String(env.P2P_IDENTITY_FILE);
-  num('P2P_STUN_PORT', (v) => { out.stun.port = v; }, { min: 0, max: 65535 });
+  if (has('P2P_CHAIN_BANK')) out.chainBank.enabled = toBool(env.P2P_CHAIN_BANK);
+  if (has('P2P_PATH_METRICS')) out.metrics.path.enabled = toBool(env.P2P_PATH_METRICS);
+  if (has('P2P_CHAIN_BANK_WAL')) out.chainBank.walFile = String(env.P2P_CHAIN_BANK_WAL);
+  num('P2P_CHAIN_STAKE_PER_PLAYER', (v) => { out.chainBank.stakePerPlayer = v; }, { min: 1, max: 100000 });
+  num('P2P_CHAIN_FEE_CREATE', (v) => { out.chainBank.feeCreate = v; }, { min: 0, max: 100000 });
+  num('P2P_CHAIN_REWARD_PER_EPOCH', (v) => { out.chainBank.rewardPerEpoch = v; }, { min: 0, max: 1000 });
+  num('P2P_CHAIN_FAUCET_DAILY', (v) => { out.chainBank.faucetDaily = v; }, { min: 0, max: 1000000000 });
+  num('P2P_CHAIN_WELCOME_GRANT', (v) => { out.chainBank.welcomeGrant = v; }, { min: 0, max: 1000000000 });
+  if (has('P2P_STUN_PORT')) out.stun.port = toInt(env.P2P_STUN_PORT, 'P2P_STUN_PORT', { min: 0, max: 65535 });
   if (has('P2P_STUN_HOST')) out.stun.host = String(env.P2P_STUN_HOST);
   num('P2P_STUN_FAMILY', (v) => { out.stun.family = v === 6 ? 6 : 4; }, { min: 4, max: 6 });
   num('P2P_STUN_RATE', (v) => { out.stun.maxPerSecPerIp = v; }, { min: 0, max: 100000 });
@@ -103,6 +156,25 @@ export function applyEnv(cfg, env) {
 
 export function validateConfig(cfg) {
   const fail = (m) => { throw new Error('config: ' + m); };
+  cfg.chainBank = deepMerge(DEFAULT_CHAIN_BANK_CONFIG, cfg.chainBank || {});
+  cfg.metrics = deepMerge(DEFAULT_PATH_METRICS_CONFIG, cfg.metrics || {});
+  if (typeof cfg.metrics.path.enabled !== 'boolean') fail('metrics.path.enabled must be a boolean');
+  const cb = cfg.chainBank;
+  if (typeof cb.enabled !== 'boolean') fail('chainBank.enabled must be a boolean');
+  if (typeof cb.walFile !== 'string' || !cb.walFile) fail('chainBank.walFile must be a non-empty string');
+  if (typeof cb.treasuryKeyFile !== 'string' || !cb.treasuryKeyFile) fail('chainBank.treasuryKeyFile must be a non-empty string');
+  toInt(cb.initialTreasuryBalance, 'chainBank.initialTreasuryBalance', { min: 0, max: Number.MAX_SAFE_INTEGER });
+  toInt(cb.welcomeGrant, 'chainBank.welcomeGrant', { min: 0, max: 1000000000000 });
+  toInt(cb.faucetDaily, 'chainBank.faucetDaily', { min: 0, max: 1000000000000 });
+  toInt(cb.stakePerPlayer, 'chainBank.stakePerPlayer', { min: 1, max: 100000 });
+  toInt(cb.feeCreate, 'chainBank.feeCreate', { min: 0, max: 100000 });
+  toInt(cb.rewardPerEpoch, 'chainBank.rewardPerEpoch', { min: 0, max: 1000 });
+  toInt(cb.rebindCooldownMs, 'chainBank.rebindCooldownMs', { min: 1, max: 86400000 });
+  toInt(cb.pendingTtlMs, 'chainBank.pendingTtlMs', { min: 1, max: 86400000 });
+  toInt(cb.activeTtlMs, 'chainBank.activeTtlMs', { min: 1, max: 864000000 });
+  toInt(cb.continueMinIdleMs, 'chainBank.continueMinIdleMs', { min: 1, max: 86400000 });
+  toInt(cb.maxSettleBodyBytes, 'chainBank.maxSettleBodyBytes', { min: 65536, max: 33554432 });
+  toInt(cb.maxSyncBodyBytes, 'chainBank.maxSyncBodyBytes', { min: 65536, max: 33554432 });
   const s = cfg.server;
   if (!s || typeof s !== 'object') fail('server section missing');
   if (typeof s.secret !== 'string') fail('server.secret must be a string');
@@ -129,7 +201,9 @@ export function validateConfig(cfg) {
   toInt(l.sweepIntervalMs, 'limits.sweepIntervalMs', { min: 500, max: 600000 });
   toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
   if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
-  for (const name of ['ip', 'identity', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder']) {
+  if (!cfg.rateLimit.chainBank) cfg.rateLimit.chainBank = { ...DEFAULT_CHAIN_BANK_RATE_LIMIT };
+  if (!cfg.rateLimit.pathMetrics) cfg.rateLimit.pathMetrics = { ...DEFAULT_PATH_METRICS_RATE_LIMIT };
+  for (const name of ['ip', 'identity', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder', 'chainBank', 'pathMetrics']) {
     const b = cfg.rateLimit[name];
     if (!b) fail(`rateLimit.${name} missing`);
     toInt(b.capacity, `rateLimit.${name}.capacity`, { min: 1 });
@@ -150,6 +224,17 @@ export function validateConfig(cfg) {
   toInt(idn.maxIdentities, 'identity.maxIdentities', { min: 1, max: 1000000 });
   if (!cfg.ice || !Array.isArray(cfg.ice.stunUrls)) fail('ice.stunUrls must be an array');
   if (!cfg.ice.turn || !Array.isArray(cfg.ice.turn.urls)) fail('ice.turn.urls must be an array');
+  cfg.ice.pathPolicy = deepMerge(DEFAULT_ICE_PATH_POLICY, cfg.ice.pathPolicy || {});
+  const pp = cfg.ice.pathPolicy;
+  toInt(pp.gatherBudgetMs, 'ice.pathPolicy.gatherBudgetMs', { min: 500, max: 10000 });
+  toInt(pp.directProbeMs, 'ice.pathPolicy.directProbeMs', { min: 2000, max: 15000 });
+  toInt(pp.turnProbeMs, 'ice.pathPolicy.turnProbeMs', { min: 2000, max: 15000 });
+  toInt(pp.restartProbeMs, 'ice.pathPolicy.restartProbeMs', { min: 2000, max: 15000 });
+  toInt(pp.reprobeBaseMs, 'ice.pathPolicy.reprobeBaseMs', { min: 1000, max: 600000 });
+  toInt(pp.reprobeMaxMs, 'ice.pathPolicy.reprobeMaxMs', { min: pp.reprobeBaseMs, max: 3600000 });
+  toInt(pp.relayOnlyAfterFailures, 'ice.pathPolicy.relayOnlyAfterFailures', { min: 1, max: 10 });
+  toInt(pp.minStableOpenMs, 'ice.pathPolicy.minStableOpenMs', { min: 0, max: 10000 });
+  toInt(pp.credentialRefreshMarginMs, 'ice.pathPolicy.credentialRefreshMarginMs', { min: 0, max: 86400000 });
   if (!cfg.stun) fail('stun section missing');
   if (!cfg.log) fail('log section missing');
   return cfg;

@@ -1,9 +1,20 @@
 // Real-browser E2E smoke for pummel-p2p (optional, zero npm deps).
 //
-// Spawns the real server.js, two independent headless Chrome/Edge instances
-// (simulating two machines) and drives the online + local flows through Chrome
-// DevTools Protocol:
-//   room 1: create room -> invite-link join -> lobby sync -> WebRTC DataChannel
+// Spawns the real server.js and headless Chrome/Edge instances (two independent
+// browser processes for online flows) and drives via Chrome DevTools Protocol:
+//   default chain-native main flow (bare '/' and bare '/#room=' URLs, NO chain query opt-out):
+//     default entry selects chain-native -> host creates online room -> guest joins via default
+//     invite hash -> ChainPartySession on both (same sessionIdHex, bank session active, genesisHash
+//     verified byte-for-byte) -> guest mid-match reload resumes same chain session -> driver rolls
+//     board + item/shop + minigame keys -> pid0/pid1 non-empty payloads confirmed -> minigame overlay
+//     & canvas painted -> match finishes -> automatic ChainBank /settle (bankSettled on all pages,
+//     server status 'settled', NORMAL result, poolPayouts conservation, exact per-player post-activation
+//     balance delta = poolShare (activation fee already deducted at active), #chain-settlement-card with
+//     ChainBank + ladder result on both pages).
+//     Plus standalone default '/' local chain-native smoke (runDefaultChainSmoke).
+//   legacy ?chain=0 host-authoritative regression (explicit ?chain=0 URLs; Spec §13.2 legacy carve-out
+//     for legacy host-authority mechanisms that chain-native BFT intentionally replaces):
+//     room 1: create room -> invite-link join -> lobby sync -> WebRTC DataChannel
 //           (or relay fallback) -> chat -> start -> host roll -> guest intent
 //           roll -> guest refresh resumes via /api/session + hello/resendSync ->
 //           minigame overlay/mgsync/guest input (keyboard + mobile touch D-pad)/
@@ -32,6 +43,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { launchChromeCdp } from './lib/cdp-chrome.mjs';
+import { blake3 } from '../src/chain/blake3.js';
+import { bytesToHex } from '../src/chain/bytes.js';
+import { encodeGenesisPreimage, assembleGenesisFields } from '../src/chain/protocol.js';
+import { createIsolatedStorageDir, isolatedServerEnv } from './lib/isolated-server-storage.mjs';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -54,12 +70,18 @@ function assert(cond, msg) {
 
 function freePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 
@@ -138,6 +160,10 @@ function chromeArgs(cdpPort, profileDir) {
   return [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--mute-audio', '--window-size=1280,900',
     '--autoplay-policy=no-user-gesture-required',
+    // Active multi-window input loops run on rAF (party.js partyRaf -> sendMgInput). Overlapping headless
+    // windows otherwise trigger OS occlusion -> rAF pauses -> input edges missed. Real hidden-tab timer
+    // throttling stays tested separately by e2e:chain-ticker and e2e:chain-party (same flags as e2e-chain-duel).
+    '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*', `--user-data-dir=${profileDir}`,
     'about:blank',
   ];
@@ -165,6 +191,320 @@ async function meshDiag(pg) {
   })()`);
 }
 
+/**
+ * Standalone smoke for the NEW default entry: bare `/` must boot the chain-native party
+ * (local same-screen mode needs no backend/peers and reaches >= 2 confirmed epochs quickly).
+ * The legacy host-relay/WebRTC flow below intentionally opts out with `?chain=0`.
+ */
+async function runDefaultChainSmoke(BASE, browser, chromes, profiles, pages) {
+  const cdp = await freePort();
+  const launch = await launchChromeCdp({
+    binary: browser,
+    name: 'chain-smoke',
+    cdpPort: cdp,
+    profilePrefix: 'p2p-e2e-chain-smoke-',
+    chromeArgs,
+    register: ({ child, dir }) => { chromes.push(child); profiles.push(dir); },
+  });
+  const pg = await connectFirstPage(launch.target, 'chain-smoke');
+  pages.push(pg);
+  await pg.goto(BASE + '/');
+  await pg.waitFor(`!!document.getElementById('btn-local') && !!window.__p2pApp`, 'default / home loaded');
+  const gate = await pg.eval(`(async () => {
+    const mod = await import('/js/game/chain-party-session.js');
+    const app = window.__p2pApp;
+    return { chainMode: app.chainMode === true, shouldUse: mod.shouldUseChainParty(), hasSession: !!app.session };
+  })()`);
+  assert(gate.shouldUse === true && gate.chainMode === false && gate.hasSession === false,
+    `default / selects chain-native party (${JSON.stringify(gate)})`);
+  await pg.eval(`(() => {
+    const app = window.__p2pApp;
+    if (app.sfx) { app.sfx.setMuted(true); app.sfx.unlock = () => {}; }
+    document.getElementById('btn-local').click();
+    return true;
+  })()`);
+  await pg.waitFor(`(() => { const s = window.__p2pApp.session; return !!(s && s.isChainNative === true && s.mode === 'local'); })()`, 'default / local chain-native session', 20000);
+  await waitFor(async () => {
+    const d = await pg.eval(`(() => { const s = window.__p2pApp.session; return s && s.isChainNative ? s.debugStats() : null; })()`);
+    return !!(d && d.confirmedEpoch >= 2);
+  }, { timeout: 30000, interval: 250, label: 'default / chain confirmedEpoch>=2' });
+  const d = await pg.eval(`window.__p2pApp.session.debugStats()`);
+  assert(d.isChainNative === true && d.confirmedEpoch >= 2,
+    `default / chain-native smoke reached confirmedEpoch=${d.confirmedEpoch} (local, 4 miners)`);
+  await pg.eval(`(() => { if (window.__p2pApp.leaveRoom) window.__p2pApp.leaveRoom(); return true; })()`).catch(() => {});
+}
+
+async function httpJsonGet(base, pathname) {
+  const r = await fetch(base + pathname);
+  const data = await r.json().catch(() => null);
+  return { status: r.status, data };
+}
+
+async function mutePageAudio(pg) {
+  await pg.waitFor('!!window.__p2pApp && !!window.__p2pApp.sfx', 'app + sfx ready for audio mute', 20000);
+  await pg.eval(`(() => {
+    const app = window.__p2pApp;
+    app.sfx._blip = () => {};
+    app.sfx.unlock = () => {};
+    return true;
+  })()`);
+}
+
+function startChainPartyDriver(pages, { intervalMs = 220 } = {}) {
+  let stopped = false;
+  let ticks = 0;
+  let acts = 0;
+  const loop = (async () => {
+    while (!stopped) {
+      for (const pg of pages) {
+        try {
+          const res = await pg.eval(`(() => {
+            const app = window.__p2pApp;
+            const s = app && app.session;
+            if (!s || !s.isChainNative || !s.state) return null;
+            const st = s.state;
+            const inp = app.input;
+            if (s.mgResult) { try { s.act('dismissResult'); } catch { /* ignore */ } }
+            if (st.turn && st.turn.phase === 'minigame') {
+              const tick = Math.floor(performance.now() / 280) % 3;
+              inp.releaseVirtual('KeyA'); inp.releaseVirtual('KeyD'); inp.releaseVirtual('Space');
+              if (tick === 0) inp.pressVirtual('KeyA');
+              else if (tick === 1) { inp.pressVirtual('KeyD'); inp.pressVirtual('Space'); }
+              else { inp.pressVirtual('KeyA'); inp.pressVirtual('Space'); }
+              return { mg: 1 };
+            }
+            inp.releaseVirtual('KeyA'); inp.releaseVirtual('KeyD'); inp.releaseVirtual('Space');
+            if (st.phase === 'finished') return { finished: 1 };
+            const controlled = s.controlledIds();
+            const cur = st.players && st.players[st.currentSeat];
+            if (!cur || !controlled.has(cur.id) || cur.isBot) return { mine: 0 };
+            if (st.turn && st.turn.phase === 'roll') {
+              const selfItems = ['rocketDice', 'banana', 'teleport', 'shield', 'doubleRoll'];
+              if (!st.turn.itemUsed && Array.isArray(cur.items)) {
+                const it = cur.items.find((id) => selfItems.includes(id));
+                if (it && s.act('useItem', { itemId: it })) return { used: 1 };
+              }
+              return { acted: !!s.act('roll') };
+            }
+            if (st.turn && st.turn.phase === 'shop') return { acted: !!s.act('shopBuy', { itemId: null }) };
+            return { wait: 1 };
+          })()`);
+          if (res) { ticks += 1; if (res.acted || res.used) acts += 1; }
+        } catch { /* page may be reloading */ }
+      }
+      await sleep(intervalMs);
+    }
+  })();
+  return {
+    stats: () => ({ ticks, acts }),
+    async stop() { stopped = true; try { await loop; } catch { /* ignore */ } },
+  };
+}
+
+async function runChainNativeDefaultOnlineParty({ BASE, host, guest }) {
+  console.log('--- default chain-native online party main flow (bare / URLs) ---');
+  await host.goto(BASE + '/');
+  await host.waitFor(`!!document.getElementById('btn-create') && window.__p2pApp.screen === 'home'`, 'default / home loaded', 20000);
+  await mutePageAudio(host);
+  const hostGate = await host.eval(`(async () => {
+    const mod = await import('/js/game/chain-party-session.js');
+    return {
+      chainParam: new URLSearchParams(location.search).get('chain'),
+      shouldUse: mod.shouldUseChainParty(),
+      chainMode: window.__p2pApp.chainMode === true,
+    };
+  })()`);
+  assert(hostGate.chainParam === null && hostGate.shouldUse === true && hostGate.chainMode === false,
+    `host default URL has no chain query opt-out and chain-native gate enabled (${JSON.stringify(hostGate)})`);
+
+  await host.eval(`(() => {
+    document.getElementById('nick').value = '房主Alice';
+    document.getElementById('room-name').value = 'E2E链原生默认房';
+    document.getElementById('btn-create').click();
+    return true;
+  })()`);
+  await host.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'host chain-native lobby', 20000);
+  const code = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
+  assert(/^[A-Z0-9_-]{4,32}$/.test(code), `default / host created online room ${code}`);
+
+  await guest.goto(BASE + '/#room=' + code);
+  await guest.waitFor(`!!document.getElementById('join-code')`, 'guest default invite home loaded', 20000);
+  await mutePageAudio(guest);
+  const prefill = await guest.waitFor(`document.getElementById('join-code').value`, 'default invite prefill', 5000);
+  const guestChainParam = await guest.eval(`new URLSearchParams(location.search).get('chain')`);
+  assert(guestChainParam === null && prefill === code, `default bare invite hash prefilled room ${code} with chain param null`);
+
+  await guest.eval(`(() => {
+    document.getElementById('nick').value = '访客Bob';
+    document.getElementById('btn-join').click();
+    return true;
+  })()`);
+  await guest.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'guest chain-native lobby', 20000);
+  await host.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2 && document.getElementById('lobby-peers').textContent.includes('访客Bob')`, 'host sees 2 peers');
+  await guest.waitFor(`document.querySelectorAll('#lobby-peers .peer-row').length === 2 && document.getElementById('lobby-peers').textContent.includes('房主Alice')`, 'guest sees 2 peers');
+  assert(true, 'default / online room lobby synced 2 humans (host Alice + guest Bob)');
+
+  // trophiesToWin=1 and minigameEveryRounds=1 are inside server whitelist (trophiesToWin 1..10, everyRounds 0..5):
+  // the first minigame win reaches the trophy target so the full match finishes quickly after exercising a complete minigame.
+  await host.eval(`(() => {
+    window.__p2pApp.lobby.settings.trophiesToWin = 1;
+    window.__p2pApp.lobby.settings.minigameEveryRounds = 1;
+    return true;
+  })()`);
+  await host.eval(`(() => {
+    const b = [...document.querySelectorAll('#lobby-actions button')].find((x) => x.textContent.includes('开始游戏'));
+    if (!b) throw new Error('start button missing in default chain-native lobby');
+    b.click();
+    return true;
+  })()`);
+
+  await waitFor(async () => {
+    const ok = await Promise.all([host, guest].map((pg) => pg.eval(`(() => {
+      const s = window.__p2pApp && window.__p2pApp.session;
+      return !!(s && s.isChainNative === true && s.chainStatus && s.chainStatus.phaseLabel === 'playing' && s.state);
+    })()`)));
+    return ok.every(Boolean);
+  }, { timeout: 60000, interval: 300, label: 'both default pages enter chain-native playing session' });
+
+  const ids = await Promise.all([host, guest].map((pg) => pg.eval(`({
+    sid: window.__p2pApp.session.sessionIdHex,
+    mode: window.__p2pApp.session.mode,
+  })`)));
+  const sid = ids[0].sid;
+  assert(typeof sid === 'string' && /^[0-9a-f]{32}$/.test(sid) && ids[1].sid === sid
+    && ids[0].mode === 'host' && ids[1].mode === 'guest',
+  `both default pages entered same ChainPartySession ${sid} (${ids[0].mode}/${ids[1].mode})`);
+
+  const sjStart = await httpJsonGet(BASE, `/api/chain/bank/session/${sid}`);
+  assert(sjStart.status === 200 && sjStart.data.status === 'active' && sjStart.data.session.status === 'active',
+    'ChainBank ledger session is active on server');
+  assert(sjStart.data.plan.settings.trophiesToWin === 1 && sjStart.data.plan.settings.minigameEveryRounds === 1,
+    `server accepted whitelisted non-default settings (${JSON.stringify(sjStart.data.plan.settings)})`);
+  const computedGenesisHash = bytesToHex(blake3(encodeGenesisPreimage(assembleGenesisFields(sjStart.data.genesis))));
+  assert(computedGenesisHash === sjStart.data.genesisHashHex, `genesisHash verified byte-for-byte (${sjStart.data.genesisHashHex.slice(0, 16)}…)`);
+
+  const activePool = BigInt(sjStart.data.session.playerPool);
+  const beforeHost = await host.eval(`window.__p2pApp.session.api.request('GET', '/api/chain/bank/my-account')`);
+  const beforeGuest = await guest.eval(`window.__p2pApp.session.api.request('GET', '/api/chain/bank/my-account')`);
+
+  // Mid-match guest reload on its default URL must auto-resume the same chain session.
+  await waitFor(async () => {
+    const d = await host.eval(`window.__p2pApp.session.debugStats()`);
+    return d && d.confirmedEpoch >= 2;
+  }, { timeout: 30000, interval: 250, label: 'chain confirmed >=2 epochs before reload' });
+  await guest.reload();
+  await guest.waitFor(`(() => { const s = window.__p2pApp.session; return !!(s && s.isChainNative === true && s.sessionIdHex === ${JSON.stringify(sid)} && s.state); })()`, 'guest default reload auto-resumed chain session', 45000);
+  assert(true, 'guest reload on default URL auto-resumed same chain session (no manual click, no query flag)');
+
+  let bothSettled = false;
+  let sawMinigame = false;
+  let mgCanvasPainted = false;
+  let lastSample = null;
+  const driver = startChainPartyDriver([host, guest], { intervalMs: 220 });
+  try {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 120000) {
+      let rH = null;
+      let rG = null;
+      try {
+        rH = await host.eval(`(() => {
+          const s = window.__p2pApp.session;
+          if (!s || !s.isChainNative) return null;
+          const d = s.debugStats();
+          const inMg = !!s.mg;
+          let mgPainted = false;
+          if (inMg) {
+            const c = document.getElementById('mg-canvas');
+            if (c && c.width > 0) {
+              const px = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+              let n = 0;
+              for (let i = 3; i < px.length; i += 400) if (px[i] !== 0) n++;
+              mgPainted = n > 50;
+            }
+          }
+          return { bankSettled: !!d.bankSettled, mg: inMg, mgPainted, nonEmpty: d.nonEmptyPayloadCounts, epoch: d.confirmedEpoch };
+        })()`);
+        rG = await guest.eval(`(() => {
+          const s = window.__p2pApp.session;
+          if (!s || !s.isChainNative) return null;
+          const d = s.debugStats();
+          return { bankSettled: !!d.bankSettled, nonEmpty: d.nonEmptyPayloadCounts };
+        })()`);
+      } catch { /* retry next poll */ }
+      if (rH && rH.mg) sawMinigame = true;
+      if (rH && rH.mgPainted) mgCanvasPainted = true;
+      if (rH && rG) lastSample = { h: rH, g: rG };
+      if (rH && rG && rH.bankSettled && rG.bankSettled) { bothSettled = true; break; }
+      await sleep(300);
+    }
+  } finally {
+    await driver.stop();
+  }
+
+  if (!bothSettled) {
+    const sjFail = await httpJsonGet(BASE, `/api/chain/bank/session/${sid}`).catch(() => null);
+    console.error(`  info - chain-native match did not settle in 120s: server status=${sjFail && sjFail.data && sjFail.data.status} driver=${JSON.stringify(driver.stats())} sample=${JSON.stringify(lastSample)}`);
+  }
+  assert(bothSettled, 'chain-native match auto-settled via ChainBank (bankSettled true on both pages)');
+  assert(sawMinigame, 'default chain-native match entered a playable minigame (session.mg non-null observed)');
+  assert(mgCanvasPainted, 'minigame canvas was painted with non-zero pixels during chain-native minigame');
+  assert(!!lastSample && lastSample.h.nonEmpty[0] > 0 && lastSample.g.nonEmpty[1] > 0,
+    `both humans' non-empty payloads confirmed into chain blocks (counts=${JSON.stringify(lastSample && lastSample.h.nonEmpty)} vs guest ${JSON.stringify(lastSample && lastSample.g.nonEmpty)})`);
+
+  const sjEnd = await httpJsonGet(BASE, `/api/chain/bank/session/${sid}`);
+  assert(sjEnd.status === 200 && sjEnd.data.status === 'settled' && sjEnd.data.session.status === 'settled',
+    'server ChainBank session status is settled after automatic /settle');
+  const st = sjEnd.data.settlement || {};
+  const resultCode = st.result !== undefined && st.result !== null ? Number(st.result) : Number(sjEnd.data.session.result);
+  assert(resultCode === 0, `chain-native settlement result is NORMAL (result=${resultCode})`);
+  const poolPayouts = Array.isArray(st.poolPayouts) ? st.poolPayouts : (sjEnd.data.session.poolPayouts || []);
+  const poolSum = poolPayouts.reduce((acc, p) => acc + BigInt(p.amount), 0n);
+  assert(poolSum === activePool && BigInt(sjEnd.data.session.playerPoolInitial) === activePool,
+    `poolPayouts conservation: sum ${poolSum} == active playerPool / playerPoolInitial ${activePool}`);
+
+  for (const [pg, label] of [[host, 'host'], [guest, 'guest']]) {
+    await pg.waitFor(`(() => {
+      const el = document.getElementById('chain-settlement-card');
+      return !!(el && !el.classList.contains('hidden') && el.textContent.includes('ChainBank') && el.textContent.includes('天梯'));
+    })()`, `${label} ChainBank settlement card visible`, 15000);
+  }
+  assert(true, '#chain-settlement-card with ChainBank payout details and 天梯 result rendered on both pages');
+
+  const feeByPubkey = new Map(sjEnd.data.plan.feePlan.map((f) => [String(f.pubkeyHex).toLowerCase(), BigInt(f.amount)]));
+  const poolByPubkey = new Map();
+  for (const p of poolPayouts) {
+    const k = String(p.pubkey).toLowerCase();
+    poolByPubkey.set(k, (poolByPubkey.get(k) || 0n) + BigInt(p.amount));
+  }
+  const accountsAfter = [
+    [host, beforeHost],
+    [guest, beforeGuest],
+  ];
+  for (const [pg, before] of accountsAfter) {
+    const after = await pg.eval(`window.__p2pApp.session.api.request('GET', '/api/chain/bank/my-account')`);
+    const key = String(after.chainPubkey).toLowerCase();
+    const expected = BigInt(before.balance) + (poolByPubkey.get(key) || 0n);
+    assert(key === String(before.chainPubkey).toLowerCase() && (feeByPubkey.get(key) || 0n) > 0n && BigInt(after.balance) === expected,
+      `human post-activation balance ${before.balance} -> ${after.balance} increases by exact poolPayout ${poolByPubkey.get(key) || 0n}`);
+  }
+  for (const pg of [host, guest]) {
+    const ladderOk = await pg.eval(`(() => {
+      const info = window.__p2pApp.session.settlementInfo;
+      return !!info && (info.ladderRecorded === true || typeof info.ladderSkipped === 'string');
+    })()`);
+    assert(ladderOk, 'settlementInfo carries ladderRecorded or explicit ladderSkipped reason');
+  }
+  const chainErrs = [...host.errors, ...guest.errors];
+  assert(chainErrs.length === 0, `default chain-native main flow had zero JS/console errors (${chainErrs.slice(0, 2).join(' | ')})`);
+
+  // Cleanly leave rooms (clears sessionStorage resume token, mesh and lobby state) before legacy regression navigations.
+  await Promise.all([host, guest].map(async (pg) => {
+    await pg.eval(`window.__p2pApp.leaveRoom()`).catch(() => {});
+    await pg.waitFor(`window.__p2pApp.screen === 'home' && !window.__p2pApp.lobby && !window.__p2pApp.session`, 'clean home after leaveRoom', 15000);
+  }));
+  assert(true, 'both pages cleanly left chain rooms to home before legacy regression');
+}
+
 async function main() {
   const browser = findBrowser();
   if (!browser) {
@@ -183,15 +523,16 @@ async function main() {
   const SECRET = crypto.randomBytes(24).toString('hex');
 
   const serverLog = [];
+  const storageDir = createIsolatedStorageDir('p2p-e2e-store-');
   const server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
-    env: { ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' },
+    env: isolatedServerEnv({ ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' }, storageDir),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stdout.on('data', (d) => serverLog.push(String(d)));
   server.stderr.on('data', (d) => serverLog.push(String(d)));
 
-  const profiles = [];
+  const profiles = [storageDir];
   const chromes = [];
   const pages = [];
   const cleanup = async () => {
@@ -206,6 +547,8 @@ async function main() {
     await waitFor(async () => { try { const r = await fetch(BASE + '/api/health'); return r.ok; } catch { return false; } }, { label: 'server health', timeout: 10000 });
     console.log(`[e2e-browser] server up on ${BASE} (browser: ${path.basename(browser)})`);
 
+    await runDefaultChainSmoke(BASE, browser, chromes, profiles, pages);
+
     const launchSpecs = [['host', cdpHost], ['guest', cdpGuest]];
     const launches = await Promise.all(launchSpecs.map(([name, cdp]) => launchChromeCdp({
       binary: browser,
@@ -218,8 +561,27 @@ async function main() {
     const [host, guest] = await Promise.all(launches.map((l, i) => connectFirstPage(l.target, launchSpecs[i][0])));
     pages.push(host, guest);
 
-    // 1. host creates room
-    await host.goto(BASE + '/');
+    await runChainNativeDefaultOnlineParty({ BASE, host, guest });
+    const legacyInfo = await runLegacyHostAuthoritativeFlow({ BASE, host, guest });
+    console.log(`[e2e-browser] PASS (default chain-native online party + legacy ?chain=0 host-authority regression; ${legacyInfo})`);
+    return 'PASS';
+  } catch (err) {
+    console.error('[e2e-browser] FAILED:', err && err.stack ? err.stack : err);
+    for (const p of pages) {
+      if (p.errors.length) console.error(`--- page ${p.name} errors ---\n` + p.errors.slice(0, 10).join('\n'));
+      try { console.error(`--- mesh diag ${p.name} --- ` + JSON.stringify(await meshDiag(p))); } catch { /* ignore */ }
+    }
+    console.error('--- server log tail ---\n' + serverLog.join('').split('\n').slice(-15).join('\n'));
+    return 'FAIL';
+  } finally {
+    await cleanup();
+  }
+}
+
+async function runLegacyHostAuthoritativeFlow({ BASE, host, guest }) {
+    console.log('--- legacy ?chain=0 host-authority regression flow ---');
+    // 1. host creates room (legacy host-relay session; explicit ?chain=0 opt-out per Spec §13.2)
+    await host.goto(BASE + '/?chain=0');
     await host.waitFor(`!!document.getElementById('btn-create')`, 'home loaded');
     await host.eval(`(() => {
       document.getElementById('nick').value = '房主Alice';
@@ -235,8 +597,8 @@ async function main() {
     const settingsText = await host.eval(`document.getElementById('lobby-settings').textContent`);
     assert(!/null|undefined/.test(settingsText), `host lobby settings has no stray null/undefined text (got ${JSON.stringify(settingsText)})`);
 
-    // 2. guest joins through the invite link
-    await guest.goto(BASE + '/#room=' + code);
+    // 2. guest joins through the invite link (same ?chain=0 legacy opt-out)
+    await guest.goto(BASE + '/?chain=0#room=' + code);
     await guest.waitFor(`!!document.getElementById('join-code')`, 'home loaded');
     const prefill = await guest.waitFor(`document.getElementById('join-code').value`, 'invite prefill', 4000);
     assert(prefill === code, `invite link prefilled room code (${prefill})`);
@@ -388,8 +750,23 @@ async function main() {
       assert(await host.eval(`(window.__p2pApp.sfx.stats.start || 0) >= 1`), 'minigame start sfx triggered on host');
       const bobId = bobIdAfter;
       const hostLeft = () => host.eval(`(() => { const s = window.__p2pApp.session; const i = s.guestInputs.get(${JSON.stringify(bobId)}); return !!(i && i.left); })()`);
+      await guest.send('Page.bringToFront').catch(() => {});
       await guest.key('keyDown', 'KeyA', 'a', 65);
-      await sleep(350);
+      // Held physical keys auto-repeat keydown; repeat while waiting so neither a window blur clearing
+      // InputManager.down nor a >350ms renderer/rAF stall can drop a single-shot press edge.
+      try {
+        await waitFor(async () => {
+          if (await hostLeft()) return true;
+          await guest.key('keyDown', 'KeyA', 'a', 65);
+          return hostLeft();
+        }, { label: 'guest keyboard minigame input reached host guestInputs', timeout: 4000, interval: 200 });
+      } catch (e) {
+        const kd = await guest.eval(`({ downHasA: window.__p2pApp.input.down.has('KeyA'), vis: document.visibilityState, hasFocus: document.hasFocus(), mgIndex: window.__p2pApp.session && window.__p2pApp.session.mg ? window.__p2pApp.session.mg.index : null, lastKey: window.__p2pApp._lastMgKey })`).catch(() => null);
+        const hd = await host.eval(`(() => { const s = window.__p2pApp.session; return { mgIndex: s ? s.mgIndex : null, inputs: s && s.guestInputs ? [...s.guestInputs.entries()] : [], bobInCore: !!(s && s.core && s.core.getPlayer(${JSON.stringify(bobId)})) }; })()`).catch(() => null);
+        console.error('  info - keyboard debug guest:', JSON.stringify(kd), 'host:', JSON.stringify(hd));
+        await guest.key('keyUp', 'KeyA', 'a', 65).catch(() => {});
+        throw e;
+      }
       assert(await hostLeft(), 'guest keyboard minigame input reached host guestInputs');
       await guest.key('keyUp', 'KeyA', 'a', 65);
       await waitFor(async () => !(await hostLeft()), { label: 'host sees key released', timeout: 3000 });
@@ -404,9 +781,31 @@ async function main() {
       assert(touchVisible, 'virtual D-pad visible at 390px touch viewport');
       const noOverflow = await guest.eval(`document.documentElement.scrollWidth <= window.innerWidth + 1`);
       assert(noOverflow, 'no horizontal overflow on 390px mobile viewport');
-      const pt = await guest.eval(`(() => { const b = document.querySelector('.touch-btn[data-touch="left"]'); b.scrollIntoView({ block: 'center' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+      const pt = await guest.eval(`(() => { const b = document.querySelector('.touch-btn[data-touch="left"]'); b.scrollIntoView({ block: 'center', behavior: 'instant' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
       await guest.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
-      await waitFor(hostLeft, { label: 'touch D-pad press reached host', timeout: 2500 });
+      try {
+        await waitFor(hostLeft, { label: 'touch D-pad press reached host', timeout: 3000 });
+      } catch (e) {
+        const dbg = await guest.eval(`(() => {
+          const b = document.querySelector('.touch-btn[data-touch="left"]');
+          const hit = document.elementFromPoint(${pt.x}, ${pt.y});
+          const s = window.__p2pApp.session;
+          return {
+            pt: ${JSON.stringify(pt)},
+            vvScale: window.visualViewport ? window.visualViewport.scale : null,
+            rect: b ? JSON.parse(JSON.stringify(b.getBoundingClientRect())) : null,
+            hitTag: hit ? hit.tagName + '.' + hit.className : null,
+            btnPressedLocal: b ? b.classList.contains('pressed') : null,
+            localAnyKeyA: window.__p2pApp.input.any(['KeyA']),
+            guestMgIndex: s ? s.mgIndex : null,
+            sessionMode: s ? s.constructor.name : null,
+          };
+        })()`);
+        const hostInfo = await host.eval(`(() => { const s = window.__p2pApp.session; return { hostMgIndex: s ? s.mgIndex : null, keys: s && s.guestInputs ? [...s.guestInputs.keys()] : [] }; })()`).catch((err) => String(err));
+        console.error('  info - touch debug guest:', JSON.stringify(dbg), 'host:', JSON.stringify(hostInfo));
+        try { await guest.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); } catch { /* ignore */ }
+        throw e;
+      }
       assert(true, 'touch D-pad press reached host guestInputs (touch -> pointer -> virtual key -> mgInput)');
       const btnPressed = await guest.eval(`!!document.querySelector('.touch-btn[data-touch="left"].pressed') && window.__p2pApp.input.any(['KeyA'])`);
       assert(btnPressed, 'pressed touch button visual + virtual key state set');
@@ -636,19 +1035,8 @@ async function main() {
     const errs = [...host.errors, ...guest.errors];
     assert(errs.length === 0, `no JS errors in either page (${errs.slice(0, 3).join(' | ')})`);
 
-    console.log(`[e2e-browser] PASS (${dcMs >= 0 ? 'WebRTC DC ' + dcMs + 'ms' : 'relay fallback'})`);
-    return 'PASS';
-  } catch (err) {
-    console.error('[e2e-browser] FAILED:', err && err.stack ? err.stack : err);
-    for (const p of pages) {
-      if (p.errors.length) console.error(`--- page ${p.name} errors ---\n` + p.errors.slice(0, 10).join('\n'));
-      try { console.error(`--- mesh diag ${p.name} --- ` + JSON.stringify(await meshDiag(p))); } catch { /* ignore */ }
-    }
-    console.error('--- server log tail ---\n' + serverLog.join('').split('\n').slice(-15).join('\n'));
-    return 'FAIL';
-  } finally {
-    await cleanup();
-  }
+    console.log('  ok - legacy ?chain=0 host-authority regression flow complete');
+    return dcMs >= 0 ? 'WebRTC DC ' + dcMs + 'ms' : 'relay fallback';
 }
 
 const outcome = await main().catch((err) => { console.error(err); return 'FAIL'; });

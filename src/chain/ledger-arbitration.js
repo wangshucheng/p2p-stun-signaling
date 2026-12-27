@@ -94,11 +94,11 @@ export class LedgerArbitrationMixin {
   /**
    * FrozenAudit (EndBlock result=1) arbitration operational state machine.
    * Only a settled FrozenAudit session is eligible; one case per session, re-openable after a
-   * cancellation but terminal once finalized. The case only redistributes the session's
-   * residual escrow (already-collected fees are final): a proposal must allocate exactly
-   * `escrowRemaining` to session participants (host/player1/4 miners) and waits for its
-   * timelock before finalization can pay out. Open -> proposed -> finalized; open/proposed ->
-   * cancelled -> open (new attempt).
+   * cancellation but terminal once finalized. Freeze settlement pays no miner rewards upfront,
+   * so the full rewardBudget (`escrowRemaining`, with already-collected fees final) is locked here:
+   * a proposal must allocate exactly `escrowRemaining` to session participants (host/player1/4 miners)
+   * and waits for its timelock before finalization can pay out. Open -> proposed -> finalized;
+   * open/proposed -> cancelled -> open (new attempt).
    */
   openArbitration(sessionId, { reason = 'audit_review', nowMs = null } = {}) {
     const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
@@ -139,9 +139,15 @@ export class LedgerArbitrationMixin {
     const resText = String(resolution ?? '').trim().slice(0, 1000);
     if (!resText) throw new LedgerError('BAD_FIELD', 'resolution is required');
     if (!Array.isArray(allocations) || allocations.length > 16) throw new LedgerError('BAD_ALLOCATION', 'allocations must be an array of at most 16 entries');
-    const participants = new Set([s.hostPubkey]);
-    for (const p of s.players || []) participants.add(p.pubkey);
-    for (const m of s.miners || []) participants.add(m.pubkey);
+    const participants = s.kind === 'party'
+      // Party: player principal + platform fee are settled before a freeze; frozen escrow (the
+      // miner reward budget) may only go to the miner committee and the treasury funder.
+      ? new Set([...(s.miners || []).map((m) => m.pubkey), s.funderPubkey].filter(Boolean))
+      : new Set([s.hostPubkey]);
+    if (s.kind !== 'party') {
+      for (const p of s.players || []) participants.add(p.pubkey);
+      for (const m of s.miners || []) participants.add(m.pubkey);
+    }
     const seen = new Set();
     const normAlloc = [];
     let total = 0n;

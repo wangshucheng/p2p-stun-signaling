@@ -30,14 +30,20 @@ jobs:
           node-version: 22
       - name: Lint (syntax, imports, DOM sinks)
         run: npm run lint
-      - name: Docs consistency (README/doc stats, index, deployment record conventions)
-        run: npm run docs:check
+      - name: Typecheck (JSDoc checkJs via pinned typescript)
+        run: npm exec --yes --package=typescript@5.9.3 -- tsc -p jsconfig.json
       - name: Unit & integration tests (node:test)
         run: npm test
+      - name: Docs consistency (README/doc stats, index, deployment record conventions)
+        run: npm run docs:check
       - name: Chain determinism gate (1000 games, core + consensus sample)
         run: node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
       - name: Chain determinism gate in headless Chrome (Web runtime, 1000 games)
         run: node scripts/chain-browser-determinism.mjs --games=1000 --k=4 --salt=ci --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d
+      - name: Party determinism (Node)
+        run: node scripts/party-determinism.mjs
+      - name: Party determinism (headless Chrome)
+        run: node scripts/party-browser-determinism.mjs
       - name: Signaling end-to-end smoke
         run: npm run signaling:test
       - name: Standalone STUN self-test
@@ -46,10 +52,14 @@ jobs:
         run: node scripts/build-site.mjs
       - name: Browser E2E (dual headless Chrome over CDP)
         run: npm run e2e:browser
+      - name: Chain-native party E2E (3 default-mode pages + reload/hidden/local/subpath over CDP)
+        run: npm run e2e:chain-party
       - name: 3-browser E2E (spectator + relay-only path over CDP)
         run: npm run e2e:multi
       - name: FX budget E2E (ambient loops frozen on ?chain=1 / ?fx=off)
         run: npm run e2e:motion
+      - name: Background-tab Worker metronome E2E (production timer throttling enabled)
+        run: npm run e2e:chain-ticker
 
   lockstep-chain-determinism:
     name: Lockstep chain determinism (${{ matrix.os }})
@@ -67,6 +77,8 @@ jobs:
           node-version: 22
       - name: 1000-game state_root determinism gate (cross-OS identical digest)
         run: node scripts/chain-determinism.mjs --games=1000 --k=4 --salt=ci --consensus-games=1 --expect=06c8e46b3ff8667dd820396153e876e47c75172abcde7c02fa07f330c981087d --expect-consensus=5f73d7a14d2d5b51ac317f4254c0df04fbca39dfab3e38cfbd0e4bb6b0591c33
+      - name: Party 1000-game determinism gate (cross-OS identical digest)
+        run: node scripts/party-determinism.mjs
 
   evm-contract-and-e2e:
     name: EVM contract + local anvil E2E (Foundry, zero npm deps)
@@ -81,12 +93,14 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.11.0
-      - name: Foundry test (62 test + 2 invariant = 64 cases)
+      - name: Foundry test (77 test + 2 invariant = 79 cases)
         run: forge test --match-path "test/foundry/*" -vv
-      - name: Deploy/governance/dispute/arbitration E2E (anvil, 180 assertions)
+      - name: Deploy/governance/dispute/arbitration E2E (anvil, 184 assertions)
         run: npm run e2e:evm:admin-dispute
-      - name: 4-browser duel + browser signing panel + on-chain settle (anvil, 106 assertions)
+      - name: 4-browser duel + browser signing panel + on-chain settle + v4 multi-seat (anvil, 162 assertions)
         run: npm run e2e:chain:evm:local
+      - name: Pre-signed independent validators + gas-only daemon + ownership/liveness + multi-seat Phase E/F E2E (anvil, 117 assertions)
+        run: npm run e2e:evm:presigned
 
   postgres-e2e:
     name: Real PostgreSQL 16 E2E (optional, Docker)

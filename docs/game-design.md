@@ -145,6 +145,18 @@
 - **身份与显示名**：昵称允许重复，参考炉石传说由服务端分配 `#四位数字` 区分（如 `小明#4821`，用户不可自行输入数字，输入中的 `#`/`＃`/零宽与双向控制字符会被清除，未注册旧式玩家同样不能带 `#`，无法伪造带标签昵称）；身份与密钥由服务端签发（身份码 `p2p1.<playerId>.<secret>`），首页可复制身份码并在另一台设备「切换设备 → 导入身份」恢复同一身份与积分，只复制公开 `playerId` 无法冒用；旧本地 `playerId` 仅能在其未注册、无天梯记录且未坐在任何活跃房间时被认领。房间、聊天、天梯榜与胜利面板统一显示 `昵称#数字`。
 - **边界**：天梯是房主上报制的休闲排名（P2P 互信模型，服务器不重演对局），节拍与每日上限只是抬高单号脚本刷分成本，多号协作刷榜仍不可根除，不是强防作弊竞技；身份密钥保存在浏览器 `localStorage`，换设备请用身份码，清数据且丢失身份码则原身份不可恢复；身份码泄露等于身份泄露，无挂失机制。
 
+## 8.2 链原生派对：规则执行、托管与奖池（默认模式）
+
+> 2026-12-25 起普通页面默认使用本节；第 8 节与 §8.1 的房主权威同步、回放和上报制天梯适用于 `?chain=0` 回退模式。
+
+- **规则由链原生 `PartyEngine` 执行**：主线程不再运行权威 `GameCore`。棋盘操作（`PASS/ROLL/USE_ITEM/SHOP_BUY/SELF_HOST`，每帧最多 4 个 op）与小游戏 5-bit 输入掩码经 `party-payload.js` 编码为链上负载，由 4 矿工（3-of-4 BFT）在 `k=24` 逻辑帧/epoch（0.4s 逻辑时间）内确定性执行；状态根为 `PartyState`（11 字段）canonical JSON exact IEEE-754 字节的 BLAKE3。浏览器以 60fps 本地预测 `PartyEngine` 并渲染预测 overlay，收到已确认区块后重放对齐，预测回滚只影响表现、不改变链上状态。
+- **随机性只在共识内产生**：每 epoch commit-reveal 的聚合随机信标驱动骰子、道具/商店刷新与小游戏生成，客户端无法自选随机；`maxEpochs=2400`（默认上限 160 逻辑秒）作为兜底，避免挂机局永不结束。
+- **bot 与超时托管**：roster 中 bot 座位（`seatMap=-1`）由 `PartyEngine` 按同一确定性 bot 策略行动，延迟 `botDelayFrames=12` 帧（0.2s 逻辑时间）；真人在某回合超过 `turnTimeoutFrames=360` 帧（6s 逻辑时间）未决策时，引擎即按同一 bot 策略自动行动，不暂停对局、不扣本金。小游戏输入窗口随 epoch 推进，断线玩家按空输入处理。
+- **结果与 `EndBlock`**：终局由正常胜负（`winnerSeat` 0..7）或平局（255）表达；矿工签名 ≥3 的 99B `EndBlock`（`outcomeCommit/winnerSeat`）与 4 矿工逐 epoch 奖励（提案计数 × `rewardPerEpoch`）一起提交 `ChainBank.settle`，服务端逐块重放校验后原子记账。
+- **奖池规则（Party 托管）**：`ChainBank` 的 `session/request` 只接受 `online` / `online-far` 两档 profile。激活时房主付 `stakePerPlayer=50 + feeCreate=10`，其余真人各付 `stakePerPlayer=50`，全部真人本金构成 `playerPool`。**真人冠军独得 `playerPool`**；**bot 夺冠或平局时 `playerPool` 按每名真人原质押全额退回**；`feeCreate` 记为平台费用（不返还、不进奖池）。矿工奖励预算 `rewardPerEpoch × maxEpochs` 由银行金库出资，按实际出块提案计数结算，未用完部分退回金库；`frozen` 冻结结算不向矿工入账、不派奖，奖励托管锁定待仲裁。`local` profile（`rewardPerEpoch=0`）只用于非托管本地链原派对/确定性工具，服务端 `session/request` 会以 `BAD_PROFILE` 拒绝。
+- **天梯与防冒领**：链原生天梯由 `ChainBank` 依据已验证结算记录，玩家链私钥由本地 `playerSecret` 域分离派生并只在 Chain Worker 内签名；`playerId ↔ chainPubkey` 首次绑定需身份码与房间令牌双因子，不允许仅凭公开 `playerId` 冒用他人成绩。续链家族共享 `rootMatchId`，天梯只记一次，不双计。
+- **与旧模式边界**：`?chain=0` 房主权威上报制（§8.1）仍保留用于对照/兼容，但“服务器不重演对局”的局限不适用于链原生默认模式；`?chain=1` 是旧 Duel 演示入口。
+
 ## 9. 可扩展点
 
 - 新棋盘：在 `board.js` 增加生成器并把 id 加入 `BOARD_IDS`。

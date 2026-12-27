@@ -8,6 +8,7 @@ import { createApp, listen } from '../src/server/http-app.js';
 import { silentLogger } from '../src/server/logger.js';
 import { IdentityStore } from '../src/server/identity.js';
 import { RoomError } from '../src/server/rooms.js';
+import { freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 import {
   IDENTITY_NAME_MAX,
   buildIdentityCode,
@@ -21,6 +22,7 @@ const read = (rel) => fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
 
 async function boot(overrides = {}) {
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg = deepMerge(cfg, freshIsolatedStorageConfig('p2p-identity-'));
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
     rateLimit: { enabled: false },

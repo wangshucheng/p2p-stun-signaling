@@ -15,7 +15,7 @@
 //   end-of-round minigame starts, guest2's mgInput and mgsync also flow over the
 //   relay, and after the minigame finishes everyone converges on round 2.
 //
-// Usage: npm run e2e:multi   (Node >= 22 + local Chrome/Edge/Chromium)
+// Legacy host-authoritative relay/spectator coverage: every navigation explicitly opts out of the\n// default chain-native party with ?chain=0 (chain-native E2E lives in scripts/e2e-chain-party.mjs).\n//\n// Usage: npm run e2e:multi   (Node >= 22 + local Chrome/Edge/Chromium)
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -25,6 +25,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { launchChromeCdp } from './lib/cdp-chrome.mjs';
+import { createIsolatedStorageDir, isolatedServerEnv } from './lib/isolated-server-storage.mjs';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,12 +48,18 @@ function assert(cond, msg) {
 
 function freePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 
@@ -160,15 +168,16 @@ async function main() {
   const SECRET = crypto.randomBytes(24).toString('hex');
 
   const serverLog = [];
+  const storageDir = createIsolatedStorageDir('p2p-e2e-store-');
   const server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
-    env: { ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' },
+    env: isolatedServerEnv({ ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' }, storageDir),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stdout.on('data', (d) => serverLog.push(String(d)));
   server.stderr.on('data', (d) => serverLog.push(String(d)));
 
-  const profiles = [];
+  const profiles = [storageDir];
   const chromes = [];
   const pages = [];
   const cleanup = async () => {
@@ -223,7 +232,7 @@ async function main() {
 
     /* ------------------------- Scenario A: spectator ------------------------- */
     console.log('--- Scenario A: late joiner (relay-only) becomes spectator ---');
-    await host.goto(BASE + '/');
+    await host.goto(BASE + '/?chain=0');
     await host.waitFor(`!!document.getElementById('btn-create')`, 'home loaded');
     await host.eval(`(() => {
       document.getElementById('nick').value = '房主Alice';
@@ -235,7 +244,7 @@ async function main() {
     const codeA = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
     assert(/^[A-Z0-9_-]{4,32}$/.test(codeA), `room A created (${codeA})`);
 
-    await guest1.goto(BASE + '/#room=' + codeA);
+    await guest1.goto(BASE + '/?chain=0#room=' + codeA);
     await guest1.waitFor(`!!document.getElementById('join-code')`, 'guest1 home');
     await guest1.eval(`(() => {
       document.getElementById('nick').value = '访客Bob';
@@ -256,7 +265,7 @@ async function main() {
     console.log('  ok - 2-player game started before the spectator joins');
 
     // guest2 opens the invite link forced onto the relay-only path (?relay=1)
-    await guest2.goto(BASE + '/?relay=1#room=' + codeA);
+    await guest2.goto(BASE + '/?relay=1&chain=0#room=' + codeA);
     await guest2.waitFor(`!!document.getElementById('join-code')`, 'guest2 home with relay flag');
     const prefill = await waitFor(() => guest2.eval(`document.getElementById('join-code').value`), { label: 'invite prefill' });
     assert(prefill === codeA, 'invite link prefilled for guest2');
@@ -295,7 +304,7 @@ async function main() {
     assert(true, 'spectator received the live post-roll snapshot over relay');
 
     // reset all three pages to home for scenario B: drop stored resume tokens, then force a fresh document
-    const resetUrl = BASE + '/?fresh=' + Date.now();
+    const resetUrl = BASE + '/?fresh=' + Date.now() + '&chain=0';
     for (const pg of [host, guest1, guest2]) {
       await pg.eval(`(() => { try { sessionStorage.clear(); localStorage.clear(); } catch { /* ignore */ } return true; })()`);
       await pg.goto(resetUrl);
@@ -314,7 +323,7 @@ async function main() {
     const codeB = await host.eval(`document.querySelector('.lobby .room-code .code').textContent.trim()`);
     assert(/^[A-Z0-9_-]{4,32}$/.test(codeB), `room B created (${codeB})`);
 
-    await guest1.goto(BASE + '/#room=' + codeB);
+    await guest1.goto(BASE + '/?chain=0#room=' + codeB);
     await guest1.waitFor(`!!document.getElementById('join-code')`, 'guest1 home B');
     await guest1.eval(`(() => {
       document.getElementById('nick').value = '访客Bob';
@@ -323,7 +332,7 @@ async function main() {
     })()`);
     await guest1.waitFor(`!!document.querySelector('.lobby .room-code .code')`, 'guest1 lobby B');
 
-    await guest2.goto(BASE + '/?relay=1#room=' + codeB);
+    await guest2.goto(BASE + '/?relay=1&chain=0#room=' + codeB);
     await guest2.waitFor(`!!document.getElementById('join-code')`, 'guest2 home B');
     await guest2.eval(`(() => {
       document.getElementById('nick').value = '中继Carol';

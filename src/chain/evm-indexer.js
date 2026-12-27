@@ -33,8 +33,8 @@ function topicOf(signature) {
 
 /** Canonical event signatures (must match contracts/PummelSettlement.sol exactly). */
 export const EVM_EVENT_SIGNATURES = {
-  SessionOpened: 'SessionOpened(bytes16,address,address,bytes32,bytes32,uint128,uint128,uint128,uint128,uint32,uint16)',
-  SessionJoined: 'SessionJoined(bytes16,address,uint128)',
+  SessionOpened: 'SessionOpened(bytes16,address,address[8],uint128,uint128,uint128,uint128,uint128,uint32,uint16,bytes32,bytes32)',
+  SessionJoined: 'SessionJoined(bytes16,address,uint8,uint128,uint128)',
   SettlementProposed: 'SettlementProposed(bytes16,bytes32,uint32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))',
   SessionSettled: 'SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint128,uint8)',
   SessionFrozen: 'SessionFrozen(bytes16,bytes32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))',
@@ -49,6 +49,10 @@ export const EVM_EVENT_SIGNATURES = {
   ArbiterChanged: 'ArbiterChanged(address)',
   ChallengeConfigChanged: 'ChallengeConfigChanged(uint32,uint256)',
   SettleGraceChanged: 'SettleGraceChanged(uint32)',
+  DisputeTimeoutChanged: 'DisputeTimeoutChanged(uint32)',
+  DisputeTimedOut: 'DisputeTimedOut(bytes16,bool,uint256)',
+  OwnershipTransferStarted: 'OwnershipTransferStarted(address,address)',
+  OwnershipTransferred: 'OwnershipTransferred(address,address)',
 };
 
 export const EVM_EVENT_TOPICS = Object.fromEntries(
@@ -73,9 +77,24 @@ const bytes32 = (word) => `0x${word}`;
 const topicAddress = (topic) => `0x${String(topic).slice(-40).toLowerCase()}`;
 const topicSid = (topic) => `0x${String(topic).slice(2, 34).toLowerCase()}`;
 
+function decodeWinnerWord(word, result = null) {
+  const raw = big(word);
+  if (raw < 0n || raw > 255n) throw new Error(`winner out of v4 range (expected 0..7 or 255): ${raw}`);
+  const winner = Number(raw);
+  if (!((winner >= 0 && winner <= 7) || winner === 255)) {
+    throw new Error(`winner out of v4 range (expected 0..7 or 255): ${winner}`);
+  }
+  if (result !== null && result !== undefined) {
+    if (Number(result) === 0 && winner > 7) throw new Error(`winner must be seat 0..7 for result=0 (got ${winner})`);
+    if (Number(result) !== 0 && winner !== 255) throw new Error(`winner must be 255 for non-normal result=${result} (got ${winner})`);
+  }
+  return winner;
+}
+
 /** Decode the 13 static words of a `Settlement` tuple starting at `words[offset]`. */
 export function decodeSettlementWords(words, offset = 0) {
   const w = words.slice(offset, offset + 13);
+  const result = Number(big(w[12]));
   return {
     sessionId: `0x${w[0].slice(0, 32)}`,
     lastEpoch: Number(big(w[1])),
@@ -85,10 +104,23 @@ export function decodeSettlementWords(words, offset = 0) {
     rewards: [big(w[5]), big(w[6]), big(w[7]), big(w[8])],
     prize: big(w[9]),
     totalFee: big(w[10]),
-    winner: Number(big(w[11])),
-    result: Number(big(w[12])),
+    winner: decodeWinnerWord(w[11], result),
+    result,
   };
 }
+
+function popcountMask(mask) {
+  let n = 0;
+  let x = mask;
+  while (x > 0n) {
+    if ((x & 1n) === 1n) n += 1;
+    x >>= 1n;
+  }
+  return n;
+}
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+const wordAddress = (word) => `0x${word.slice(24)}`;
 
 function decodeLog(log) {
   const topics = (log.topics || []).map((t) => String(t).toLowerCase());
@@ -103,25 +135,33 @@ function decodeLog(log) {
   };
   switch (name) {
     case 'SessionOpened': {
-      wordsToHex(words, 8);
+      wordsToHex(words, 17);
       return {
         ...base,
         sid: topicSid(topics[1]),
         host: topicAddress(topics[2]),
-        player1: topicAddress(topics[3]),
-        rulesHash: bytes32(words[0]),
-        genesisHash: bytes32(words[1]),
-        rewardBudget: big(words[2]),
-        prize: big(words[3]),
-        feeCreate: big(words[4]),
-        feeJoin: big(words[5]),
-        deadline: Number(big(words[6])),
-        valEpoch: Number(big(words[7])),
+        seatWallets: words.slice(0, 8).map(wordAddress),
+        rewardBudget: big(words[8]),
+        stakePerPlayer: big(words[9]),
+        playerPool: big(words[10]),
+        feeCreate: big(words[11]),
+        feeJoin: big(words[12]),
+        deadline: Number(big(words[13])),
+        valEpoch: Number(big(words[14])),
+        rulesHash: bytes32(words[15]),
+        genesisHash: bytes32(words[16]),
       };
     }
     case 'SessionJoined':
-      wordsToHex(words, 1);
-      return { ...base, sid: topicSid(topics[1]), player1: topicAddress(topics[2]), feeJoin: big(words[0]) };
+      wordsToHex(words, 3);
+      return {
+        ...base,
+        sid: topicSid(topics[1]),
+        player: topicAddress(topics[2]),
+        seatIndex: Number(big(words[0])),
+        stakePerPlayer: big(words[1]),
+        feeJoin: big(words[2]),
+      };
     case 'SettlementProposed': {
       wordsToHex(words, 15);
       return {
@@ -134,12 +174,13 @@ function decodeLog(log) {
     }
     case 'SessionSettled': {
       wordsToHex(words, 14);
+      const result = Number(big(words[1]));
       return {
         ...base,
         sid: topicSid(topics[1]),
         digest: bytes32(words[0]),
-        result: Number(big(words[1])),
-        winner: Number(big(words[2])),
+        result,
+        winner: decodeWinnerWord(words[2], result),
         lastEpoch: Number(big(words[3])),
         lastBlockHash: bytes32(words[4]),
         stateRoot: bytes32(words[5]),
@@ -165,6 +206,15 @@ function decodeLog(log) {
     case 'DisputeResolved':
       wordsToHex(words, 1);
       return { ...base, sid: topicSid(topics[1]), upheld: big(words[0]) !== 0n };
+    case 'DisputeTimedOut':
+      wordsToHex(words, 2);
+      return { ...base, sid: topicSid(topics[1]), wasDisputed: big(words[0]) !== 0n, bondReturned: big(words[1]) };
+    case 'DisputeTimeoutChanged':
+      wordsToHex(words, 1);
+      return { ...base, timeout: Number(big(words[0])) };
+    case 'OwnershipTransferStarted':
+    case 'OwnershipTransferred':
+      return { ...base, previousOwner: topicAddress(topics[1]), newOwner: topicAddress(topics[2]) };
     case 'FrozenResolved':
       wordsToHex(words, 7);
       return {
@@ -173,7 +223,7 @@ function decodeLog(log) {
         digest: bytes32(words[0]),
         rewards: [big(words[1]), big(words[2]), big(words[3]), big(words[4])],
         prize: big(words[5]),
-        winner: Number(big(words[6])),
+        winner: decodeWinnerWord(words[6]),
       };
     case 'SessionCancelled':
       wordsToHex(words, 1);
@@ -287,16 +337,19 @@ export class EvmEventIndexer {
         sid,
         state: 'None',
         host: null,
-        player1: null,
+        seatWallets: [],
+        nonzeroMask: '0',
+        joinedMask: '0',
+        joinedCount: 0,
         rulesHash: null,
         genesisHash: null,
         rewardBudget: '0',
-        prize: '0',
+        stakePerPlayer: '0',
+        playerPool: '0',
         feeCreate: '0',
         feeJoin: '0',
         deadline: 0,
         valEpoch: 0,
-        joined: false,
         pendingDigest: null,
         pendingAt: 0,
         proposal: null,
@@ -305,6 +358,8 @@ export class EvmEventIndexer {
         bond: '0',
         evidenceHash: null,
         disputeUpheld: null,
+        disputeTimedOut: false,
+        bondReturned: '0',
         frozenResolution: null,
         escrowLocked: false,
         refundedTotal: '0',
@@ -331,7 +386,8 @@ export class EvmEventIndexer {
     this.eventsProcessed += 1;
     const { event } = decoded;
     if (event === 'ValidatorsChanged' || event === 'TreasuryChanged' || event === 'ArbiterChanged'
-      || event === 'ChallengeConfigChanged' || event === 'SettleGraceChanged') {
+      || event === 'ChallengeConfigChanged' || event === 'SettleGraceChanged'
+      || event === 'DisputeTimeoutChanged' || event === 'OwnershipTransferStarted' || event === 'OwnershipTransferred') {
       if (event === 'ValidatorsChanged') {
         for (const v of decoded.validators) this.validatorsSeen.add(v.toLowerCase());
       } else if (event === 'TreasuryChanged') {
@@ -343,14 +399,26 @@ export class EvmEventIndexer {
     }
     if (event === 'SessionOpened') {
       const s = this._session(decoded.sid);
+      let nonzeroMask = 0n;
+      let joinedMask = 0n;
+      decoded.seatWallets.forEach((addr, i) => {
+        const bit = 1n << BigInt(i);
+        if (addr.toLowerCase() !== ZERO_ADDRESS) nonzeroMask |= bit;
+        if (addr.toLowerCase() === decoded.host.toLowerCase()) joinedMask |= bit;
+      });
+      const allJoined = nonzeroMask !== 0n && (joinedMask & nonzeroMask) === nonzeroMask;
       Object.assign(s, {
-        state: 'Opened',
+        state: allJoined ? 'Active' : 'Opened',
         host: decoded.host,
-        player1: decoded.player1,
+        seatWallets: decoded.seatWallets,
+        nonzeroMask: nonzeroMask.toString(),
+        joinedMask: joinedMask.toString(),
+        joinedCount: popcountMask(joinedMask),
         rulesHash: decoded.rulesHash,
         genesisHash: decoded.genesisHash,
         rewardBudget: decoded.rewardBudget.toString(),
-        prize: decoded.prize.toString(),
+        stakePerPlayer: decoded.stakePerPlayer.toString(),
+        playerPool: decoded.playerPool.toString(),
         feeCreate: decoded.feeCreate.toString(),
         feeJoin: decoded.feeJoin.toString(),
         deadline: decoded.deadline,
@@ -361,10 +429,19 @@ export class EvmEventIndexer {
     }
     if (event === 'SessionJoined') {
       const s = this._session(decoded.sid);
-      s.state = 'Active';
-      s.player1 = decoded.player1;
+      const bit = 1n << BigInt(decoded.seatIndex);
+      let joinedMask = BigInt(s.joinedMask);
+      if ((joinedMask & bit) === 0n) {
+        joinedMask |= bit;
+        s.joinedMask = joinedMask.toString();
+        s.joinedCount = popcountMask(joinedMask);
+        s.playerPool = (BigInt(s.playerPool) + decoded.stakePerPlayer).toString();
+      }
       s.feeJoin = decoded.feeJoin.toString();
-      s.joined = true;
+      const nonzeroMask = BigInt(s.nonzeroMask);
+      if (s.seatWallets.length !== 8 || (nonzeroMask !== 0n && (joinedMask & nonzeroMask) === nonzeroMask)) {
+        s.state = 'Active';
+      }
       return true;
     }
     if (event === 'SettlementProposed') {
@@ -418,6 +495,13 @@ export class EvmEventIndexer {
         s.state = 'Cancelled';
         s.escrowLocked = false;
       }
+      return true;
+    }
+    if (event === 'DisputeTimedOut') {
+      const s = this._session(decoded.sid);
+      s.bond = '0';
+      s.disputeTimedOut = true;
+      s.bondReturned = decoded.bondReturned.toString();
       return true;
     }
     if (event === 'FrozenResolved') {
@@ -518,7 +602,9 @@ export class EvmEventIndexer {
     for (const a of this.withdrawn.keys()) known.add(a);
     for (const s of this.sessions.values()) {
       if (s.host) known.add(s.host.toLowerCase());
-      if (s.player1) known.add(s.player1.toLowerCase());
+      for (const addr of s.seatWallets || []) {
+        if (addr && addr.toLowerCase() !== ZERO_ADDRESS) known.add(addr.toLowerCase());
+      }
       if (s.challenger) known.add(s.challenger.toLowerCase());
     }
     for (const r of this.refunds) known.add(r.to.toLowerCase());
@@ -533,8 +619,10 @@ export class EvmEventIndexer {
     let lockedEscrow = 0n;
     let disputedBonds = 0n;
     for (const s of this.sessions.values()) {
-      const committed = BigInt(s.rewardBudget) + BigInt(s.prize) + BigInt(s.feeCreate)
-        + (s.joined ? BigInt(s.feeJoin) : 0n);
+      const joinedCount = BigInt(s.joinedCount ?? (s.joinedMask ? popcountMask(BigInt(s.joinedMask)) : 0));
+      const feeJoinCount = joinedCount > 0n ? joinedCount - 1n : 0n;
+      const committed = BigInt(s.rewardBudget) + BigInt(s.playerPool) + BigInt(s.feeCreate)
+        + feeJoinCount * BigInt(s.feeJoin);
       let escrowValue = committed;
       if (typeof view.getEscrow === 'function') {
         escrowValue = BigInt(await view.getEscrow(s.sid));

@@ -24,29 +24,30 @@
 // Job file shape (`<id>.json` in spoolDir; `id` is also taken from the filename stem):
 //   {
 //     "id": "settle-<sid>-<epoch>",           // optional; default = filename stem
-//     "type": "settle" | "challenge" | "expire",
+//     "type": "settle" | "challenge" | "expire" | "expire-frozen" | "expire-disputed",
 //     "sid": "<32 hex chars>",                // session id (bytes16)
-//     "settlement": { … },                    // settle only: Settlement tuple object
-//     "sigs": ["0x…", …],                     // settle: optional pre-collected 65-byte sigs
+//     "settlement": { … },                    // settle / expire-disputed only: Settlement tuple
+//     "sigs": ["0x…", …],                     // settle: pre-collected 65-byte sigs (preferred)
 //     "evidenceHash": "0x<64hex>"             // challenge only
 //   }
-// A settle job with no (or fewer than 3) sigs is signed locally when `validatorKeys` were
-// supplied to the queue (keys are deduplicated by signer; ≥3 distinct signers are required
-// by the contract). Jobs whose id is already confirmed/failed are skipped untouched, which
-// makes re-scans of the spool directory idempotent.
+// A settle job with no (or fewer than 3) sigs can be signed locally on non-mainnet chains only
+// when `validatorKeys` were explicitly supplied to the queue; mainnet queues refuse
+// `validatorKeys` entirely (collect ≥3 validator signatures off-chain into `sigs`). Jobs whose
+// id is already confirmed/failed are skipped untouched, which makes re-scans idempotent.
 
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { signSettlement, toBigInt, normalizeHex } from './evm-relayer.js';
 import { settlementDigestHex } from './evm-settlement.js';
+import { isMainnetChainId } from './evm-mainnet-gate.js';
 
 export const QUEUE_STATE_VERSION = 1;
 export const DEFAULT_CONFIRMATIONS = 2;
 export const DEFAULT_MAX_ATTEMPTS = 3;
 
 const TERMINAL = new Set(['confirmed', 'failed', 'skipped']);
-const JOB_TYPES = new Set(['settle', 'challenge', 'expire']);
+const JOB_TYPES = new Set(['settle', 'challenge', 'expire', 'expire-frozen', 'expire-disputed']);
 
 function atomicWriteJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -84,6 +85,12 @@ function normalizeJob(raw, fallbackId) {
     if (!raw.settlement || typeof raw.settlement !== 'object') throw new TypeError(`job ${id}: settlement is required`);
     job.settlement = raw.settlement;
     job.sigs = Array.isArray(raw.sigs) ? raw.sigs.map((s) => normalizeHex(s).toLowerCase()) : [];
+  }
+  if (type === 'expire-disputed') {
+    if (!raw.settlement || typeof raw.settlement !== 'object' || Array.isArray(raw.settlement)) {
+      throw new TypeError(`job ${id}: settlement is required for expire-disputed`);
+    }
+    job.settlement = raw.settlement;
   }
   if (type === 'challenge') {
     if (!raw.evidenceHash) throw new TypeError(`job ${id}: evidenceHash is required`);
@@ -137,6 +144,9 @@ export class EvmSettlementQueue {
     this.spoolDir = spoolDir ? path.resolve(spoolDir) : null;
     this.statePath = statePath ? path.resolve(statePath) : null;
     this.validatorKeys = Array.isArray(validatorKeys) ? [...validatorKeys] : [];
+    if (this.validatorKeys.length > 0 && relayer.chainId !== null && relayer.chainId !== undefined && isMainnetChainId(relayer.chainId)) {
+      throw new Error(`refusing to configure validatorKeys on mainnet queue (chainId ${relayer.chainId}); use pre-collected sigs in spool jobs`);
+    }
     this.confirmations = confirmations;
     this.maxAttempts = maxAttempts;
     this.now = now;
@@ -228,6 +238,9 @@ export class EvmSettlementQueue {
         throw Object.assign(new Error('settle job needs >= 3 signatures or >= 3 validatorKeys'), { permanent: true });
       }
       if (relayer.chainId === null || relayer.chainId === undefined) await relayer.resolveChainId();
+      if (isMainnetChainId(relayer.chainId)) {
+        throw Object.assign(new Error(`refusing to sign settle job with validatorKeys on mainnet chainId ${relayer.chainId}; use pre-collected sigs`), { permanent: true });
+      }
       const signed = signSettlement({
         chainId: relayer.chainId,
         contract: relayer.contract,
@@ -243,6 +256,8 @@ export class EvmSettlementQueue {
     const { relayer } = this;
     if (job.type === 'settle') return this._submitSettle(job);
     if (job.type === 'challenge') return relayer.challengeSession({ sid: job.sid, evidenceHash: job.evidenceHash }, { wait: true });
+    if (job.type === 'expire-frozen') return relayer.expireFrozenSession({ sid: job.sid }, { wait: true });
+    if (job.type === 'expire-disputed') return relayer.expireDisputedSession({ sid: job.sid, settlement: job.settlement }, { wait: true });
     return relayer.expireSession({ sid: job.sid }, { wait: true });
   }
 

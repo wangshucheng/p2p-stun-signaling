@@ -4,17 +4,17 @@
 
 ## 1. 为什么必须做角色分离
 
-`PummelSettlement` 的 `owner` 在构造时设定，**没有 `transferOwnership`、没有 `renounceOwnership`、没有 upgrade、没有 pause**；owner 永久拥有 `mintPoints`（无限增发）、`setValidators`（轮换 4 个验证者）、`setTreasury`、`setArbiter`、`setChallengeConfig`、`setSettleGrace` 六项权力。因此：
+`PummelSettlement` 的 `owner` 初始在构造时设定，支持**两步迁移**（`transferOwnership` → `acceptOwnership`；向 `address(0)` 执行 `transferOwnership` 取消 pending，不会转给 0 地址烧死），但没有 `renounceOwnership`、upgrade、pause 或内建 timelock。owner 拥有 `mintPoints`（无限增发）、`setValidators`（轮换 4 个验证者）、`setTreasury`、`setArbiter`、`setChallengeConfig`、`setSettleGrace`、`setDisputeTimeout` 七项治理权力。因此：
 
-- **主网 owner 必须是多签**（推荐 Safe），并且在部署构造参数 `--owner <safe>` 时就指定；部署后再想改 owner 只能 `--force-redeploy` 新合约并迁移，旧合约记录作废。
+- **主网 owner 必须是多签**（推荐 Safe），推荐在部署构造参数 `--owner <safe>` 时就指定；若初始 owner 是部署 EOA 或后续需要换 Safe，可通过两步 `transferOwnership`/`acceptOwnership` 迁移到新 Safe（步骤见 §4.2），无需仅因换 owner 而重部署合约。
 - 其它角色（deployer、relayer 热钱包、validator、arbiter、treasury）不得复用 owner 的密钥或 Safe 地址（treasury 可设为独立地址；arbiter 可设为独立多签/冷地址）。
 - 任何一把热钥泄露都不应导致 owner 权限失守；最坏情况下也只是有限 gas 损失（relayer/deployer）或可被轮换的验证者席位（仍有 3-of-4 门槛）。
 
 | 角色 | 建议载体 | 权限边界 | 资金/授权 | 泄露影响 | 恢复方式 |
 | --- | --- | --- | --- | --- | --- |
-| `owner` | Safe 多签（2/3 或 3/5，见 §2） | 全部治理：`setValidators/setTreasury/setArbiter/setChallengeConfig/setSettleGrace/mintPoints` | Safe 合约本身不需要 ETH；执行交易由 executor EOA 付 gas | 若丢失阈值则永久失治（无合约级恢复）；若被攻破则积分/验证者/仲裁全部失守 | 离链：Safe 签名人备份与替换（由 Safe 自身交易轮换签名人）；无法恢复则新合约 `--force-redeploy` 迁移 |
+| `owner` | Safe 多签（2/3 或 3/5，见 §2） | 全部治理：`setValidators/setTreasury/setArbiter/setChallengeConfig/setSettleGrace/setDisputeTimeout/mintPoints` | Safe 合约本身不需要 ETH；执行交易由 executor EOA 付 gas | 若 Safe 自身签名人仍达阈值，可再经两步 `transferOwnership` 迁移 owner 自救；若 Safe 永久低于阈值则合约无法绕过 Safe 自救（需重部署合约）；若被攻破则积分/验证者/参数治理全部失守 | 离链：Safe 签名人备份与替换（由 Safe 自身交易轮换签名人）+ 合约层两步 `transferOwnership` 迁移到恢复后的新 Safe；彻底无法恢复则新合约 `--force-redeploy` 迁移 |
 | `deployer` | 一次性/少量 gas 的 EOA（不放入 owner、不参与治理） | 仅部署交易（不带 `--validators/--challenge-window/--challenge-bond/--settle-grace`）；部署后无任何合约角色 | 只充刚好够部署的 Base ETH | 仅可花掉余额（合约无权限）；若同时泄露 validator 私钥才是大事故 | 换新 EOA 用于后续运维 gas；旧地址不再使用 |
-| `relayer` / daemon 热钱包 | 低余额热 EOA（专用） | 提交已由 ≥3 验证者签名的证书（`settle`、`challenge`、`expire` 等）；可被任意地址取代（`settle` 是 permissionless 的） | 只放 gas（Base ETH），定期补充 | 攻击者可代发合法证书或消耗 gas/spool；不能伪造结算、不能治理 | 换新地址并更新 daemon/部署机配置；旧地址余额转走 |
+| `relayer` / daemon 热钱包 | 低余额热 EOA（专用，**只持 gas、绝不持验证者私钥**） | 提交已由 ≥3 验证者签名的证书与超时请求（`settle`、`challenge`、`expire`、`expire-frozen`、`expire-disputed`）；可被任意地址取代（均为 permissionless 或提交既有签名）；主网 daemon 代码强制禁 `--validator-key` | 只放 gas（Base ETH），定期补充 | 攻击者可代发合法证书或消耗 gas/spool；不能伪造结算、不能治理 | 换新地址并更新 daemon/部署机配置；旧地址余额转走 |
 | 4 个 `validator` | 4 把专用 secp256k1 结算密钥，分散在 4 个独立主体/机器；建议硬件或隔离主机 | 对 `Settlement` 摘要签名（65B r\|\|s\|\|v，low-s，v=27/28）；合约按 `valEpoch` 快照校验 3-of-4 | 不持有 ETH、不参与治理 | 单把泄露不影响（仍需 3 把）；≥2 把泄露导致新会话可被串谋/或无法凑齐 3 签（视攻击者行为）；**不要用 `roomId` 推导的 Ed25519 dev 钥，也不要复用 owner/relayer 密钥** | owner 经 Safe 调 `setValidators` 轮换全部 4 席；`valEpoch+1` 只影响新会话，在途会话按 open 快照继续；见 §7 |
 | `arbiter` | 独立地址（建议独立 Safe/硬件；如为 EOA 则与 owner/relayer 分离） | `resolveDispute`（取消或按原 `pendingDigest` 执行）、`resolveFrozen`（冻结会话分发） | 仅 gas | 可取消争议结算或裁决冻结分配（受 escrow/预算约束），但不能直接 mint/改 owner | owner 经 Safe 调 `setArbiter` 轮换 |
 | `treasury` | 独立地址（推荐 Safe 或独立托管地址） | 接收 `totalFee` 的 `credit`；需由 treasury 地址自行调 `withdraw()` 才能转成可用积分 | 仅 gas（若为 Safe，则由 executor 付 gas） | 手续费累计在 treasury 的 `credit`；不能治理/仲裁 | owner 经 Safe 调 `setTreasury` 轮换；旧地址剩余 credit 仍只能由旧地址 `withdraw()` 处理 |
@@ -71,7 +71,7 @@ cast balance "$SAFE" --rpc-url "$RPC"                 # Safe 不需要常备 ETH
      --arbiter <arbiter-address> --treasury <treasury-address>
    ```
 
-   输出 `ready:true` 且 `issues:[]`；核对 `chainId=8453`、`predictedContract`、`dataBytes=12603`、`gasEstimate`/`totalFeeWei` 与 deployer 余额覆盖。注意：不带 `--validators/--challenge-window/...` 时不会要求 `governanceKeyOwner`；这些治理项由 Safe 在部署后执行（§4）。
+   输出 `ready:true` 且 `issues:[]`；核对 `chainId=8453`、`predictedContract`、`dataBytes（当前 artifact 本地 anvil 实测 14154，真网以重跑预检为准）`、`gasEstimate`/`totalFeeWei` 与 deployer 余额覆盖。注意：不带 `--validators/--challenge-window/...` 时不会要求 `governanceKeyOwner`；这些治理项由 Safe 在部署后执行（§4）。
 
 2. **广播部署（不带任何治理标志；否则 CLI 因 `--key != owner` 直接拒绝）**
 
@@ -106,7 +106,7 @@ cast balance "$SAFE" --rpc-url "$RPC"                 # Safe 不需要常备 ETH
 
 ### 4.1 导出 batch JSON
 
-`governance-calldata`（别名 `safe-calldata`，覆盖 owner/arbiter/treasury 三类动作）默认输出包含 `action/chainId/contract/value/selector/data/safeBatch` 的说明 JSON；加 `--batch-only` 且给 `--contract` 时只输出 Safe Transaction Builder 可导入的数组 `[{ "to", "value": "0", "data" }]`：
+`governance-calldata`（别名 `safe-calldata`，支持动作：`set-validators`、`set-challenge-config`、`set-settle-grace`、`set-dispute-timeout`、`transfer-ownership`、`accept-ownership`、`set-treasury`、`set-arbiter`、`mint-points`、`withdraw`、`resolve-dispute`、`resolve-frozen`；其中 `accept-ownership` 由 `pendingOwner` 调用而非当前 owner 权限，只是借用同一离线编码器导出 Safe 可执行的 calldata）默认输出包含 `action/chainId/contract/value/selector/data/safeBatch` 的说明 JSON；加 `--batch-only` 且给 `--contract` 时只输出 Safe Transaction Builder 可导入的数组 `[{ "to", "value": "0", "data" }]`：
 
 ```bash
 # 1) 验证者（必须先做；4 个互不相同的非零地址；也支持 --descriptor d.json）
@@ -180,9 +180,22 @@ node scripts/evm-relayer.mjs safe-calldata withdraw \
 
 **执行顺序建议**：`setValidators` → `setChallengeConfig` → `setSettleGrace` →（如有变更）`setTreasury`/`setArbiter` → `mint-points` 批量分配。`setValidators` 每次自增 `valEpoch`，旧 epoch 仍可供在途会话使用；不要为了测试反复乱轮换，先在 Base Sepolia 彩排（见 §8）。
 
+### 4.2 owner 两步迁移（EOA/Safe → 新 Safe）
+
+合约已支持两步 owner 交接（`transferOwnership` → `acceptOwnership`），迁移过程中旧 owner 在第二步完成前始终保留权限，第二步由新 owner 主动确认，避免误填地址立即锁死：
+
+1. 在链下先算出新 Safe 地址并用 `info` / `eth_getCode` 确认它确为已部署、阈值正确的 Safe 多签。
+2. **当前 owner 发起**：若当前 owner 是 Safe，用 `node scripts/evm-relayer.mjs governance-calldata transfer-ownership --contract <合约> --to <新Safe> --network <net>` 导出 `safeBatch` 交给当前 Safe 执行；若当前 owner 仍是初始部署 EOA，用 `node scripts/evm-relayer.mjs transfer-ownership --rpc <rpc> --contract <合约> --key-env <OWNER_KEY_ENV> --to <新Safe>`（主网加 `--network base-mainnet --mainnet-ack`）执行。执行后用 `info` 核对 `owner` 未变、`pendingOwner` 已是新 Safe。
+3. **新 owner 接受**：由**新 Safe（pendingOwner）**执行一笔交易调用 `acceptOwnership()`。新 Safe 可在 Safe Transaction Builder 直接粘贴 `governance-calldata accept-ownership --contract <合约>` 输出的 `data`（selector `0x79ba5097`），或执行同命令的 `safeBatch`。完成后 `owner == 新 Safe`、`pendingOwner == address(0)`，随后用 `info` / `sync-record` 刷新记录。
+4. **取消 pending**：若发现填错 `--to` 或交接取消，当前 owner 执行 `transfer-ownership --to 0x0000000000000000000000000000000000000000`（零地址）即可清空 `pendingOwner`，不会把所有权转给零地址。非 `pendingOwner` 调 `acceptOwnership` 一律 revert `NotPendingOwner`。
+
 ## 5. 日常运维中的密钥边界
 
-- **relayer daemon（`npm run evm:daemon -- ...`）**：主网必须带 `--mainnet-ack`；使用 `--key-env/--key-file` 注入低余额热钥；spool 目录与 state 文件放持久化磁盘并收紧权限。生产建议作业由验证者分别签名后以 `sigs: ["0x…", ...]`（≥3 个 65B 签名）进入队列，**不要把 3 把或 4 把 validator 私钥同时塞进 daemon 的 `--validator-key`**（那等于把 quorum 放上热机）。若必须由 daemon 本地签，至少只给单台受控签章机并在事故预案中视为可轮换密钥（§7）。
+- **relayer daemon（`npm run evm:daemon -- ...`）**：主网必须带 `--mainnet-ack`，且**主网 daemon 会硬性拒绝任何 `--validator-key`（即使带 `--mainnet-ack`）**；队列库层 `EvmSettlementQueue` 在主网 chainId 下同样拒绝构造 `validatorKeys` 或运行时本地补签（判永久失败 `failed`）。非主网环境如需 daemon 本地补签，必须显式加 dev-only 开关 `--allow-validator-keys`（启动时打 stderr `WARNING`，pass 摘要含 `validatorKeyCount`）。标准生产流程是**预收签名 + 纯 gas 热钱包**：
+  1. 每位验证者在各自独立机器/隔离进程执行 `node scripts/evm-relayer.mjs sign --chain-id <id> --contract <c> --descriptor d.json --settlement p.json --state-root 0x.. --validator-key-env VKEY`（私钥只放各自 `VKEY` 环境变量，不进 argv；`--validator-key-env` 与 `--validator-key` 互斥）。也可单台签名机一次传多个 `--validator-key-env`，但不推荐把 ≥3 把钥放同一机。
+  2. 收集 ≥3 个不同验证者的 65B `sigs` 写入 `<spool>/<id>.json`：`{ "id": "...", "type": "settle", "sid": "<32hex>", "settlement": { ... }, "sigs": ["0x...", "0x...", "0x..."] }`。活性超时作业：`expire-frozen` 只需 `{ id, type: "expire-frozen", sid }`；`expire-disputed` 需 `{ id, type: "expire-disputed", sid, settlement }`（`settlement` 必须与提案证书一致）。
+  3. 启动 daemon 只注入 gas 热钥：`node scripts/evm-relayer-daemon.mjs --rpc <rpc> --contract <c> --key-env RELAYER_GAS_KEY --spool <dir> --state <state.json> --mainnet-ack`。daemon 每轮输出摘要带 `validatorKeyCount`（生产应为 0）。
+  - **运维注意**：链上 revert（例如超时前抢跑 `expire-disputed`）是终态 `failed`，**不会自动重试**；确认条件成熟后必须用**新的作业 id** 重新入队（已 `confirmed`/`failed` 的同 id 再扫描会被幂等跳过）。
 - **`evm-relayer.mjs` 直接命令**：主网带 `--network base-mainnet --mainnet-ack`；owner-only 动作在 owner 是 Safe 时不可直接执行，改用 §4 `governance-calldata` / `safe-calldata`（arbiter/treasury 为 Safe 时同理）。
 - **`evm-points-bridge.mjs apply`**：需 owner 私钥，所以 owner 为 Safe 时**不能**直接 `apply`；只用 `plan` 生成差额，再按 §4 转成 Safe `mint-points` batch。owner 为 EOA 时才可 `--mainnet-ack --key-env ... apply`（不推荐主网用 EOA owner）。
 - **indexer（`npm run evm:index -- ... --reconcile`）**：只读，不需要任何私钥；用于对账 `totalMinted/escrowOf/守恒`。
@@ -208,7 +221,7 @@ node scripts/evm-relayer.mjs safe-calldata withdraw \
 | arbiter 私钥泄露/失职 | 轮换 arbiter | Safe 执行 `governance-calldata set-arbiter --arbiter <new>` | `info` 核对 `arbiter`；旧 arbiter 失效；结合争议状态处理 |
 | treasury 地址泄露/变更 | 轮换 treasury | Safe 执行 `governance-calldata set-treasury --treasury <new>` | 旧 treasury 已累计的 `credit` 仍只可由旧地址 `withdraw()`，按泄露程度决定是否放弃该余额 |
 | owner Safe 单个签名人失守/丢失 | 用 Safe 自身 owner 管理替换签名人；若可用签名人仍达阈值立即执行 | 在 Safe UI 发起 `swapOwner`（由现有阈值签名通过） | 合约层 owner 地址不变（仍是 Safe 合约）；替换后核对 `getOwners/getThreshold`；在审计/评审记录中留痕 |
-| owner Safe 低于阈值或全部丢失 | **合约层无法恢复 owner**（无 transferOwnership）；评估是否仍有可用备份/恢复流程 | 若无法恢复：准备新合约 `--force-redeploy` 新地址并迁移（旧合约作废）；同时评估旧合约在途会话按 `expire`/arbiter 处理 | 这是主网前必须准备多套签名人恢复备份的根因；不要在主网演练中测试丢失 |
+| owner Safe 低于阈值或全部丢失 | 合约支持两步 `transferOwnership`/`acceptOwnership`，但 `transferOwnership` 本身需当前 owner 发起，因此 Safe 低于阈值时无法直接绕过 Safe 改 owner；若在 Safe 仍可控时发起 `transferOwnership` 给恢复 Safe，再由恢复 Safe `acceptOwnership` 可完成迁移 | 若当前 Safe 仍可控：立即执行两步迁移到全新 Safe 并同步轮换 arbiter/validators；若完全失控：准备新合约 `--force-redeploy` 迁移，同时旧合约在途会话按 `expire` / arbiter 裁决 / 新增的 `expireDisputed`/`expireFrozen` 超时兜底处理 | 这是主网前必须准备多套签名人恢复备份与提前设置超时参数的根因；不要在主网演练中测试丢失 |
 | relayer 热钥泄露 | 停用旧地址，换新热钱包，转走余额 | 更新 daemon/运维配置；`--key-env` 注入新钥 | 合约无 relayer 白名单；攻击者最多用旧余额发合法证书；监控异常交易 |
 | deployer EOA 泄露 | 该地址部署后已无合约权限；停用并转走剩余 gas | 换新运维 EOA | 确认它从未被设为 owner/arbiter/treasury/validator |
 | 主网门禁 attestation 失配（如合约改动） | 停止广播；重建 artifact 并重新审计/评审 | 更新 `artifactSourceSha256` 与真实报告哈希，重跑预检 | 旧 attestation 因 `artifactSourceSha256` 不匹配会被门禁拒绝；禁止手改哈希绕过 |

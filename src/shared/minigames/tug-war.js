@@ -9,60 +9,75 @@ export const meta = {
 
 const TAP_GAIN = 0.045;
 
-export function createSim({ players, seed }) {
+export function createState({ players, seed }) {
   const rng = new RNG((seed ^ 0x3131) >>> 0);
   const list = players.map((p) => ({
     id: p.id, isBot: !!p.isBot, taps: 0, last: null, prev: null, botIn: 0.1 + rng.next() * 0.35,
   }));
-  let t = 0;
-  let rope = 0;
-  let finished = false;
-  const dur = meta.durationMs / 1000;
+  return { list, t: 0, rope: 0, finished: false, rngS: rng.s };
+}
 
-  function tap(p, side) {
-    if (p.last !== null && p.last === side) return false;
-    p.last = side;
-    p.taps += 1;
-    rope = Math.min(1, rope + TAP_GAIN);
-    return true;
+function tap(state, p, side) {
+  if (p.last !== null && p.last === side) return false;
+  p.last = side;
+  p.taps += 1;
+  state.rope = Math.min(1, state.rope + TAP_GAIN);
+  return true;
+}
+
+export function stepState(state, dt, inputs = {}) {
+  if (state.finished) return state;
+  const rng = new RNG(1);
+  rng.s = state.rngS;
+  state.t += dt;
+  const list = state.list;
+  for (const p of list) {
+    if (p.isBot) {
+      p.botIn -= dt;
+      if (p.botIn <= 0) {
+        p.botIn = 0.32 + rng.next() * 0.34;
+        tap(state, p, p.last === 'L' ? 'R' : 'L');
+      }
+    } else {
+      const inp = normalizeInput(inputs[p.id]);
+      if (edge(inp, p.prev, 'left')) tap(state, p, 'L');
+      if (edge(inp, p.prev, 'right')) tap(state, p, 'R');
+      p.prev = inp;
+    }
   }
+  const dur = meta.durationMs / 1000;
+  const progress = Math.min(1, state.t / dur);
+  const bossPull = 0.1 + progress * 0.22;
+  state.rope = Math.max(-1, state.rope - bossPull * dt);
+  if (state.rope >= 1 || state.rope <= -1 || state.t >= dur) state.finished = true;
+  state.rngS = rng.s;
+  return state;
+}
 
+export function isFinished(state) { return state.finished; }
+
+export function getRanking(state) {
+  return state.list.slice().sort((a, b) => b.taps - a.taps).map((p) => p.id);
+}
+
+export function getSnapshot(state) {
+  const dur = meta.durationMs / 1000;
+  const progress = Math.min(1, state.t / dur);
+  return {
+    t: +state.t.toFixed(2),
+    rope: +state.rope.toFixed(3),
+    bossPull: +(0.1 + progress * 0.22).toFixed(2),
+    players: state.list.map((p) => ({ id: p.id, taps: p.taps })),
+  };
+}
+
+export function createSim({ players, seed }) {
+  const state = createState({ players, seed });
   return {
     id: meta.id, durationMs: meta.durationMs, world: WORLD,
-    step(dt, inputs = {}) {
-      if (finished) return;
-      t += dt;
-      for (const p of list) {
-        if (p.isBot) {
-          p.botIn -= dt;
-          if (p.botIn <= 0) {
-            p.botIn = 0.32 + rng.next() * 0.34;
-            tap(p, p.last === 'L' ? 'R' : 'L');
-          }
-        } else {
-          const inp = normalizeInput(inputs[p.id]);
-          if (edge(inp, p.prev, 'left')) tap(p, 'L');
-          if (edge(inp, p.prev, 'right')) tap(p, 'R');
-          p.prev = inp;
-        }
-      }
-      const progress = Math.min(1, t / dur);
-      const bossPull = 0.1 + progress * 0.22;
-      rope = Math.max(-1, rope - bossPull * dt);
-      if (rope >= 1 || rope <= -1 || t >= dur) finished = true;
-    },
-    finished: () => finished,
-    ranking() {
-      return list.slice().sort((a, b) => b.taps - a.taps).map((p) => p.id);
-    },
-    snapshot() {
-      const progress = Math.min(1, t / dur);
-      return {
-        t: +t.toFixed(2),
-        rope: +rope.toFixed(3),
-        bossPull: +(0.1 + progress * 0.22).toFixed(2),
-        players: list.map((p) => ({ id: p.id, taps: p.taps })),
-      };
-    },
+    step(dt, inputs = {}) { stepState(state, dt, inputs); },
+    finished() { return isFinished(state); },
+    ranking() { return getRanking(state); },
+    snapshot() { return getSnapshot(state); },
   };
 }

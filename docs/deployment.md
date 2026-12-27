@@ -43,6 +43,8 @@
 | `P2P_TURN_SECRET` | 空 | coturn `static-auth-secret`，设置后签发**临时凭证** |
 | `P2P_TURN_USERNAME` / `P2P_TURN_CREDENTIAL` | 空 | 未设置 `P2P_TURN_SECRET` 时的静态凭证 |
 | `P2P_TURN_TTL_SEC` | `3600` | 临时凭证 TTL（60–86400） |
+| `P2P_ICE_PATH_POLICY` | 见 `config/default.json` | JSON 对象，覆盖 `ice.pathPolicy`（候选/探测超时/中继升级/慢重试阈值），经 `GET /api/ice` 下发 |
+| `P2P_PATH_METRICS` | `false` | `1`/`true` 开启聚合 NAT 路径指标 `POST /api/metrics/path`（默认关闭，返回 `503 PATH_METRICS_DISABLED`；需鉴权 + 每 peer 限流 `pathMetrics` 桶，仅存固定枚举计数） |
 | `P2P_RATE_LIMIT` | `true` | `0`/`false` 关闭（仅测试） |
 | `P2P_MAX_PEERS` | `8` | 房间人数上限（2–8） |
 | `P2P_MAX_ROOMS` | `500` | 房间总数上限 |
@@ -55,6 +57,13 @@
 | `P2P_BAN_BY_IP` | `auto` | 踢人封禁叠加目标 IP 的策略：`auto` 仅当目标 IP 未被其他当前在房成员共享时记录（同 NAT 不误伤、独立 IP 难受骚扰者换号绕过）；`1`/`true` 始终叠加（同 NAT 必误伤）；`0`/`false` 关闭（仅 `playerId` + 签名 cookie） |
 | `P2P_LADDER_DAILY_POINT_CAP` | `500` | 天梯单名玩家每 UTC 日可获得的积分上限（0–1000000，`0` 关闭）；达到上限后胜场/连胜照记但不再加分；也可在 `config/local.json` 设 `ladder.dailyPointCap` |
 | `P2P_LADDER_MIN_MATCH_MS` | `60000` | 天梯上报节拍（0–3600000 ms，`0` 关闭）：首局要求房间已创建 ≥ 该时长、同房两次新结算间隔 ≥ 该时长，否则 `409 MATCH_TOO_SOON`；也可设 `ladder.minMatchMs` |
+| `P2P_CHAIN_BANK` | `true` | 链原生派对账本 `ChainBank` 开关；`0`/`false` 时 `/api/chain/bank/*` 返回 `503 CHAIN_BANK_DISABLED` |
+| `P2P_CHAIN_BANK_WAL` | `data/chain-bank.wal.jsonl` | ChainBank 事件溯源 WAL 路径（相对项目根或绝对路径） |
+| `P2P_CHAIN_STAKE_PER_PLAYER` | `50` | 链原生派对每名真人质押（Party 托管本金） |
+| `P2P_CHAIN_FEE_CREATE` | `10` | 每局房主创建费（计入平台费用 `feesCollected`，不返还、不进奖池） |
+| `P2P_CHAIN_REWARD_PER_EPOCH` | `2` | 每 epoch 矿工奖励预算（按出块提案计数发放） |
+| `P2P_CHAIN_FAUCET_DAILY` | `500` | 每日水龙头额度（每玩家每 UTC 日一次） |
+| `P2P_CHAIN_WELCOME_GRANT` | `10000` | 新账户欢迎金 |
 | `P2P_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error`/`silent` |
 | `P2P_LOG_JSON` | `false` | `1` 输出 JSON 行日志 |
 | `P2P_STUN_HOST` / `P2P_STUN_PORT` / `P2P_STUN_FAMILY` / `P2P_STUN_RATE` | `0.0.0.0` / `3478` / `4` / `50` | 独立 STUN 服务参数（family 4 或 6） |
@@ -86,8 +95,9 @@ curl -s http://127.0.0.1:8000/api/health
 1. 安装：`sudo apt-get install -y coturn`，`/etc/default/coturn` 中 `TURNSTILE_ENABLED=1`（或直接跑 `turnserver -c`）。
 2. 参考 `deploy/coturn/turnserver.conf.example` 配置：`listening-port=3478`、`min-port/max-port`、`use-auth-secret`、`static-auth-secret`（与 `P2P_TURN_SECRET` 完全一致）、`realm`。
 3. 云服务器安全组/防火墙放行 `3478/udp`、`3478/tcp` 以及中继端口段（例如 `49160-49200` udp）。
-4. 信令服务器设置 `P2P_TURN_URLS="turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp"`、`P2P_TURN_SECRET=...`。
-5. 验证：`GET /api/ice` 返回 `hasTurn:true`，`iceServers` 中出现带 `username: "<到期时间戳>:<playerId>"` 的 turn 项；可用 https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/ 填入该临时凭证测试 relay 候选。
+4. 信令服务器设置 `P2P_TURN_URLS="turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp"`、`P2P_TURN_SECRET=...`。若希望覆盖“UDP 被完全封禁”的企业/校园网络，同时提供 `turns:turn.example.com:5349?transport=tcp` 并放行 `5349/tcp`，并参考完整 TCP+TLS 示例 **`deploy/coturn/turnserver-tls.conf.example`**（含 `tls-listening-port`、`cert`/`pkey`、TLS 版本与套件、`P2P_TURN_URLS` 写法与放行端口清单；简单场景也可在 `turnserver.conf.example` 中取消 TLS 段注释）。
+5. 验证：`GET /api/ice` 返回 `hasTurn:true` 与 `pathPolicy`，`iceServers` 中出现带 `username: "<到期时间戳>:<playerId>"` 的 turn 项；可用 https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/ 填入该临时凭证测试 relay 候选。自动化验收用 `npm run e2e:turn`（默认 Docker 自启临时 `coturn/coturn:4.6-alpine` 容器，`--transport=udp|tcp|both` 覆盖 UDP/TCP 中继；也可 `--turn-urls=... --turn-secret=...` 或 `P2P_TURN_E2E_URL`/`P2P_TURN_E2E_SECRET` 指向已部署 TURN；无 Chrome/Docker 且无外部 TURN 时 SKIP）；手工联调可在 URL 加 `?icepolicy=relay` 强制 guest 尝试 TURN 中继（路径状态、升级次数与 TURN 字节抽样见 `mesh.stats()`）。
+6. 可选调参：`config/default.json` 的 `ice.pathPolicy` 或环境变量 `P2P_ICE_PATH_POLICY`（JSON 对象）可覆写 `gatherBudgetMs/directProbeMs/turnProbeMs/restartProbeMs/reprobeBaseMs/reprobeMaxMs/relayOnlyAfterFailures/minStableOpenMs/credentialRefreshMarginMs`，经 `/api/ice` 下发给客户端；详见 [nat-traversal-flow.md](nat-traversal-flow.md)。
 
 > 没有 TURN 时，房主与访客若处于对称 NAT 会无法建立 DataChannel，应用会自动回退到信令中继（功能可用但延迟更高）。
 
@@ -106,11 +116,17 @@ node scripts/build-site.mjs --api https://api.example.com
 ```bash
 docker build -t pummel-p2p .
 docker run -d -p 8000:8000 -e P2P_SECRET=$(openssl rand -hex 32) pummel-p2p
-# 或一并起 coturn（先在 .env 里设置 P2P_SECRET / TURN_SECRET / TURN_URLS）：
+# compose 默认只起 app（数据落在命名卷 p2p-data）；需要本机 coturn 时先在 .env 配 P2P_SECRET / TURN_SECRET / P2P_TURN_URLS：
 docker compose up -d
+docker compose --profile turn up -d
 ```
 
-`docker-compose.yml` 包含 `app`（信令+静态，健康检查 `/api/health`）与 `coturn`（network_mode: host 简化中继端口），TURN 共享密钥通过环境变量注入。
+`docker-compose.yml` 默认只启动 `app`（信令+静态，健康检查 `/api/health`），通过命名卷 `p2p-data` 挂载到 `/app/data` 持久化 `identities.json`、`ladder.json`、链原生派对/账本 WAL `chain-bank.wal.jsonl` 以及金库密钥 `chain-bank-treasury.json`（镜像内已预建 `node` 属主的 `/app/data` 目录，匿名卷/命名卷初始化会继承该属主）。`chain-bank.wal.jsonl` 与 `chain-bank-treasury.json` 必须成对备份/迁移，详见 §11。
+
+TURN（`coturn` 服务）放在 `turn` profile 下，默认不启动；`network_mode: host` **仅在 Linux 宿主机生效**（Windows/macOS Docker Desktop 不支持）。启用步骤：
+1. 在 `.env` 中设置高强度 `TURN_SECRET`（`coturn` 以 `:?` 强制要求，不再提供弱默认口令，且**必须 ≥ 8 字符**——`turn.js` 只在 secret ≥ 8 字符时才签发临时凭证，建议 `openssl rand -hex 32`；若 `P2P_TURN_URLS` 非空但凭证不满足条件，服务端启动会打 WARN 且不会向客户端下发 TURN）与**客户端公网可达**的 `P2P_TURN_URLS`（例如 `turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp`；**切勿填 `127.0.0.1`**——该地址会下发给玩家浏览器，指向玩家自己的电脑）。若已在别处运行 TURN，只需在 `.env` 配置 `P2P_TURN_URLS` 与 `TURN_SECRET`，无需启动 compose 的 `coturn` 服务。
+2. 运行 `docker compose --profile turn up -d`（不带 `--profile turn` 的 `docker compose up -d` 只起 `app`，`P2P_TURN_URLS` 为空时仅用 STUN + 信令中继回退）。
+3. 运维可通过 `GET /api/health` 的 `persistenceOk` 与 `persistence.identity` / `persistence.ladder`（`persistent`、`pending`、`writes`、`lastErrorCode`）监控身份与天梯落盘状态：落盘失败时接口返回 `persistenceOk:false` 与错误码（不泄露宿主机绝对路径），但 HTTP 仍为 200（容器健康检查只做存活探测，避免瞬时 IO 抖动引发重启循环）；恢复写盘成功后 `lastErrorCode` 自动清零、`persistenceOk` 回到 `true`。
 
 ## 7. 独立 STUN 服务
 
@@ -148,21 +164,22 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 328 项自动化测试（含链/账本/Raft 部署与 HTTPS/mTLS RPC/代理安全重试、Postgres 连接层、玩家 TX ACK、跨 peer 输入协议/联合摘要、TLS 1.3 mTLS 矿工 mesh、FrozenAudit 追平恢复、相位错位/跨 epoch 输入缓冲、PartyMesh 自动重连与 reliable relay 回退、连接层有界重试、多节点端口块分配/集群拉起测试）
+npm test                      # 771 项自动化测试 / 80 个测试文件（链相关 533 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
-npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；含房主离开→访客接管对局、房主刷新恢复、回放导入查看与非法回放拒绝）
+npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；默认裸 / 链原生线上派对自动 ChainBank 结算 + 显式 ?chain=0 legacy 专测：房主离开→访客接管、房主刷新恢复、触控、音效、回放导入导出与非法回放拒绝）
 npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
+npm run e2e:turn              # 可选：真实 coturn + 双无头浏览器 TURN 中继 E2E（默认 Docker 自启临时 coturn 容器，覆盖 UDP/TCP；或 P2P_TURN_E2E_URL 指向外部 TURN；无 Chrome/Docker 且无外部 TURN 时 SKIP）
 npm run e2e:motion            # 可选：FX 预算门禁（默认页 full 且有无限动画、?fx=off 归零且不启动 aura、?chain=1 默认 low、?fx=full 覆盖生效）
 npm run screens:fx            # 可选：采集 fx=full 视觉验收截图到 docs/screenshots/（真实 server + 双无头页面走建房→加入→聊天→开局→掷骰→移动端；文档见 docs/screenshots/README.md）
 npm run e2e:postgres          # 可选：真实 PostgreSQL 16 端到端验证（Docker 自动拉起临时 postgres:16-alpine + 测试证书 TLS，或设置 P2P_PG_E2E_HOST/PORT/USER/PASSWORD/DATABASE 指向外部实例并跳过 Docker TLS 段；无 Docker/外部配置时 SKIP；覆盖 SCRAM/事务/错误/重试/超时/真实 TLSv1.3/连接池/存储并发迁移 advisory lock/快照/3 进程集群/代理/线性一致读/停 follower 后 InstallSnapshot/重启/备份恢复）；CI 中由每日 18:30 UTC `schedule` 自动触发（定时事件仅运行 `postgres-e2e`）或 workflow_dispatch 勾选 run_postgres_e2e 触发可选 postgres-e2e job（Docker 模式）
 curl -s $BASE/api/health      # 观察 rooms/peers/players/spectators/activePolls/historyMessages/historyBytes/checkpoints/rateLimited
 ```
 
-可选类型检查（需本机有 `tsc`，如 `npm i -g typescript`）：`npm run typecheck`（`tsc -p jsconfig.json`，`checkJs` 严格度设为 `false`，用于 IDE 提示与接口契约校验，不阻塞 CI）。
+类型检查（CI 门禁已启用）：`npm run typecheck`（`tsc -p jsconfig.json`，`checkJs` 严格度设为 `false`）。CI 使用固定包版本的 `npm exec --yes --package=typescript@5.9.3 -- tsc -p jsconfig.json` 执行，不依赖 runner 预装的全局 `tsc`；本地可直接用全局 `tsc` 或同一 `npm exec` 命令。
 
-以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、`npm test`、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`、`npm run e2e:motion`（使用 runner 自带 Chrome 的无头 CDP）。另提供可选 `postgres-e2e` job：每天 `18:30 UTC`（北京时间次日 02:30）由 `schedule` 自动运行，或在手动 `workflow_dispatch` 勾选 `run_postgres_e2e` 时运行；`schedule` 事件下 `test` 与跨 OS 确定性矩阵通过 `if: github.event_name != 'schedule'` 跳过，仅执行该 job。该 job 于 `ubuntu-latest` 运行，先用 `docker pull postgres:16-alpine` 预拉镜像（确保 Docker 可用且脚本不会因缺 Docker 打印 `SKIP` 假绿），再执行 `npm run e2e:postgres`（`P2P_PG_E2E_IMAGE=postgres:16-alpine`、`P2P_PG_E2E_TIMEOUT_MS=90000`）；外部 PostgreSQL 模式仍只在本地/自有环境通过 `P2P_PG_E2E_*` 使用。链浏览器 E2E 独立为 `.github/workflows/chain-e2e.yml`：push 到 `main` 且触及 `src/chain/**`、`src/shared/**`、`public/**`、`scripts/e2e-chain-duel.mjs`、`server.js`、`package.json` 等路径，以及命中同样路径的 PR、每日 `19:00 UTC` 定时与手动 `workflow_dispatch` 时，在 `ubuntu-latest` + Node 22 上依次运行 `npm run e2e:chain` 与 `npm run e2e:chain:cross-input`（4 浏览器无头 CDP 真实链上对局与跨端真实输入）。
+以上步骤已固化为 GitHub Actions 工作流（`.github/workflows/ci.yml`）：push 到 `main` / PR 时在 `ubuntu-latest` + Node 22 上依次执行 `npm run lint`、固定版本 TypeScript `typecheck`、`npm test`（同时写 `.test-summary.json`）、`npm run docs:check`（复用该报告秒级完成，不重复跑测试）、`npm run signaling:test`、`npm run stun:self-test`、`node scripts/build-site.mjs`、`npm run e2e:browser`、`npm run e2e:multi`、`npm run e2e:motion`（使用 runner 自带 Chrome 的无头 CDP）。另提供可选 `postgres-e2e` job：每天 `18:30 UTC`（北京时间次日 02:30）由 `schedule` 自动运行，或在手动 `workflow_dispatch` 勾选 `run_postgres_e2e` 时运行；`schedule` 事件下 `test` 与跨 OS 确定性矩阵通过 `if: github.event_name != 'schedule'` 跳过，仅执行该 job。该 job 于 `ubuntu-latest` 运行，先用 `docker pull postgres:16-alpine` 预拉镜像（确保 Docker 可用且脚本不会因缺 Docker 打印 `SKIP` 假绿），再执行 `npm run e2e:postgres`（`P2P_PG_E2E_IMAGE=postgres:16-alpine`、`P2P_PG_E2E_TIMEOUT_MS=90000`）；外部 PostgreSQL 模式仍只在本地/自有环境通过 `P2P_PG_E2E_*` 使用。链浏览器 E2E 独立为 `.github/workflows/chain-e2e.yml`：push 到 `main` 且触及 `src/chain/**`、`src/shared/**`、`public/**`、`scripts/e2e-chain-duel.mjs`、`server.js`、`package.json` 等路径，以及命中同样路径的 PR、每日 `19:00 UTC` 定时与手动 `workflow_dispatch` 时，在 `ubuntu-latest` + Node 22 上依次运行 `npm run e2e:chain` 与 `npm run e2e:chain:cross-input`（4 浏览器无头 CDP 真实链上对局与跨端真实输入）。
 
 排障提示：若怀疑是网络/中继路径问题，可在客户端 URL 后加 `?relay=1` 强制该端跳过 DataChannel 全程走信令 relay，对比是否恢复即可区分 NAT/ICE 问题与业务逻辑问题；`window.__p2pApp.mesh.stats()` 可查看 `links/open/relayTx/relayRx`。
 
@@ -202,3 +219,57 @@ P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
 
 - 仍属零依赖参考实现：无动态成员/pre-vote/leadership transfer、无增量快照；Raft RPC/HTTP 代理已提供 HTTPS/TLSv1.3、mTLS 双向证书与客户端证书指纹 allowlist、恒定时间 token 比较、HTTPS 降级拒绝与有界安全重试，但 cluster token 仍为静态共享头（依赖 TLS/mTLS 保护，无密钥/证书轮换、吊销、OCSP 或 HSM），出站 TLS 每请求独立 socket（`agent:false`，无连接池复用/会话缓存），代理 POST 在请求发出后遇到响应超时/断连不自动重试（交由调用方处理 502）；Postgres 连接层已有连接池/事务/迁移/断连重试与可选 `tlsOptions`，真实 PostgreSQL 16 E2E 由可选 `npm run e2e:postgres` 及 CI 可选 `postgres-e2e` job 覆盖（push/PR 默认 CI 不运行；每日 18:30 UTC `schedule` 或手动 `workflow_dispatch` 触发，fixture 证书仅测试用）；生产使用请置于可信网络/反向代理 TLS 后并自备 CA/证书，自行评估。
 - 矿工链传输：浏览器页面仍走 `PartyMesh` 的 WebRTC DataChannel + 信令 relay，`PartyMesh` guest→host 默认自动重连（有界指数退避 + 抖动，`reconnect:false`/`?relay=1` 禁用），`MeshChainTransport` reliable 重试默认 `{forceRelay:true}` 回退绕过半死 DataChannel；Node-only `src/chain/tls-mesh.js` 的 `TlsMesh` 提供 TLS 1.3 双向认证可靠流（需自备生产 CA/证书，`tests/fixtures/tls/` 仅测试用），但尚未接入默认页面部署/房间会话，浏览器仍无 QUIC/TLS 1.3；跨端真实输入握手仍走无独立可靠流的应用层信封并允许安全降级。
+## 11. 链原生派对与 ChainBank 运维（默认模式）
+
+自 2026-12-25 起，普通页面默认进入链原生统一派对（4 矿工 3-of-4 + `PartyEngine`）；信令/静态服务器同时托管 `/api/chain/bank/*` 账本与结算路由（无独立进程，零新增 npm 依赖）。`ChainBank` 在首次链账本请求时惰性初始化并 `start()` 30 秒周期 TTL 清扫；WAL 回放发生在构造阶段（先回放 `LedgerService`，再重建 `room → active session` 索引）。
+
+### 11.1 配置（`config/default.json` → `chainBank`）
+
+```json
+{
+  "chainBank": {
+    "enabled": true,
+    "walFile": "data/chain-bank.wal.jsonl",
+    "treasuryKeyFile": "data/chain-bank-treasury.json",
+    "initialTreasuryBalance": 100000000,
+    "welcomeGrant": 10000,
+    "faucetDaily": 500,
+    "stakePerPlayer": 50,
+    "feeCreate": 10,
+    "rewardPerEpoch": 2,
+    "rebindCooldownMs": 60000,
+    "pendingTtlMs": 120000,
+    "activeTtlMs": 7200000,
+    "maxSettleBodyBytes": 8388608,
+    "maxSyncBodyBytes": 2097152,
+    "continueMinIdleMs": 15000
+  },
+  "rateLimit": { "chainBank": { "capacity": 120, "refillPerSec": 2 } }
+}
+```
+
+- 环境变量覆盖见 §1（`P2P_CHAIN_*`）；`walFile`、`treasuryKeyFile` 相对项目根解析（Docker 容器内即 `/app/data/...`，已由 `p2p-data` 命名卷持久化）。`treasuryKeyFile` 不提供环境变量覆盖，修改路径请改 `config/local.json` 或 `P2P_CONFIG`。
+- `rateLimit.chainBank` 默认容量 120、2 次/秒补充；`maxSettleBodyBytes` 默认 8 MiB（完整区块历史+EndBlock 结算体）、`maxSyncBodyBytes` 默认 2 MiB（分块同步体）。若前面有 nginx，需将 `client_max_body_size` 调到 ≥ 8m（nginx 默认 1m 会直接返回 413，结算失败）。
+- `profile` 由客户端在 `session/request` 请求，服务端仅接受 `online` / `online-far` 两档白名单（其他值返回 `400 BAD_PROFILE`；`local` 仅用于本地非托管链原派对/确定性工具），共识超时参数由服务端白名单固定，不接受任意自定义参数；`rewardPerEpoch` 强制取 `chainBank.rewardPerEpoch` 配置，`stakePerPlayer` 若随请求传入必须与服务端 `chainBank.stakePerPlayer` 一致（否则 `400 STAKE_MISMATCH`）。
+- 托管扣款发生在会话 `activate`（4 个矿工公钥与全部真人 `SessionFeeRecord` 齐备）时：房主付 `stakePerPlayer + feeCreate`，其他真人各付 `stakePerPlayer`；奖励预算 `rewardPerEpoch × maxEpochs` 由银行金库出资。`feeCreate` 记为平台费用，不返还；未消耗的奖励预算在正常/平局结算时退回金库；`frozen` 冻结结算不向矿工入账、不派奖，奖励托管保持锁定待仲裁。
+
+### 11.2 持久化与备份（重要）
+
+- **WAL**：`data/chain-bank.wal.jsonl` 为 `LedgerService` 事件溯源追加式 JSONL，记录账户/欢迎金/水龙头/绑钥换钥/Party 会话请求/激活/区块/结算/取消/续链（`session_continue` 单事件原子结转）/冻结仲裁。**它包含 `playerId ↔ chainPubkey` 绑定、余额/质押与派奖账本**；丢失 WAL 等于丢失全部链上积分、绑定与对局结算历史。
+- **金库密钥**：`data/chain-bank-treasury.json` 存放 `ChainBank` 的 Ed25519 金库种子（`seedHex`，首次初始化自动生成，文件权限 `0600`，不得提交仓库或暴露给客户端）。WAL 会记录首次入账时的 `bankFunderPubkey`；**重启时若 `treasuryKeyFile` 缺失（自动生成新密钥）或与 WAL 中 `bankFunderPubkey` 不一致，`ChainBank` 会抛出 `TREASURY_KEY_MISMATCH` 并拒绝为该账本提供服务**（同理金库文件损坏报 `BAD_TREASURY_FILE`）。
+- **备份要求**：`data/chain-bank.wal.jsonl` 与 `data/chain-bank-treasury.json` 必须**成对**备份/恢复/迁移，并在同一备份点取样（建议停服或 `docker compose stop app` 后同时拷贝 `/app/data` 下这两个文件；在线热备至少保持文件时间点一致，且恢复后先校验 `bankFunderPubkey` 与密钥公钥匹配）。仅备份 WAL 不备份密钥会让恢复后的账本无法通过启动校验；仅备份密钥不备份 WAL 则丢失账本。WAL 中还有未结算 `pending`/`active` 会话的托管状态，恢复后 TTL 清扫会按原始时间戳自动取消超时会话并退回未消费本金。
+- WAL 与 `identities.json`、`ladder.json` 同属服务器私有状态，置于 `/app/data` 卷或 `P2P_CHAIN_BANK_WAL` 指定目录，需限制文件系统权限并纳入与身份/天梯同级的备份策略；当前 `ChainBank` 账本是链下积分/测试资产托管，**不托管真实资产**。
+- 若需整体重建链账本（仅限测试环境）：停服后同时删除/移走 `chain-bank.wal.jsonl` 与 `chain-bank-treasury.json`，首次链请求会生成新金库密钥与空账本；生产环境切勿只删其一。
+
+### 11.3 运维排障
+
+| 现象 | 排查 |
+| --- | --- |
+| `/api/chain/bank/*` 返回 `503 CHAIN_BANK_DISABLED` | `chainBank.enabled=false` 或 `P2P_CHAIN_BANK=0`；改回 `true` 并重启 |
+| 链账本请求报 `TREASURY_KEY_MISMATCH` | 恢复/迁移时只带了 `chain-bank.wal.jsonl` 或换错金库文件：找回与该 WAL 对应的 `chain-bank-treasury.json`；不要用新生成密钥去配旧 WAL |
+| `BAD_TREASURY_FILE` | `chain-bank-treasury.json` JSON 损坏或 `seedHex` 非 64 hex；从备份恢复 |
+| `413` / `BODY_TOO_LARGE` | 结算体超 `maxSettleBodyBytes`（8 MiB）或代理 `client_max_body_size` 过小；检查 nginx 限制及单局区块数量（默认 `maxEpochs=2400`） |
+| 结算 `409 BAD_STATUS` / `404 NO_SESSION` | 会话已结算（重报应返回 `duplicate:true`）、已取消、已续链或 TTL 过期；用 `GET /api/chain/bank/session/:sid` 核对状态 |
+| 续链失败 `ALREADY_CONTINUED` / `CHAIN_NOT_IDLE_LONG_ENOUGH` / `CONTINUE_COOLDOWN` | 仅当前房主可对 `active` 且未终局的派对会话触发续链：需已提交 4 个新矿工公钥、距最后确认进度 ≥ `continueMinIdleMs`（15s）且距本房间上次续链 ≥ 30s；同一旧会话只能续链一次，旧会话不可再 `settle` |
+| 天梯/积分未变化或 `duplicate` | 链原生天梯由服务端重放后的 `settle` 触发并按 `rootMatchId` 家族幂等；重复提交不双派；`frozen` 冻结结算不向矿工入账 |
+| 跨域前端调用链接口失败 | 与普通接口一致：信令域名需在 `P2P_CORS_ORIGINS` 白名单、前端 `apiBase` 指向该域名并使用 HTTPS；`Authorization` 头需在反代中透传 |

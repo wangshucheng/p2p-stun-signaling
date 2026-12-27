@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { spawnSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { sourceSha256OfBytes } from '../scripts/build-contract-artifact.mjs';
 import {
   JsonRpcClient,
   RpcError,
@@ -32,6 +34,8 @@ import {
   encodeTotalMintedCalldata,
   encodeResolveDisputeCalldata,
   encodeResolveFrozenCalldata,
+  encodeGetSessionCalldata,
+  decodeSessionReturn,
   encodeSetValidatorsCalldata,
   encodeSetTreasuryCalldata,
   encodeSetArbiterCalldata,
@@ -140,8 +144,13 @@ class MockClient {
           status: this.receiptStatus,
           ...(this.contractAddress ? { contractAddress: this.contractAddress } : {}),
         };
-      case 'eth_call':
-        return this.onCallView ? this.onCallView(params[0].data) : '0x' + '0'.repeat(64);
+      case 'eth_call': {
+        const data = params[0].data;
+        if (String(data).slice(0, 10).toLowerCase() === ('0x' + bytesToHex(encodeGetSessionCalldata({ sid: SID }).slice(0, 4)))) {
+          return this.sessionReturn || encodeTestSessionReturn();
+        }
+        return this.onCallView ? this.onCallView(data) : '0x' + '0'.repeat(64);
+      }
       default:
         throw new Error(`unexpected RPC ${method}`);
     }
@@ -153,6 +162,41 @@ class MockClient {
 }
 
 const word64 = (n) => n.toString(16).padStart(64, '0');
+
+// Encode a 33-word (1056-byte) static Session tuple for getSession eth_call mocks.
+function encodeTestSessionReturn(overrides = {}) {
+  const fields = {
+    state: 2, // Active
+    joinedMask: 3n,
+    nonzeroMask: 3n,
+    rewardBudget: 1000n,
+    stakePerPlayer: 250n,
+    playerPool: 500n,
+    feeCreate: 10n,
+    feeJoin: 5n,
+    ...overrides,
+  };
+  const out = new Uint8Array(33 * 32);
+  const putBig = (idx, val) => {
+    let n = BigInt(val);
+    for (let b = 31; b >= 0 && n > 0n; b -= 1) { out[idx * 32 + b] = Number(n & 0xffn); n >>= 8n; }
+  };
+  putBig(0, 0n); // host zero in mock (not read by precheck)
+  putBig(9, fields.joinedMask);
+  putBig(10, fields.nonzeroMask);
+  putBig(11, fields.rewardBudget);
+  putBig(12, fields.stakePerPlayer);
+  putBig(13, fields.playerPool);
+  putBig(14, fields.feeCreate);
+  putBig(15, fields.feeJoin);
+  for (const idx of [16, 17, 24, 29]) out.fill(0x11, idx * 32, (idx + 1) * 32);
+  putBig(18, 1_900_000_000n);
+  putBig(19, 60n);
+  putBig(20, 60n);
+  putBig(21, 1n);
+  putBig(22, fields.state);
+  return '0x' + bytesToHex(out);
+}
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -255,10 +299,21 @@ test('descriptorToJson / descriptorFromJson round-trip a real room-chain descrip
   assert.equal(round.params.rewardPerEpoch, d.params.rewardPerEpoch);
   assert.deepEqual(round.miners.map((m) => m.settleAddress), json.miners.map((m) => m.settleAddress));
 
-  const p = buildOpenParams({ descriptor: round, player1: '0x' + 'ab'.repeat(20), ttlSecs: 60, nowSec: 100 });
+  const p = buildOpenParams({
+    descriptor: round,
+    hostAddress: '0x' + 'cd'.repeat(20),
+    player1: '0x' + 'ab'.repeat(20),
+    ttlSecs: 60,
+    nowSec: 100,
+  });
   assert.equal(p.sid, d.sessionIdHex);
   assert.equal(p.rulesHash, bytesToHex(d.rulesHash));
   assert.equal(p.genesisHash, d.genesisHashHex);
+  assert.deepEqual(p.seatWallets, [
+    '0x' + 'cd'.repeat(20),
+    '0x' + 'ab'.repeat(20),
+    ...new Array(6).fill('0x' + '00'.repeat(20)),
+  ]);
 
   assert.throws(() => descriptorFromJson({ ...json, sessionIdHex: 'zz' }), RangeError);
   assert.throws(() => descriptorFromJson({ ...json, genesisHashHex: '00' }), RangeError);
@@ -303,7 +358,7 @@ test('room-chain settleAddress feeds validator slots and validators[].settleKeyF
   }
 });
 
-test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardScale', () => {
+test('buildOpenParams v4: rewardBudget defaults to rewardPerEpoch * 120 * rewardScale; multi-seat params', () => {
   const descriptor = {
     sessionIdHex: SID,
     rulesHash: new Uint8Array(32).fill(0xaa),
@@ -311,37 +366,65 @@ test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardSca
     params: { rewardPerEpoch: 100 },
     miners: [],
   };
-  const p = buildOpenParams({ descriptor, player1: '0x' + 'AB'.repeat(20), ttlSecs: 3600, nowSec: 1000, rewardScale: 10n ** 12n });
+  const host = '0x' + 'cd'.repeat(20);
+  const player1 = '0x' + 'AB'.repeat(20);
+  const p = buildOpenParams({
+    descriptor, hostAddress: host, player1, ttlSecs: 3600, nowSec: 1000, rewardScale: 10n ** 12n,
+  });
   assert.equal(p.sid, SID);
   assert.equal(p.rulesHash, 'aa'.repeat(32));
   assert.equal(p.genesisHash, 'bb'.repeat(32));
-  assert.equal(p.player1, '0x' + 'ab'.repeat(20));
+  assert.deepEqual(p.seatWallets, [host, '0x' + 'ab'.repeat(20), ...new Array(6).fill('0x' + '00'.repeat(20))]);
+  assert.equal('player1' in p, false);
+  assert.equal('prize' in p, false);
   assert.equal(p.deadline, 4600);
   assert.equal(p.rewardBudget, 100n * 120n * 10n ** 12n);
-  assert.equal(p.prize, 0n);
+  assert.equal(p.stakePerPlayer, 0n);
   assert.equal(p.feeCreate, EVM_FEE_CREATE);
   assert.equal(p.feeJoin, EVM_FEE_JOIN);
   assert.equal(p.rewardScale, 10n ** 12n);
   assert.equal(openValue(p), 100n * 120n * 10n ** 12n + 10n);
 
-  // prize scales with rewardScale; an explicit rewardBudget is used verbatim
-  const q = buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), deadline: 5000, prize: 7n, rewardScale: 100n, rewardBudget: 12345n });
+  // stakePerPlayer scales with rewardScale; an explicit rewardBudget is used verbatim
+  const q = buildOpenParams({
+    descriptor, hostAddress: host, player1, deadline: 5000,
+    stakePerPlayer: 7n, rewardScale: 100n, rewardBudget: 12345n,
+  });
   assert.equal(q.deadline, 5000);
-  assert.equal(q.prize, 700n);
+  assert.equal(q.stakePerPlayer, 700n);
   assert.equal(q.rewardBudget, 12345n);
   assert.equal(openValue(q), 12345n + 700n + 10n);
+
+  // explicit 8-seat wallets (no hostAddress/player1 needed)
+  const seats = [host, player1, '0x' + '11'.repeat(20), '0x' + '22'.repeat(20),
+    '0x' + '33'.repeat(20), '0x' + '44'.repeat(20), '0x' + '55'.repeat(20), '0x' + '00'.repeat(20)];
+  const explicit = buildOpenParams({ descriptor, seatWallets: seats, deadline: 9000, stakePerPlayer: 25n });
+  assert.deepEqual(explicit.seatWallets, [seats[0], '0x' + 'ab'.repeat(20), seats[2], seats[3], seats[4], seats[5], seats[6], '0x' + '00'.repeat(20)]);
+  assert.equal(explicit.stakePerPlayer, 25n);
+  assert.equal(openValue(explicit), 12000n + 25n + 10n);
+
   // fee overrides pass through; rewardScale 1 by default
-  const r = buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 1, nowSec: 0, feeCreate: 0n, feeJoin: 0n });
+  const r = buildOpenParams({
+    descriptor, hostAddress: host, player1, ttlSecs: 1, nowSec: 0, feeCreate: 0n, feeJoin: 0n,
+  });
   assert.equal(r.rewardBudget, 12000n);
   assert.equal(r.feeCreate, 0n);
   assert.equal(r.feeJoin, 0n);
   assert.equal(openValue(r), 12000n);
 
-  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20) }), /deadline or ttlSecs/);
-  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 0 }), /deadline or ttlSecs/);
-  assert.throws(() => buildOpenParams({ descriptor, player1: '0x' + 'ab'.repeat(20), ttlSecs: 10, rewardScale: 0n }), RangeError);
-  assert.throws(() => buildOpenParams({ descriptor: { ...descriptor, rulesHash: null }, player1: '0x' + 'ab'.repeat(20), ttlSecs: 10 }), RangeError);
-  assert.throws(() => buildOpenParams({ descriptor, player1: 'nope', ttlSecs: 10 }), TypeError);
+  // validation
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1 }), /deadline or ttlSecs/);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1, ttlSecs: 0 }), /deadline or ttlSecs/);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1: 'nope', ttlSecs: 10 }), TypeError);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, ttlSecs: 10 }), /player1 and hostAddress/);
+  assert.throws(() => buildOpenParams({ descriptor, player1, ttlSecs: 10 }), /player1 and hostAddress/);
+  assert.throws(() => buildOpenParams({ descriptor, seatWallets: seats.slice(0, 2), deadline: 1 }), RangeError);
+  const dup = [...seats];
+  dup[3] = host;
+  assert.throws(() => buildOpenParams({ descriptor, seatWallets: dup, deadline: 1 }), /duplicate non-zero seat/);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1, ttlSecs: 10, rewardScale: 0n }), RangeError);
+  assert.throws(() => buildOpenParams({ descriptor: { ...descriptor, rulesHash: null }, hostAddress: host, player1, ttlSecs: 10 }), RangeError);
+  assert.throws(() => buildOpenParams({ descriptor, hostAddress: host, player1: 'nope', ttlSecs: 10 }), TypeError);
 });
 
 // ---------------------------------------------------------------------------
@@ -351,14 +434,14 @@ test('buildOpenParams: rewardBudget defaults to rewardPerEpoch * 120 * rewardSca
 test('signSettlement golden digest + validator signatures (low-s 65B r||s||v)', () => {
   const settlement = sampleSettlement();
   const signed = signSettlement({ chainId: 8453, contract: CONTRACT, settlement, validatorKeys: [KEY1, KEY2, KEY11] });
-  assert.equal(signed.digest, '0x0edef7f05920796aca9462f4771831eb73f330b629d3d3e74cefc1e9862555d7');
-  assert.equal(signed.digestHex, '0edef7f05920796aca9462f4771831eb73f330b629d3d3e74cefc1e9862555d7');
+  assert.equal(signed.digest, '0x9702f4c20da71b646d798d08236937938793426d4675e3da82e45ece3c68479f');
+  assert.equal(signed.digestHex, '9702f4c20da71b646d798d08236937938793426d4675e3da82e45ece3c68479f');
   assert.equal(signed.digest, '0x' + bytesToHex(settlementDigest({ chainId: 8453, contract: CONTRACT, settlement })));
   assert.deepEqual(signed.signers, [ADDR1, ADDR2, ADDR11]);
   assert.deepEqual(signed.sigs, [
-    '0xb2a25e80f05d2f72c6a4ba2ccba021e6e0f26e3c91edddd7fbcf199a10e55c9c43e3bbf2c478a0412fe610e3bac44eed64de6384030e7465bded9023247695cf1b',
-    '0x85219f8f6d11cffbdf7044cef35262787384b0344ad182a74e725fd43a9dee5f6b36ae29f41dd56c9db7b84f59b084b9fcf737d64d423f45190d142e573947a21c',
-    '0x1bf2833f59e0028e4c7df0f97606417c2c0a1cb65d46259dc32d464d582d53846f86a23b5e42a60bd316d8a849c70b3c45e5164cf0b37819ad6c3be521230ba81c',
+    '0x0c9ff8cf9793c531b334cc85cb293c65fec9bb3fbf5cf35d28708a093b44950f0832316e5f8f5c36421c9485eb7a3578ee7c0641447084511046f00a68c60b4c1c',
+    '0xeef6ddde0b041abbde93bf341ddb1bd6d9a1a53a3e3710275aa2ad47ebd924d91e2fa12ccb95d95a4e10379958f73737a77baf3a4e95ea80c52d51486eb79fed1c',
+    '0x4c0e0066a28a0aa0fb0f6057cd239019d7361a9c48d14643b01256f564e52b2024372a9b6db17cd1a997f8b55d229c09fb9eaa73b950b00dcf782ae51fe2bd1d1c',
   ]);
   for (let i = 0; i < 3; i += 1) {
     assert.equal(verifyDigest(signed.signers[i], signed.digest, signed.sigs[i]), true);
@@ -381,8 +464,11 @@ test('EvmRelayer.openSession: estimates gas, signs EIP-1559 locally, broadcasts,
   const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1 });
   assert.equal(relayer.address, ADDR1);
   const params = {
-    sid: SID, rulesHash: 'aa'.repeat(32), genesisHash: 'bb'.repeat(32), player1: '0x' + '22'.repeat(20),
-    deadline: 2000000000, rewardBudget: 30000n, prize: 2000n, feeCreate: 10n, feeJoin: 5n,
+    sid: SID, rulesHash: 'aa'.repeat(32), genesisHash: 'bb'.repeat(32),
+    seatWallets: [
+      ADDR1, '0x' + '22'.repeat(20), ...new Array(6).fill('0x' + '00'.repeat(20)),
+    ],
+    deadline: 2000000000, rewardBudget: 30000n, stakePerPlayer: 1000n, feeCreate: 10n, feeJoin: 5n,
   };
   const res = await relayer.openSession(params, { pollMs: 1 });
   assert.deepEqual(client.methods(), [
@@ -392,7 +478,7 @@ test('EvmRelayer.openSession: estimates gas, signs EIP-1559 locally, broadcasts,
   const est = client.calls[1].params[0];
   assert.equal(est.from, ADDR1);
   assert.equal(est.to, CONTRACT);
-  // points-escrow contract: never carries ETH value; open escrows rewardBudget + prize + feeCreate points
+  // points-escrow contract: never carries ETH value; open escrows rewardBudget + stakePerPlayer + feeCreate points
   assert.equal(est.value, '0x0');
   assert.equal(est.data, '0x' + bytesToHex(encodeOpenCalldata(params)));
   assert.deepEqual(client.calls[4].params, [ADDR1, 'pending']);
@@ -597,6 +683,7 @@ test('EvmRelayer read helpers decode eth_call results', async () => {
 
 test('EvmRelayer.settleFromPayload: builds tuple, signs with 3 validators, sends settle', async () => {
   const client = new MockClient();
+  client.sessionReturn = encodeTestSessionReturn({ playerPool: 0n, stakePerPlayer: 0n });
   const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
   const descriptor = fixtureDescriptor();
   const payload = fixturePayload();
@@ -628,6 +715,7 @@ test('EvmRelayer.settleFromPayload: builds tuple, signs with 3 validators, sends
 
 test('EvmRelayer.settleFromPayload: out-of-band sigs path and missing-signature guard', async () => {
   const client = new MockClient();
+  client.sessionReturn = encodeTestSessionReturn({ playerPool: 0n, stakePerPlayer: 0n });
   const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
   const descriptor = fixtureDescriptor();
   const payload = fixturePayload();
@@ -666,8 +754,9 @@ test('EvmRelayer arbiter + governance calls encode the new entry points', async 
   const rf = await relayer.resolveFrozenSession({ sid: SID, rewards: [10n, 20n, 30n, 40n] }, { pollMs: 1 });
   assert.equal(rf.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [10n, 20n, 30n, 40n] })));
   assert.equal(rf.data.slice(0, 10), SELECTORS.resolveFrozen);
-  const rf2 = await relayer.resolveFrozenSession({ sid: SID, rewards: [1n, 2n, 3n, 4n], prize: 7n, winner: 1 }, { pollMs: 1 });
-  assert.equal(rf2.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [1n, 2n, 3n, 4n], prize: 7n, winner: 1 })));
+  const rf2 = await relayer.resolveFrozenSession({ sid: SID, rewards: [1n, 2n, 3n, 4n], winner: 1 }, { pollMs: 1 });
+  assert.equal(rf2.data, '0x' + bytesToHex(encodeResolveFrozenCalldata({ sid: SID, rewards: [1n, 2n, 3n, 4n], winner: 1 })));
+  assert.equal(hexToBytes(rf2.data).length, 196);
 
   const addr = '0x' + 'ab'.repeat(20);
   const st = await relayer.setTreasury(addr, { pollMs: 1 });
@@ -715,8 +804,15 @@ test('extractArtifactBytecode reads repo artifact, Foundry and solc-standard art
   const code = extractArtifactBytecode(art);
   assert.match(code, /^0x[0-9a-f]+$/);
   assert.equal(code, art.bytecode);
-  assert.equal((code.length - 2) / 2, 12507);
-  assert.equal(art.abi.length, 81);
+  assert.equal((code.length - 2) / 2, 15710);
+  assert.equal(art.abi.length, 96);
+  const solBytes = fs.readFileSync(new URL('../contracts/PummelSettlement.sol', import.meta.url));
+  assert.equal(art.sourceSha256, sourceSha256OfBytes(solBytes), 'artifact sourceSha256 matches current .sol source bytes');
+  const crlfBytes = Buffer.from(solBytes.toString('utf8').replace(/\r?\n/g, '\r\n'), 'utf8');
+  assert.equal(sourceSha256OfBytes(crlfBytes), art.sourceSha256, 'artifact sourceSha256 is invariant to CRLF checkout line endings');
+  for (const name of ['transferOwnership', 'acceptOwnership', 'setDisputeTimeout', 'expireFrozen', 'expireDisputed']) {
+    assert.ok(art.abi.some((x) => x.type === 'function' && x.name === name), `ABI exposes ${name}`);
+  }
   assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'mintPoints'));
   assert.ok(art.abi.some((x) => x.type === 'function' && x.name === 'points'));
   assert.ok(!art.abi.some((x) => x.type === 'receive' || x.type === 'fallback'), 'points-escrow contract has no ETH entry point');
@@ -794,14 +890,31 @@ test('evm-relayer CLI exports Safe calldata for withdraw, resolve-frozen and res
 
   const frozen = run([
     'safe-calldata', 'resolve-frozen', '--contract', CONTRACT, '--sid', SID,
-    '--rewards', '1,2,3,4', '--prize', '5', '--winner', '0',
+    '--rewards', '1,2,3,4', '--winner', '0',
   ]);
   assert.equal(frozen.action, 'resolve-frozen');
   assert.equal(frozen.selector, SELECTORS.resolveFrozen);
   assert.equal(frozen.safeBatch[0].data, frozen.data);
+  assert.equal((frozen.data.length - 2) / 2, 196);
   assert.deepEqual(frozen.rewards, ['1', '2', '3', '4']);
-  assert.equal(frozen.prize, '5');
+  assert.equal('prize' in frozen, false);
   assert.equal(frozen.winner, 0);
+  // v4 default winner is 255 (refund every joined seat)
+  const frozenDefault = run([
+    'governance-calldata', 'resolve-frozen', '--contract', CONTRACT, '--sid', SID,
+    '--rewards', '1,2,3,4',
+  ]);
+  assert.equal(frozenDefault.winner, 255);
+  assert.equal(frozenDefault.selector, SELECTORS.resolveFrozen);
+  // invalid seat / legacy prize flag rejected
+  const badWinner = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', 'governance-calldata', 'resolve-frozen',
+    '--contract', CONTRACT, '--sid', SID, '--rewards', '1,2,3,4', '--winner', '8'], { encoding: 'utf8' });
+  assert.notEqual(badWinner.status, 0);
+  assert.match(badWinner.stderr, /--winner must be a seat 0\.\.7 or 255/);
+  const legacyPrize = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', 'governance-calldata', 'resolve-frozen',
+    '--contract', CONTRACT, '--sid', SID, '--rewards', '1,2,3,4', '--prize', '5'], { encoding: 'utf8' });
+  assert.notEqual(legacyPrize.status, 0);
+  assert.match(legacyPrize.stderr, /--prize was removed/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-safe-calldata-'));
   try {
@@ -924,4 +1037,485 @@ test('evm-relayer CLI sync-record refreshes roles/params from read-only RPC and 
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+test('EvmRelayer encodes governance-hardening methods and reads new views via mock RPC', async () => {
+  const client = new MockClient();
+  const relayer = new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 });
+  const target = '0x1111111111111111111111111111111111111111';
+
+  const t = await relayer.transferOwnership(target, { pollMs: 1 });
+  assert.equal(t.data.slice(0, 10), SELECTORS.transferOwnership);
+  assert.equal(t.data.length, 2 + 36 * 2);
+
+  const a = await relayer.acceptOwnership({ pollMs: 1 });
+  assert.equal(a.data, SELECTORS.acceptOwnership);
+
+  const s = await relayer.setDisputeTimeout({ timeout: 86400 }, { pollMs: 1 });
+  assert.equal(s.data.slice(0, 10), SELECTORS.setDisputeTimeout);
+  assert.equal(s.data.length, 2 + 36 * 2);
+
+  const ef = await relayer.expireFrozenSession({ sid: SID }, { pollMs: 1 });
+  assert.equal(ef.data.slice(0, 10), SELECTORS.expireFrozen);
+
+  const st = sampleSettlement();
+  const ed = await relayer.expireDisputedSession({ sid: SID, settlement: st }, { pollMs: 1 });
+  assert.equal(ed.data.slice(0, 10), SELECTORS.expireDisputed);
+  assert.equal(ed.data.length, 2 + 452 * 2);
+
+  // Views via callView
+  const addrWord = (addr) => `0x${addr.slice(2).padStart(64, '0')}`;
+  const uintWord = (n) => `0x${BigInt(n).toString(16).padStart(64, '0')}`;
+  client.onCallView = (dataHex) => {
+    const data = String(dataHex).toLowerCase();
+    const sel = data.slice(0, 10);
+    if (sel === SELECTORS.pendingOwner) return addrWord(target);
+    if (sel === SELECTORS.disputeTimeout) return uintWord(86400);
+    if (sel === SELECTORS.MIN_DISPUTE_TIMEOUT) return uintWord(86400);
+    throw new Error('unexpected view selector ' + sel);
+  };
+  assert.equal(await relayer.getPendingOwner(), target.toLowerCase());
+  assert.equal(await relayer.getDisputeTimeout(), 86400);
+  assert.equal(await relayer.getMinDisputeTimeout(), 86400);
+});
+
+test('evm-relayer CLI exports governance-calldata and offline/direct dry-run calldata for new governance actions', () => {
+  const run = (args) => {
+    const res = spawnSync(process.execPath, ['scripts/evm-relayer.mjs', ...args], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return JSON.parse(res.stdout);
+  };
+  const target = '0x1111111111111111111111111111111111111111';
+  const t = run(['governance-calldata', 'transfer-ownership', '--to', target, '--contract', CONTRACT, '--chain-id', '31337']);
+  assert.equal(t.selector, SELECTORS.transferOwnership);
+  assert.equal(t.next, target);
+  assert.deepEqual(t.safeBatch, [{ to: CONTRACT, value: '0', data: t.data }]);
+
+  const cancel = run(['safe-calldata', 'transfer-ownership', '--to', '0x0000000000000000000000000000000000000000', '--contract', CONTRACT]);
+  assert.equal(cancel.selector, SELECTORS.transferOwnership);
+  assert.equal(cancel.data, cancel.safeBatch[0].data);
+
+  const sdt = run(['governance-calldata', 'set-dispute-timeout', '--dispute-timeout', '86400', '--contract', CONTRACT]);
+  assert.equal(sdt.selector, SELECTORS.setDisputeTimeout);
+  assert.equal(sdt.disputeTimeout, '86400');
+  assert.equal(sdt.value, '0');
+
+  const ao = run(['governance-calldata', 'accept-ownership', '--contract', CONTRACT]);
+  assert.equal(ao.selector, SELECTORS.acceptOwnership);
+  assert.equal(ao.data, SELECTORS.acceptOwnership);
+  assert.deepEqual(ao.safeBatch, [{ to: CONTRACT, value: '0', data: ao.data }]);
+
+  // Direct permissionless CLI commands build the right calldata in --dry-run (no broadcast).
+  const dry = (args) => run([
+    ...args, '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337', '--contract', CONTRACT, '--key', KEY1,
+    '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+  ]);
+  const toCli = dry(['transfer-ownership', '--to', target]);
+  assert.equal(toCli.tx.data.slice(0, 10), SELECTORS.transferOwnership);
+  const aoCli = dry(['accept-ownership']);
+  assert.equal(aoCli.data, SELECTORS.acceptOwnership);
+  const sdtCli = dry(['set-dispute-timeout', '--dispute-timeout', '172800']);
+  assert.equal(sdtCli.data.slice(0, 10), SELECTORS.setDisputeTimeout);
+  const efCli = dry(['expire-frozen', '--sid', SID]);
+  assert.equal(efCli.data.slice(0, 10), SELECTORS.expireFrozen);
+
+  // expire-disputed needs the certificate fields; use descriptor + payload fixtures on disk
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-expiredisputed-cli-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    const payloadPath = path.join(dir, 'payload.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID,
+      rulesHash: 'aa'.repeat(32),
+      genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100,
+      miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+    const edCli = dry([
+      'expire-disputed', '--sid', SID, '--descriptor', descriptorPath,
+      '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+    ]);
+    assert.equal(edCli.tx.data.slice(0, 10), SELECTORS.expireDisputed);
+    assert.equal(edCli.tx.data.length, 2 + 452 * 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI info reports pendingOwner and disputeTimeout alongside existing fields', async () => {
+  const owner = '0x' + '11'.repeat(20);
+  const pending = '0x' + '77'.repeat(20);
+  const arbiter = '0x' + '22'.repeat(20);
+  const treasury = '0x' + '33'.repeat(20);
+  const validators = [1, 2, 3, 4].map((i) => '0x' + String(i).padStart(2, '0').repeat(20));
+  const addrWord = (addr) => '0x' + '0'.repeat(24) + addr.slice(2);
+  const uintWord = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const call = JSON.parse(body);
+      let result;
+      try {
+        if (call.method === 'eth_chainId') result = '0x7a69';
+        else if (call.method === 'eth_call') {
+          const sel = String(call.params[0].data).toLowerCase().slice(0, 10);
+          if (sel === SELECTORS.owner) result = addrWord(owner);
+          else if (sel === SELECTORS.pendingOwner) result = addrWord(pending);
+          else if (sel === SELECTORS.arbiter) result = addrWord(arbiter);
+          else if (sel === SELECTORS.treasury) result = addrWord(treasury);
+          else if (sel === SELECTORS.challengeWindow) result = uintWord(3600);
+          else if (sel === SELECTORS.challengeBond) result = uintWord(100);
+          else if (sel === SELECTORS.settleGrace) result = uintWord(600);
+          else if (sel === SELECTORS.disputeTimeout) result = uintWord(172800);
+          else if (sel === SELECTORS.valEpoch) result = uintWord(1);
+          else if (sel === SELECTORS.validators) result = addrWord(validators[Number(BigInt(call.params[0].data.slice(-64)))]);
+          else throw new Error('unexpected selector ' + sel);
+        } else throw new Error('unexpected RPC ' + call.method);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
+      } catch (err) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, error: { code: -32000, message: err.message } }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      'scripts/evm-relayer.mjs', 'info', '--rpc', `http://127.0.0.1:${port}`, '--contract', CONTRACT,
+    ], { encoding: 'utf8' });
+    const info = JSON.parse(stdout);
+    assert.equal(info.owner.toLowerCase(), owner);
+    assert.equal(info.pendingOwner.toLowerCase(), pending);
+    assert.equal(info.disputeTimeout, 172800);
+  } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('evm-relayer CLI sign supports --validator-key-env (keys stay out of argv, mutually exclusive with --validator-key)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-sign-env-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    const payloadPath = path.join(dir, 'payload.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID,
+      rulesHash: 'aa'.repeat(32),
+      genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100,
+      miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+    const baseArgs = [
+      'scripts/evm-relayer.mjs', 'sign', '--chain-id', '31337', '--contract', CONTRACT,
+      '--descriptor', descriptorPath, '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+    ];
+    const k1 = KEY1;
+    const k2 = '0x' + '22'.repeat(32);
+    const r1 = spawnSync(process.execPath, [...baseArgs, '--validator-key-env', 'TEST_SIGN_K1', '--validator-key-env', 'TEST_SIGN_K2'], {
+      encoding: 'utf8', env: { ...process.env, TEST_SIGN_K1: k1, TEST_SIGN_K2: k2 },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    const out = JSON.parse(r1.stdout);
+    assert.equal(out.sigs.length, 2);
+    assert.equal(out.signers[0].toLowerCase(), addressFromPrivateKey(k1).toLowerCase());
+    assert.equal(out.signers[1].toLowerCase(), addressFromPrivateKey(k2).toLowerCase());
+    assert.ok(!r1.args?.some?.((a) => String(a).includes(k1.slice(2))));
+
+    // mutual exclusion with --validator-key
+    const mix = spawnSync(process.execPath, [...baseArgs, '--validator-key', k1, '--validator-key-env', 'TEST_SIGN_K2'], {
+      encoding: 'utf8', env: { ...process.env, TEST_SIGN_K2: k2 },
+    });
+    assert.notEqual(mix.status, 0);
+    assert.match(mix.stderr, /only one of|mutually exclusive|not both|--validator-key/);
+
+    // missing env variable fails clearly
+    const miss = spawnSync(process.execPath, [...baseArgs, '--validator-key-env', 'TEST_SIGN_MISSING_VAR'], {
+      encoding: 'utf8', env: { ...process.env, TEST_SIGN_MISSING_VAR: '' },
+    });
+    assert.notEqual(miss.status, 0);
+    assert.match(miss.stderr, /TEST_SIGN_MISSING_VAR/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI open supports v4 --seat-wallets / --stake-per-player and rejects --prize', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-open-v4-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    const second = '0x' + '22'.repeat(20);
+    const seats = [ADDR1, second].join(',');
+    const base = [
+      'scripts/evm-relayer.mjs', 'open', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath,
+      '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+    ];
+    const res = spawnSync(process.execPath, [
+      ...base, '--seat-wallets', seats, '--stake-per-player', '25',
+      '--deadline', '2000000000', '--reward-budget', '1000',
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const out = JSON.parse(res.stdout);
+    assert.equal((out.tx.data.length - 2) / 2, 516);
+    assert.equal(out.tx.data.slice(0, 10), SELECTORS.open);
+    assert.equal(out.pointsRequired, '1035'); // 1000 budget + 25 stake + 10 feeCreate
+    assert.equal(out.params.seatWallets.length, 8);
+    assert.equal(out.params.seatWallets[1], second);
+    assert.equal(out.params.seatWallets[2], '0x' + '00'.repeat(20));
+
+    // --host-address + --player1 path
+    const legacyStyle = spawnSync(process.execPath, [
+      ...base, '--host-address', ADDR1, '--player1', second, '--deadline', '2000000000',
+    ], { encoding: 'utf8' });
+    assert.equal(legacyStyle.status, 0, legacyStyle.stderr || legacyStyle.stdout);
+    assert.equal(JSON.parse(legacyStyle.stdout).params.seatWallets[1], second);
+
+    // --prize removed for open
+    const bad = spawnSync(process.execPath, [
+      ...base, '--seat-wallets', seats, '--deadline', '2000000000', '--prize', '5',
+    ], { encoding: 'utf8' });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--prize was removed from open in v4/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evm-relayer CLI settle rejects --validator-key-env with explicit offline-sign hint and sign trims env values', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-settle-env-'));
+  try {
+    const descriptorPath = path.join(dir, 'd.json');
+    const payloadPath = path.join(dir, 'p.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 7 }, { id: 2 }, { id: 9 }, { id: 5 }],
+    }));
+    fs.writeFileSync(payloadPath, JSON.stringify(fixturePayload()));
+
+    const s = spawnSync(process.execPath, [
+      'scripts/evm-relayer.mjs', 'settle', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath, '--settlement', payloadPath,
+      '--state-root', '66'.repeat(32), '--validator-key-env', 'SETTLE_VK',
+    ], { encoding: 'utf8', env: { ...process.env, SETTLE_VK: KEY1 } });
+    assert.notEqual(s.status, 0);
+    assert.match(s.stderr, /settle does not support --validator-key-env/);
+    assert.match(s.stderr, /sign/);
+
+    const baseSign = [
+      'scripts/evm-relayer.mjs', 'sign', '--chain-id', '31337', '--contract', CONTRACT,
+      '--descriptor', descriptorPath, '--settlement', payloadPath, '--state-root', '66'.repeat(32),
+      '--validator-key-env', 'SIGN_WS_KEY',
+    ];
+    const wsOnly = spawnSync(process.execPath, baseSign, { encoding: 'utf8', env: { ...process.env, SIGN_WS_KEY: '   \t ' } });
+    assert.notEqual(wsOnly.status, 0);
+    assert.match(wsOnly.stderr, /SIGN_WS_KEY/);
+
+    const padded = spawnSync(process.execPath, baseSign, { encoding: 'utf8', env: { ...process.env, SIGN_WS_KEY: '  ' + KEY1 + '  ' } });
+    assert.equal(padded.status, 0, `trimmed env key should work: ${padded.stderr}`);
+    assert.equal(JSON.parse(padded.stdout).signers[0].toLowerCase(), addressFromPrivateKey(KEY1).toLowerCase());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EvmRelayer.settleSession prechecks getSession state/prize/totalFee via eth_call before any gas or broadcast', async () => {
+  const sigs = [KEY1, KEY2, KEY11].map(() => '0x' + 'ab'.repeat(65));
+  const mk = (sessOverrides) => {
+    const client = new MockClient();
+    client.sessionReturn = encodeTestSessionReturn(sessOverrides);
+    return { client, relayer: new EvmRelayer({ client, contract: CONTRACT, privateKey: KEY1, chainId: 31337 }) };
+  };
+
+  // Valid Active session: precheck eth_call happens before estimateGas / sendRawTransaction.
+  {
+    const { client, relayer } = mk({ state: 2 });
+    await relayer.settleSession({ sid: SID, settlement: sampleSettlement(), sigs }, { pollMs: 1 });
+    const methods = client.methods();
+    const idxCall = client.calls.findIndex((c) => c.method === 'eth_call' && String(c.params[0].data).slice(0, 10) === ('0x' + bytesToHex(encodeGetSessionCalldata({ sid: SID }).slice(0, 4))));
+    assert.ok(idxCall >= 0, 'precheck issues eth_call getSession');
+    assert.equal(client.calls[idxCall].params[0].to, CONTRACT);
+    assert.ok(idxCall < methods.indexOf('eth_estimateGas'), 'precheck runs before eth_estimateGas');
+    assert.ok(idxCall < methods.indexOf('eth_sendRawTransaction'), 'precheck runs before eth_sendRawTransaction');
+  }
+  // Pending finalize (state=3) is also allowed by contract settle().
+  {
+    const { relayer } = mk({ state: 3 });
+    const res = await relayer.settleSession({ sid: SID, settlement: sampleSettlement(), sigs: [] }, { pollMs: 1 });
+    assert.equal(res.receipt.status, '0x1');
+  }
+  // Disallowed states reject fail-fast without estimating or broadcasting.
+  for (const st of [0, 1, 4, 5, 6, 7]) {
+    const { client, relayer } = mk({ state: st });
+    await assert.rejects(
+      () => relayer.settleSession({ sid: SID, settlement: sampleSettlement(), sigs }, { pollMs: 1 }),
+      /state|BadState/,
+    );
+    assert.equal(client.methods().includes('eth_estimateGas'), false, `state ${st} must not estimate gas`);
+    assert.equal(client.methods().includes('eth_sendRawTransaction'), false, `state ${st} must not broadcast`);
+  }
+  // Pool mismatch rejects before gas/broadcast.
+  {
+    const { client, relayer } = mk({ state: 2, playerPool: 499n });
+    await assert.rejects(
+      () => relayer.settleSession({ sid: SID, settlement: sampleSettlement(), sigs }, { pollMs: 1 }),
+      /playerPool|BadPrizePool/,
+    );
+    assert.equal(client.methods().includes('eth_sendRawTransaction'), false);
+    assert.equal(client.methods().includes('eth_estimateGas'), false);
+  }
+  // Expected totalFee = feeCreate + (popcount(joinedMask)-1)*feeJoin must match settlement.totalFee.
+  {
+    const { client, relayer } = mk({ state: 2, feeCreate: 20n }); // expected 20 + 5 = 25 != 15
+    await assert.rejects(
+      () => relayer.settleSession({ sid: SID, settlement: sampleSettlement(), sigs }, { pollMs: 1 }),
+      /totalFee|BadFeeTotal/,
+    );
+    assert.equal(client.methods().includes('eth_sendRawTransaction'), false);
+    assert.equal(client.methods().includes('eth_estimateGas'), false);
+  }
+  // Partial-join popcount still drives expected fee on-chain (joinedMask 0b1 -> popcount 1 -> feeCreate only).
+  {
+    const { relayer } = mk({ state: 3, joinedMask: 1n, playerPool: 500n, feeCreate: 15n, feeJoin: 5n });
+    await relayer.settleSession({ sid: SID, settlement: { ...sampleSettlement(), totalFee: 15n }, sigs: [] }, { pollMs: 1 });
+  }
+});
+
+test('evm-relayer CLI open --seat-wallets accepts JSON array string and JSON file array, zero-padded to 8', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-open-seats-json-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 0 }, { id: 1 }, { id: 2 }, { id: 3 }],
+    }));
+    const second = '0x' + '22'.repeat(20);
+    const third = '0x' + '33'.repeat(20);
+    const base = [
+      'scripts/evm-relayer.mjs', 'open', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath,
+      '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+      '--stake-per-player', '25', '--deadline', '2000000000', '--reward-budget', '1000',
+    ];
+
+    const fromStr = spawnSync(process.execPath, [
+      ...base, '--seat-wallets', JSON.stringify([ADDR1, second]),
+    ], { encoding: 'utf8' });
+    assert.equal(fromStr.status, 0, fromStr.stderr || fromStr.stdout);
+    const outStr = JSON.parse(fromStr.stdout);
+    assert.deepEqual(outStr.params.seatWallets.slice(0, 3), [ADDR1.toLowerCase(), second, '0x' + '00'.repeat(20)]);
+    assert.equal(outStr.params.seatWallets.length, 8);
+
+    const seatsFile = path.join(dir, 'seats.json');
+    fs.writeFileSync(seatsFile, JSON.stringify([ADDR1, second, third]));
+    const fromFile = spawnSync(process.execPath, [...base, '--seat-wallets', seatsFile], { encoding: 'utf8' });
+    assert.equal(fromFile.status, 0, fromFile.stderr || fromFile.stdout);
+    const outFile = JSON.parse(fromFile.stdout);
+    assert.deepEqual(outFile.params.seatWallets.slice(0, 4), [ADDR1.toLowerCase(), second, third, '0x' + '00'.repeat(20)]);
+    assert.equal(outFile.params.seatWallets.length, 8);
+
+    // Invalid JSON array (empty or >8 or non-address) fails cleanly.
+    const emptyFile = path.join(dir, 'empty.json');
+    fs.writeFileSync(emptyFile, '[]');
+    const badEmpty = spawnSync(process.execPath, [...base, '--seat-wallets', emptyFile], { encoding: 'utf8' });
+    assert.notEqual(badEmpty.status, 0);
+    assert.match(badEmpty.stderr, /--seat-wallets/);
+
+    const badJson = spawnSync(process.execPath, [...base, '--seat-wallets', '[not-json]'], { encoding: 'utf8' });
+    assert.notEqual(badJson.status, 0);
+    assert.match(badJson.stderr, /--seat-wallets/);
+
+    const tooMany = spawnSync(process.execPath, [...base, '--seat-wallets', JSON.stringify(new Array(9).fill(ADDR1))], { encoding: 'utf8' });
+    assert.notEqual(tooMany.status, 0);
+    assert.match(tooMany.stderr, /--seat-wallets/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('descriptorFromJson enforces version:4 required fields and seatWallets while keeping version:1 compat', () => {
+  const addr2 = '0x' + '22'.repeat(20);
+  const zero = '0x' + '00'.repeat(20);
+  const seats = [ADDR1, addr2, zero, zero, zero, zero, zero, zero];
+  const v4 = {
+    version: 4, sessionIdHex: '11'.repeat(16), rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+    rewardPerEpoch: 0, seatWallets: seats, humanCount: 2, nonzeroMask: 3,
+    stakePerPlayer: '25', playerPool: '50', totalFee: '15', feeCreate: '10', feeJoin: '5',
+  };
+  const okRound = descriptorFromJson(v4);
+  assert.equal(String(okRound.playerPool), '50');
+  assert.equal(okRound.humanCount, 2);
+
+  assert.throws(() => descriptorFromJson({ ...v4, seatWallets: undefined }), /seatWallets/);
+  for (const missingField of ['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin']) {
+    const broken = { ...v4, [missingField]: undefined };
+    assert.throws(() => descriptorFromJson(broken), undefined, `version:4 missing ${missingField} must throw`);
+  }
+
+  // Legacy version:1 with seatWallets keeps optional-field compatibility.
+  const v1Partial = { ...v4, version: 1, feeJoin: undefined };
+  assert.doesNotThrow(() => descriptorFromJson(v1Partial), 'version:1 with seatWallets remains optional-field compatible');
+});
+
+test('evm-relayer CLI open rejects CSV --seat-wallets with empty segments instead of shifting seats', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-open-seats-csv-empty-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 0 }, { id: 1 }, { id: 2 }, { id: 3 }],
+    }));
+    const base = [
+      'scripts/evm-relayer.mjs', 'open', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath,
+      '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+      '--stake-per-player', '25', '--deadline', '2000000000', '--reward-budget', '1000',
+    ];
+    for (const csv of [`${ADDR1},,${ADDR1}`, `,${ADDR1}`, `${ADDR1},`]) {
+      const res = spawnSync(process.execPath, [...base, '--seat-wallets', csv], { encoding: 'utf8' });
+      assert.notEqual(res.status, 0, `CSV '${csv}' with empty seat segment must fail`);
+      assert.match(res.stderr, /--seat-wallets/);
+    }
+    const addr2 = '0x' + '22'.repeat(20);
+    const good = spawnSync(process.execPath, [...base, '--seat-wallets', `${ADDR1},${addr2}`], { encoding: 'utf8' });
+    assert.equal(good.status, 0, good.stderr || good.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C3-dedup: descriptorToJson and descriptorFromJson share V4 field writer and keep exact output shapes', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/chain/evm-descriptor.js', import.meta.url), 'utf8');
+  const toJsonStart = src.indexOf('export function descriptorToJson(');
+  const fromJsonStart = src.indexOf('export function descriptorFromJson(');
+  assert.ok(toJsonStart >= 0 && fromJsonStart > toJsonStart);
+  assert.ok(src.slice(toJsonStart, fromJsonStart).includes('writeV4Fields('), 'descriptorToJson uses shared writeV4Fields helper');
+  assert.ok(src.slice(fromJsonStart).includes('writeV4Fields('), 'descriptorFromJson uses shared writeV4Fields helper');
+
+  const addr2 = '0x' + '22'.repeat(20);
+  const seats = [ADDR1, addr2, '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20)];
+  const desc = {
+    sessionIdHex: '33'.repeat(16), rulesHash: new Uint8Array(32).fill(0xaa), genesisHashHex: 'bb'.repeat(32),
+    params: { rewardPerEpoch: 5 }, escrowRef: null, players: [], miners: [],
+    seatWallets: seats, humanCount: 2, stakePerPlayer: 25n, feeCreate: 10n, feeJoin: 5n, rewardBudget: 100n,
+  };
+  const json = descriptorToJson(desc);
+  assert.equal(json.version, 4);
+  assert.equal(json.playerPool, '50');
+  assert.equal(json.totalFee, '15');
+  assert.equal(json.nonzeroMask, 3);
+  assert.ok(json.seatWallets && json.stakePerPlayer === '25' && json.feeCreate === '10' && json.feeJoin === '5' && json.rewardBudget === '100');
+  const round = descriptorFromJson(json);
+  assert.equal(String(round.playerPool), '50');
+  assert.equal(String(round.totalFee), '15');
+  assert.equal('nonzeroMask' in round, false, 'descriptorFromJson output shape intentionally omits nonzeroMask (compat)');
+  assert.equal('version' in round, false, 'descriptorFromJson output shape keeps no version field (compat)');
 });

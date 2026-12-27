@@ -22,11 +22,11 @@ export const WINDOW_MIN_MS = 20;
 export const WINDOW_MAX_MS = 150;
 export const SAFETY_MARGIN_MS = 20;
 
-/** W = clamp(1.5 * EWMA(max one-way), 20, 150) ms; returns integer milliseconds. */
-export function adaptiveWindowMs(ewmaOneWayMs) {
-  if (!Number.isFinite(ewmaOneWayMs) || ewmaOneWayMs <= 0) return WINDOW_MIN_MS;
-  const w = Math.round(ewmaOneWayMs * 1.5);
-  return Math.max(WINDOW_MIN_MS, Math.min(WINDOW_MAX_MS, w));
+/** W = clamp(factor * EWMA(max one-way), minMs, maxMs) ms; defaults are 1.5x / [20, 150] ms. */
+export function adaptiveWindowMs(ewmaOneWayMs, { minMs = WINDOW_MIN_MS, maxMs = WINDOW_MAX_MS, factor = 1.5 } = {}) {
+  if (!Number.isFinite(ewmaOneWayMs) || ewmaOneWayMs <= 0) return minMs;
+  const w = Math.round(ewmaOneWayMs * factor);
+  return Math.max(minMs, Math.min(maxMs, w));
 }
 
 /** T_epoch = Wc + Wr + 2 * RTT_P95 + T_exec + M. */
@@ -142,9 +142,10 @@ export const TURN_RATIO_DEGRADE_THRESHOLD = 0.3;
  * windows/K; warns when TURN share exceeds 30% (lower K or degrade gameplay).
  */
 export class EpochTuner {
-  constructor({ alpha = 0.2, maxSamples = 5000 } = {}) {
+  constructor({ alpha = 0.2, maxSamples = 5000, windowBounds = { minMs: WINDOW_MIN_MS, maxMs: WINDOW_MAX_MS, factor: 1.5 } } = {}) {
     this.alpha = alpha;
     this.maxSamples = maxSamples;
+    this.windowBounds = windowBounds;
     this.samples = [];
     this.ewmaOneWayMs = null;
   }
@@ -173,7 +174,7 @@ export class EpochTuner {
       p99OneWayMs: p99(oneWay),
       turnShare,
       shouldDegrade: turnShare > TURN_RATIO_DEGRADE_THRESHOLD,
-      recommendedWindowMs: adaptiveWindowMs(this.ewmaOneWayMs || 0),
+      recommendedWindowMs: adaptiveWindowMs(this.ewmaOneWayMs || 0, this.windowBounds),
     };
   }
 

@@ -11,6 +11,7 @@ import { RoomError } from '../src/server/rooms.js';
 import { GameCore } from '../src/shared/game-core.js';
 import { PHASE } from '../src/shared/constants.js';
 import { isValidRestoreState } from '../src/shared/restore.js';
+import { freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 import {
   LADDER_RULES,
   LADDER_TIERS,
@@ -25,6 +26,7 @@ const read = (rel) => fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
 
 async function boot(overrides = {}) {
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg = deepMerge(cfg, freshIsolatedStorageConfig('p2p-ladder-'));
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
     rateLimit: { enabled: false },

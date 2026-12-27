@@ -100,8 +100,8 @@ async function advance(seconds) {
 const balance = async (addr) => BigInt(await rpc('eth_getBalance', [addr, 'latest']));
 const topic = (sig) => '0x' + keccak256Hex(utf8(sig));
 const TOPIC = {
-  SessionOpened: topic('SessionOpened(bytes16,address,address,bytes32,bytes32,uint128,uint128,uint128,uint128,uint32,uint16)'),
-  SessionJoined: topic('SessionJoined(bytes16,address,uint128)'),
+  SessionOpened: topic('SessionOpened(bytes16,address,address[8],uint128,uint128,uint128,uint128,uint128,uint32,uint16,bytes32,bytes32)'),
+  SessionJoined: topic('SessionJoined(bytes16,address,uint8,uint128,uint128)'),
   SettlementProposed: topic('SettlementProposed(bytes16,bytes32,uint32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))'),
   SessionSettled: topic('SessionSettled(bytes16,bytes32,uint8,uint8,uint32,bytes32,bytes32,bytes32,uint128,uint128[4],uint128,uint8)'),
   SessionFrozen: topic('SessionFrozen(bytes16,bytes32,(bytes16,uint32,bytes32,bytes32,bytes32,uint128[4],uint128,uint128,uint8,uint8))'),
@@ -281,25 +281,9 @@ ok(/revert|NotOwner/i.test(badMintRun.stderr), 'S0b non-owner mint-points revert
 
 async function readSession(sid) {
   const data = '0x' + bytesToHex(TX.encodeGetSessionCalldata({ sid }));
-  const ret = String(await rpc('eth_call', [{ to: contract, data }, 'latest'])).replace(/^0x/, '');
-  const word = (i) => ret.slice(i * 64, (i + 1) * 64).padStart(64, '0');
-  return {
-    host: '0x' + word(0).slice(24),
-    player1: '0x' + word(1).slice(24),
-    deadline: Number(BigInt('0x' + word(8))),
-    challengeWindowSnap: Number(BigInt('0x' + word(9))),
-    settleGraceSnap: Number(BigInt('0x' + word(10))),
-    valEpoch: Number(BigInt('0x' + word(11))),
-    state: Number(BigInt('0x' + word(12))),
-    joined: BigInt('0x' + word(13)) === 1n,
-    pendingAt: Number(BigInt('0x' + word(14))),
-    pendingDigest: '0x' + word(15),
-    pendingValidSigs: Number(BigInt('0x' + word(16))),
-    challenger: '0x' + word(17).slice(24),
-    bond: BigInt('0x' + word(18)),
-    challengeBondSnap: BigInt('0x' + word(19)),
-    evidenceHash: '0x' + word(20),
-  };
+  const ret = String(await rpc('eth_call', [{ to: contract, data }, 'latest']));
+  const s = TX.decodeSessionReturn(ret);
+  return { ...s, joined: (s.joinedMask & 1n) === 1n };
 }
 function settleTuple(sid, { rewards = [100n, 50n, 50n, 50n], prize = 0n, winner = 0, result = 0, lastEpoch = 7 } = {}) {
   return {
@@ -315,20 +299,20 @@ function settleTuple(sid, { rewards = [100n, 50n, 50n, 50n], prize = 0n, winner 
     result,
   };
 }
-async function openJoin(sid, { deadlineOffset = 3600, join = true, feeJoin = 5n } = {}) {
+async function openJoin(sid, { deadlineOffset = 3600, join = true, feeJoin = 5n, rewardBudget = 300n, stakePerPlayer = 0n } = {}) {
   const now = await chainNow();
-  await hostR.openSession({
-    sid,
-    rulesHash: 'aa'.repeat(32),
-    genesisHash: 'bb'.repeat(32),
+  const params = REL.buildOpenParams({
+    descriptor: { sessionIdHex: sid, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32), params: { rewardPerEpoch: 0 } },
+    hostAddress: ADDR.host,
     player1: ADDR.player1,
     deadline: now + deadlineOffset,
-    rewardBudget: 300n,
-    prize: 0n,
+    rewardBudget,
+    stakePerPlayer,
     feeCreate: 10n,
     feeJoin,
   });
-  if (join && feeJoin > 0n) await player1R.joinSession({ sid });
+  await hostR.openSession(params);
+  if (join) await player1R.joinSession({ sid });
 }
 const TRACKED = [
   ['host', ADDR.host], ['player1', ADDR.player1], ['treasury', ADDR.treasury], ['challenger', ADDR.challenger],
@@ -558,7 +542,7 @@ eq((snap3b.host - snap3.host) + (snap3b.player1 - snap3.player1), 315n, 'S3 canc
 console.log('[S4] result=1 → Frozen → resolveFrozen CLI');
 const sid4 = '40'.repeat(16);
 await openJoin(sid4);
-const set4 = settleTuple(sid4, { rewards: [50n, 50n, 50n, 50n], result: 1, winner: 2, prize: 0n });
+const set4 = settleTuple(sid4, { rewards: [50n, 50n, 50n, 50n], result: 1, winner: 255, prize: 0n });
 const signed4 = REL.signSettlement({ chainId: 31337, contract, settlement: set4, validatorKeys: VALIDATOR_KEYS.slice(0, 3) });
 const snap4 = await snapCredits();
 const frzTx = await relayerR.settleSession({ sid: sid4, settlement: set4, sigs: signed4.sigs });
@@ -572,8 +556,13 @@ arrDeep(Object.values(afterFrz4), Object.values(snap4), 'S4 credits unchanged wh
 
 await rejectsGas(hostR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [80n, 60n, 40n, 20n] }), /revert|NotArbiter/i, 'S4 non-arbiter resolveFrozen rejected');
 await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [400n, 0n, 0n, 0n] }), /revert|RewardsExceedBudget/i, 'S4 rewards above rewardBudget rejected');
-await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [80n, 60n, 40n, 20n], prize: 1n, winner: 2 }), /revert|PrizeWithoutWinner/i, 'S4 prize without winner rejected');
+await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid4, rewards: [80n, 60n, 40n, 20n], winner: 8 }), /revert|BadWinner/i, 'S4 invalid winner 8 rejected (BadWinner)');
 await rejectsGas(arbiterR, TX.encodeResolveFrozenCalldata({ sid: sid2, rewards: [80n, 60n, 40n, 20n] }), /revert|BadState/i, 'S4 resolveFrozen on Settled rejected');
+const badCliWinner = await runCli('scripts/evm-relayer.mjs', [
+  'resolve-frozen', '--rpc', rpcUrl, '--contract', contract, '--key', KEYS.arbiter,
+  '--sid', sid4, '--rewards', '80,60,40,20', '--winner', '8',
+]);
+ok(badCliWinner.code !== 0 && /--winner must be a seat 0\.\.7 or 255/.test(badCliWinner.stderr), 'S4 CLI rejects --winner 8 (0..7 seat | 255 none)');
 
 const rfRun = await runCli('scripts/evm-relayer.mjs', [
   'resolve-frozen', '--rpc', rpcUrl, '--contract', contract, '--key', KEYS.arbiter,
@@ -582,8 +571,8 @@ const rfRun = await runCli('scripts/evm-relayer.mjs', [
 if (rfRun.code !== 0) throw new Error('resolve-frozen CLI failed: ' + rfRun.stderr + rfRun.stdout);
 const rfOut = JSON.parse(rfRun.stdout);
 arrEq(rfOut.rewards, ['80', '60', '40', '20'], 'S4 CLI rewards echoed');
-eq(rfOut.prize, '0', 'S4 CLI default prize 0');
-eqNum(rfOut.winner, 2, 'S4 CLI default winner 2');
+eq('prize' in rfOut, false, 'S4 CLI resolve-frozen has no prize field in v4');
+eqNum(rfOut.winner, 255, 'S4 CLI default winner 255 (refund seats)');
 eq(rfOut.tx.receipt.status, '0x1', 'S4 resolveFrozen tx status');
 gasLog.resolveFrozen = rfOut.tx.receipt.gasUsed;
 ok(hasEvent(rfOut.tx.receipt, TOPIC.FrozenResolved, contract), 'S4 FrozenResolved event');
@@ -606,7 +595,10 @@ const sid5 = '50'.repeat(16);
 await openJoin(sid5, { deadlineOffset: 5, join: false });
 const s5o = await readSession(sid5);
 eqNum(s5o.state, 1, 'S5 Opened state');
-eq(s5o.joined, false, 'S5 not joined');
+eq(s5o.joined, true, 'S5 host seat joined at open');
+eq(s5o.joinedMask, 1n, 'S5 joinedMask = seat 0 only');
+eq(s5o.nonzeroMask, 3n, 'S5 nonzeroMask = seats 0,1');
+eq(s5o.playerPool, 0n, 'S5 playerPool 0 (stakePerPlayer 0)');
 eq(await ownerR.getEscrow(sid5), 310n, 'S5 escrow 310 (no feeJoin)');
 const snap5 = await snapCredits();
 await rejectsGas(relayerR, TX.encodeExpireCalldata({ sid: sid5 }), /revert|NotExpired/i, 'S5 early expire rejected');
