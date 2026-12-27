@@ -1084,7 +1084,7 @@ function buildThirtyValidRecords(count = 30) {
     cur = exec.state;
     prevRoot = exec.stateRoot.slice();
   }
-  return { sessionIdHex, genesisHex, genesisHashHex, records };
+  return { sessionIdHex, genesisHex, genesisHashHex, records, genesisJson };
 }
 
 function makeIsolatedHost(sid, genesisHashHex) {
@@ -1330,4 +1330,220 @@ test('Worker maskSample clamps atMs into recent window of Worker clock (no cross
     { mask: 7, atMs: 9970 },
   ]);
   host.handleMainMessage({ t: 'destroy' });
+});
+
+const { encodeEndBlock: encodeEndBlockForSyncTest } = await import('../src/chain/protocol.js');
+
+function syncTestEndBlockHex(sessionIdHex, lastEpoch) {
+  return bytesToHex(encodeEndBlockForSyncTest({
+    version: PROTOCOL_VERSION, sessionId: hexToBytes(sessionIdHex), lastEpoch,
+    lastBlockHash: new Uint8Array(32).fill(3), rewardsRoot: new Uint8Array(32).fill(4),
+    totalFee: 0n, result: 0, outcomeCommit: true, winnerSeat: 1, minerSigs: [],
+  }));
+}
+
+test('cend higher lastEpoch keeps 2s pump heartbeat pulling after short batch until target reached', () => {
+  const { sessionIdHex, genesisHex, genesisHashHex, records } = buildThirtyValidRecords(30);
+  const { host, clock, outbox, syncReqs } = makeIsolatedHost(sessionIdHex, genesisHashHex);
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: records.slice(0, 11) },
+  });
+  assert.equal(host.chainClient.confirmedEpoch, 10);
+
+  outbox.length = 0;
+  const endBlockHex = syncTestEndBlockHex(sessionIdHex, 29);
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'cend', sid: sessionIdHex, endBlockHex },
+  });
+  assert.ok(syncReqs().length >= 1, 'cend with higher lastEpoch triggers immediate pull');
+
+  // Partial peer answers only epochs 11..14 (short batch < 24), leaving local behind cend tip 29.
+  outbox.length = 0;
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: records.slice(11, 15) },
+  });
+  assert.equal(host.chainClient.confirmedEpoch, 14);
+
+  let heartbeatPullsFrom15 = 0;
+  for (let i = 0; i < 10; i += 1) {
+    outbox.length = 0;
+    clock.now += 2100;
+    host.pump(clock.now);
+    heartbeatPullsFrom15 += syncReqs().filter((r) => r.fromEpoch === 15).length;
+  }
+  assert.ok(heartbeatPullsFrom15 >= 1,
+    `pump heartbeat must keep pulling toward cend lastEpoch=29 after short batch (got ${heartbeatPullsFrom15} pulls fromEpoch=15)`);
+
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: records.slice(15, 30) },
+  });
+  assert.equal(host.chainClient.confirmedEpoch, 29);
+  outbox.length = 0;
+  for (let i = 0; i < 5; i += 1) {
+    clock.now += 2100;
+    host.pump(clock.now);
+  }
+  assert.equal(syncReqs().length, 0, 'no csyncReq once confirmedEpoch reaches cend lastEpoch');
+});
+
+test('csyncRes caps applied records to 24 and coalesces gap pulls into at most one targeted csyncReq', () => {
+  const { sessionIdHex, genesisHex, genesisHashHex, records } = buildThirtyValidRecords(100);
+  const { host, outbox } = makeIsolatedHost(sessionIdHex, genesisHashHex);
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: records.slice(0, 1) },
+  });
+  assert.equal(host.chainClient.confirmedEpoch, 0);
+
+  let applyCalls = 0;
+  const origApply = host._applyClientRecord.bind(host);
+  host._applyClientRecord = (rec, ...rest) => { applyCalls += 1; return origApply(rec, ...rest); };
+  outbox.length = 0;
+  const gapBatch = records.slice(50, 100).concat(records.slice(50, 60)); // 60 records, first 24 all gaps
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: gapBatch },
+  });
+  assert.ok(applyCalls <= 24, `csyncRes applies at most 24 records per batch (got ${applyCalls})`);
+  let deliveries = 0;
+  for (const m of outbox) {
+    if (m.t === 'sendTo' && m.msg && m.msg.k === 'csyncReq') deliveries += 1;
+    if (m.t === 'sendMany' && m.msg && m.msg.k === 'csyncReq') deliveries += (m.toPeerIds || []).length;
+  }
+  assert.ok(deliveries <= 1, `one malicious gap batch triggers at most 1 targeted csyncReq delivery (got ${deliveries})`);
+});
+
+test('pure player with chainClient answers csyncReq and caches signed genesisBytes from csyncRes', () => {
+  const { sessionIdHex, genesisHex, genesisHashHex, records, genesisJson } = buildThirtyValidRecords(30);
+  const { host, outbox } = makeIsolatedHost(sessionIdHex, genesisHashHex);
+  host.handleMainMessage({ t: 'setGenesisContext', genesis: genesisJson, genesisHashHex });
+  assert.ok(host.chainClient, 'pure player chainClient created from setGenesisContext');
+  assert.equal(host.localMiners.slots.size, 0);
+  assert.equal(host.genesisBytes, null);
+
+  for (let i = 0; i < 10; i += 1) {
+    host.handleMainMessage({
+      t: 'inChainEnvelope', fromPeerId: 'peerA',
+      data: { __pc: 1, k: 'cblock', sid: sessionIdHex, rec: records[i] },
+    });
+  }
+  assert.equal(host.chainClient.confirmedEpoch, 9);
+  assert.equal(host.genesisBytes, null, 'cblock-only pure player still lacks signed genesisBytes');
+
+  outbox.length = 0;
+  host.handleMainMessage({ t: 'inChainEnvelope', fromPeerId: 'peerB', data: { __pc: 1, k: 'csyncReq', sid: sessionIdHex, fromEpoch: 0 } });
+  const served = outbox.filter((m) => m.t === 'sendTo' && m.toPeerId === 'peerB' && m.msg && m.msg.k === 'csyncRes');
+  assert.equal(served.length, 1, 'pure player answers csyncReq from its verified chainClient.blocks even without genesisBytes');
+  assert.equal(served[0].msg.records.length, 10);
+  assert.equal(served[0].msg.genesisHex, undefined, 'omits unknown genesisHex instead of refusing to serve blocks');
+
+  outbox.length = 0;
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: records.slice(10, 12) },
+  });
+  assert.ok(host.genesisBytes, 'pure player learns and caches verified signed genesisBytes from csyncRes');
+
+  outbox.length = 0;
+  host.handleMainMessage({ t: 'inChainEnvelope', fromPeerId: 'peerB', data: { __pc: 1, k: 'csyncReq', sid: sessionIdHex, fromEpoch: 10 } });
+  const served2 = outbox.filter((m) => m.t === 'sendTo' && m.toPeerId === 'peerB' && m.msg && m.msg.k === 'csyncRes');
+  assert.equal(served2.length, 1);
+  assert.equal(served2[0].msg.genesisHex, genesisHex);
+  assert.equal(served2[0].msg.records.length, 2);
+});
+
+test('Worker signFee fails closed on missing/short expectedFeeNonces and non-numeric kind', () => {
+  const sid = '5f'.repeat(16);
+  const playerSeed = makeSeed('worker-sign-fee-closed:p1');
+  const kp = keyPairFromSeed(playerSeed);
+  const playerPubHex = bytesToHex(kp.publicKey);
+  const built = buildGenesis({
+    sessionIdHex: sid, params: T_PARAMS, roster: [{ id: 'p0', name: 'P0' }, { id: 'p1', name: 'P1' }],
+    playerSeeds: [makeSeed('worker-sign-fee-closed:p0'), playerSeed],
+    minerPubById: { 0: '01'.repeat(32), 1: '02'.repeat(32), 2: '03'.repeat(32), 3: '04'.repeat(32) },
+    seedLabel: 'worker-sign-fee-closed:genesis',
+  });
+  const context = {
+    feeCreate: '10', stakePerPlayer: '50', expectedFeeNonces: [12345, 67890],
+    initialStateHex: built.genesis.initialStateHex, initialStateRootHex: built.genesis.initialStateRootHex,
+  };
+  const entry = { pubkeyHex: playerPubHex, kind: 1, amount: '50', nonce: 67890 };
+
+  const runSign = (patch) => {
+    const box = [];
+    const h = new PartyWorkerHost({ postToMain: (m) => box.push(m), clock: () => 10000, autoLoop: false });
+    h.handleMainMessage({
+      t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(playerSeed) }, myPids: [1],
+      memberPeerIds: ['p1'], myPeerId: 'p1', params: T_PARAMS, bankSessionIdHex: sid,
+    });
+    const msg = { t: 'signFee', requestId: 'r', sessionIdHex: sid, pid: 1, entry: { ...entry }, context: { ...context }, ...patch };
+    h.handleMainMessage(msg);
+    const res = box.find((m) => m.t === 'feeSignResult');
+    h.handleMainMessage({ t: 'destroy' });
+    return res;
+  };
+
+  assert.equal(runSign({}).ok, true, 'baseline valid fee signs');
+  const badPatches = [
+    { context: { ...context, expectedFeeNonces: undefined } },
+    { context: { ...context, expectedFeeNonces: null } },
+    { context: { ...context, expectedFeeNonces: [] } },
+    { context: { ...context, expectedFeeNonces: [12345] } },
+    { context: { ...context, expectedFeeNonces: '12345' } },
+    { entry: { ...entry, kind: '1' } },
+    { entry: { ...entry, nonce: '67890' } },
+  ];
+  badPatches.forEach((patch, i) => {
+    const res = runSign({ requestId: `bad-${i}`, ...patch });
+    assert.ok(res, `bad patch ${i} produced feeSignResult`);
+    assert.equal(res.ok, false, `bad patch ${i} must be rejected fail-closed`);
+    assert.equal(res.feeRecordHex, undefined);
+  });
+});
+
+test('Worker zeroizes replaced player seeds and preparedContinue seed buffers on overwrite and destroy', () => {
+  const s1 = makeSeed('zeroize:p1-old');
+  const s2 = makeSeed('zeroize:p1-new');
+  const outbox = [];
+  const host = new PartyWorkerHost({ postToMain: (m) => outbox.push(m), clock: () => 10000, autoLoop: false });
+  host.handleMainMessage({ t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(s1) }, myPids: [1], memberPeerIds: ['p1'], myPeerId: 'p1' });
+  const oldPlayerRef = host.players.get(1).seed;
+  host.handleMainMessage({ t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(s2) }, myPids: [1], memberPeerIds: ['p1'], myPeerId: 'p1' });
+  assert.equal(oldPlayerRef.every((b) => b === 0), true, 'old player seed buffer zeroed when replaced by init');
+  assert.equal(host.players.get(1).seed.some((b) => b !== 0), true, 'new player seed buffer intact');
+
+  const c1Hex = '11'.repeat(32);
+  const c2Hex = '22'.repeat(32);
+  const slot0 = { id: 0, isFallback: false, endpointKey: 'm:peerB:peerB:0:r1' };
+  host.handleMainMessage({
+    t: 'prepareContinue', sessionIdHex: 'ab'.repeat(16), slots: [slot0], minerSeeds: { 0: c1Hex },
+  });
+  assert.ok(host.preparedContinue, 'preparedContinue created');
+  const seed1Ref = host.preparedContinue.seeds.get(0);
+  assert.equal(bytesToHex(seed1Ref), c1Hex);
+
+  const keyMsgsBefore = outbox.filter((m) => m.t === 'continueMinerKeys').length;
+  assert.doesNotThrow(() => {
+    host.handleMainMessage({
+      t: 'prepareContinue', sessionIdHex: 'ab'.repeat(16), slots: [slot0], minerSeeds: { 0: 'zz-invalid-hex' },
+    });
+  }, 'invalid minerSeeds hex does not throw uncaught');
+  const keyMsgsAfter = outbox.filter((m) => m.t === 'continueMinerKeys').length;
+  assert.equal(keyMsgsAfter, keyMsgsBefore, 'invalid minerSeeds hex does not emit random-substitute miner keys');
+  assert.equal(bytesToHex(host.preparedContinue.seeds.get(0)), c1Hex, 'previous valid preparedContinue preserved on invalid input');
+  assert.equal(seed1Ref.every((b) => b === 0), false, 'still-active seed1 not zeroed while preserved');
+
+  host.handleMainMessage({
+    t: 'prepareContinue', sessionIdHex: 'ab'.repeat(16), slots: [slot0], minerSeeds: { 0: c2Hex },
+  });
+  assert.equal(seed1Ref.every((b) => b === 0), true, 'overwritten preparedContinue seed1 buffer zeroed');
+  const seed2Ref = host.preparedContinue.seeds.get(0);
+  assert.equal(bytesToHex(seed2Ref), c2Hex, 'new preparedContinue seed2 intact');
+
+  host.handleMainMessage({ t: 'destroy' });
+  assert.equal(seed2Ref.every((b) => b === 0), true, 'preparedContinue seed2 buffer zeroed on destroy');
 });

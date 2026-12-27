@@ -38,6 +38,21 @@ function validateSlot(slot, label = 'slot') {
   }
 }
 
+export function validateMinerSeedsMap(minerSeeds, slots) {
+  if (minerSeeds === null || minerSeeds === undefined) return null;
+  if (typeof minerSeeds !== 'object' || Array.isArray(minerSeeds)) {
+    throw new TypeError('minerSeeds must be an object mapping miner id to 64-hex seed');
+  }
+  const list = Array.isArray(slots) ? slots : [];
+  for (const slot of list) {
+    const v = minerSeeds[slot.id];
+    if (v !== undefined && (typeof v !== 'string' || !/^[0-9a-fA-F]{64}$/.test(v))) {
+      throw new TypeError(`minerSeeds[${slot.id}] must be a 64-char hex string`);
+    }
+  }
+  return minerSeeds;
+}
+
 export class LocalMinerSet {
   /**
    * @param {{ router: import('./party-router.js').MinerBusRouter, verify: (pk: Uint8Array, msg: Uint8Array, sig: Uint8Array) => boolean, clock: () => number, transportOptions?: Record<string, any> }} options
@@ -76,18 +91,7 @@ export class LocalMinerSet {
   assignMiners(slots, { reset = false, minerSeeds = null } = {}) {
     if (!Array.isArray(slots)) throw new TypeError('slots must be an array');
     for (const slot of slots) validateSlot(slot);
-    const hasCustom = minerSeeds !== null && minerSeeds !== undefined;
-    if (hasCustom && (typeof minerSeeds !== 'object' || Array.isArray(minerSeeds))) {
-      throw new TypeError('minerSeeds must be an object mapping miner id to 64-hex seed');
-    }
-    if (hasCustom) {
-      for (const slot of slots) {
-        const v = minerSeeds[slot.id];
-        if (v !== undefined && (typeof v !== 'string' || !/^[0-9a-fA-F]{64}$/.test(v))) {
-          throw new TypeError(`minerSeeds[${slot.id}] must be a 64-char hex string`);
-        }
-      }
-    }
+    const hasCustom = validateMinerSeedsMap(minerSeeds, slots) !== null;
     if (reset) this.closeAll();
     for (const slot of slots) {
       if (this.slots.has(slot.id)) continue;

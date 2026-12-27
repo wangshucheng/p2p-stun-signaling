@@ -299,6 +299,7 @@ test('local ChainPartySession boots via fake Worker, maps UI surface and dismiss
 
   s.destroy();
   assert.equal(s._localChainSeeds, null);
+  await new Promise((r) => setTimeout(r, 80));
   assert.equal(s.worker.terminated, true);
   assert.equal(s.worker.sent.some((m) => m.t === 'destroy'), true);
   assert.equal(s.act('roll'), false);
@@ -1065,4 +1066,64 @@ test('online ChainPartySession _sampleInputs samples myPids via getInput and ski
   masks = w.sent.filter((m) => m.t === 'maskSample');
   assert.equal(masks.length, 0, 'null getInput result emits no maskSample (no zero-mask flood into maskRing)');
   s.destroy();
+});
+
+test('facade destroy lets Worker process destroy and self-close before fallback terminate', async () => {
+  class OrderedWorker {
+    constructor() {
+      this.sent = [];
+      this.onmessage = null;
+      this.terminated = false;
+      this.destroyHandled = false;
+      this.terminatedBeforeDestroyHandled = false;
+    }
+    postMessage(m) {
+      this.sent.push(m);
+      if (m && m.t === 'destroy') {
+        setTimeout(() => { this.destroyHandled = true; }, 5);
+      }
+    }
+    terminate() {
+      this.terminatedBeforeDestroyHandled = !this.destroyHandled;
+      this.terminated = true;
+    }
+  }
+  const s = new ChainPartySession({
+    mode: 'local',
+    localCfg: { humans: ['甲', '乙'], bots: 0, settings: {} },
+    getInput: () => ({}),
+    WorkerCtor: OrderedWorker,
+    storage: memoryStorage(),
+    sessionStorage: memoryStorage(),
+    api: null,
+  });
+  const w = s.worker;
+  s.destroy();
+  assert.equal(w.terminated, false, 'terminate is deferred so async Worker destroy message can run first');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(w.destroyHandled, true, 'Worker handled destroy message');
+  assert.equal(w.terminated, true, 'fallback terminate runs after destroy grace window');
+  assert.equal(w.terminatedBeforeDestroyHandled, false, 'Worker zeroized seeds before termination');
+});
+
+test('miner seeds are reused on same-session reload but never shared across different sessionIds', () => {
+  const st = memoryStorage();
+  const sid1 = '11'.repeat(16);
+  const sid2 = '22'.repeat(16);
+  const slot = { id: 0, endpointKey: 'm:peerHost:peerHost:0' };
+  const makeLocal = () => new ChainPartySession({
+    mode: 'local', myPeerId: 'peerHost',
+    localCfg: { humans: ['甲', '乙'], bots: 0, settings: {} },
+    getInput: () => ({}), WorkerCtor: FakeWorker,
+    storage: memoryStorage(), sessionStorage: st, api: null,
+  });
+  const sA = makeLocal();
+  const seedsA = sA._getOrCreateMinerSeeds(sid1, [slot]);
+  sA.destroy();
+  const sB = makeLocal();
+  const seedsReload = sB._getOrCreateMinerSeeds(sid1, [slot]);
+  const seedsNextRound = sB._getOrCreateMinerSeeds(sid2, [slot]);
+  sB.destroy();
+  assert.equal(seedsReload['0'], seedsA['0'], 'same sessionId reload recovers identical miner seed');
+  assert.notEqual(seedsNextRound['0'], seedsA['0'], 'different sessionId does not reuse prior session miner seed via endpointKey');
 });
