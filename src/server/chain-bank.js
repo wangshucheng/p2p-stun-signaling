@@ -151,6 +151,8 @@ export class ChainBank {
     this.timer = null;
     this.funderPubkey = null;
     this._initTreasury();
+    // Cancel overdue pending sessions before indexing so an expired WAL entry is never left activatable.
+    this._expireAllDuePendingSessions();
     // Rebuild room -> pending/active session index from the WAL-replayed ledger.
     for (const s of this.ledger.sessions.values()) {
       if (s.kind !== 'party') continue;
@@ -167,11 +169,41 @@ export class ChainBank {
   }
 
   _isRoomBlockingSession(s) {
-    if (!s || s.kind !== 'party') return false;
-    if (s.status === 'active') return true;
-    if (s.status !== 'pending') return false;
-    if (s.createdAtMs === null || s.createdAtMs === undefined) return true;
-    return this.now() - Number(s.createdAtMs) < Number(this.cfg.pendingTtlMs);
+    return !!(s && s.kind === 'party' && (s.status === 'active' || s.status === 'pending'));
+  }
+
+  _isPendingExpired(s, nowMs = this.now()) {
+    if (!s || s.kind !== 'party' || s.status !== 'pending') return false;
+    if (s.createdAtMs === null || s.createdAtMs === undefined) return false;
+    return nowMs - Number(s.createdAtMs) >= Number(this.cfg.pendingTtlMs);
+  }
+
+  _cancelExpiredPending(s) {
+    if (!this._isPendingExpired(s)) return false;
+    const sid = s.sessionIdHex;
+    const roomId = s.meta ? s.meta.roomId : null;
+    this.ledger.cancelSession(sid, { reason: 'expired_pending', nowMs: this.now() });
+    if (roomId && this.activeRoomSession.get(roomId) === sid) this.activeRoomSession.delete(roomId);
+    if (this.verifiedPrefixes) this.verifiedPrefixes.delete(sid);
+    if (this.continuePlans) this.continuePlans.delete(sid);
+    this.onRoomEvent(roomId, 'chain-bank', { subtype: 'expired', sessionIdHex: sid, status: 'cancelled' });
+    return true;
+  }
+
+  _expireDuePendingForRoom(roomId) {
+    const rid = String(roomId ?? '');
+    if (!rid) return;
+    const now = this.now();
+    for (const s of [...this.ledger.sessions.values()]) {
+      if (s.meta && s.meta.roomId === rid && this._isPendingExpired(s, now)) this._cancelExpiredPending(s);
+    }
+  }
+
+  _expireAllDuePendingSessions() {
+    const now = this.now();
+    for (const s of [...this.ledger.sessions.values()]) {
+      if (this._isPendingExpired(s, now)) this._cancelExpiredPending(s);
+    }
   }
 
   _roomSessionRank(s) {
@@ -181,6 +213,7 @@ export class ChainBank {
   _findRoomBlockingSessionId(roomId) {
     const rid = String(roomId ?? '');
     if (!rid) return null;
+    this._expireDuePendingForRoom(rid);
     const indexed = this.activeRoomSession.get(rid);
     if (indexed) {
       const s = this.ledger.sessions.get(indexed);
@@ -540,6 +573,10 @@ export class ChainBank {
       if (s.status === 'active') return { ok: true, duplicate: true, submitted: false, activated: true, ready: true, sessionIdHex: sid };
       throw bankError(409, 'BAD_STATUS', `session is ${s.status}`);
     }
+    if (this._isPendingExpired(s)) {
+      this._cancelExpiredPending(s);
+      throw bankError(409, 'SESSION_EXPIRED', 'pending session TTL expired and session was cancelled');
+    }
     const rec = this.ledger.recordPendingMinerKey(sid, { minerId: mid, pubkeyHex: pk });
     const act = this.activateSessionIfReady(sid);
     return {
@@ -559,6 +596,10 @@ export class ChainBank {
     if (seats[idx] !== playerId) throw bankError(403, 'FEE_PID_NOT_YOURS', 'players may only submit their own seat fee record');
     if (s.status === 'active') return { ok: true, duplicate: true, submitted: false, activated: true, ready: true, sessionIdHex: sid };
     if (s.status !== 'pending') throw bankError(409, 'BAD_STATUS', `session is ${s.status}`);
+    if (this._isPendingExpired(s)) {
+      this._cancelExpiredPending(s);
+      throw bankError(409, 'SESSION_EXPIRED', 'pending session TTL expired and session was cancelled');
+    }
     const rec = this.ledger.recordPendingFeeRecord(sid, { pid: idx, feeRecordHex });
     const act = this.activateSessionIfReady(sid);
     return {
@@ -594,6 +635,17 @@ export class ChainBank {
       return { ok: true, ready: true, duplicate: true, activated: true, sessionIdHex: sid, session: this.getSessionJson(sid) };
     }
     if (s.status !== 'pending') throw bankError(409, 'BAD_STATUS', `session is ${s.status}`);
+    if (this._isPendingExpired(s)) {
+      this._cancelExpiredPending(s);
+      throw bankError(409, 'SESSION_EXPIRED', 'pending session TTL expired and session was cancelled');
+    }
+    const roomIdForGuard = s.meta && s.meta.roomId;
+    if (roomIdForGuard) {
+      const currentSid = this._findRoomBlockingSessionId(roomIdForGuard);
+      if (currentSid && currentSid !== sid) {
+        throw bankError(409, 'ROOM_CHAIN_SESSION_ACTIVE', 'another chain session is current for this room', { sessionIdHex: currentSid });
+      }
+    }
     const meta = s.meta;
     const pendingMinerKeys = s.pendingMinerKeys || {};
     const pendingFeeRecords = s.pendingFeeRecords || {};

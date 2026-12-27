@@ -477,7 +477,84 @@ test('expired pending session does not block room lookup or new session after re
   clock.advance(121000); // > pendingTtlMs (120000)
   const bank2 = makeBank({ dir, clock, identity });
   assert.equal(bank2.activeSessionForRoom('room-exp').session, null, 'expired pending is not returned as active room session after restart');
+  assert.equal(bank2.ledger.sessions.get(req1.sessionIdHex).status, 'cancelled', 'overdue pending is cancelled in ledger, not left activatable');
+  assert.throws(() => bank2.activateSessionIfReady(req1.sessionIdHex), (e) => e.status === 409, 'expired cancelled session cannot activate');
   const req2 = bank2.createSessionRequest({ ...base, seatPlayerIds: seatIdsOrdered });
   assert.notEqual(req2.sessionIdHex, req1.sessionIdHex);
   assert.equal(req2.status, 'pending');
+});
+
+test('overdue uncancelled pending session is cancelled before reuse and can never activate or double-debit', (t) => {
+  const dir = makeTmpDir(t);
+  const clock = makeClock(1_700_000_000_000);
+  const { identity, accounts } = makeIdentities(dir, clock, 2);
+  const roomEvents = [];
+  const bank = makeBank({ dir, clock, identity, onRoomEvent: (roomId, type, payload) => roomEvents.push({ roomId, type, payload }) });
+  const chainKeys = [chainKeyPair(144), chainKeyPair(145)];
+  for (let i = 0; i < 2; i += 1) {
+    bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex });
+  }
+  const peers = [
+    { peerId: 'peer-a', playerId: accounts[0].playerId, role: 'player', name: 'P1' },
+    { peerId: 'peer-b', playerId: accounts[1].playerId, role: 'player', name: 'P2' },
+  ];
+  const seatIds = [accounts[0].playerId, accounts[1].playerId];
+  const base = {
+    roomId: 'room-double', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a',
+    seatPlayerIds: seatIds, botCount: 0, settings: {}, profile: 'online',
+  };
+  const mk = minerKeys(90);
+  const reqA = bank.createSessionRequest(base);
+  const sidA = reqA.sessionIdHex;
+  for (const slot of reqA.minerSlots) {
+    bank.submitMinerKey({ sessionIdHex: sidA, peerId: slot.ownerPeerId, minerId: slot.id, pubkeyHex: mk[slot.id].publicKeyHex });
+  }
+  const f0 = reqA.plan.feePlan[0];
+  bank.submitFee({
+    sessionIdHex: sidA, playerId: seatIds[0], pid: 0,
+    feeRecordHex: signFeeFor(chainKeys[0], sidA, 0, f0.kind, f0.amount, f0.nonce),
+  });
+  assert.equal(bank.ledger.sessions.get(sidA).status, 'pending', 'A has 4 miner keys + pid0 fee and is 1 fee away from active');
+
+  clock.advance(121000); // past pendingTtlMs=120000, sweep timer not run
+  const f1 = reqA.plan.feePlan[1];
+  assert.throws(() => bank.submitFee({
+    sessionIdHex: sidA, playerId: seatIds[1], pid: 1,
+    feeRecordHex: signFeeFor(chainKeys[1], sidA, 1, f1.kind, f1.amount, f1.nonce),
+  }), (e) => e.status === 409 && e.code === 'SESSION_EXPIRED', 'late fee on overdue pending cancels and rejects');
+  assert.equal(bank.ledger.sessions.get(sidA).status, 'cancelled', 'overdue A is cancelled in ledger, not left pending');
+  assert.throws(() => bank.activateSessionIfReady(sidA), (e) => e.status === 409, 'cancelled A cannot be manually activated');
+  assert.equal(bank.ledger.getAccount(chainKeys[0].publicKeyHex).balance, 10000n, 'host not debited for cancelled A');
+
+  // After lazy cancellation a fresh session B can be created and activated with a single debit.
+  const reqB = bank.createSessionRequest(base);
+  const sidB = reqB.sessionIdHex;
+  assert.notEqual(sidB, sidA);
+  const mkB = minerKeys(110);
+  for (const slot of reqB.minerSlots) {
+    bank.submitMinerKey({ sessionIdHex: sidB, peerId: slot.ownerPeerId, minerId: slot.id, pubkeyHex: mkB[slot.id].publicKeyHex });
+  }
+  for (let pid = 0; pid < 2; pid += 1) {
+    const f = reqB.plan.feePlan[pid];
+    const r = bank.submitFee({
+      sessionIdHex: sidB, playerId: seatIds[pid], pid,
+      feeRecordHex: signFeeFor(chainKeys[pid], sidB, pid, f.kind, f.amount, f.nonce),
+    });
+    assert.equal(bank.ledger.sessions.get(sidB).status, r.activated || pid === 1 ? 'active' : 'pending');
+  }
+  assert.equal(bank.ledger.sessions.get(sidB).status, 'active', 'B activated');
+  assert.equal(bank.ledger.sessions.get(sidA).status, 'cancelled', 'A stayed cancelled');
+  assert.equal(bank.ledger.getAccount(chainKeys[0].publicKeyHex).balance, 10000n - 60n, 'host debited exactly once (B only)');
+  assert.equal(bank.ledger.getAccount(chainKeys[1].publicKeyHex).balance, 10000n - 50n, 'guest debited exactly once (B only)');
+  assert.equal([...bank.ledger.sessions.values()].filter((s) => s.kind === 'party' && s.meta?.roomId === 'room-double' && s.status === 'active').length, 1);
+
+  // Restart path: a fresh overdue pending C is cancelled on startup or first room lookup before new session D.
+  const reqC = bank.createSessionRequest({ ...base, roomId: 'room-restart-exp' });
+  clock.advance(121000);
+  const bank2 = makeBank({ dir, clock, identity });
+  assert.equal(bank2.activeSessionForRoom('room-restart-exp').session, null, 'expired C not returned as blocking session');
+  assert.equal(bank2.ledger.sessions.get(reqC.sessionIdHex).status, 'cancelled', 'C persisted as cancelled in WAL');
+  assert.throws(() => bank2.submitMinerKey({
+    sessionIdHex: reqC.sessionIdHex, peerId: 'peer-a', minerId: 0, pubkeyHex: mk[0].publicKeyHex,
+  }), (e) => e.status === 409, 'cancelled C rejects late miner key');
 });
