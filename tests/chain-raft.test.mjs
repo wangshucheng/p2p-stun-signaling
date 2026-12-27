@@ -1798,3 +1798,33 @@ test('RaftLedgerReplica snapshot restores events, catches up a lagging ledger re
   await assert.rejects(() => badSeed.init(0),
     (e) => e instanceof LedgerRaftError && e.code === 'BAD_SNAPSHOT' && /identity/.test(e.message));
 });
+test('settleSession leader injects deterministic nowMs into Raft command for all replicas', async () => {
+  assert.deepEqual(prepareWriteArgs('settleSession', ['sid', { endBlock: 'ab' }], 1234)[1],
+    { endBlock: 'ab', nowMs: 1234 });
+  assert.equal(prepareWriteArgs('settleSession', ['sid', { nowMs: 99 }], 1234)[1].nowMs, 99);
+  assert.deepEqual(prepareWriteArgs('settleSession', ['sid'], 1234)[1], { nowMs: 1234 });
+
+  const leader = new RaftLedgerReplica({
+    id: 'raft-0', peers: ['raft-0'], clock: () => 7777, ledgerSeed: new Uint8Array(32).fill(11),
+  });
+  let proposedCmd = null;
+  Object.defineProperty(leader.raft, 'isLeader', { value: true, configurable: true });
+  leader.raft.propose = async (command) => { proposedCmd = command; return { ok: true }; };
+  leader.ledger.settleSession = (sid, opts) => ({ sid, nowMs: opts.nowMs });
+  await leader.settleSession('sid1', { endBlock: 'cd' });
+  assert.ok(proposedCmd, 'leader proposed settleSession command');
+  assert.deepEqual(decodeValue(proposedCmd.args)[1].nowMs, 7777, 'replicated command carries leader clock nowMs');
+
+  const results = [];
+  for (const localClock of [1111, 99999999]) {
+    const follower = new RaftLedgerReplica({
+      id: 'raft-f', peers: ['raft-0', 'raft-f'], clock: () => localClock, ledgerSeed: new Uint8Array(32).fill(11),
+    });
+    follower.ledger.settleSession = (sid, opts) => ({ sid, nowMs: opts.nowMs });
+    results.push(follower._applyEntry({ command: proposedCmd }));
+    await follower.close();
+  }
+  await leader.close();
+  assert.deepEqual(results, [{ sid: 'sid1', nowMs: 7777 }, { sid: 'sid1', nowMs: 7777 }],
+    'every replica executes settleSession with the same replicated timestamp');
+});
