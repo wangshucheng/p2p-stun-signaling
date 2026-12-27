@@ -741,8 +741,23 @@ async function runLegacyHostAuthoritativeFlow({ BASE, host, guest }) {
       assert(await host.eval(`(window.__p2pApp.sfx.stats.start || 0) >= 1`), 'minigame start sfx triggered on host');
       const bobId = bobIdAfter;
       const hostLeft = () => host.eval(`(() => { const s = window.__p2pApp.session; const i = s.guestInputs.get(${JSON.stringify(bobId)}); return !!(i && i.left); })()`);
+      await guest.send('Page.bringToFront').catch(() => {});
       await guest.key('keyDown', 'KeyA', 'a', 65);
-      await sleep(350);
+      // Held physical keys auto-repeat keydown; repeat while waiting so neither a window blur clearing
+      // InputManager.down nor a >350ms renderer/rAF stall can drop a single-shot press edge.
+      try {
+        await waitFor(async () => {
+          if (await hostLeft()) return true;
+          await guest.key('keyDown', 'KeyA', 'a', 65);
+          return hostLeft();
+        }, { label: 'guest keyboard minigame input reached host guestInputs', timeout: 4000, interval: 200 });
+      } catch (e) {
+        const kd = await guest.eval(`({ downHasA: window.__p2pApp.input.down.has('KeyA'), vis: document.visibilityState, hasFocus: document.hasFocus(), mgIndex: window.__p2pApp.session && window.__p2pApp.session.mg ? window.__p2pApp.session.mg.index : null, lastKey: window.__p2pApp._lastMgKey })`).catch(() => null);
+        const hd = await host.eval(`(() => { const s = window.__p2pApp.session; return { mgIndex: s ? s.mgIndex : null, inputs: s && s.guestInputs ? [...s.guestInputs.entries()] : [], bobInCore: !!(s && s.core && s.core.getPlayer(${JSON.stringify(bobId)})) }; })()`).catch(() => null);
+        console.error('  info - keyboard debug guest:', JSON.stringify(kd), 'host:', JSON.stringify(hd));
+        await guest.key('keyUp', 'KeyA', 'a', 65).catch(() => {});
+        throw e;
+      }
       assert(await hostLeft(), 'guest keyboard minigame input reached host guestInputs');
       await guest.key('keyUp', 'KeyA', 'a', 65);
       await waitFor(async () => !(await hostLeft()), { label: 'host sees key released', timeout: 3000 });
