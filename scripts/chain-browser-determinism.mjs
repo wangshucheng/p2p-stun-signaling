@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { CDP_READY_TIMEOUT_MS, launchChromeCdp } from './lib/cdp-chrome.mjs';
 import { getArg } from './lib/cli-args.mjs';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHAIN_DIR = path.join(ROOT, 'src', 'chain');
@@ -24,7 +25,6 @@ const PAGE_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>pummel-chain determinism</title></head>
 <body><script type="module">
 import { runDeterminism } from '/src/chain/determinism.js';
-import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 window.__runChainDeterminism = async (opts) => {
   try { return { ok: true, result: runDeterminism(opts) }; }
   catch (err) { return { ok: false, error: String(err && err.stack ? err.stack : err) }; }

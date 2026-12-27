@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CDP_READY_TIMEOUT_MS, launchChromeCdp } from './lib/cdp-chrome.mjs';
 import { EXPECTED_PARTY_DIGEST } from './lib/party-determinism-harness.js';
 import { getArg } from './lib/cli-args.mjs';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -24,7 +25,6 @@ const PAGE_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>pummel party determinism</title></head>
 <body><script type="module">
 import { runPartyDeterminism } from '/scripts/lib/party-determinism-harness.js';
-import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 window.__runPartyDeterminism = async (opts) => {
   try { return { ok: true, result: runPartyDeterminism(opts) }; }
   catch (err) { return { ok: false, error: String(err && err.stack ? err.stack : err) }; }

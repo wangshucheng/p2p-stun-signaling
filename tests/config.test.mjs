@@ -317,6 +317,14 @@ test('port hygiene contract: all script freePort helpers reject WHATWG forbidden
     assert.ok(m, `${rel} defines freePort`);
     const body = src.slice(m.index, m.index + 700);
     assert.ok(body.includes('isForbiddenFetchPort('), `${rel} freePort skips forbidden fetch ports`);
+    const relImport = rel.startsWith('lib/') ? '../../src/server/port-policy.js' : '../src/server/port-policy.js';
+    const impLine = `import { isForbiddenFetchPort } from '${relImport}';`;
+    const impIdx = src.indexOf(impLine);
+    assert.ok(impIdx >= 0 && impIdx < m.index, `${rel} has real top-level import of isForbiddenFetchPort before freePort`);
+    const before = src.slice(0, impIdx);
+    const backticks = (before.match(/`/g) || []).length;
+    assert.equal(backticks % 2, 0, `${rel} import statement is NOT inside a template literal`);
+    assert.equal(before.includes('<!doctype html>'), false, `${rel} import statement is NOT inside inline HTML`);
   }
   const serverJs = fs.readFileSync(path.join(PROJECT_ROOT, 'server.js'), 'utf8');
   assert.ok(serverJs.includes('listen('), 'server.js calls shared listen()');
