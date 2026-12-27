@@ -46,6 +46,7 @@ import { launchChromeCdp } from './lib/cdp-chrome.mjs';
 import { blake3 } from '../src/chain/blake3.js';
 import { bytesToHex } from '../src/chain/bytes.js';
 import { encodeGenesisPreimage, assembleGenesisFields } from '../src/chain/protocol.js';
+import { createIsolatedStorageDir, isolatedServerEnv } from './lib/isolated-server-storage.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -515,15 +516,16 @@ async function main() {
   const SECRET = crypto.randomBytes(24).toString('hex');
 
   const serverLog = [];
+  const storageDir = createIsolatedStorageDir('p2p-e2e-store-');
   const server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
-    env: { ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' },
+    env: isolatedServerEnv({ ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' }, storageDir),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stdout.on('data', (d) => serverLog.push(String(d)));
   server.stderr.on('data', (d) => serverLog.push(String(d)));
 
-  const profiles = [];
+  const profiles = [storageDir];
   const chromes = [];
   const pages = [];
   const cleanup = async () => {

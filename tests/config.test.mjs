@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { loadConfig, applyEnv, deepMerge, validateConfig, PROJECT_ROOT } from '../src/server/config.js';
 import { buildSummaryReport, readFreshTestSummary, childExitCode } from '../scripts/lib/test-summary-report.mjs';
+import { isolatedServerEnv, isolatedStoragePathsForDir, freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 
 test('loadConfig loads and validates defaults', () => {
   const cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
@@ -190,5 +191,53 @@ test('summary report tracks source file mtimes, skipped count, and signal-safe c
     assert.equal(childExitCode(2, null), 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B3: isolatedServerEnv overrides all 4 persistent paths and explicit config overrides still win', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-b3-env-test-'));
+  try {
+    const env = isolatedServerEnv({ P2P_CHAIN_BANK_WAL: path.join(PROJECT_ROOT, 'data', 'should-not-win.jsonl') }, dir);
+    const cfg = loadConfig({ env, cwd: PROJECT_ROOT });
+    const expected = isolatedStoragePathsForDir(dir);
+    assert.equal(cfg.identity.file, expected.identity.file);
+    assert.equal(cfg.ladder.file, expected.ladder.file);
+    assert.equal(cfg.chainBank.walFile, expected.chainBank.walFile);
+    assert.equal(cfg.chainBank.treasuryKeyFile, expected.chainBank.treasuryKeyFile);
+    assert.ok(cfg.chainBank.treasuryKeyFile.startsWith(dir), 'treasury key path redirected to temp dir even though it has no dedicated env var');
+
+    const merged = deepMerge(loadConfig({ env: {}, cwd: PROJECT_ROOT }), freshIsolatedStorageConfig('p2p-b3-frag-'));
+    const afterExplicit = deepMerge(merged, { identity: { file: '' } });
+    assert.equal(afterExplicit.identity.file, '', 'caller explicit memory-only override still wins over fragment');
+    assert.ok(afterExplicit.chainBank.walFile.startsWith(os.tmpdir()), 'untouched chainBank WAL path is isolated temp path');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B3 contract: every repo server.js spawn and test createApp boot helper uses storage isolation helpers', () => {
+  const spawnScripts = [
+    'capture-screens.mjs', 'e2e-browser.mjs', 'e2e-chain-duel.mjs', 'e2e-chain-ticker.mjs',
+    'e2e-motion.mjs', 'e2e-multi.mjs', 'e2e-turn.mjs',
+  ];
+  for (const name of spawnScripts) {
+    const src = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts', name), 'utf8');
+    const spawnIdx = src.indexOf("spawn(process.execPath, ['server.js']");
+    assert.ok(spawnIdx >= 0, `${name} spawns server.js`);
+    const slice = src.slice(spawnIdx, spawnIdx + 900);
+    assert.ok(slice.includes('isolatedServerEnv('), `${name} server.js spawn env uses isolatedServerEnv()`);
+    assert.ok(src.includes('createIsolatedStorageDir('), `${name} creates tracked isolated storage dir`);
+  }
+
+  const hardening = fs.readFileSync(path.join(PROJECT_ROOT, 'tests/hardening.test.mjs'), 'utf8');
+  assert.ok(hardening.includes('isolatedServerEnv('), 'hardening.test.mjs child server.js spawn uses isolatedServerEnv');
+
+  const bootFiles = [
+    'hardening.test.mjs', 'identity.test.mjs', 'ladder.test.mjs', 'path-metrics.test.mjs',
+    'recovery.test.mjs', 'signaling.test.mjs', 'chain-room-session.test.mjs',
+  ];
+  for (const name of bootFiles) {
+    const src = fs.readFileSync(path.join(PROJECT_ROOT, 'tests', name), 'utf8');
+    assert.ok(src.includes('freshIsolatedStorageConfig('), `${name} createApp boot helpers apply freshIsolatedStorageConfig()`);
   }
 });

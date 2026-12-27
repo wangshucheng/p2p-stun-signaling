@@ -4,11 +4,13 @@ import { loadConfig, deepMerge, PROJECT_ROOT } from '../src/server/config.js';
 import { createApp, listen } from '../src/server/http-app.js';
 import { silentLogger } from '../src/server/logger.js';
 import { PathMetrics } from '../src/server/path-metrics.js';
+import { freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 
 const SECRET = 'test-secret-abcdefghijklmnop';
 
 async function boot(overrides = {}) {
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg = deepMerge(cfg, freshIsolatedStorageConfig('p2p-path-metrics-'));
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
     rateLimit: { enabled: false },
