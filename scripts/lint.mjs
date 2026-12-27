@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency lint: syntax check every JS/MJS file, verify relative & /shared/
- * module imports resolve, and forbid innerHTML-style sinks in browser code.
+ * Zero-dependency lint: syntax check every JS/MJS file, verify relative, /shared/ and
+ * browser virtual-root chain module imports resolve (and browser chain imports obey
+ * the allowlist), and forbid innerHTML-style sinks in browser code.
  *
  * Usage: node scripts/lint.mjs   (or: npm run lint)
  */
@@ -9,8 +10,12 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BROWSER_CHAIN_FILES } from '../src/shared/browser-chain-files.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PUBLIC_ROOT = path.join(ROOT, 'public');
+const CHAIN_SRC_DIR = path.join(ROOT, 'src', 'chain');
+const ALLOW_SET = new Set(BROWSER_CHAIN_FILES);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'deploy-site', '.screenshots', 'deploy']);
 const errors = [];
 let checked = 0;
@@ -70,11 +75,25 @@ for (const file of files) {
       const target = path.join(ROOT, 'src', 'shared', specPath.slice('/shared/'.length));
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved import '${spec}' -> ${path.relative(ROOT, target)}`);
     } else if (specPath.startsWith('/chain/')) {
-      const target = path.join(ROOT, 'src', 'chain', specPath.slice('/chain/'.length));
+      const target = path.join(CHAIN_SRC_DIR, specPath.slice('/chain/'.length));
       if (!fs.existsSync(target)) errors.push(`${rel}: unresolved import '${spec}' -> ${path.relative(ROOT, target)}`);
+      if (isBrowserCode && !ALLOW_SET.has(path.basename(target))) errors.push(`${rel}: browser chain import '${spec}' not in BROWSER_CHAIN_FILES`);
     } else if (specPath.startsWith('.')) {
-      const target = path.resolve(path.dirname(file), specPath);
-      if (!fs.existsSync(target)) errors.push(`${rel}: unresolved relative import '${spec}'`);
+      let target = path.resolve(path.dirname(file), specPath);
+      if (!fs.existsSync(target) && file.startsWith(PUBLIC_ROOT + path.sep)) {
+        // Browser URL relative import with virtual roots public/ + src/ (matches tsc rootDirs):
+        // e.g. /js/chain-party-worker.js '../chain/foo.js' resolves to /chain/foo.js from src/chain/foo.js.
+        const relDirFromPublic = path.relative(PUBLIC_ROOT, path.dirname(file));
+        const mapped = path.resolve(ROOT, 'src', relDirFromPublic, specPath);
+        if (fs.existsSync(mapped)) target = mapped;
+      }
+      if (!fs.existsSync(target)) {
+        errors.push(`${rel}: unresolved relative import '${spec}'`);
+      } else if (isBrowserCode && (target === CHAIN_SRC_DIR || target.startsWith(CHAIN_SRC_DIR + path.sep))) {
+        if (!target.startsWith(CHAIN_SRC_DIR + path.sep) || !ALLOW_SET.has(path.basename(target))) {
+          errors.push(`${rel}: browser relative chain import '${spec}' resolves outside BROWSER_CHAIN_FILES`);
+        }
+      }
     }
     // bare / node: imports are left to the runtime
   }

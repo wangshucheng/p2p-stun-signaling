@@ -115,6 +115,7 @@ export function sessionView(s) {
     result: s.result,
     settledEpoch: s.settledEpoch,
     settledKey: s.settledKey,
+    settledAtMs: s.settledAtMs ?? null,
     playerViolations: (s.playerViolations || []).slice(),
     createdAtSeq: s.createdAtSeq,
     activatedAtSeq: s.activatedAtSeq,

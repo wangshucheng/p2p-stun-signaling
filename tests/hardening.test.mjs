@@ -9,11 +9,13 @@ import { RoomManager } from '../src/server/rooms.js';
 import { IdentityStore } from '../src/server/identity.js';
 import { normalizeIpKey } from '../src/server/ip.js';
 import { silentLogger } from '../src/server/logger.js';
+import { freshIsolatedStorageConfig, isolatedServerEnv } from '../scripts/lib/isolated-server-storage.mjs';
 
 const SECRET = 'test-secret-hardening-0123456789';
 
 async function boot(overrides = {}, { clock = null } = {}) {
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg = deepMerge(cfg, freshIsolatedStorageConfig('p2p-hardening-'));
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
     rateLimit: { enabled: false },
@@ -593,13 +595,12 @@ test('server startup warns when TURN urls set without usable secret (>=8 chars) 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-turn-warn-'));
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROJECT_ROOT,
-    env: {
+    env: isolatedServerEnv({
       ...process.env,
       P2P_HOST: '127.0.0.1', P2P_PORT: '0', P2P_SECRET: 'turn-warn-test-secret-123456',
       P2P_TURN_URLS: 'turn:127.0.0.1:3478', P2P_TURN_SECRET: 'abc', // < 8 chars -> ignored by buildIceServers
-      P2P_IDENTITY_FILE: path.join(dir, 'id.json'), P2P_LADDER_FILE: path.join(dir, 'lad.json'),
       P2P_LOG_LEVEL: 'info',
-    },
+    }, dir),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';

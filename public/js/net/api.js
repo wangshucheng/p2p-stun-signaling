@@ -108,6 +108,8 @@ export class ApiClient {
   }
   signal(body) { return this.request('POST', '/api/signal', { body }); }
   ice() { return this.request('GET', '/api/ice'); }
+  /** Opt-in aggregate NAT path telemetry (only when /api/config says pathMetricsEnabled). */
+  reportPathMetric(event) { return this.request('POST', '/api/metrics/path', { body: { event } }); }
   session() { return this.request('GET', '/api/session'); }
   leave() {
     const token = this.token;

@@ -9,9 +9,10 @@ import { bytesToHex, hexToBytes } from '../src/chain/bytes.js';
 import { keyPairFromSeed, signBytes } from '../src/chain/keys.js';
 import { createPartyEngine, PARTY_DEFAULTS } from '../src/chain/party-engine.js';
 import { encodePartyBoardPayload, encodePartyMgPayload, PARTY_OP, SHOP_CLOSE_ARG } from '../src/chain/party-payload.js';
+import crypto from 'node:crypto';
 import {
-  computeCommitRoot, computeRevealRoot, signBlockHeader, signEndBlock, computeRewardsRoot, headerHash,
-  PROTOCOL_VERSION, END_RESULT,
+  computeCommitRoot, computeRevealRoot, computeCommitHash, signBlockHeader, signEndBlock, computeRewardsRoot, headerHash,
+  PROTOCOL_VERSION, END_RESULT, EMPTY_PAYLOAD, EMPTY_NONCE, computeProposerRewards,
 } from '../src/chain/protocol.js';
 
 /** Temporary directory with automatic cleanup. */
@@ -120,14 +121,15 @@ export function buildPartyChain({ session, minerKeyPairs, proposerSeq = [0, 1, 2
         payloads[humanPid] = encodePartyBoardPayload(ops);
       }
     }
+    const commits = Array.from({ length: R }, (_, pid) => computeCommitHash(sessionIdBytes, e, pid, EMPTY_PAYLOAD, EMPTY_NONCE));
     const exec = engine.execute(ps, { epoch: e, k, playerPayloads: payloads });
     const proposerId = proposerSeq[e % proposerSeq.length];
     const header = signBlockHeader({
       version: PROTOCOL_VERSION, sessionId: sessionIdBytes, epoch: e, prevStateRoot: prevRoot,
-      commitRoot: computeCommitRoot(sessionIdBytes, e, [], R), revealRoot: computeRevealRoot(payloads, R),
+      commitRoot: computeCommitRoot(sessionIdBytes, e, commits, R), revealRoot: computeRevealRoot(payloads, R),
       newStateRoot: exec.stateRoot, proposerId,
     }, (m) => signBytes(minerKeyPairs[proposerId].privateKey, m));
-    blocks.push({ headerHex: bytesToHex(header), payloadsHex: payloads.map((p) => bytesToHex(p)), commitsHex: [] });
+    blocks.push({ headerHex: bytesToHex(header), payloadsHex: payloads.map((p) => bytesToHex(p)), commitsHex: commits.map((c) => bytesToHex(c)) });
     proposerCounts.set(proposerId, (proposerCounts.get(proposerId) || 0) + 1);
     prevRoot = exec.stateRoot;
     ps = exec.state;
@@ -137,9 +139,7 @@ export function buildPartyChain({ session, minerKeyPairs, proposerSeq = [0, 1, 2
   if (!lastExec || !lastExec.finished) throw new Error('buildPartyChain: chain did not finish within cap');
   const lastEpoch = blocks.length - 1;
   const lastBlockHash = headerHash(hexToBytes(blocks[blocks.length - 1].headerHex));
-  const rewards = [...proposerCounts.entries()].sort((a, b) => a[0] - b[0]).map(([minerId, epochs]) => ({
-    minerId, epochs, amount: (BigInt(epochs) * BigInt(params.rewardPerEpoch)).toString(),
-  }));
+  const rewards = computeProposerRewards(proposerCounts, params.rewardPerEpoch);
   const totalFee = (session.feeCreate + session.playerPool).toString();
   const buildEnd = (result, winnerSeat, signerIdx = [0, 1, 2, 3]) => {
     const preimageFields = {
@@ -157,4 +157,19 @@ export function buildPartyChain({ session, minerKeyPairs, proposerSeq = [0, 1, 2
     endBlockHex: buildEnd(result, winnerSeat), buildEnd,
     lastExec,
   };
+}
+// Pin server-generated sessionId/genesisSeed/nonces via t.mock (auto-restored after test).
+export function mockDeterministicRandom(t, label) {
+  let counter = 0;
+  t.mock.method(crypto, 'randomBytes', (size) => {
+    const out = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const chunk = crypto.createHash('sha256').update(`${label}:${counter++}`).digest();
+      const n = Math.min(chunk.length, size - offset);
+      chunk.copy(out, offset, 0, n);
+      offset += n;
+    }
+    return out;
+  });
 }

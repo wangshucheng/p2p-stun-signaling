@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { blake3 } from '../src/chain/blake3.js';
-import { utf8, bytesEqual } from '../src/chain/bytes.js';
+import { utf8 } from '../src/chain/bytes.js';
 import { keyPairFromSeed, signBytes, verifyBytes } from '../src/chain/keys.js';
 import {
   PROTOCOL_VERSION, signTxCommit, signTxReveal, computeCommitHash, signFeeRecord,
@@ -195,8 +195,4 @@ export function makeMockNEngine(playerCount, { rulesHash = null, finishEpoch = 9
   };
   if (rulesHash) engine.rulesHash = rulesHash;
   return engine;
-}
-
-export function bytesEq(a, b) {
-  return bytesEqual(a, b);
 }

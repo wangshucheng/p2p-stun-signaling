@@ -77,9 +77,24 @@ const bytes32 = (word) => `0x${word}`;
 const topicAddress = (topic) => `0x${String(topic).slice(-40).toLowerCase()}`;
 const topicSid = (topic) => `0x${String(topic).slice(2, 34).toLowerCase()}`;
 
+function decodeWinnerWord(word, result = null) {
+  const raw = big(word);
+  if (raw < 0n || raw > 255n) throw new Error(`winner out of v4 range (expected 0..7 or 255): ${raw}`);
+  const winner = Number(raw);
+  if (!((winner >= 0 && winner <= 7) || winner === 255)) {
+    throw new Error(`winner out of v4 range (expected 0..7 or 255): ${winner}`);
+  }
+  if (result !== null && result !== undefined) {
+    if (Number(result) === 0 && winner > 7) throw new Error(`winner must be seat 0..7 for result=0 (got ${winner})`);
+    if (Number(result) !== 0 && winner !== 255) throw new Error(`winner must be 255 for non-normal result=${result} (got ${winner})`);
+  }
+  return winner;
+}
+
 /** Decode the 13 static words of a `Settlement` tuple starting at `words[offset]`. */
 export function decodeSettlementWords(words, offset = 0) {
   const w = words.slice(offset, offset + 13);
+  const result = Number(big(w[12]));
   return {
     sessionId: `0x${w[0].slice(0, 32)}`,
     lastEpoch: Number(big(w[1])),
@@ -89,8 +104,8 @@ export function decodeSettlementWords(words, offset = 0) {
     rewards: [big(w[5]), big(w[6]), big(w[7]), big(w[8])],
     prize: big(w[9]),
     totalFee: big(w[10]),
-    winner: Number(big(w[11])),
-    result: Number(big(w[12])),
+    winner: decodeWinnerWord(w[11], result),
+    result,
   };
 }
 
@@ -159,12 +174,13 @@ function decodeLog(log) {
     }
     case 'SessionSettled': {
       wordsToHex(words, 14);
+      const result = Number(big(words[1]));
       return {
         ...base,
         sid: topicSid(topics[1]),
         digest: bytes32(words[0]),
-        result: Number(big(words[1])),
-        winner: Number(big(words[2])),
+        result,
+        winner: decodeWinnerWord(words[2], result),
         lastEpoch: Number(big(words[3])),
         lastBlockHash: bytes32(words[4]),
         stateRoot: bytes32(words[5]),
@@ -207,7 +223,7 @@ function decodeLog(log) {
         digest: bytes32(words[0]),
         rewards: [big(words[1]), big(words[2]), big(words[3]), big(words[4])],
         prize: big(words[5]),
-        winner: Number(big(words[6])),
+        winner: decodeWinnerWord(words[6]),
       };
     case 'SessionCancelled':
       wordsToHex(words, 1);

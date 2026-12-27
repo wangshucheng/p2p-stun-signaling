@@ -97,7 +97,7 @@ jobs:
         run: forge test --match-path "test/foundry/*" -vv
       - name: Deploy/governance/dispute/arbitration E2E (anvil, 184 assertions)
         run: npm run e2e:evm:admin-dispute
-      - name: 4-browser duel + browser signing panel + on-chain settle (anvil, 113 assertions)
+      - name: 4-browser duel + browser signing panel + on-chain settle + v4 multi-seat (anvil, 162 assertions)
         run: npm run e2e:chain:evm:local
       - name: Pre-signed independent validators + gas-only daemon + ownership/liveness + multi-seat Phase E/F E2E (anvil, 117 assertions)
         run: npm run e2e:evm:presigned

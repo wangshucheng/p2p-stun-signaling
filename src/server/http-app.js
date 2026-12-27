@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { PROJECT_ROOT, resolveProjectPath, DEFAULT_CHAIN_BANK_CONFIG } from './config.js';
+import { isForbiddenFetchPort } from './port-policy.js';
 import { ChainBank } from './chain-bank.js';
 import { LedgerError } from '../chain/ledger.js';
 import { createLogger } from './logger.js';
@@ -13,6 +14,7 @@ import { buildIceServers, isTurnConfigured } from './turn.js';
 import { RoomManager, RoomError, normalizeRoomId, ROOM_ID_RE } from './rooms.js';
 import { LadderStore, parseLadderReport } from './ladder.js';
 import { IdentityStore } from './identity.js';
+import { PathMetrics } from './path-metrics.js';
 import { normalizeIpKey } from './ip.js';
 import { LADDER_RULES, LADDER_TIERS, describeLadderRules } from '../shared/ladder.js';
 import { IDENTITY_NAME_MAX, IDENTITY_PLAYER_ID_RE, buildIdentityCode, normalizeIdentityName, parseIdentityCode, stripInvisibleChars } from '../shared/identity.js';
@@ -100,6 +102,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     maxIdentities: config.identity.maxIdentities,
     logger: log,
   });
+  const pathMetrics = config.metrics?.path?.enabled === true ? new PathMetrics({ now }) : null;
   const limiter = new TokenBucketLimiter({ now });
   limiter.configure(buildLimiterConfig(config.rateLimit));
   const startedAt = now();
@@ -541,7 +544,28 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       turnUrls: turn.urls || [],
       hasTurn: isTurnConfigured(turn),
       ttlSec: turn.ttlSec || 3600,
+      pathPolicy: config.ice.pathPolicy,
     });
+  }
+
+  /**
+   * Aggregate-only NAT path telemetry (default off). Auth + per-peer buckets keep it from
+   * becoming an anonymous write endpoint; stores fixed-enum counters plus bounded reason strings in memory (bounded reporter-count set, never returned in snapshots).
+   */
+  async function handlePathMetrics(req, res) {
+    if (!pathMetrics) {
+      if (!checkRate(req, res, 'ip')) return;
+      return sendError(req, res, 503, 'PATH_METRICS_DISABLED', 'path metrics aggregation is disabled');
+    }
+    const auth = authenticateForApi(req, res);
+    if (!auth) return;
+    const k = peerKey(auth.peer);
+    if (!checkRate(req, res, 'ip', k)) return;
+    if (!checkRate(req, res, 'pathMetrics', k)) return;
+    const body = await readJsonBody(req);
+    const result = pathMetrics.record(auth.peer.peerId, body);
+    if (!result.ok) return sendError(req, res, 400, 'BAD_METRIC', result.error);
+    sendJson(req, res, 200, { ok: true, accepted: result.accepted, totals: pathMetrics.snapshot() });
   }
 
   /* ------------------------------- ladder ------------------------------- */
@@ -644,7 +668,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
       const code = err.code || 'BANK_ERROR';
       let status = 400;
       if (['ALREADY_SETTLED', 'KEY_ALREADY_BOUND', 'SESSION_EXISTS', 'FEE_ALREADY_SUBMITTED', 'MINER_KEY_LOCKED',
-        'INSUFFICIENT_BALANCE', 'BAD_STATUS', 'ALREADY_CONTINUED', 'ROOM_CHAIN_SESSION_ACTIVE'].includes(code)) status = 409;
+        'INSUFFICIENT_BALANCE', 'BAD_STATUS', 'ALREADY_CONTINUED', 'ROOM_CHAIN_SESSION_ACTIVE', 'KEY_REBIND_BLOCKED'].includes(code)) status = 409;
       else if (code === 'BAD_FEE_SIG') status = 401;
       return new RoomError(status, code, err.message);
     }
@@ -688,15 +712,15 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
     }
     if (route === prefix + '/register-key' && method === 'POST') {
       const body = await readJsonBody(req);
-      const playerId = typeof body.playerId === 'string' ? body.playerId : '';
+      const auth = authenticateForApi(req, res, { body });
+      if (!auth) return true;
+      if (typeof body.playerId !== 'string' || auth.peer.playerId !== body.playerId) {
+        throw new RoomError(401, 'UNAUTHORIZED', 'token does not match playerId');
+      }
+      const playerId = body.playerId;
       const playerSecret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
       const rec = identities.authenticate(playerId, playerSecret);
       if (!rec) throw new RoomError(401, 'UNAUTHORIZED', 'invalid player credentials');
-      const token = bearerFromHeader(req.headers.authorization) || (typeof body.token === 'string' ? body.token : null);
-      if (token) {
-        const auth = authenticate(req, { body });
-        if (auth.peer.playerId !== playerId) throw new RoomError(401, 'UNAUTHORIZED', 'token does not match playerId');
-      }
       if (!checkRate(req, res, 'ip')) return true;
       if (!checkRate(req, res, 'chainBank', 'bind:' + playerId)) return true;
       const bank = getChainBank();
@@ -942,6 +966,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
             maxBodyBytes: config.limits.maxBodyBytes,
             ladderEnabled: Boolean(ladder),
             identityNameMax: IDENTITY_NAME_MAX,
+            pathMetricsEnabled: Boolean(pathMetrics),
           });
         }
         if (route === '/api/identity' && req.method === 'POST') return await handleIdentityCreate(req, res);
@@ -983,6 +1008,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
         if (route === '/api/poll' && req.method === 'GET') return handlePoll(req, res, url);
         if (route === '/api/leave' && req.method === 'POST') return await handleLeave(req, res);
         if (route === '/api/ice' && req.method === 'GET') return handleIce(req, res);
+        if (route === '/api/metrics/path' && req.method === 'POST') return await handlePathMetrics(req, res);
         // Session resume: lets a refreshed guest validate its stored token and restore peer identity.
         if (route === '/api/session' && req.method === 'GET') {
           const auth = authenticateForApi(req, res);
@@ -1055,6 +1081,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
 
   return {
     server, rooms, limiter, config, ladder, identities, close, log,
+    get pathMetrics() { return pathMetrics; },
     get chainBank() { return chainBankSingleton; },
   };
 }
@@ -1063,14 +1090,19 @@ function logLevelDebug(log) {
   return Boolean(log && log.debugEnabled);
 }
 
-export function listen(app, { port, host } = {}) {
+export async function listen(app, { port, host } = {}) {
   const p = port === undefined ? app.config.server.port : port;
   const h = host === undefined ? app.config.server.host : host;
-  return new Promise((resolve, reject) => {
-    app.server.once('error', reject);
-    app.server.listen(p, h, () => {
-      app.server.removeListener('error', reject);
-      resolve(app.server.address());
+  const isEphemeral = Number(p) === 0;
+  for (let attempt = 0; ; attempt += 1) {
+    const addr = await new Promise((resolve, reject) => {
+      app.server.once('error', reject);
+      app.server.listen(p, h, () => {
+        app.server.removeListener('error', reject);
+        resolve(app.server.address());
+      });
     });
-  });
+    if (!isEphemeral || !addr || !isForbiddenFetchPort(addr.port) || attempt >= 19) return addr;
+    await new Promise((resolve) => app.server.close(() => resolve()));
+  }
 }

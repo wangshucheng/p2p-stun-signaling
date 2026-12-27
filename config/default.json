@@ -45,7 +45,8 @@
     "ice": { "capacity": 120, "refillPerSec": 1 },
     "checkpoint": { "capacity": 240, "refillPerSec": 4 },
     "ladder": { "capacity": 60, "refillPerSec": 0.5 },
-    "chainBank": { "capacity": 120, "refillPerSec": 2 }
+    "chainBank": { "capacity": 120, "refillPerSec": 2 },
+    "pathMetrics": { "capacity": 120, "refillPerSec": 1 }
   },
   "ladder": {
     "enabled": true,
@@ -90,6 +91,22 @@
       "ttlSec": 3600,
       "staticUsername": "",
       "staticCredential": ""
+    },
+    "pathPolicy": {
+      "gatherBudgetMs": 3000,
+      "directProbeMs": 6000,
+      "turnProbeMs": 5000,
+      "restartProbeMs": 8000,
+      "reprobeBaseMs": 30000,
+      "reprobeMaxMs": 300000,
+      "relayOnlyAfterFailures": 2,
+      "minStableOpenMs": 2000,
+      "credentialRefreshMarginMs": 600000
+    }
+  },
+  "metrics": {
+    "path": {
+      "enabled": false
     }
   },
   "stun": {

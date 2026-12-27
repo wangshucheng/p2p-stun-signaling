@@ -4,11 +4,17 @@ import {
   planBroadcast,
   PartyMesh,
   candidatePairIsRelay,
+  candidatePairPath,
+  summarizeIceStats,
+  inferNatBehavior,
+  inferNatBehaviorByFamily,
   DEFAULT_ICE_REPROBE_MS,
+  DEFAULT_PATH_POLICY,
   DEFAULT_RECONNECT_MIN_MS,
   DEFAULT_RECONNECT_MAX_MS,
   DEFAULT_RECONNECT_JITTER,
 } from '../public/js/net/mesh.js';
+import { ApiError } from '../public/js/net/api.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -175,7 +181,63 @@ test('candidatePairIsRelay detects TURN relay candidates in selected or nominate
   assert.equal(candidatePairIsRelay(plain), true);
 });
 
-test('PartyMesh ICE reprobe timer re-offers direct when a guest is stuck on relay fallback', async (t) => {
+test('PartyMesh attempt lifecycle: reprobe ticks never preempt an in-flight probe, deadline retries after expiry', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const pathEvents = [];
+  const mesh = new PartyMesh({
+    api: makeApi(signals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }, { peerId: 'g1' }],
+    iceReprobeMs: 6,
+    directProbeMs: 200,
+    reconnectMinMs: 15,
+    reconnectMaxMs: 30,
+    reconnectJitter: 0,
+    random: () => 0.5,
+    onEvent: (type, payload) => { if (type === 'path') pathEvents.push(payload); },
+  });
+  t.after(() => mesh.stop());
+  assert.equal(mesh.iceReprobeMs, 6);
+  mesh.start();
+  assert.ok(await waitFor(() => signals.length >= 1 && mesh.links.has('host')), 'initial direct offer sent');
+  const first = mesh.links.get('host');
+  assert.equal(first.pc.cfg.iceTransportPolicy, undefined, 'first attempt uses full ICE');
+  assert.equal(first.pc.offerCalls.length, 1);
+  assert.equal(mesh.stats().pathState, 'direct-probing');
+  // Several reprobe ticks happen while the attempt is still inside its 200ms deadline:
+  // they must skip, never drop/replace the link.
+  assert.ok(await waitFor(() => mesh.iceReprobeTicks >= 3), 'reprobe timer fired during the probe');
+  assert.equal(mesh.links.get('host'), first, 'in-flight attempt was not preempted');
+  assert.equal(first.pc.closed, false);
+  assert.equal(signals.filter((s) => s.type === 'offer').length, 1, 'no replacement offer before the deadline');
+  assert.ok(mesh.iceReprobeSkips >= 1);
+  assert.equal(mesh.stats().attemptCancels, 0);
+  // Deadline expiry fails the attempt and arms ONE retry (no watchdog preemption).
+  assert.ok(await waitFor(() => signals.filter((s) => s.type === 'offer').length >= 2), 'retry offer after deadline');
+  assert.equal(first.pc.closed, true);
+  const stats = mesh.stats();
+  assert.ok(stats.attempts >= 2);
+  assert.ok(stats.attemptTimeouts >= 1);
+  assert.ok(stats.attemptFailures >= 1);
+  assert.ok(stats.consecutiveFailures >= 1);
+  assert.equal(stats.attemptCancels, 0);
+  assert.ok(stats.reconnectScheduled >= 1);
+  assert.ok(stats.reconnectOffers >= 1);
+  assert.equal(stats.iceReprobeErrors, 0);
+  const offers = signals.filter((s) => s.type === 'offer');
+  assert.ok(offers.every((s) => s.to === 'host' && s.data && s.data.sdp && s.data.sdp.type === 'offer' && !s.data.iceRestart));
+  assert.ok(pathEvents.some((e) => e.to === 'direct-probing' && e.reason === 'attempt-start'));
+  assert.ok(pathEvents.some((e) => e.reason === 'attempt-timeout' && e.to === 'signal-only'));
+  const ticksBeforeStop = mesh.iceReprobeTicks;
+  mesh.stop();
+  assert.equal(mesh._reprobeTimer, null);
+  await sleep(30);
+  assert.equal(mesh.iceReprobeTicks, ticksBeforeStop, 'timer stops firing after stop()');
+});
+
+test('PartyMesh reprobe timer re-offers direct when no attempt is live and reconnect is disabled', async (t) => {
   withFakeRtc(t);
   const signals = [];
   const mesh = new PartyMesh({
@@ -184,26 +246,27 @@ test('PartyMesh ICE reprobe timer re-offers direct when a guest is stuck on rela
     hostPeerId: 'host',
     peers: [{ peerId: 'host' }, { peerId: 'g1' }],
     iceReprobeMs: 8,
+    directProbeMs: 5,
+    reconnect: false,
   });
   t.after(() => mesh.stop());
-  assert.equal(mesh.iceReprobeMs, 8);
   mesh.start();
   assert.ok(await waitFor(() => signals.length >= 1 && mesh.links.has('host')), 'initial direct offer sent');
-  assert.ok(await waitFor(() => mesh.iceReprobeTicks >= 2 && mesh.iceReprobeOffers >= 1), 'reprobe timer fired');
+  // The first attempt times out at 5ms and reconnect is off, so the 8ms reprobe tick
+  // re-offers a fresh direct connection.
+  assert.ok(await waitFor(() => mesh.iceReprobeTicks >= 2 && mesh.iceReprobeOffers >= 1), 'reprobe timer re-offered');
+  assert.ok(await waitFor(() => signals.filter((s) => s.type === 'offer').length >= 2), 'repeated direct offers');
   const offers = signals.filter((s) => s.type === 'offer');
-  assert.ok(offers.length >= 2, `expected repeated direct offers, got ${offers.length}`);
   assert.ok(offers.every((s) => s.to === 'host' && s.data && s.data.sdp && s.data.sdp.type === 'offer' && !s.data.iceRestart));
   const stats = mesh.stats();
   assert.equal(stats.forceRelay, false);
   assert.equal(stats.iceReprobeMs, 8);
   assert.equal(stats.open, 0);
   assert.ok(stats.iceReprobeOffers >= 1);
+  assert.ok(stats.attemptTimeouts >= 1);
   assert.equal(stats.iceReprobeErrors, 0);
-  const ticksBeforeStop = mesh.iceReprobeTicks;
-  mesh.stop();
-  assert.equal(mesh._reprobeTimer, null);
-  await sleep(30);
-  assert.equal(mesh.iceReprobeTicks, ticksBeforeStop, 'timer stops firing after stop()');
+  assert.equal(stats.reconnectScheduled, 0);
+  assert.equal(stats.reconnectPending, false);
 });
 
 test('PartyMesh ICE reprobe restarts ICE in place for a TURN-backed open link without dropping its DataChannel', async (t) => {
@@ -422,6 +485,9 @@ test('PartyMesh guest auto-reconnects after pc failure, dc close and pc closed w
     hostPeerId: 'host',
     peers: [{ peerId: 'host' }, { peerId: 'g1' }],
     iceReprobeMs: false,
+    // This test opens and breaks links rapidly on a simulated clock; treat every open
+    // as established so the third failure does not legitimately enter the slow tier.
+    minStableOpenMs: 0,
     reconnectMinMs: 25,
     reconnectMaxMs: 100,
     reconnectJitter: 0,
@@ -606,10 +672,13 @@ test('PartyMesh reconnects after a signal failure during offer and resets attemp
   mesh.start();
   assert.ok(await waitFor(() => signals.length === 1 && mesh.links.has('host')), 'offer retried after signal failure');
   assert.equal(attempts, 2);
-  assert.equal(mesh.stats().reconnectScheduled, 2, 'first timer plus the next watchdog armed on the tick');
+  assert.equal(mesh.stats().reconnectScheduled, 1, 'only the failed-offer timer; a live attempt arms no watchdog');
   assert.equal(mesh.stats().reconnectTicks, 1);
   assert.equal(mesh.stats().reconnectOffers, 1);
   assert.equal(mesh.stats().reconnectLastReason, 'offer-failed');
+  assert.equal(mesh.stats().reconnectPending, false, 'no watchdog timer while the retried attempt is live');
+  assert.equal(mesh.stats().attemptCancels, 0);
+  assert.equal(mesh.stats().attemptFailures, 0, 'a signaling failure is not counted as a NAT probe failure');
   const link = mesh.links.get('host');
   link.dc.readyState = 'open';
   link.dc.onopen();
@@ -617,4 +686,416 @@ test('PartyMesh reconnects after a signal failure during offer and resets attemp
   assert.equal(mesh.stats().reconnectAttempts, 0);
   mesh.stop();
   assert.equal(mesh._reconnectTimer, null);
+});
+
+function localCandidate(id, candidateType, address, port, extra = {}) {
+  return { id, type: 'local-candidate', candidateType, address, port, protocol: 'udp', ...extra };
+}
+
+function srflx(id, baseAddr, basePort, mappedAddr, mappedPort) {
+  return {
+    id,
+    type: 'local-candidate',
+    candidateType: 'srflx',
+    address: mappedAddr,
+    port: mappedPort,
+    protocol: 'udp',
+    relatedAddress: baseAddr,
+    relatedPort: basePort,
+  };
+}
+
+test('candidatePairPath/summarizeIceStats expose types, family, protocol, relay side and candidate counts', () => {
+  const localRelay = new Map([
+    ['l', { id: 'l', type: 'local-candidate', candidateType: 'relay', address: '203.0.113.9', port: 50000, protocol: 'udp' }],
+    ['r', { id: 'r', type: 'remote-candidate', candidateType: 'srflx', address: '198.51.100.20', port: 40000, protocol: 'udp' }],
+    ['p', { id: 'p', type: 'candidate-pair', localCandidateId: 'l', remoteCandidateId: 'r', nominated: true, state: 'succeeded', bytesSent: 1234, bytesReceived: 5678 }],
+  ]);
+  let path = candidatePairPath(localRelay);
+  assert.deepEqual(path, {
+    localType: 'relay',
+    remoteType: 'srflx',
+    family: 'ipv4',
+    protocol: 'udp',
+    isRelay: true,
+    relaySide: 'local',
+    bytesSent: 1234,
+    bytesReceived: 5678,
+  });
+  assert.equal(candidatePairPath(new Map()), null);
+  assert.equal(candidatePairPath(null), null);
+
+  const remoteRelay = new Map([
+    ['l', { id: 'l', type: 'local-candidate', candidateType: 'host', address: '2408:8207::1', port: 50001, protocol: 'tcp' }],
+    ['r', { id: 'r', type: 'remote-candidate', candidateType: 'relay', address: '2001:db8::2', port: 3478, protocol: 'tcp' }],
+    ['p', { id: 'p', type: 'candidate-pair', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' }],
+  ]);
+  path = candidatePairPath(remoteRelay);
+  assert.equal(path.localType, 'host');
+  assert.equal(path.remoteType, 'relay');
+  assert.equal(path.family, 'ipv6');
+  assert.equal(path.protocol, 'tcp');
+  assert.equal(path.relaySide, 'remote');
+  assert.equal(path.isRelay, true);
+
+  const gathered = new Map([
+    ['c1', localCandidate('c1', 'host', '192.168.1.5', 50000)],
+    ['c2', localCandidate('c2', 'srflx', '198.51.100.7', 40001, { relatedAddress: '192.168.1.5', relatedPort: 50000 })],
+    ['c3', localCandidate('c3', 'srflx', '198.51.100.7', 40001, { relatedAddress: '192.168.1.5', relatedPort: 50000 })],
+    ['c4', localCandidate('c4', 'relay', '203.0.113.9', 50000)],
+    ['c5', localCandidate('c5', 'host', 'fe80::1', 50001)],
+    ['c6', localCandidate('c6', 'host', '2408:8207::1', 50002)],
+    ['c7', localCandidate('c7', 'srflx', '240e::5', 40002, { relatedAddress: '2408:8207::1', relatedPort: 50002 })],
+    ['c8', localCandidate('c8', 'prflx', '198.51.100.8', 40003)],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'relay', address: '2001:db8::9', port: 3478 }],
+  ]);
+  assert.deepEqual(summarizeIceStats(gathered), {
+    host: 3,
+    srflx: 3,
+    prflx: 1,
+    relay: 1,
+    ipv4: 5,
+    ipv6: 3,
+    total: 8,
+    globalIpv6: true,
+  });
+  const nonGlobalV6 = new Map([
+    ['a', localCandidate('a', 'host', 'fe80::1', 50000)],
+    ['b', localCandidate('b', 'host', 'fd00::1', 50001)],
+    ['c', localCandidate('c', 'host', '::1', 50002)],
+    ['d', localCandidate('d', 'host', '::ffff:192.168.1.5', 50003)],
+  ]);
+  assert.equal(summarizeIceStats(nonGlobalV6).globalIpv6, false);
+  assert.equal(summarizeIceStats(nonGlobalV6).ipv6, 3);
+});
+
+test('inferNatBehavior fingerprints EIM vs ADM per address family (heuristic only)', () => {
+  const eim = new Map([
+    ['a', srflx('a', '192.168.1.5', 50000, '198.51.100.7', 40001)],
+    ['b', srflx('b', '192.168.1.5', 50000, '198.51.100.7', 40001)],
+  ]);
+  assert.equal(inferNatBehavior(eim, { stunUrlCount: 2 }), 'eim');
+  assert.equal(inferNatBehavior(eim, { stunUrlCount: 1 }), 'unknown', 'needs at least two distinct STUN destinations');
+
+  const adm = new Map([
+    ['a', srflx('a', '192.168.1.5', 50000, '198.51.100.7', 40001)],
+    ['b', srflx('b', '192.168.1.5', 50000, '198.51.100.7', 40002)],
+  ]);
+  assert.equal(inferNatBehavior(adm, { stunUrlCount: 2 }), 'adm');
+  assert.equal(inferNatBehavior(adm, { stunUrlCount: 1 }), 'adm');
+
+  const admV4eimV6 = new Map([
+    ...adm,
+    ['c', srflx('c', '2408:8207::1', 50002, '240e::5', 40001)],
+    ['d', srflx('d', '2408:8207::1', 50002, '240e::5', 40001)],
+  ]);
+  assert.deepEqual(inferNatBehaviorByFamily(admV4eimV6, { stunUrlCount: 2 }), { ipv4: 'adm', ipv6: 'eim' });
+  assert.deepEqual(inferNatBehaviorByFamily(admV4eimV6, { stunUrlCount: 1 }), { ipv4: 'adm', ipv6: 'unknown' });
+  assert.equal(inferNatBehavior(admV4eimV6, { stunUrlCount: 2 }), 'adm');
+
+  // Separate local sockets each with their own single mapping are ambiguous, not EIM.
+  const ambiguous = new Map([
+    ['a', srflx('a', '192.168.1.5', 50000, '198.51.100.7', 40001)],
+    ['b', srflx('b', '192.168.1.5', 50001, '198.51.100.7', 40002)],
+  ]);
+  assert.equal(inferNatBehavior(ambiguous, { stunUrlCount: 2 }), 'unknown');
+  assert.equal(inferNatBehavior(new Map(), { stunUrlCount: 2 }), 'unknown');
+});
+
+test('PartyMesh escalates to relay-only after repeated failures with TURN, falls back to all, and backs off slowly', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const pathEvents = [];
+  let iceCalls = 0;
+  const api = {
+    ice: async () => {
+      iceCalls += 1;
+      return {
+        iceServers: [{ urls: 'turn:relay.example:3478', username: 'u', credential: 'c' }],
+        stunUrls: ['stun:a.example:3478', 'stun:b.example:3478'],
+        hasTurn: true,
+        ttlSec: 3600,
+        pathPolicy: { gatherBudgetMs: 4 },
+      };
+    },
+    signal: async (payload) => { signals.push(payload); return {}; },
+    poll: async () => new Promise(() => {}),
+  };
+  const mesh = new PartyMesh({
+    api,
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }, { peerId: 'g1' }],
+    iceReprobeMs: 20,
+    reprobeMaxMs: 80,
+    directProbeMs: 25,
+    turnProbeMs: 25,
+    reconnectMinMs: 5,
+    reconnectMaxMs: 10,
+    reconnectJitter: 0,
+    random: () => 0.5,
+    onEvent: (type, payload) => { if (type === 'path') pathEvents.push(payload); },
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => FakePC.instances.length >= 1), 'attempt 1 started');
+  assert.ok(await waitFor(() => mesh.stats().attemptTimeouts >= 1), 'attempt 1 timed out');
+  assert.equal(FakePC.instances[0].cfg.iceTransportPolicy, undefined);
+  assert.equal(mesh.stats().hasTurn, true);
+  assert.ok(await waitFor(() => FakePC.instances.length >= 2), 'attempt 2 started');
+  assert.equal(FakePC.instances[1].cfg.iceTransportPolicy, undefined);
+  assert.ok(await waitFor(() => FakePC.instances.length >= 3, 1000), 'attempt 3 started');
+  assert.equal(FakePC.instances[2].cfg.iceTransportPolicy, 'relay', 'third attempt is relay-only after 2 failures with TURN');
+  assert.equal(mesh.stats().relayOnlyAttempts, 1);
+  assert.ok(pathEvents.some((e) => e.to === 'turn-probing'));
+  assert.ok(await waitFor(() => mesh.stats().consecutiveFailures >= 3, 1000), 'relay attempt timed out');
+  assert.equal(mesh.stats().turnUnavailable, true);
+  assert.equal(mesh.stats().reprobeDelayMs, 20);
+  assert.equal(mesh.stats().reconnectLastDelayMs, 20, 'slow tier starts at iceReprobeMs');
+  assert.ok(await waitFor(() => FakePC.instances.length >= 4, 1000), 'attempt 4 started after slow backoff');
+  assert.equal(FakePC.instances[3].cfg.iceTransportPolicy, undefined, 'turnUnavailable returns to mode=all');
+  assert.equal(mesh.stats().pathState, 'direct-probing');
+  assert.equal(mesh.stats().relayOnlyAttempts, 1);
+  assert.ok(pathEvents.some((e) => e.to === 'signal-only'));
+  assert.ok(mesh.stats().turnCredentialRefreshCount >= 1, 'missing relay candidates in all-mode refreshed /api/ice');
+  assert.ok(iceCalls >= 2);
+  // After another all-mode failure, the refresh makes TURN worth exactly one retry.
+  assert.ok(await waitFor(() => FakePC.instances.length >= 5, 1500), 'attempt 5 started');
+  assert.equal(FakePC.instances[4].cfg.iceTransportPolicy, 'relay', 'refreshed credentials trigger one relay retry');
+  assert.deepEqual(
+    [3, 4, 5, 6, 7, 12].map((cf) => { mesh.consecutiveFailures = cf; return mesh._slowReprobeDelayMs(); }),
+    [20, 40, 80, 80, 80, 80],
+  );
+});
+
+test('PartyMesh without TURN never uses iceTransportPolicy=relay and enters slow retry after 3 failures', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const mesh = new PartyMesh({
+    api: makeApi(signals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    iceReprobeMs: 15,
+    reprobeMaxMs: 40,
+    directProbeMs: 8,
+    reconnectMinMs: 3,
+    reconnectMaxMs: 6,
+    reconnectJitter: 0,
+    random: () => 0.5,
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.stats().consecutiveFailures >= 3, 1000), 'three consecutive failures');
+  assert.ok(FakePC.instances.length >= 3);
+  assert.equal(FakePC.instances.every((pc) => pc.cfg.iceTransportPolicy === undefined), true);
+  const stats = mesh.stats();
+  assert.equal(stats.hasTurn, false);
+  assert.equal(stats.relayOnlyAttempts, 0);
+  assert.equal(stats.turnUnavailable, false);
+  assert.equal(stats.attemptCancels, 0);
+  assert.ok(stats.attemptTimeouts >= 3);
+  assert.ok(stats.reprobeDelayMs >= 15, 'slow retry delay active');
+  mesh.stop();
+});
+
+test('PartyMesh refreshes /api/ice credentials near TTL expiry and applies server pathPolicy under constructor overrides', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  let iceCalls = 0;
+  const api = {
+    ice: async () => {
+      iceCalls += 1;
+      return {
+        iceServers: [{ urls: 'turn:relay.example', username: `u${iceCalls}`, credential: 'c' }],
+        hasTurn: true,
+        ttlSec: 100,
+        pathPolicy: {
+          directProbeMs: 5,
+          gatherBudgetMs: 4,
+          reprobeBaseMs: 7,
+          credentialRefreshMarginMs: 10000,
+          relayOnlyAfterFailures: 5,
+        },
+      };
+    },
+    signal: async (payload) => { signals.push(payload); return {}; },
+    poll: async () => new Promise(() => {}),
+  };
+  const mesh = new PartyMesh({
+    api,
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    iceReprobeMs: false,
+    reconnect: false,
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.stats().hasTurn === true), 'initial ice fetched');
+  assert.equal(iceCalls, 1);
+  const policy = mesh.stats().pathPolicy;
+  assert.equal(policy.directProbeMs, 5, 'server pathPolicy applied');
+  assert.equal(policy.relayOnlyAfterFailures, 5);
+  assert.equal(policy.turnProbeMs, DEFAULT_PATH_POLICY.turnProbeMs, 'unspecified fields fall back to client defaults');
+  assert.equal(mesh.iceReprobeMs, 0, 'explicit iceReprobeMs:false wins over server reprobeBaseMs');
+  // Age the cached TURN credentials past ttlSec - credentialRefreshMarginMs (100s - 10s).
+  mesh._iceMeta.fetchedAt = Date.now() - 95000;
+  const cfg = await mesh._rtcConfig();
+  assert.equal(iceCalls, 2, 'near-expiry TURN credentials trigger a refresh');
+  assert.equal(mesh.stats().turnCredentialRefreshCount, 1);
+  assert.equal(cfg.iceServers[0].username, 'u2');
+  assert.ok(mesh.stats().turnCredentialAgeSec <= 1);
+  // An explicit constructor option still wins over the server policy.
+  const override = new PartyMesh({
+    api: makeApi([]),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    directProbeMs: 9,
+    iceReprobeMs: false,
+  });
+  assert.equal(override.stats().pathPolicy.directProbeMs, 9);
+  // Without an explicit iceReprobeMs, server reprobeBaseMs drives the reprobe interval.
+  const serverProbed = new PartyMesh({
+    api: {
+      ice: async () => ({ iceServers: [], hasTurn: false, pathPolicy: { reprobeBaseMs: 7 } }),
+      signal: async () => ({}),
+      poll: async () => new Promise(() => {}),
+    },
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    reconnect: false,
+  });
+  t.after(() => serverProbed.stop());
+  serverProbed.start();
+  assert.ok(await waitFor(() => serverProbed.iceReprobeMs === 7), 'server reprobeBaseMs applied');
+  assert.ok(serverProbed._reprobeTimer, 'reprobe timer restarted with server interval');
+  serverProbed.stop();
+});
+
+test('PartyMesh candidate signaling retries once on 429 honoring Retry-After and counts terminal failures', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  let candidateCalls = 0;
+  let rateLimitOnce = true;
+  const api = {
+    ice: async () => ({ iceServers: [] }),
+    signal: async (payload) => {
+      if (payload.type === 'candidate') {
+        candidateCalls += 1;
+        if (rateLimitOnce) {
+          rateLimitOnce = false;
+          const err = new ApiError(429, 'RATE_LIMITED', 'slow down');
+          err.retryAfterSec = 0.1;
+          throw err;
+        }
+      }
+      signals.push(payload);
+      return {};
+    },
+    poll: async () => new Promise(() => {}),
+  };
+  const mesh = new PartyMesh({
+    api,
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    iceReprobeMs: false,
+    reconnect: false,
+  });
+  t.after(() => mesh.stop());
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.some((s) => s.type === 'offer')), 'offer sent');
+  const link = mesh.links.get('host');
+  link.pc.onicecandidate({ candidate: { toJSON: () => ({ candidate: 'candidate:1 1 udp 1 192.168.1.5 50000 typ host' }) } });
+  assert.ok(await waitFor(() => signals.filter((s) => s.type === 'candidate').length === 1, 600), 'candidate retried after 429');
+  assert.equal(candidateCalls, 2);
+  assert.equal(mesh.stats().candidateSignalErrors, 0);
+  // A second 429 (after the retry) is terminal and counted, without blocking the caller.
+  let failCalls = 0;
+  mesh.api = {
+    ...api,
+    signal: async (payload) => {
+      if (payload.type === 'candidate') {
+        failCalls += 1;
+        const err = new ApiError(429, 'RATE_LIMITED', 'slow down');
+        err.retryAfterSec = 0.1;
+        throw err;
+      }
+      return {};
+    },
+  };
+  link.pc.onicecandidate({ candidate: { toJSON: () => ({ candidate: 'candidate:2 1 udp 1 192.168.1.5 50001 typ host' }) } });
+  assert.ok(await waitFor(() => failCalls === 2 && mesh.stats().candidateSignalErrors === 1, 700), 'terminal candidate failure counted once');
+});
+
+test('PartyMesh reports path state direct-probing -> direct, lastPair, candidates and path events', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const pathEvents = [];
+  const mesh = new PartyMesh({
+    api: makeApi(signals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }, { peerId: 'g1' }],
+    iceReprobeMs: false,
+    minStableOpenMs: 0,
+    onEvent: (type, payload) => { if (type === 'path') pathEvents.push(payload); },
+  });
+  t.after(() => mesh.stop());
+  FakePC.statsFn = () => makeStats({ localType: 'host', remoteType: 'srflx' });
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length >= 1), 'link created');
+  const link = mesh.links.get('host');
+  assert.equal(mesh.stats().pathState, 'direct-probing');
+  assert.equal(link.pc.cfg.iceServers.length, 0);
+  link.dc.readyState = 'open';
+  link.open = true;
+  link.dc.onopen();
+  assert.equal(mesh.stats().pathState, 'direct');
+  assert.ok(await waitFor(() => mesh.stats().lastPair && mesh.stats().lastPair.localType === 'host'), 'selected pair recorded');
+  assert.ok(await waitFor(() => mesh.stats().candidates && mesh.stats().candidates.host === 1), 'candidate summary recorded');
+  const stats = mesh.stats();
+  assert.equal(stats.lastPair.isRelay, false);
+  assert.equal(stats.lastPair.relaySide, null);
+  assert.equal(stats.turnRelayLinks, 0);
+  assert.equal(stats.turnBytesSent, 0);
+  assert.equal(stats.hasIpv6, false);
+  assert.ok(pathEvents.some((e) => e.from === 'direct-probing' && e.to === 'direct'));
+  assert.ok(pathEvents.every((e) => e.state === e.to && e.from && e.at > 0));
+});
+
+test('PartyMesh in-place ICE restart respects restartProbeMs and counts restart timeouts when still relayed', async (t) => {
+  withFakeRtc(t);
+  const signals = [];
+  const mesh = new PartyMesh({
+    api: makeApi(signals),
+    peerId: 'g1',
+    hostPeerId: 'host',
+    peers: [{ peerId: 'host' }],
+    iceReprobeMs: false,
+    restartProbeMs: 30,
+    minStableOpenMs: 0,
+  });
+  t.after(() => mesh.stop());
+  FakePC.statsFn = () => makeStats({ localType: 'relay', remoteType: 'srflx' });
+  mesh.start();
+  assert.ok(await waitFor(() => mesh.links.has('host') && signals.length >= 1), 'link created');
+  const link = mesh.links.get('host');
+  link.dc.readyState = 'open';
+  link.open = true;
+  link.dc.onopen();
+  assert.ok(await waitFor(() => mesh.stats().pathState === 'turn'), 'relay pair classified as turn');
+  const first = await mesh._maybeReprobeIce();
+  assert.equal(first.action, 'restart');
+  assert.equal(mesh.stats().restarts, 1);
+  const second = await mesh._maybeReprobeIce();
+  assert.equal(second.action, 'busy', 'no second restart inside restartProbeMs');
+  assert.equal(mesh.stats().restarts, 1);
+  assert.ok(await waitFor(() => mesh.stats().restartTimeouts >= 1, 400), 'restart check timed out on relay pair');
+  assert.equal(mesh.stats().pathState, 'turn');
+  assert.equal(mesh.links.get('host'), link, 'DataChannel/link kept');
+  assert.equal(link.dc.readyState, 'open');
 });

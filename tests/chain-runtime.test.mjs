@@ -804,3 +804,38 @@ test('MinerRuntime custom ticker counts timerErrors when clock throws inside tic
   assert.equal(rt.stats().timerErrors, 1);
   rt.close();
 });
+
+test('MinerRuntime syncClockOnMessage defaults to false (Duel timing unchanged) and opts in for Party', () => {
+  assert.throws(() => {
+    const sim = makeSim();
+    const net = new RuntimeMeshNet();
+    const ids = ['p0', 'p1', 'p2', 'p3'];
+    // eslint-disable-next-line no-new
+    new MinerRuntime({ id: 0, genesis: sim.genesis, mesh: net.createMesh('p0'), peerIds: ids, keyPair: sim.miners[0].keyPair, syncClockOnMessage: 'yes' });
+  }, /syncClockOnMessage/);
+
+  const sim = makeSim();
+  const ids = ['p0', 'p1', 'p2', 'p3'];
+  const runWith = (extra, label) => {
+    const net = new RuntimeMeshNet();
+    const mesh = net.createMesh('p0');
+    const rt = new MinerRuntime({
+      id: 0, genesis: sim.genesis, mesh, peerIds: ids,
+      keyPair: sim.miners[0].keyPair, clock: () => net.now, ...extra,
+    });
+    rt.start(100);
+    const calls = [];
+    const origSync = rt.node.syncNow.bind(rt.node);
+    rt.node.syncNow = (t) => { calls.push(t); origSync(t); };
+    net.now = 999;
+    rt.transport._onMessage(Uint8Array.of(1, 2, 3), 'p1');
+    rt.close();
+    return calls;
+  };
+
+  assert.deepEqual(runWith({}), [], 'default MinerRuntime must NOT advance node.now via syncNow on inbound messages (legacy Duel timing)');
+  assert.deepEqual(runWith({ syncClockOnMessage: true }), [999], 'syncClockOnMessage:true advances node.now to clock() before handleMessage');
+
+  const hostSrc = fs.readFileSync(path.join(ROOT, 'src/chain/party-miner-host.js'), 'utf8');
+  assert.ok(hostSrc.includes('syncClockOnMessage: true'), 'Party LocalMinerSet opts into syncClockOnMessage:true');
+});

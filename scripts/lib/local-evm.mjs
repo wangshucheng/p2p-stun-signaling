@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import os from 'node:os';
+import { isForbiddenFetchPort } from '../../src/server/port-policy.js';
 
 function executableNames(name) {
   return process.platform === 'win32' ? [`${name}.exe`, name] : [name];
@@ -40,13 +41,18 @@ export function findAnvilBinary() {
 
 async function freePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 

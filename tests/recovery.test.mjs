@@ -6,11 +6,13 @@ import { silentLogger } from '../src/server/logger.js';
 import { GameCore } from '../src/shared/game-core.js';
 import { chooseRestoreState, pickRestoreSnapshot } from '../src/shared/restore.js';
 import { buildReplayExport, parseReplayImport } from '../src/shared/replay.js';
+import { freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 
 const SECRET = 'test-secret-recovery-0123456789';
 
 async function boot(overrides = {}, { clock = null } = {}) {
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg = deepMerge(cfg, freshIsolatedStorageConfig('p2p-recovery-'));
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
     rateLimit: { enabled: false },

@@ -19,6 +19,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { launchChromeCdp } from './lib/cdp-chrome.mjs';
+import { createIsolatedStorageDir, isolatedServerEnv } from './lib/isolated-server-storage.mjs';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -30,12 +32,18 @@ function assert(cond, msg) {
 
 function freePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 
@@ -129,13 +137,14 @@ async function main() {
   const BASE = `http://127.0.0.1:${port}`;
   const SECRET = crypto.randomBytes(24).toString('hex');
 
+  const storageDir = createIsolatedStorageDir('p2p-e2e-store-');
   const server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
-    env: { ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' },
+    env: isolatedServerEnv({ ...process.env, P2P_HOST: '127.0.0.1', P2P_PORT: String(port), P2P_SECRET: SECRET, P2P_LOG_LEVEL: 'warn' }, storageDir),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  const resources = { chromes: [], dirs: [], pages: [] };
+  const resources = { chromes: [], dirs: [storageDir], pages: [] };
   const cleanup = async () => {
     for (const p of resources.pages) { try { p.ws.close(); } catch { /* ignore */ } }
     for (const c of resources.chromes) { try { c.kill(); } catch { /* ignore */ } }

@@ -16,7 +16,7 @@
 | 方法与路径 | 限流桶 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
 | `GET /api/health` | ip（按 IP） | — | `200 {ok, app:"pummel-p2p", version, uptimeSec, rooms, peers, players, spectators, activePolls, historyMessages, historyBytes, checkpoints, ladderPlayers, ladderMatches, rateLimited}`（聚合计数，无身份信息；`activePolls` 为挂起中的长轮询数，`checkpoints` 为已保存检查点的房间数，`ladderPlayers`/`ladderMatches` 为天梯在册玩家数与已结算天梯对局数，`rateLimited` 为启动以来 429 次数） |
-| `GET /api/config` | ip（按 IP） | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes, ladderEnabled, identityNameMax}`（`identityNameMax` 为身份昵称最大字符数 19） |
+| `GET /api/config` | ip（按 IP） | — | `200 {ok, app, version, maxPeers, minPeers, nameMaxLen, roomNameMaxLen, maxWaitMs, maxBodyBytes, ladderEnabled, identityNameMax, pathMetricsEnabled}`（`identityNameMax` 为身份昵称最大字符数 19；`pathMetricsEnabled` 表示服务端是否开启 `metrics.path.enabled` 路径遥测聚合） |
 | `GET /api/rooms` | ip（按 IP） | — | `200 {ok, rooms: RoomSummary[], maxPeers}`（仅公开房间，按 `updatedAt` 降序，最多 `maxRoomsListed`） |
 | `POST /api/rooms` | ip + roomCreate（按 IP） | `{name, playerId, playerSecret?, roomName?, password?, public?, maxPeers?}` | `201 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；已注册 `playerId` 必须携带正确 `playerSecret`（否则 `401 IDENTITY_MISMATCH`），此时入座 `name` 由服务端取身份 `displayName`；响应同时 `Set-Cookie: p2p_cid=<签名身份>; HttpOnly; SameSite=Lax`（跨域白名单来源的请求为 `SameSite=None; Secure`）`; Path=/; Max-Age=30天`（HTTPS 时加 `Secure`） |
 | `POST /api/rooms/:id/join` | ip + join（按 IP） | `{name, playerId, playerSecret?, password?, spectator?}` | `200 {ok, room, peerId, role, token, peers, hostPeerId, seq, expiresIn}`；已注册 `playerId` 必须携带正确 `playerSecret`（否则 `401 IDENTITY_MISMATCH`），入座 `name` 取身份 `displayName`；`spectator:true` 以观战身份加入（不占玩家座位，上限 `limits.maxSpectatorsPerRoom`） |
@@ -28,7 +28,8 @@
 | `GET /api/poll?since=&wait=` | ip + poll（按 peer） | Bearer | `200 {ok, messages, peers, hostPeerId, seq, truncated}` |
 | `POST /api/signal` | ip + signal（按 peer） | Bearer + `{type, to?, data?}` | `200 {ok, seq, broadcast}` |
 | `POST /api/leave` | ip（按 peer） | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
-| `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
+| `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec, pathPolicy}`（`pathPolicy` 为候选采集/探测超时/中继升级/慢重试阈值，旧客户端可忽略；见 [nat-traversal-flow.md](nat-traversal-flow.md)） |
+| `POST /api/metrics/path` | ip + pathMetrics（按 peer；关闭时按 IP 仅过 ip 桶） | Bearer + `{event:{state, from?, to?, reason?, attemptMode?, natMapping?, at?}}` 或 `{events:[1..32]}` | 默认关闭（`metrics.path.enabled=false`）→ `503 PATH_METRICS_DISABLED`；未鉴权 `401`；限流 `429 RATE_LIMITED` + `Retry-After`；非法事件/空数组/超过 32 条 → `400 BAD_METRIC`（整批拒绝）；`200 {ok, accepted, totals}`（`totals` 为服务端聚合快照 `{enabled, peers, received, accepted, rejected, byState, byNatMapping, byAttemptMode, byTransition, byReason, lastAt, lastSeenAt}`：其中 `byState/byNatMapping/byAttemptMode/byTransition` 为固定枚举计数，`byReason` 接受客户端 `reason` 字符串（去空白截断至 64 字符），键数上限 64、超出归入 `'other'` 计数；`peers` 仅为去重上报者计数数值，快照不返回任何 peerId/roomId/IP 列表，`lastAt` 为事件携带的最大时间戳、`lastSeenAt` 为服务端最近接收墙钟时间戳） |
 | `GET /api/session` | ip（按 peer） | Bearer | `200 {ok, room, peerId, role, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
 | `GET /api/ladder?limit=` | ip（按 IP） | — | `200 {ok, players: LadderRow[], total, totalMatches, rules}`（公开；`limit` 缺省 `ladder.defaultLimit`，上限 `ladder.leaderboardLimit`；`players` 按 `points` 降序 → `wins` 降序 → `playerId` 升序，含 `rank`(1 起)/`playerId`/`name`/`points`/`wins`/`games`/`streak`/`bestStreak`/`tier`；`rules` 为 `{minPlayers, maxPlayers, winBase, winPerOpponent, lossPenalty, dailyPointCap, tiers[], text}`，`dailyPointCap` 取服务端 `ladder.dailyPointCap`） |
 | `GET /api/ladder/player/:playerId` | ip（按 IP） | — | `200 {ok, player}`（公开；`player: {playerId, name, ranked, points, wins, games, streak, bestStreak, rank, tier}`，未知玩家返回零值卡片 `ranked:false, rank:null, tier:青铜`；`playerId` 非法格式 404） |
@@ -46,7 +47,7 @@
 - `name` 清洗控制字符、`<>`、`#`/`＃` 与不可见格式字符后按 `limits.nameMaxLen` 截断（去掉 `#` 使未注册旧式玩家无法伪造服务端签发的 `昵称#四位数字` 形态）。
 - 请求体超过 `limits.maxBodyBytes` → `413 BODY_TOO_LARGE`；`Content-Type` 非 `application/json` → `415 UNSUPPORTED_MEDIA_TYPE`；非 JSON 对象 → `400 BAD_REQUEST`。
 - `POST /api/signal` 的 `data` 按 **UTF-8 字节**检查类型上限：`relay` 为 `limits.maxRelayBytes`（默认 32768），其余类型为 `limits.maxSignalBytes`（默认 16384）；超限 `413 DATA_TOO_LARGE`。
-- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶（`/api/identity*` 额外消耗独立的 `identity` 桶：默认容量 20、0.08 次/秒补充，防止单 IP 刷爆身份容量或把全量写盘拖成 DoS）；通过鉴权的 poll/signal/ice/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。**IP 归一化**：限流键与封禁 `ip:` 键均经 `normalizeIpKey`——IPv4-mapped IPv6（`::ffff:a.b.c.d`）折回 IPv4，IPv6 聚合到其 `/64` 前缀（同一前缀内轮换地址不会得到新桶），并去掉 `%zone` 与方括号。
+- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶（`/api/identity*` 额外消耗独立的 `identity` 桶：默认容量 20、0.08 次/秒补充，防止单 IP 刷爆身份容量或把全量写盘拖成 DoS）；通过鉴权的 poll/signal/ice/metrics path/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶；`POST /api/metrics/path` 开启时另耗每 peer 独立的 `pathMetrics` 桶：默认容量 120、1 次/秒补充）。**IP 归一化**：限流键与封禁 `ip:` 键均经 `normalizeIpKey`——IPv4-mapped IPv6（`::ffff:a.b.c.d`）折回 IPv4，IPv6 聚合到其 `/64` 前缀（同一前缀内轮换地址不会得到新桶），并去掉 `%zone` 与方括号。
 
 **RoomSummary**：`{id, name, phase, peers, spectators, totalPeers, maxPeers, maxSpectators, full, spectatorFull, hasPassword, createdAt, updatedAt}`（`peers` 为已占玩家座位数，`spectators` 为观战人数，均不含令牌、密码/盐/哈希、封禁表、peer IP、检查点）。
 
@@ -189,7 +190,18 @@ createSim({ players: [{id, isBot}], seed }) -> {
   "stunUrls": ["..."],
   "turnUrls": ["turn:turn.example.com:3478?transport=udp"],
   "hasTurn": true,
-  "ttlSec": 3600
+  "ttlSec": 3600,
+  "pathPolicy": {
+    "gatherBudgetMs": 3000,
+    "directProbeMs": 6000,
+    "turnProbeMs": 5000,
+    "restartProbeMs": 8000,
+    "reprobeBaseMs": 30000,
+    "reprobeMaxMs": 300000,
+    "relayOnlyAfterFailures": 2,
+    "minStableOpenMs": 2000,
+    "credentialRefreshMarginMs": 600000
+  }
 }
 ```
 ---
@@ -211,14 +223,14 @@ createSim({ players: [{id, isBot}], seed }) -> {
 - `PartyState` 为纯 JSON 11 字段：`v`（1）、`seatMap`（座位→玩家索引，bot 座位 `-1`）、`logicFrame`、`turnFrames`、`rngS`（精确整数状态，不截断）、`mgQueue`、`mgSim`（小游戏纯状态或 `null`）、`maxEpochs`、`botDelayFrames`（默认 12）、`turnTimeoutFrames`（默认 360）、`core`（`GameCore.state` 的纯 JSON 快照）。状态根 = canonical JSON（精确 IEEE-754 数字规范化、`-0 → 0`、拒绝非有限数）字节的 BLAKE3。
 - 输入负载（`src/chain/party-payload.js`）：棋盘操作最多 4 个 op（`PASS=0/ROLL=1/USE_ITEM=2/SHOP_BUY=3/SELF_HOST=4`），`SELF_HOST` 只能操作本人座位；小游戏负载为每帧 5-bit 输入掩码（`LEFT=1/RIGHT=2/UP=4/DOWN=8/ACTION=16`）打包数组；解码失败或规则层 `GameError` 按“跳过候选/空输入”处理，只对字节畸形记 `inputErrors`，不误罚玩家。
 - 每逻辑帧 `dt=1/60s`；`PartyEngine` 每 epoch 执行 `k=24` 帧（0.4s 逻辑时间），在 `f=0` 前决策、`f=k-1` 后汇总 `events/mgResults/winnerSeat`；`maxEpochs` 到期或无合法输入时按 `turnTimeoutFrames` 进入 bot/托管；终局 `winnerSeat`：正常胜负为胜者座位 `0..7`，平局 `255`，与 99B `EndBlock.winnerSeat` 一致。
-- 浏览器 Chain Worker 消息（`public/js/game/chain-party-session.js` ↔ `public/js/chain-party-worker.js`）：仅传递会话/genesis/矿工槽位、玩家公钥与签名请求/响应、`cblock`/`csyncReq`/`csyncRes`/`cfrag`、已确认区块与状态根、UI 统计；玩家链私钥 seed 仅从主线程发往本页 Worker，Worker 不回传私钥或密钥材料。
+- 浏览器 Chain Worker 消息（`public/js/game/chain-party-session.js` ↔ `public/js/chain-party-worker.js`）：仅传递会话/genesis/矿工槽位、玩家公钥与签名请求/响应（`signFee` / `feeSignResult`：`feeRecord` 由主线程把 `feePlan` 参数与 `feeCreate`/`stakePerPlayer`/`expectedFeeNonces`/`initialStateHex`/`initialStateRootHex` 发给 Worker，Worker 核对 `kind`/`amount`/`nonce`/本座位公钥并重算 `partyStateRoot` 等于 `initialStateRootHex` 后才在 Worker 内签名，仅回传 `feeRecordHex`，拒签回 `error` 不签名）、矿工槽位 seed（`minerSeeds` 仅随 `assignMiners`/`prepareContinue` 由主线程发往本页 Worker：主线程把矿工 seed 按 `endpointKey` 保存在本标签页 `sessionStorage` 以在刷新后恢复原矿工公钥；Worker 启动矿工前强校验本地矿工公钥与 `genesis.miners` 一致，不符则只读同步、不启动矿工、不发 `gsig`）、`cblock`/`csyncReq`/`csyncRes`/`cfrag`、已确认区块与状态根、UI 统计；玩家链私钥 seed 仅从主线程发往本页 Worker（临时派生缓冲用后清零，门面不缓存 seed/私钥对象），Worker 不回传私钥或密钥材料。
 
 ### 8.3 ChainBank HTTP 路由（`/api/chain/bank/*`）
 
 | 路由 | 方法与鉴权 | 语义 |
 | --- | --- | --- |
 | `/account`、`/my-account`、`/active-session` | GET（`/account?playerId=` 与 `/active-session?roomId=` 为按 IP 限流的公开只读；`/my-account` 需 Bearer） | 查询账户绑定与余额（`bound`/`chainPubkey`/`balance`，不含累计与水龙头状态）、当前房间 pending/active 链会话摘要 |
-| `/register-key` | POST（`playerId + playerSecret` 身份认证；若附房间 Bearer token 还须与 `playerId` 一致） | 首次绑定 `playerId ↔ chainPubkey` 并发放欢迎金；换钥受托管锁与 `rebindCooldownMs` 冷却期约束 |
+| `/register-key` | POST（双因子：`playerId + playerSecret` 身份认证 + 必须携带有效房间 Bearer token 且 `peer.playerId === playerId`） | 首次绑定 `playerId ↔ chainPubkey` 并发放欢迎金；换钥受托管锁与 `rebindCooldownMs` 冷却期约束 |
 | `/faucet` | POST（Bearer） | 领取每日水龙头（`chainBank.faucetDaily`，每玩家每 UTC 日一次，重复领取返回 `duplicate:true, amount:"0"`；需先绑钥） |
 | `/session/request` | POST（Bearer，仅房主） | 创建 pending 链会话：校验 profile 白名单（`online` / `online-far`）、房主+全部在线非观战真人的座位表（至少 1 真人、总座位 2..8、bot 在后）与全员已绑钥，生成 seeds/roster/初始 `PartyState`；返回会话参数、矿工槽位与逐座位 `feePlan`（此时尚未扣款，激活时一次性扣款） |
 | `/session/:sid` | GET（按 IP 限流的公开只读） | 查询会话（state、events、`minerSlots`、genesis 字段、超时）；`roomId` 用于跨房访问校验 |
@@ -229,5 +241,8 @@ createSim({ players: [{id, isBot}], seed }) -> {
 | `/session/:sid/continue-prepare`、`continue` | POST（Bearer，会话须属于调用者房间） | quorum 不足时验证连续前缀并以单条复合 WAL 事件结转玩家本金与矿工预算到新链会话（`continuationGen+1`、新 `endpointKey` 后缀 `:r<gen>`、同 `rootMatchId` 家族） |
 | `/session/:sid/cancel` | POST（Bearer，会话须属于调用者房间） | 手动取消仅允许 `pending` 会话（此时尚未扣款；`active` 会话返回 `409 ACTIVE_CANCEL_DISABLED`，不可手动取消）；`active` 过期由 TTL 清扫按 `expireSessions` 退还全部真人质押、房主 `feeCreate` 与未消耗奖励预算 |
 
+- `settings` 白名单规则：`boardId ∈ BOARD_IDS`、`trophiesToWin` 整数 `1..10`、`minigameEveryRounds` 整数 `0..5`；**已传入的白名单键值非法返回 `400 BAD_SETTINGS`（绝不静默丢成默认值）**，未传的键使用引擎默认，未知键忽略。`KEY_REBIND_BLOCKED` 返回 `409`（非 400）。
+- 会话查询与结算广播细节：`GET /session/:id` 除 `session`/`plan` 外，在已结算会话上附带 `settlement`（含 `credits` 矿工奖励、`poolPayouts`、`platformFee`、`endBlockHash`），`session.settledAtMs` 记录结算时间（WAL 持久化）；`settled` 房间轻广播携带 `{ subtype, sessionIdHex, status, result, winnerSeat, poolPayouts, ladderRecorded, ladderSkipped }`（冻结 `result=1` 时矿工奖励实际入账为 0、预算留 `escrowRemaining` 待仲裁）。
+- 浏览器结算与准备 UX：准备阶段门面每 2s 轮询 `GET /session/:id` 更新 `chainStatus` 的 `feeSignedCount/feeRequiredCount`（`x/R` 签名）与 `minerKeyCount`（`y/4` 矿工就绪）；真人提交 fee 前用 `GET /account` 预检自身余额，不足时自动 `POST /faucet` 领一次日补给，仍不足则提示原因并通过 `abort` 事件安全返回大厅（房主同时 best-effort 取消服务端 pending 会话避免锁房）；提交 fee 返回 `reason`（如 `INSUFFICIENT_BALANCE`）时写入 `chainStatus.prepareReason` 并 toast。`act` 线上要求目标座位属于 `controlledIds()` 且非 bot；观战页（`myPids` 为空）也可提交 Worker 发来的 `/settle`（服务端幂等）。`party.js` 渲染故障域 tooltip（HUD `title`）、准备/停滞/续链横幅、`anomaly` 红色横幅与 ChainBank 结算明细卡片（每位真人得回/赢得积分、矿工奖励、平台费、天梯计分或 `ladderSkipped` 原因、`my-account` 积分余额变化）。服务端 `_sweep` 对已 `settled`（按 `settledAtMs`）/`cancelled`/`continued` 超过 10 分钟的会话清理内存 `verifiedPrefixes`。
 - 写接口（POST）需 `Authorization: Bearer <token>` 且会话路径必须在调用者所在房间（`SESSION_ROOM_MISMATCH` 防越权）；`/account`、`/active-session`、`/session/:sid`、`/session/:sid/blocks` 为按 IP 限流公开只读；`rateLimit.chainBank`（默认 120 突发 / 2 次每秒）限制绑钥、水龙头、`session/request`、`settle`，其余写路由按 IP/peer 限流；`settle`/`sync-blocks` 分别受 `maxSettleBodyBytes`/`maxSyncBodyBytes` 上限约束（超限 `413 BODY_TOO_LARGE`）。
-- 账本 WAL 事件（`LedgerService`）覆盖：账户开户/欢迎金、水龙头、绑钥/换钥、Party 会话请求/激活/区块/结算/取消/继续（`session_continue` 单事件原子结转）、冻结与人工仲裁；重启时由 WAL 重放恢复 `ChainBank` 的 `room → active session` 索引，`treasuryKeyFile` 必须与 WAL 的 `bankFunderPubkey` 一致否则拒绝启动。
+- 账本 WAL 事件（`LedgerService`）覆盖：账户开户/欢迎金、水龙头、绑钥/换钥、Party 会话请求/激活/区块/结算/取消/继续（`session_continue` 单事件原子结转）、冻结与人工仲裁；重启时由 WAL 重放恢复 `ChainBank` 的 `room → pending/active session` 索引（含未过期 `pending` 会话，并扫描 `ledger.sessions` 兜底防同房双 `pending` 会话重复扣款），`treasuryKeyFile` 必须与 WAL 的 `bankFunderPubkey` 一致否则拒绝启动。

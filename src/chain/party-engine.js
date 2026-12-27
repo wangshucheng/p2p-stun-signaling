@@ -68,8 +68,8 @@ function mgSeed32(sessionId16, mgIndex) {
 
 /**
  * Recursively normalize a JSON tree: -0 becomes 0; non-finite numbers throw.
- * @param {any} value
- * @returns {any}
+ * @param {unknown} value
+ * @returns {unknown}
  */
 function canonicalNumbers(value) {
   if (typeof value === 'number') {
@@ -78,11 +78,12 @@ function canonicalNumbers(value) {
   }
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(canonicalNumbers);
-  /** @type {Record<string, any>} */
+  /** @type {Record<string, unknown>} */
   const out = {};
-  for (const k of Object.keys(value)) {
-    if (value[k] === undefined) continue;
-    out[k] = canonicalNumbers(value[k]);
+  const obj = /** @type {Record<string, unknown>} */ (value);
+  for (const k of Object.keys(obj)) {
+    if (obj[k] === undefined) continue;
+    out[k] = canonicalNumbers(obj[k]);
   }
   return out;
 }
@@ -97,13 +98,13 @@ function isPosInt(v) {
 
 /**
  * @typedef {{ seat: number, id: string, name?: string, isBot: boolean }} PartyRosterEntry
- * @typedef {any} PartyState plain JSON PartyState (11 fields, see spec §2.3)
+ * @typedef {{ v: number, seatMap: number[], logicFrame: number, turnFrames: number, rngS: number, mgQueue: unknown[], mgSim: object | null, maxEpochs: number, botDelayFrames: number, turnTimeoutFrames: number, core: Record<string, unknown> }} PartyState plain JSON PartyState (11 fields, see spec §2.3)
  * @typedef {(bytes: Uint8Array, k: number) => { ok: true, masks: number[], empty: boolean } | null} MgDecoder
  */
 
 /**
  * Validate the structural invariants of a PartyState. Throws Error on any violation.
- * @param {any} ps
+ * @param {PartyState} ps
  * @returns {true}
  */
 export function validatePartyState(ps) {
@@ -143,7 +144,7 @@ export function validatePartyState(ps) {
 
 /**
  * Canonical UTF-8 JSON bytes of a PartyState (sorted keys, -0 normalized, non-finite rejected).
- * @param {any} ps
+ * @param {PartyState} ps
  * @returns {Uint8Array}
  */
 export function serializePartyState(ps) {
@@ -435,7 +436,7 @@ function stepPartyFrame(ps, ctx) {
 }
 
 /**
- * @param {any} raw
+ * @param {number | { mask?: number, __mask?: number, left?: boolean, right?: boolean, up?: boolean, down?: boolean, action?: boolean } | null} raw
  */
 function frameInputOf(raw) {
   if (typeof raw === 'number') return partyMaskToInput(raw & 31);
@@ -465,17 +466,17 @@ export function createPartyEngine({ sessionId, defaults = {} } = {}) {
   const sessionId16 = normalizeSessionId(sessionId);
   const cfg = { ...PARTY_DEFAULTS, ...defaults };
 
-  /** @param {any} ps @returns {any} */
+  /** @param {PartyState} ps @returns {PartyState} */
   function cloneState(ps) {
     return structuredClone(ps);
   }
 
-  /** @param {any} ps */
+  /** @param {PartyState} ps */
   function stateRoot(ps) {
     return partyStateRoot(ps);
   }
 
-  /** @param {any} ps */
+  /** @param {PartyState} ps */
   function serializeState(ps) {
     return serializePartyState(ps);
   }
@@ -485,7 +486,7 @@ export function createPartyEngine({ sessionId, defaults = {} } = {}) {
     return deserializePartyState(bytes);
   }
 
-  /** @param {any} ps @param {number} resultCode */
+  /** @param {PartyState} ps @param {number} resultCode */
   function winnerSeatOf(ps, resultCode) {
     return winnerSeatOfParty(ps, resultCode);
   }

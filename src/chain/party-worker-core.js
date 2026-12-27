@@ -9,7 +9,7 @@
 import { bytesToHex, hexToBytes, bytesEqual } from './bytes.js';
 import { blake3 } from './blake3.js';
 import { MinerBusRouter, isChainEnvelope } from './party-router.js';
-import { LocalMinerSet } from './party-miner-host.js';
+import { LocalMinerSet, validateMinerSeedsMap, minerPubkeyMapFromList } from './party-miner-host.js';
 import { PartyPlayerDriver } from './party-player-driver.js';
 import { ChainClient } from './client.js';
 import {
@@ -21,7 +21,7 @@ import {
 } from './party-payload.js';
 import {
   encodeGenesis, decodeGenesis, verifyGenesis, encodeGenesisPreimage, signFeeRecord,
-  decodeFeeRecord, decodeEndBlock, computeRewardsRoot,
+  decodeEndBlock, computeRewardsRoot, decodeBlockHeader, headerPreimageFromBytes, assembleGenesisFields, computeProposerRewards,
 } from './protocol.js';
 import { keyPairFromSeed, signBytes, verifyBytes } from './keys-pure.js';
 import { makeCachedVerify } from './verify-cache.js';
@@ -46,6 +46,9 @@ const LOCAL_CHAIN_PARAMS = Object.freeze({
 
 const SYNC_RESPONSE_MAX_CHARS = 24000;
 const SYNC_MAX_RECORDS = 24;
+const SYNC_MAX_PULL_ROUNDS = 32;
+const SYNC_HEARTBEAT_INTERVAL_MS = 2000;
+const DIAG_SNAPSHOT_INTERVAL_MS = 500;
 const GENESIS_SIG_RESEND_MS = 500;
 const SETTLE_RESEND_MS = 3000;
 
@@ -54,30 +57,6 @@ function randomBytes(n) {
   const out = new Uint8Array(n);
   globalThis.crypto.getRandomValues(out);
   return out;
-}
-
-/** @param {any} genesisJson @returns {any} */
-function assembleGenesisFields(genesisJson) {
-  if (!genesisJson || typeof genesisJson !== 'object') throw new TypeError('genesis must be an object');
-  const players = (Array.isArray(genesisJson.players) ? genesisJson.players : []).map((p) => {
-    const bytes = hexToBytes(p.feeRecordHex);
-    const decoded = decodeFeeRecord(bytes);
-    return { pubkey: hexToBytes(p.pubkeyHex), feeRecord: { ...decoded, bytes } };
-  });
-  const miners = (Array.isArray(genesisJson.miners) ? genesisJson.miners : [])
-    .map((m) => ({ id: Number(m.id), pubkey: hexToBytes(m.pubkeyHex) }))
-    .sort((a, b) => a.id - b.id);
-  return {
-    sessionId: hexToBytes(genesisJson.sessionIdHex),
-    rulesHash: hexToBytes(genesisJson.rulesHashHex),
-    players,
-    miners,
-    initialStateRoot: hexToBytes(genesisJson.initialStateRootHex),
-    seed: hexToBytes(genesisJson.seedHex),
-    params: genesisJson.params,
-    escrowRef: genesisJson.escrowRef,
-    initialState: hexToBytes(genesisJson.initialStateHex),
-  };
 }
 
 /** @param {any} block @returns {{ epoch: number, view: number, headerHex: string, payloadsHex: string[], commitsHex: string[] }} */
@@ -139,6 +118,7 @@ export class PartyWorkerHost {
     this._announcedStarted = false;
     this._genesisSigMap = new Map();
     this._lastGenesisSigSentAt = 0;
+    this._minerKeyMismatchWarned = false;
 
     this._broadcastedBlockKeys = new Set();
     this._blockKeyOrder = [];
@@ -153,8 +133,16 @@ export class PartyWorkerHost {
     this.settleRequestedAt = 0;
 
     this.lastConfirmAtMs = 0;
+    this._pullRounds = 0;
+    this._lastSyncCheckAtMs = null;
+    this._remoteTipEpoch = null;
+    this._cendTarget = null;
+    this._droppedBadSigCount = 0;
+    this._unansweredPull = false;
+    this._announcedStartedAtMs = null;
     this._dirty = true;
     this._lastUpdateAt = -Infinity;
+    this._lastDiagSnapshotAtMs = -Infinity;
     this._destroyed = false;
     this.preparedContinue = null;
     this._timer = null;
@@ -199,6 +187,7 @@ export class PartyWorkerHost {
       case 'switchChain': this._handleSwitchChain(msg); break;
       case 'inChainEnvelope': this._handleInChainEnvelope(msg); break;
       case 'act': this._handleAct(msg); break;
+      case 'signFee': this._handleSignFee(msg); break;
       case 'mgInput':
       case 'maskSample': this._handleMaskInput(msg); break;
       case 'requestSync': this._handleRequestSync(msg); break;
@@ -221,6 +210,7 @@ export class PartyWorkerHost {
     this.bankSessionIdHex = typeof msg.bankSessionIdHex === 'string' ? msg.bankSessionIdHex.toLowerCase() : null;
     this.sessionIdHex = this.bankSessionIdHex || null;
     this.router.sessionIdHex = this.sessionIdHex;
+    this._minerKeyMismatchWarned = false;
     this.myPids = Array.isArray(msg.myPids)
       ? msg.myPids.map((x) => Number(x)).filter((x) => Number.isInteger(x))
       : [];
@@ -230,7 +220,11 @@ export class PartyWorkerHost {
       if (typeof hex !== 'string') continue;
       const seed = hexToBytes(hex);
       const existing = this.players.get(pid);
-      if (existing && bytesEqual(existing.seed, seed)) continue;
+      if (existing && bytesEqual(existing.seed, seed)) {
+        seed.fill(0);
+        continue;
+      }
+      if (existing && existing.seed instanceof Uint8Array) existing.seed.fill(0);
       this.players.set(pid, { seed, latestMask: 0, driver: null });
     }
     this._markDirty();
@@ -239,7 +233,9 @@ export class PartyWorkerHost {
   /** @param {any} msg */
   _handleAssignMiners(msg) {
     const slots = Array.isArray(msg.slots) ? msg.slots : [];
-    const miners = this.localMiners.assignMiners(slots, { reset: !!msg.reset });
+    const minerSeeds = msg.minerSeeds && typeof msg.minerSeeds === 'object' && !Array.isArray(msg.minerSeeds)
+      ? msg.minerSeeds : null;
+    const miners = this.localMiners.assignMiners(slots, { reset: !!msg.reset, minerSeeds });
     this.endpointOwners = { ...(msg.endpointOwners || {}) };
     this.endpointMap = { ...(msg.endpointMap || {}) };
     this.router.setEndpointOwners(this.endpointOwners);
@@ -331,32 +327,52 @@ export class PartyWorkerHost {
     }
   }
 
+  _zeroPreparedContinueSeeds() {
+    const prep = this.preparedContinue;
+    if (prep && prep.seeds instanceof Map) {
+      for (const seed of prep.seeds.values()) {
+        if (seed instanceof Uint8Array) seed.fill(0);
+      }
+      prep.seeds.clear();
+    }
+    this.preparedContinue = null;
+  }
+
   /** @param {any} msg */
   _handlePrepareContinue(msg) {
-    const rawSlots = Array.isArray(msg.slots) ? msg.slots : [];
-    const slots = rawSlots
-      .map((s) => ({ id: Number(s.id), isFallback: !!s.isFallback, endpointKey: s.endpointKey }))
-      .filter((s) => Number.isInteger(s.id) && typeof s.endpointKey === 'string')
-      .sort((a, b) => a.id - b.id);
     /** @type {Map<number, Uint8Array>} */
-    const seeds = new Map();
-    /** @type {any[]} */
-    const minersPub = [];
-    for (const slot of slots) {
-      const seed = randomBytes(32);
-      const pubkeyHex = bytesToHex(keyPairFromSeed(seed).publicKey);
-      seeds.set(slot.id, seed);
-      minersPub.push({ id: slot.id, pubkeyHex, endpointKey: slot.endpointKey, isFallback: !!slot.isFallback });
+    const localSeeds = new Map();
+    try {
+      const rawSlots = Array.isArray(msg.slots) ? msg.slots : [];
+      const slots = rawSlots
+        .map((s) => ({ id: Number(s.id), isFallback: !!s.isFallback, endpointKey: s.endpointKey }))
+        .filter((s) => Number.isInteger(s.id) && typeof s.endpointKey === 'string')
+        .sort((a, b) => a.id - b.id);
+      const minerSeeds = validateMinerSeedsMap(msg.minerSeeds, slots) || {};
+      /** @type {any[]} */
+      const minersPub = [];
+      for (const slot of slots) {
+        const custom = minerSeeds[slot.id];
+        const seed = custom !== undefined ? hexToBytes(custom.toLowerCase()) : randomBytes(32);
+        const pubkeyHex = bytesToHex(keyPairFromSeed(seed).publicKey);
+        localSeeds.set(slot.id, seed);
+        minersPub.push({ id: slot.id, pubkeyHex, endpointKey: slot.endpointKey, isFallback: !!slot.isFallback });
+      }
+      const nextPrep = {
+        sessionIdHex: typeof msg.sessionIdHex === 'string' ? msg.sessionIdHex.toLowerCase() : null,
+        slots,
+        seeds: localSeeds,
+        minersPub,
+        endpointOwners: { ...(msg.endpointOwners || {}) },
+        endpointMap: { ...(msg.endpointMap || {}) },
+      };
+      this._zeroPreparedContinueSeeds();
+      this.preparedContinue = nextPrep;
+      this._post({ t: 'continueMinerKeys', miners: minersPub });
+    } catch (err) {
+      for (const seed of localSeeds.values()) seed.fill(0);
+      this._toast(`续链矿工种子无效：${err && err.message ? err.message : err}`);
     }
-    this.preparedContinue = {
-      sessionIdHex: typeof msg.sessionIdHex === 'string' ? msg.sessionIdHex.toLowerCase() : null,
-      slots,
-      seeds,
-      minersPub,
-      endpointOwners: { ...(msg.endpointOwners || {}) },
-      endpointMap: { ...(msg.endpointMap || {}) },
-    };
-    this._post({ t: 'continueMinerKeys', miners: minersPub });
   }
 
   /** @param {any} msg */
@@ -391,6 +407,7 @@ export class PartyWorkerHost {
       this.genesisPreimageHex = null;
       this._genesisSigMap = new Map();
       this._lastGenesisSigSentAt = 0;
+      this._minerKeyMismatchWarned = false;
       this._announcedStarted = false;
       this.bankSettled = false;
       this.remoteEndBlockHex = null;
@@ -461,6 +478,10 @@ export class PartyWorkerHost {
     this._announcedStarted = false;
     this._genesisSigMap = new Map();
     this._lastGenesisSigSentAt = 0;
+    this._minerKeyMismatchWarned = false;
+    this._pullRounds = 0;
+    this._remoteTipEpoch = null;
+    this._unansweredPull = false;
     this._lastBroadcastEndBlockHex = null;
     this.localEndBlockHex = null;
     this.remoteEndBlockHex = null;
@@ -471,11 +492,35 @@ export class PartyWorkerHost {
     const clientGenesis = { ...fields, minerSigs: [], preimage };
     this._ensureChainClientAndDrivers(clientGenesis);
     this._announceStarted();
+    this._requestChainSync();
     if (this.localMiners.slots.size > 0 && !this.localMiners.started) {
-      this._sendLocalGenesisSigs();
-      this._tryAssembleAndStartMiners();
+      if (this._localMinerKeysMatchGenesis()) {
+        this._sendLocalGenesisSigs();
+        this._tryAssembleAndStartMiners();
+      } else {
+        this._warnMinerKeyMismatch();
+      }
     }
     this._markDirty();
+  }
+
+  _localMinerKeysMatchGenesis() {
+    if (this.localMiners.slots.size === 0) return true;
+    const list = (this.genesis && Array.isArray(this.genesis.miners) && this.genesis.miners.length > 0)
+      ? this.genesis.miners
+      : (this.genesisFields && Array.isArray(this.genesisFields.miners) ? this.genesisFields.miners : null);
+    if (!list) return false;
+    const byId = minerPubkeyMapFromList(list);
+    for (const [id, pubHex] of this.localMiners.pubkeys) {
+      if (byId.get(Number(id)) !== String(pubHex).toLowerCase()) return false;
+    }
+    return true;
+  }
+
+  _warnMinerKeyMismatch() {
+    if (this._minerKeyMismatchWarned) return;
+    this._minerKeyMismatchWarned = true;
+    this._toast('本页矿工密钥与创世不一致，已保持只读同步（不启动本地矿工；请在原标签页恢复会话）');
   }
 
   _sendLocalGenesisSigs() {
@@ -529,12 +574,22 @@ export class PartyWorkerHost {
   /** @param {any} g @param {Uint8Array} gBytes */
   _startLocalMiners(g, gBytes) {
     if (this.localMiners.started || this.localMiners.slots.size === 0) return;
-    this.localMiners.startRuntimes(g, gBytes, {
-      engineFactory: () => createPartyEngine({ sessionId: g.sessionId }),
-      endpointMap: this.endpointMap,
-      onBlock: (b) => this._onLocalMinerBlock(b),
-      onEndBlock: () => {},
-    });
+    if (!this.genesis) this.genesis = g;
+    if (!this.genesisBytes) this.genesisBytes = gBytes;
+    if (!this._localMinerKeysMatchGenesis()) {
+      this._warnMinerKeyMismatch();
+      return;
+    }
+    try {
+      this.localMiners.startRuntimes(g, gBytes, {
+        engineFactory: () => createPartyEngine({ sessionId: g.sessionId }),
+        endpointMap: this.endpointMap,
+        onBlock: (b) => this._onLocalMinerBlock(b),
+        onEndBlock: () => {},
+      });
+    } catch (err) {
+      this._toast(`本地矿工启动失败：${err && err.message ? err.message : err}`);
+    }
   }
 
   /**
@@ -564,21 +619,11 @@ export class PartyWorkerHost {
     this.expectedGenesisHashHex = this.genesisHashHex;
     this.sessionIdHex = bytesToHex(g.sessionId);
     this._candidateSid = null;
+    this._minerKeyMismatchWarned = false;
     this.router.sessionIdHex = this.sessionIdHex;
     const engineSidHex = this.partyEngine && this.partyEngine.sessionId ? bytesToHex(this.partyEngine.sessionId) : null;
     if (!this.partyEngine || engineSidHex !== this.sessionIdHex) {
       this.partyEngine = createPartyEngine({ sessionId: g.sessionId });
-    }
-    if (!this.chainClient) {
-      const minerPubKeys = {};
-      for (const m of g.miners || []) minerPubKeys[m.id] = m.pubkey;
-      this.chainClient = new ChainClient({
-        genesis: g,
-        verify: this.verify,
-        minerPubKeys,
-        engine: this.partyEngine,
-        onAnomaly: (rec) => this._toast(`链分歧：epoch ${rec && rec.epoch} ${rec && rec.reason ? rec.reason : ''}`),
-      });
     }
     this._ensureChainClientAndDrivers(g);
     if (this.localMiners.slots.size > 0 && !this.localMiners.started) {
@@ -622,6 +667,9 @@ export class PartyWorkerHost {
   _announceStarted() {
     if (this._announcedStarted || !this.chainClient) return;
     this._announcedStarted = true;
+    this._announcedStartedAtMs = this.clock();
+    this._lastSyncCheckAtMs = this.clock();
+    this._pullRounds = 0;
     this._post({
       t: 'genesisStarted',
       sessionIdHex: this.sessionIdHex,
@@ -652,7 +700,9 @@ export class PartyWorkerHost {
       case 'gsig':
         this._handleGenesisSig(data, fromPeerId);
         break;
-      case 'cblock':
+      case 'cblock': {
+        const ep = this._recordEpoch(data.rec);
+        if (ep >= 0 && (this._remoteTipEpoch === null || ep > this._remoteTipEpoch)) this._remoteTipEpoch = ep;
         if (this.chainClient) {
           this._applyClientRecord(data.rec);
         } else {
@@ -660,15 +710,24 @@ export class PartyWorkerHost {
           this._requestChainSync(fromPeerId);
         }
         break;
+      }
       case 'csyncReq':
         this._handleChainSyncReq(data, fromPeerId);
         break;
       case 'csyncRes':
-        this._handleChainSyncRes(data);
+        this._handleChainSyncRes(data, fromPeerId);
         break;
       case 'cend':
         if (typeof data.endBlockHex === 'string') {
           this.remoteEndBlockHex = data.endBlockHex;
+          try {
+            const dec = decodeEndBlock(hexToBytes(data.endBlockHex));
+            const targetSid = String(this.sessionIdHex || data.sid || '').toLowerCase();
+            if (!this._cendTarget || this._cendTarget.sidHex !== targetSid || dec.lastEpoch > this._cendTarget.lastEpoch) {
+              this._cendTarget = { sidHex: targetSid, lastEpoch: dec.lastEpoch };
+            }
+            if (this.chainClient && this.chainClient.confirmedEpoch < dec.lastEpoch) this._requestChainSync(fromPeerId);
+          } catch { /* malformed endBlockHex ignored by settle path */ }
           this._maybeRequestSettle();
         }
         break;
@@ -690,6 +749,10 @@ export class PartyWorkerHost {
       return;
     }
     if (!this.verify(miner.pubkey, this._genesisPreimage, sigBytes)) return;
+    if (this.localMiners.slots.size > 0 && !this.localMiners.started && !this._localMinerKeysMatchGenesis()) {
+      this._warnMinerKeyMismatch();
+      return;
+    }
     if (this.localMiners.started) {
       // A peer that reloaded/rejoined has lost its collected genesis signatures and is asking
       // again for quorum signatures so its local miner runtimes can (re)start. Reply once
@@ -729,54 +792,116 @@ export class PartyWorkerHost {
 
   /** @param {any} data @param {string|null} fromPeerId */
   _handleChainSyncReq(data, fromPeerId) {
-    if (!this.genesisBytes || !fromPeerId || fromPeerId === this.myPeerId) return;
+    if (!fromPeerId || fromPeerId === this.myPeerId) return;
+    if (!this.genesisBytes && !this.chainClient) return;
     const rawFrom = data && data.fromEpoch;
     const fromEpoch = Number.isSafeInteger(rawFrom) && rawFrom >= 0 ? rawFrom : 0;
-    const genesisHex = bytesToHex(this.genesisBytes);
+    const genesisHex = this.genesisBytes ? bytesToHex(this.genesisBytes) : null;
     let records = this._recordsSince(fromEpoch);
-    let resMsg = { __pc: 1, k: 'csyncRes', sid: this.sessionIdHex, genesisHex, records };
+    const buildMsg = (recs) => {
+      const msg = { __pc: 1, k: 'csyncRes', sid: this.sessionIdHex, records: recs };
+      if (genesisHex) msg.genesisHex = genesisHex;
+      return msg;
+    };
+    let resMsg = buildMsg(records);
     while (records.length > 0 && JSON.stringify(resMsg).length > SYNC_RESPONSE_MAX_CHARS) {
       records = records.slice(0, Math.floor(records.length / 2));
-      resMsg = { __pc: 1, k: 'csyncRes', sid: this.sessionIdHex, genesisHex, records };
+      resMsg = buildMsg(records);
     }
     this._post({ t: 'sendTo', toPeerId: fromPeerId, msg: resMsg });
   }
 
-  /** @param {any} data */
-  _handleChainSyncRes(data) {
-    if (this.chainClient) {
-      for (const rec of (Array.isArray(data.records) ? data.records : [])) this._applyClientRecord(rec);
-      return;
+  /** @param {any} rec */
+  _recordEpoch(rec) {
+    if (!rec || typeof rec !== 'object') return -1;
+    if (Number.isSafeInteger(rec.epoch) && rec.epoch >= 0) return rec.epoch;
+    try {
+      const b = rec.headerBytes instanceof Uint8Array
+        ? rec.headerBytes : hexToBytes(rec.headerHex || rec.header || '');
+      return decodeBlockHeader(b).epoch;
+    } catch {
+      return -1;
     }
-    if (typeof data.genesisHex !== 'string') return;
+  }
+
+  _decodeVerifiedGenesisHex(genesisHex, { toastOnMismatch = false } = {}) {
+    if (typeof genesisHex !== 'string' || !genesisHex) return null;
     let gBytes;
     let g;
     try {
-      gBytes = hexToBytes(data.genesisHex);
+      gBytes = hexToBytes(genesisHex);
       g = decodeGenesis(gBytes);
     } catch {
-      return;
+      return null;
     }
     const vg = verifyGenesis(g, this.verify, 3);
-    if (!vg || !vg.ok) return;
+    if (!vg || !vg.ok) return null;
     const hashHex = bytesToHex(blake3(g.preimage));
-    if (this.expectedGenesisHashHex && hashHex !== this.expectedGenesisHashHex) {
-      this._toast('创世哈希与预期不符');
+    const expected = this.expectedGenesisHashHex || this.genesisHashHex || null;
+    if (expected && hashHex !== expected) {
+      if (toastOnMismatch) this._toast('创世哈希与预期不符');
+      return null;
+    }
+    const sidHex = bytesToHex(g.sessionId);
+    if (this.sessionIdHex && this.sessionIdHex !== sidHex) return null;
+    return { g, gBytes, hashHex };
+  }
+
+  _handleChainSyncRes(data, fromPeerId = null) {
+    this._unansweredPull = false;
+    const rawRecs = Array.isArray(data.records) ? data.records : [];
+    const recs = rawRecs.slice(0, SYNC_MAX_RECORDS);
+    let maxRecEpoch = -1;
+    for (const rec of recs) {
+      const ep = this._recordEpoch(rec);
+      if (ep > maxRecEpoch) maxRecEpoch = ep;
+    }
+    const fromPeer = typeof fromPeerId === 'string' && fromPeerId && fromPeerId !== this.myPeerId ? fromPeerId : null;
+    if (!this.chainClient) {
+      const decoded = this._decodeVerifiedGenesisHex(data.genesisHex, { toastOnMismatch: true });
+      if (!decoded) return;
+      if (!this.expectedGenesisHashHex) this.expectedGenesisHashHex = decoded.hashHex;
+      this._startFromFullGenesis(decoded.g, decoded.gBytes);
+    } else if (typeof data.genesisHex === 'string' && (!this.genesisBytes || (this.localMiners.slots.size > 0 && !this.localMiners.started))) {
+      const decoded = this._decodeVerifiedGenesisHex(data.genesisHex);
+      if (decoded) {
+        if (!this.genesis) this.genesis = decoded.g;
+        if (!this.genesisBytes) this.genesisBytes = decoded.gBytes;
+        if (this.localMiners.slots.size > 0 && !this.localMiners.started) this._startLocalMiners(decoded.g, decoded.gBytes);
+      }
+    }
+    if (!this.chainClient) return;
+    if (maxRecEpoch >= 0 && (this._remoteTipEpoch === null || maxRecEpoch > this._remoteTipEpoch)) this._remoteTipEpoch = maxRecEpoch;
+    const beforeEpoch = this.chainClient.confirmedEpoch;
+    let sawGap = false;
+    for (const rec of recs) {
+      if (this._applyClientRecord(rec, false) === 'gap') sawGap = true;
+    }
+    if (sawGap) {
+      if (this._pullRounds < SYNC_MAX_PULL_ROUNDS) {
+        this._pullRounds += 1;
+        this._requestChainSync(fromPeer);
+      }
       return;
     }
-    if (!this.expectedGenesisHashHex) this.expectedGenesisHashHex = hashHex;
-    const sidHex = bytesToHex(g.sessionId);
-    if (this.sessionIdHex && this.sessionIdHex !== sidHex) return;
-    this._startFromFullGenesis(g, gBytes);
-    const recs = Array.isArray(data.records) ? data.records : [];
-    for (const rec of recs) this._applyClientRecord(rec);
-    if (this.chainClient && this.chainClient.needsSync && recs.length > 0) this._requestChainSync();
+    if (this.chainClient.confirmedEpoch > beforeEpoch) this._pullRounds = 0;
+    if (recs.length < SYNC_MAX_RECORDS) {
+      if (this.chainClient.confirmedEpoch > (this._remoteTipEpoch ?? -1)) {
+        this._remoteTipEpoch = this.chainClient.confirmedEpoch;
+      }
+      return;
+    }
+    if (this._pullRounds < SYNC_MAX_PULL_ROUNDS) {
+      this._pullRounds += 1;
+      this._requestChainSync(fromPeer);
+    }
   }
 
   _requestChainSync(fromPeerId = null) {
     const sid = this.sessionIdHex || this._candidateSid || null;
     const fromEpoch = this.chainClient ? this.chainClient.nextEpoch : 0;
     const req = { __pc: 1, k: 'csyncReq', sid, fromEpoch };
+    this._unansweredPull = true;
     if (fromPeerId && fromPeerId !== this.myPeerId) {
       this._post({ t: 'sendTo', toPeerId: fromPeerId, msg: req });
     } else {
@@ -786,8 +911,8 @@ export class PartyWorkerHost {
     this._markDirty();
   }
 
-  /** @param {any} rec */
-  _applyClientRecord(rec) {
+  /** @param {any} rec @param {boolean} [requestOnGap] */
+  _applyClientRecord(rec, requestOnGap = true) {
     if (!this.chainClient || !rec || typeof rec !== 'object') return false;
     let record;
     try {
@@ -802,14 +927,46 @@ export class PartyWorkerHost {
     } catch {
       return false;
     }
+    // Party-only ingress hygiene: filter bad-signature candidates at the exact next expected epoch
+    // before they reach shared ChainClient mismatch/anomaly counters. Duplicate/gap heights are left
+    // to ChainClient's existing cheap checks (no extra signature work on them). Signed divergence
+    // (wrong prev/new state root with a valid proposer signature) still goes through ChainClient.
+    const cc = this.chainClient;
+    let candHdr = null;
+    try {
+      const decoded = decodeBlockHeader(record.headerBytes);
+      if (decoded.epoch === cc.nextEpoch) candHdr = decoded;
+    } catch {
+      candHdr = null;
+    }
+    if (candHdr) {
+      let sigOk = false;
+      try {
+        const seated = Array.isArray(cc.minerIds) && cc.minerIds.includes(candHdr.proposerId);
+        const pk = seated && cc.minerPubKeys ? cc.minerPubKeys[candHdr.proposerId] : null;
+        sigOk = !!(pk && this.verify(pk, headerPreimageFromBytes(record.headerBytes), candHdr.sig));
+      } catch {
+        sigOk = false;
+      }
+      if (!sigOk) {
+        this._droppedBadSigCount += 1;
+        return false;
+      }
+    }
     let res;
     try {
       res = this.chainClient.applyConfirmedBlock(record);
     } catch {
       return false;
     }
+    if (Array.isArray(cc.divergences) && cc.divergences.length > 64) {
+      cc.divergences.splice(0, cc.divergences.length - 64);
+    }
     if (!res || res.ok === false) {
-      if (res && res.gap) this._requestChainSync();
+      if (res && res.gap) {
+        if (requestOnGap) this._requestChainSync();
+        return 'gap';
+      }
       return false;
     }
     if (!res.duplicate && res.block) {
@@ -948,7 +1105,72 @@ export class PartyWorkerHost {
     } else if (msg.op === 'selfHost') {
       opObj = { op: PARTY_OP.SELF_HOST, argA: 0, argB: 0 };
     }
+    if (opObj && msg.op !== 'selfHost') {
+      const ps = this.chainClient.confirmedState;
+      if (ps && ps.core && ps.core.phase === 'playing' && ps.core.turn && ps.core.turn.phase === 'minigame') return;
+    }
     if (opObj) slot.driver.enqueueBoardOps([opObj]);
+  }
+
+  /** @param {any} msg */
+  _handleSignFee(msg) {
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+    const pid = Number(msg.pid);
+    const reply = (ok, extra) => {
+      this._post({ t: 'feeSignResult', requestId, pid, ...extra, ok });
+    };
+    try {
+      if (!Number.isInteger(pid) || pid < 0 || !this.myPids.includes(pid)) throw new Error('非本页真人座位，拒绝签费');
+      const slot = this.players.get(pid);
+      if (!slot || !(slot.seed instanceof Uint8Array) || slot.seed.length !== 32) throw new Error('本页缺少该座位的链签名私钥');
+      const sidHex = typeof msg.sessionIdHex === 'string' ? msg.sessionIdHex.toLowerCase() : '';
+      const ownSid = (this.sessionIdHex || this.bankSessionIdHex || '').toLowerCase();
+      if (!sidHex || sidHex !== ownSid) throw new Error('费用会话 ID 与本机当前会话不一致');
+      const entry = msg.entry && typeof msg.entry === 'object' ? msg.entry : {};
+      const ctx = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      const kp = keyPairFromSeed(slot.seed);
+      const pubHex = bytesToHex(kp.publicKey).toLowerCase();
+      if (typeof entry.pubkeyHex !== 'string' || entry.pubkeyHex.toLowerCase() !== pubHex) {
+        throw new Error('待签公钥与本座位链公钥不一致');
+      }
+      const expectedKind = pid === 0 ? 0 : 1;
+      if (entry.kind !== expectedKind) throw new Error('feeRecord kind 与座位规则不符');
+      const feeCreate = BigInt(String(ctx.feeCreate));
+      const stake = BigInt(String(ctx.stakePerPlayer));
+      if (feeCreate < 0n || stake < 0n) throw new Error('feeCreate/stakePerPlayer 不可为负');
+      const expectedAmount = pid === 0 ? feeCreate + stake : stake;
+      const amount = BigInt(String(entry.amount));
+      if (amount !== expectedAmount) throw new Error('feeRecord amount 与规则金额不符');
+      const nonce = Number(entry.nonce);
+      if (!Number.isInteger(entry.nonce) || nonce < 0 || nonce > 0xffffffff) throw new Error('feeRecord nonce 非法');
+      const nonces = ctx.expectedFeeNonces;
+      if (!Array.isArray(nonces) || nonces.length <= pid) {
+        throw new Error('缺少服务端期望 feeRecord nonce 列表');
+      }
+      const expectedNonce = nonces[pid];
+      if ((typeof expectedNonce !== 'number' && typeof expectedNonce !== 'string') || String(expectedNonce).trim() === ''
+        || Number(expectedNonce) !== nonce) {
+        throw new Error('feeRecord nonce 与服务端期望值不符');
+      }
+      if (typeof ctx.initialStateHex !== 'string' || typeof ctx.initialStateRootHex !== 'string'
+        || !/^[0-9a-fA-F]{64}$/.test(ctx.initialStateRootHex)) {
+        throw new Error('缺少初始状态承诺参数');
+      }
+      const engine = createPartyEngine({ sessionId: hexToBytes(sidHex) });
+      const st = engine.deserializeState(hexToBytes(ctx.initialStateHex));
+      const rootHex = bytesToHex(partyStateRoot(st)).toLowerCase();
+      if (rootHex !== ctx.initialStateRootHex.toLowerCase()) throw new Error('本地重算 initialStateRoot 与创世承诺不符');
+      if (this.genesisFields && this.genesisFields.initialStateRoot instanceof Uint8Array
+        && rootHex !== bytesToHex(this.genesisFields.initialStateRoot).toLowerCase()) {
+        throw new Error('initialStateRoot 与本机创世状态承诺不符');
+      }
+      const rec = signFeeRecord({
+        sessionId: hexToBytes(sidHex), pubkey: kp.publicKey, playerId: pid, kind: expectedKind, amount, nonce,
+      }, (m) => signBytes(slot.seed, m));
+      reply(true, { feeRecordHex: bytesToHex(rec.bytes) });
+    } catch (err) {
+      reply(false, { error: String(err && err.message ? err.message : err) });
+    }
   }
 
   /** @param {any} msg */
@@ -964,13 +1186,16 @@ export class PartyWorkerHost {
     }
     slot.latestMask = mask;
     if (slot.driver) {
-      const atMs = Number.isFinite(msg.atMs) ? msg.atMs : this.clock();
+      const now = this.clock();
+      const rawAt = Number.isFinite(msg.atMs) ? Number(msg.atMs) : now;
+      const atMs = Math.max(now - 250, Math.min(now, rawAt));
       slot.driver.pushMaskSample(mask, atMs);
     }
   }
 
   /** @param {any} msg */
   _handleRequestSync(msg) {
+    this._pullRounds = 0;
     this._requestChainSync();
     if (typeof msg.fromPeerId === 'string' && msg.fromPeerId && msg.fromPeerId !== this.myPeerId) {
       this._handleChainSyncReq({ fromEpoch: msg.fromEpoch }, msg.fromPeerId);
@@ -1020,7 +1245,7 @@ export class PartyWorkerHost {
     this.genesisFields = null;
     this._genesisPreimage = null;
     this._genesisSigMap.clear();
-    this.preparedContinue = null;
+    this._zeroPreparedContinueSeeds();
     this._broadcastedBlockKeys.clear();
     this._blockKeyOrder = [];
   }
@@ -1051,10 +1276,7 @@ export class PartyWorkerHost {
       counts.set(proposerId, (counts.get(proposerId) || 0) + 1);
     }
     const rpeRaw = this.params && this.params.rewardPerEpoch !== undefined ? this.params.rewardPerEpoch : 0;
-    const rpe = BigInt(rpeRaw);
-    const rewards = [...counts.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([minerId, epochs]) => ({ minerId, epochs, amount: (BigInt(epochs) * rpe).toString() }));
+    const rewards = computeProposerRewards(counts, rpeRaw);
     let rootHex;
     try {
       rootHex = bytesToHex(computeRewardsRoot(rewards));
@@ -1126,7 +1348,8 @@ export class PartyWorkerHost {
     };
   }
 
-  _buildSnapshot() {
+  /** @param {{ includeMinerDebug?: boolean }} [opts] */
+  _buildSnapshot(opts = {}) {
     const cc = this.chainClient;
     const rv = this._computeRenderView();
     const blocks = cc ? cc.blocks : [];
@@ -1143,17 +1366,25 @@ export class PartyWorkerHost {
       commitsHex: (b.commits || []).map((c) => bytesToHex(c)),
     }));
     const lastBlock = blocks.length ? blocks[blocks.length - 1] : null;
+    const includeMinerDebug = !opts || opts.includeMinerDebug !== false;
     let minerPhase = null;
     let frozenReason = null;
-    const minerDebug = [];
+    let minerDebug = null;
+    if (includeMinerDebug) {
+      minerDebug = [];
+      this._lastDiagSnapshotAtMs = this.clock();
+    }
     for (const rt of this.localMiners.runtimes.values()) {
       if (rt && rt.node && rt.node.phase) {
         if (!minerPhase) minerPhase = rt.node.phase;
         if (!frozenReason && rt.node.frozenReason) frozenReason = rt.node.frozenReason;
-        minerDebug.push({
-          id: rt.id, phase: rt.node.phase, view: rt.node.view, epoch: rt.node.epoch,
-          frozenReason: rt.node.frozenReason || null, finished: !!rt.node.finished,
-        });
+        if (minerDebug) {
+          minerDebug.push({
+            id: rt.id, phase: rt.node.phase, view: rt.node.view, epoch: rt.node.epoch,
+            chainLen: rt.node.chain.length, lastRejectReason: rt.node.lastRejectReason || null,
+            frozenReason: rt.node.frozenReason || null, finished: !!rt.node.finished,
+          });
+        }
       }
     }
     let phaseLabel = 'preparing';
@@ -1171,7 +1402,7 @@ export class PartyWorkerHost {
       view: lastBlock ? (lastBlock.view || 0) : 0,
       minerPhase,
       frozenReason,
-      minerDebug,
+      ...(includeMinerDebug && minerDebug ? { minerDebug } : {}),
       isPredicted: rv.isPredicted,
       confirmedRootHex: cc ? cc.getStateRoot() : null,
       finished: rv.finished,
@@ -1179,6 +1410,8 @@ export class PartyWorkerHost {
       winnerId: rv.winnerId,
       winnerSeat: rv.winnerSeat,
       localMinerCount: this.localMiners.slots.size,
+      localMinerStarted: !!this.localMiners.started,
+      localMinerRuntimeCount: this.localMiners.runtimes.size,
       localIndependentMinerCount: this.localMiners.independentCount,
       localFallbackMinerCount: this.localMiners.fallbackCount,
       anomaly: cc ? !!cc.anomaly : false,
@@ -1195,8 +1428,10 @@ export class PartyWorkerHost {
     if (this._destroyed) return;
     this.localMiners.tick(nowMs);
     if (this.chainClient) {
-      for (const slot of this.players.values()) {
-        if (slot.driver && typeof slot.driver.tick === 'function') slot.driver.tick(nowMs);
+      if (!this.bankSettled) {
+        for (const slot of this.players.values()) {
+          if (slot.driver && typeof slot.driver.tick === 'function') slot.driver.tick(nowMs);
+        }
       }
       const localEnd = this.localMiners.finalEndBlockHex();
       if (localEnd) {
@@ -1214,17 +1449,38 @@ export class PartyWorkerHost {
         }
       }
       this._maybeRequestSettle();
+      if (this.sessionKind === 'online' && !this.bankSettled) {
+        const lastBlock = this.chainClient.blocks.length ? this.chainClient.blocks[this.chainClient.blocks.length - 1] : null;
+        const cc = this.chainClient;
+        const cendTip = this._cendTarget && this._cendTarget.sidHex === String(this.sessionIdHex || '').toLowerCase()
+          ? this._cendTarget.lastEpoch : -1;
+        const targetTip = Math.max(Number.isInteger(this._remoteTipEpoch) ? this._remoteTipEpoch : -1, cendTip);
+        const behindKnown = targetTip >= 0 && cc.confirmedEpoch < targetTip;
+        if (!(lastBlock && lastBlock.finished && !behindKnown)) {
+          const lastCheck = this._lastSyncCheckAtMs === null ? -Infinity : this._lastSyncCheckAtMs;
+          if (nowMs - lastCheck >= SYNC_HEARTBEAT_INTERVAL_MS) {
+            this._lastSyncCheckAtMs = nowMs;
+            const minerAhead = this.localMiners.slots.size > 0 && this.localMiners.chainHeight() > cc.confirmedEpoch + 1;
+            if (cc.needsSync || behindKnown || minerAhead || this._unansweredPull) {
+              this._pullRounds = 0;
+              this._requestChainSync();
+            }
+          }
+        }
+      }
     }
     if (this.genesisFields && this._genesisPreimage && this.localMiners.slots.size > 0
       && !this.localMiners.started && this.sessionIdHex
-      && nowMs - this._lastGenesisSigSentAt >= GENESIS_SIG_RESEND_MS) {
+      && nowMs - this._lastGenesisSigSentAt >= GENESIS_SIG_RESEND_MS && this._localMinerKeysMatchGenesis()) {
       this._sendLocalGenesisSigs();
     }
     const since = nowMs - this._lastUpdateAt;
     if (this._dirty || since >= 50) {
+      const wasDirty = this._dirty;
       this._lastUpdateAt = nowMs;
       this._dirty = false;
-      this._post({ t: 'update', snapshot: this._buildSnapshot() });
+      const includeMinerDebug = wasDirty || nowMs - this._lastDiagSnapshotAtMs >= DIAG_SNAPSHOT_INTERVAL_MS;
+      this._post({ t: 'update', snapshot: this._buildSnapshot({ includeMinerDebug }) });
     }
   }
 }

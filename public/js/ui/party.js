@@ -33,6 +33,156 @@ export function formatChainNativeHud(chainStatus, mode) {
   return text;
 }
 
+/**
+ * Fault-domain honesty tooltip for the chain HUD (spec §12.2).
+ * @param {any} chainStatus
+ * @param {string} [mode]
+ * @returns {string}
+ */
+export function formatChainFaultDomainTooltip(chainStatus, mode = 'guest') {
+  const cs = chainStatus && typeof chainStatus === 'object' ? chainStatus : {};
+  if (mode === 'local') {
+    return '本地同屏 · 4 矿工同机 BFT（4 个矿工共享本机故障域，不冒充独立分布式节点）';
+  }
+  const independent = Number.isFinite(Number(cs.independentMiners)) ? Number(cs.independentMiners) : 0;
+  const fallback = Number.isFinite(Number(cs.fallbackMiners)) ? Number(cs.fallbackMiners) : 0;
+  if (fallback > 0) {
+    return `在线独立矿工 ${independent} 个，房主本机补位 ${fallback} 个（补位矿工与原矿工同机故障域，不冒充独立节点）`;
+  }
+  return `在线独立矿工 ${independent} 个（无房主本机补位，矿工分布在 ${independent} 个独立 peer 上）`;
+}
+
+/** Human-readable explanation for a ChainBank ladderSkipped code. */
+export function formatLadderSkipReason(code) {
+  if (!code) return '';
+  switch (String(code)) {
+    case 'MIN_HUMANS': return '参赛真人不足 2 人，仅结算积分奖池不计天梯分';
+    case 'BOT_OR_DRAW': return '机器人夺冠或平局，仅结算积分奖池不计天梯分';
+    case 'MIN_MATCH_DURATION': return '对局时长未达天梯防刷最短时长，仅结算积分奖池不计天梯分';
+    case 'LADDER_DISABLED': return '天梯功能未开启，仅结算积分奖池';
+    case 'LADDER_ERROR': return '天梯写入失败（积分奖池已正常结算，不影响派奖）';
+    default: return `天梯未计分（${String(code)}）`;
+  }
+}
+
+/** Pure banner model for anomaly red banner + progress/stall/continuation banner. */
+export function chainBannerModel(s) {
+  const cs = (s && s.chainStatus) || {};
+  const anomalyText = cs.anomaly
+    ? '⚠ 链状态异常分歧告警（anomaly）：有效签名区块与本地重算状态不一致，已标记本地异常（以服务端 ChainBank 独立重放结算为准）'
+    : null;
+  let statusText = null;
+  let statusKind = 'info';
+  if (cs.phaseLabel === 'preparing' || (s && s.phaseLabel === 'preparing')) {
+    const feeSigned = Number.isInteger(cs.feeSignedCount) ? cs.feeSignedCount : 0;
+    const feeTotal = Number.isInteger(cs.feeRequiredCount) ? cs.feeRequiredCount : 0;
+    const minerReady = Number.isInteger(cs.minerKeyCount) ? cs.minerKeyCount : 0;
+    statusText = `链准备中 · fee 签名 ${feeSigned}/${feeTotal} · 矿工就绪 ${minerReady}/4${cs.prepareReason ? `（${cs.prepareReason}）` : ''}`;
+    statusKind = cs.prepareReason ? 'warn' : 'info';
+  } else if (cs.continuing) {
+    statusText = '触发委员会续链（本金与奖池安全结转）…';
+    statusKind = 'warn';
+  } else if (cs.needsSync || cs.stalled) {
+    statusText = '共识窗口超时，正在自动同步/恢复…';
+    statusKind = 'warn';
+  }
+  return { anomalyText, statusText, statusKind };
+}
+
+export function formatChainHudTitleTooltip(chainStatus, mode, chainAccount = null) {
+  const base = formatChainFaultDomainTooltip(chainStatus, mode);
+  const bal = chainAccount && chainAccount.balance !== undefined && chainAccount.balance !== null
+    ? String(chainAccount.balance) : null;
+  return bal !== null ? `${base} · 我的积分余额 ${bal} 积分` : base;
+}
+
+/** Pure view model for the ChainBank settlement detail card. */
+export function chainSettlementViewModel(s, app) {
+  const info = (s && s.settlementInfo) || (s && s.chainStatus && s.chainStatus.settlement) || null;
+  if (!info || typeof info !== 'object') return null;
+  const result = Number(info.result !== undefined ? info.result : 0);
+  const resultLabel = result === 0 ? '正常结算' : result === 1 ? '审计冻结结算' : result === 2 ? '平局结算' : '已结算';
+  const title = `ChainBank 结算明细 · ${resultLabel}`;
+  const humanRows = (Array.isArray(info.humanPayouts) ? info.humanPayouts : []).map((r) => {
+    const name = String(r.name || `玩家${(r.seat ?? 0) + 1}`);
+    const amount = String(r.amount ?? '0');
+    return { name, amount, label: `${name}${result === 0 && info.winnerSeat === r.seat ? ' 🏆' : ''}：${amount} 积分` };
+  });
+  const minerRows = (Array.isArray(info.minerRewards) ? info.minerRewards : []).map((r) => ({
+    minerId: r.minerId,
+    amount: String(r.amount ?? '0'),
+    label: `矿工 ${r.minerId}（${r.epochs ?? 0} epoch）${result === 1 ? ' [冻结未入账]' : ''}：${r.amount ?? '0'} 积分`,
+  }));
+  const feeText = `平台手续费（feeCreate）：${info.platformFee !== undefined && info.platformFee !== null ? info.platformFee : '0'} 积分`;
+  const ladderText = info.ladderRecorded
+    ? '天梯积分：已计入（同一 rootMatchId 幂等只记一次）'
+    : `天梯积分：未计入 — ${formatLadderSkipReason(info.ladderSkipped) || '本局不满足天梯计分条件'}`;
+  const before = info.balanceBefore !== undefined && info.balanceBefore !== null ? String(info.balanceBefore) : null;
+  const after = info.balanceAfter !== undefined && info.balanceAfter !== null ? String(info.balanceAfter)
+    : (app && app.chainAccount && app.chainAccount.balance !== undefined && app.chainAccount.balance !== null ? String(app.chainAccount.balance) : null);
+  let delta = info.balanceDelta !== undefined && info.balanceDelta !== null ? String(info.balanceDelta) : null;
+  if (delta === null && before !== null && after !== null) {
+    try { delta = (BigInt(after) - BigInt(before)).toString(); } catch { delta = null; }
+  }
+  let balanceText = '';
+  if (before !== null && after !== null) {
+    const deltaLabel = delta !== null && delta !== '0' ? (delta.startsWith('-') ? delta : `+${delta}`) : (delta || '0');
+    balanceText = `我的积分余额：${before} → ${after}（${deltaLabel}）`;
+  } else if (after !== null) {
+    balanceText = `我的当前积分余额：${after} 积分`;
+  }
+  return { title, resultLabel, humanRows, minerRows, feeText, ladderText, balanceText };
+}
+
+/** Render chain-native anomaly/status banners and settlement detail card (textContent / h only). */
+export function renderChainStatusExtras(app, els) {
+  if (!app || !els) return;
+  const s = app.session;
+  if (!s || !s.isChainNative) {
+    for (const key of ['chainAnomalyBanner', 'chainStatusBanner', 'chainSettlementCard']) {
+      const el = els[key];
+      if (el && el.classList) el.classList.add('hidden');
+    }
+    return;
+  }
+  const model = chainBannerModel(s);
+  const anomEl = els.chainAnomalyBanner;
+  if (anomEl) {
+    anomEl.classList.toggle('hidden', !model.anomalyText);
+    anomEl.textContent = model.anomalyText || '';
+  }
+  if (els.chainNativeHud && typeof els.chainNativeHud.setAttribute === 'function') {
+    els.chainNativeHud.setAttribute('title', formatChainHudTitleTooltip(s.chainStatus || {}, s.mode, app.chainAccount || null));
+  }
+  const statusEl = els.chainStatusBanner;
+  if (statusEl) {
+    statusEl.classList.toggle('hidden', !model.statusText);
+    statusEl.classList.toggle('warn', model.statusKind === 'warn');
+    statusEl.classList.toggle('info', model.statusKind !== 'warn');
+    statusEl.textContent = model.statusText || '';
+  }
+  const card = els.chainSettlementCard;
+  if (card) {
+    const vm = chainSettlementViewModel(s, app);
+    if (!vm) {
+      card.classList.add('hidden');
+      card.replaceChildren();
+    } else {
+      card.classList.remove('hidden');
+      card.replaceChildren(
+        h('div', { class: 'chain-settlement-title' }, vm.title),
+        h('div', { class: 'chain-settlement-sub' }, '真人玩家派奖/退回明细'),
+        ...vm.humanRows.map((r) => h('div', { class: 'chain-settlement-row' }, r.label)),
+        h('div', { class: 'chain-settlement-sub' }, '矿工出块奖励'),
+        ...vm.minerRows.map((r) => h('div', { class: 'chain-settlement-row' }, r.label)),
+        h('div', { class: 'chain-settlement-meta' }, vm.feeText),
+        h('div', { class: 'chain-settlement-meta' }, vm.ladderText),
+        vm.balanceText ? h('div', { class: 'chain-settlement-meta' }, vm.balanceText) : null
+      );
+    }
+  }
+}
+
 /** Idempotently refresh the chain-native HUD element (safe with plain textContent). */
 function renderChainNativeHud(els, s) {
   const hud = els && els.chainNativeHud;
@@ -240,6 +390,9 @@ export function showParty(app, session) {
   const fxLayer = h('div', { class: 'dice-layer', id: 'dice-layer', 'aria-hidden': 'true' });
   const soundBtn = soundButton(app);
   const chainNativeHud = h('div', { id: 'chain-native-hud', class: 'chain-native-hud hidden', 'aria-live': 'polite' });
+  const chainAnomalyBanner = h('div', { id: 'chain-anomaly-banner', class: 'chain-banner danger hidden', role: 'alert' });
+  const chainStatusBanner = h('div', { id: 'chain-status-banner', class: 'chain-banner info hidden', 'aria-live': 'polite' });
+  const chainSettlementCard = h('div', { id: 'chain-settlement-card', class: 'chain-settlement-card hidden' });
   const replayBtn = h('button', {
     class: 'btn small', id: 'btn-replay', type: 'button', title: '观看本局回放',
     onclick: () => app._openReplay(),
@@ -262,6 +415,9 @@ export function showParty(app, session) {
       soundBtn
     ),
     chainNativeHud,
+    chainAnomalyBanner,
+    chainStatusBanner,
+    chainSettlementCard,
     h('div', { class: 'party-main' },
       h('aside', { class: 'players-panel', id: 'players-panel' }),
       h('section', { class: 'stage' },
@@ -286,6 +442,9 @@ export function showParty(app, session) {
     round: screen.querySelector('#party-round'),
     soundBtn,
     chainNativeHud,
+    chainAnomalyBanner,
+    chainStatusBanner,
+    chainSettlementCard,
     players: screen.querySelector('#players-panel'),
     action: screen.querySelector('#action-panel'),
     boardCanvas,
@@ -381,7 +540,7 @@ export function startPartyLoop(app) {
       }
       els.mgHint.textContent = meta ? `${meta.desc || ''} ｜ 操作：${meta.controls || ''}` : '';
       drawMinigame(els.mgCtx, mg, st, { t: ts / 1000 });
-      if (s.mode === 'guest' && st) {
+      if (s.mode === 'guest' && !s.isChainNative && st) {
         const meP = st.players.find((p) => p.id === s.myPeerId);
         if (meP && !meP.isBot) {
           const inp = app.input.inputFor(0);
@@ -454,6 +613,7 @@ export function renderPartyChrome(app) {
   const els = app.partyEls;
   if (!s || !els) return;
   renderChainNativeHud(els, s);
+  renderChainStatusExtras(app, els);
   const st = s.state;
   if (!st) {
     els.title.textContent = '💥 揍击派对 · 等待同步…';

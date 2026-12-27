@@ -3,9 +3,10 @@
  *
  * Each player packs deterministic payload bytes for the next epoch, derives a deterministic
  * 16-byte nonce, and emits signed TX_COMMIT / TX_REVEAL envelopes on a fixed retry cadence.
- * Plans are frozen per epoch (never changing payload/nonce mid-epoch) and unincorporated board
- * ops are returned to the head of the pending queue when the confirmed block did not include
- * our payload (for example when a reveal was lost or timed out).
+ * Plans are frozen per epoch (never changing payload/nonce mid-epoch). Unincorporated board ops are
+ * returned to the head of the pending queue only when the confirmed block did not include our payload
+ * AND the board is still in the same turn context (round/currentSeat/turn.phase, not minigame/finished);
+ * stale queued ops from an earlier turn context are pruned before planning.
  */
 import { blake3 } from './blake3.js';
 import { utf8, bytesToHex, bytesEqual } from './bytes.js';
@@ -13,6 +14,12 @@ import { signBytes } from './keys-pure.js';
 import { computeCommitHash, signTxCommit, signTxReveal } from './protocol.js';
 
 /**
+ * Retries of the same frozen commit/reveal pair continue while the epoch stays unconfirmed
+ * (until chainClient.nextEpoch advances, a finished block is observed, or an optional explicit
+ * retryWindowMs / maxCommitSends / maxRevealSends cap is hit). Miners whose CommitWindow opens
+ * late (page reload / quorum pause / catch-up skew) still receive every player's frozen commit
+ * and reveal instead of deadlocking on emptyCommit after an arbitrary wall-clock cutoff.
+ *
  * @param {{ sessionId: Uint8Array, epoch: number, playerId: number, payloadBytes: Uint8Array, seed: Uint8Array, nonce16?: Uint8Array|null }} args
  * @returns {{ nonce: Uint8Array, commit32: Uint8Array, commitTxBytes: Uint8Array, revealTxBytes: Uint8Array }}
  */
@@ -41,16 +48,18 @@ export function computePartyTxPair({ sessionId, epoch, playerId, payloadBytes, s
  *   sendTx: (txBytes: Uint8Array, kind: 'commit' | 'reveal', meta: { epoch: number, playerId: number }) => void,
  *   params: { wcMs: number, wrMs?: number, k?: number },
  *   retryIntervalMs?: number,
- *   maxCommitSends?: number,
+ *   revealIntervalMs?: number,
+ *   retryWindowMs?: number | null,
+ *   maxCommitSends?: number | null,
  *   revealDelayMs?: number | null,
- *   maxRevealSends?: number,
+ *   maxRevealSends?: number | null,
  * }} PartyPlayerDriverOptions
  */
 export class PartyPlayerDriver {
   /** @param {PartyPlayerDriverOptions} options */
   constructor({
     pid, seed, chainClient, buildPayload, sendTx, params,
-    retryIntervalMs = 45, maxCommitSends = 4, revealDelayMs = null, maxRevealSends = 3,
+    retryIntervalMs = 60, revealIntervalMs = 90, retryWindowMs = null, maxCommitSends = null, revealDelayMs = null, maxRevealSends = null,
   }) {
     this.pid = pid;
     this.seed = seed;
@@ -58,12 +67,17 @@ export class PartyPlayerDriver {
     this.buildPayload = buildPayload;
     this.sendTx = sendTx;
     this.params = params;
-    this.retryIntervalMs = retryIntervalMs;
-    this.maxCommitSends = maxCommitSends;
+    this.retryIntervalMs = Number.isFinite(Number(retryIntervalMs)) && Number(retryIntervalMs) > 0 ? Number(retryIntervalMs) : 60;
+    this.revealIntervalMs = Number.isFinite(Number(revealIntervalMs)) && Number(revealIntervalMs) >= 10 ? Number(revealIntervalMs) : 90;
+    this.retryWindowMs = Number.isFinite(Number(retryWindowMs)) && Number(retryWindowMs) > 0
+      ? Math.trunc(Number(retryWindowMs)) : Infinity;
+    this.maxCommitSends = Number.isFinite(Number(maxCommitSends)) && Number(maxCommitSends) > 0 ? Number(maxCommitSends) : null;
     this.revealDelayMs = revealDelayMs;
-    this.maxRevealSends = maxRevealSends;
+    this.maxRevealSends = Number.isFinite(Number(maxRevealSends)) && Number(maxRevealSends) > 0 ? Number(maxRevealSends) : null;
     /** @type {any[]} */
     this.pendingBoardOps = [];
+    /** @type {WeakMap<object, string | null>} */
+    this._opContexts = new WeakMap();
     /** @type {Array<{ atMs: number, mask: number }>} */
     this.maskRing = [];
     this.finished = false;
@@ -88,10 +102,33 @@ export class PartyPlayerDriver {
     return this.chainClient.nextEpoch;
   }
 
+  /** @returns {string | null} */
+  _boardContextKey() {
+    const ps = this.chainClient && this.chainClient.confirmedState;
+    const core = ps && ps.core ? ps.core : null;
+    if (!core || !core.turn || typeof core.turn.phase !== 'string') return null;
+    if (!Number.isInteger(core.currentSeat) || !Number.isInteger(core.round)) return null;
+    return `${core.round}:${core.currentSeat}:${core.turn.phase}`;
+  }
+
+  _pruneStaleBoardOps() {
+    const ctx = this._boardContextKey();
+    if (ctx === null || this.pendingBoardOps.length === 0) return;
+    for (let i = this.pendingBoardOps.length - 1; i >= 0; i -= 1) {
+      const op = this.pendingBoardOps[i];
+      const opCtx = op && typeof op === 'object' ? this._opContexts.get(op) : undefined;
+      if (opCtx !== undefined && opCtx !== null && opCtx !== ctx) this.pendingBoardOps.splice(i, 1);
+    }
+  }
+
   /** @param {any[]} ops */
   enqueueBoardOps(ops) {
     if (!Array.isArray(ops)) return;
-    for (const op of ops) this.pendingBoardOps.push(op);
+    const ctx = this._boardContextKey();
+    for (const op of ops) {
+      this.pendingBoardOps.push(op);
+      if (op && typeof op === 'object') this._opContexts.set(op, ctx);
+    }
     if (this.pendingBoardOps.length > 16) {
       this.pendingBoardOps.splice(0, this.pendingBoardOps.length - 16);
     }
@@ -115,6 +152,7 @@ export class PartyPlayerDriver {
       this.finished = true;
       return;
     }
+    this._pruneStaleBoardOps();
     const epoch = this.chainClient.nextEpoch;
     if (this._plannedEpoch !== epoch) {
       const built = this.buildPayload(epoch, this.chainClient.confirmedState, this) || {};
@@ -144,8 +182,8 @@ export class PartyPlayerDriver {
     const pair = this._pair;
     if (!pair) return;
     const wcMs = Number(this.params && this.params.wcMs) || 0;
-    if (nowMs - this._commitFirstAt < wcMs
-      && this._commitSends < this.maxCommitSends
+    if (nowMs - this._commitFirstAt < this.retryWindowMs
+      && (this.maxCommitSends === null || this._commitSends < this.maxCommitSends)
       && (this._lastCommitAt === null || nowMs - this._lastCommitAt >= this.retryIntervalMs)) {
       this.sendTx(pair.commitTxBytes.slice(), 'commit', { epoch, playerId: this.pid });
       this._commitSends += 1;
@@ -154,9 +192,9 @@ export class PartyPlayerDriver {
     const revealDelay = this.revealDelayMs !== null
       ? this.revealDelayMs
       : Math.max(30, Math.round(wcMs * 0.55));
-    if (nowMs - this._commitFirstAt >= revealDelay
-      && this._revealSends < this.maxRevealSends
-      && (this._lastRevealAt === null || nowMs - this._lastRevealAt >= 60)) {
+    if (nowMs - this._commitFirstAt >= revealDelay && nowMs - this._commitFirstAt < this.retryWindowMs
+      && (this.maxRevealSends === null || this._revealSends < this.maxRevealSends)
+      && (this._lastRevealAt === null || nowMs - this._lastRevealAt >= this.revealIntervalMs)) {
       this.sendTx(pair.revealTxBytes.slice(), 'reveal', { epoch, playerId: this.pid });
       this._revealSends += 1;
       this._lastRevealAt = nowMs;
@@ -165,7 +203,10 @@ export class PartyPlayerDriver {
 
   /**
    * Reconcile a confirmed block with the frozen plan: if the block's payload for our seat matches
-   * the planned payload the ops are consumed; otherwise requeue the taken ops at the queue head.
+   * the planned payload the ops are consumed; otherwise requeue only taken ops that still belong to
+   * the current board turn context (round, currentSeat, turn.phase). Ops are never requeued once the
+   * turn closed or entered minigame/finished, and stale queued ops from an older context are pruned.
+   * When chainClient.confirmedState has no core.turn metadata (unit-test stubs), legacy requeue applies.
    * @param {any} block
    */
   notifyConfirmedBlock(block) {
@@ -174,8 +215,20 @@ export class PartyPlayerDriver {
     const payload = payloads ? payloads[this.pid] : undefined;
     const matched = payload instanceof Uint8Array && this._lastPayloadBytes instanceof Uint8Array
       && bytesEqual(payload, this._lastPayloadBytes);
+    this._pruneStaleBoardOps();
     if (!matched && this._takenOps.length > 0) {
-      this.pendingBoardOps = this._takenOps.concat(this.pendingBoardOps).slice(0, 16);
+      const ps = this.chainClient && this.chainClient.confirmedState;
+      const core = ps && ps.core ? ps.core : null;
+      const ctx = this._boardContextKey();
+      const closedTurn = !!(core && (core.phase !== 'playing' || (core.turn && core.turn.phase === 'minigame')));
+      if (!closedTurn) {
+        const requeue = this._takenOps.filter((op) => {
+          if (ctx === null) return true;
+          const opCtx = op && typeof op === 'object' ? this._opContexts.get(op) : undefined;
+          return opCtx === undefined || opCtx === null || opCtx === ctx;
+        });
+        if (requeue.length > 0) this.pendingBoardOps = requeue.concat(this.pendingBoardOps).slice(0, 16);
+      }
     }
     this._plannedEpoch = null;
   }

@@ -25,7 +25,7 @@
 //        --to 0x.. --amount points [--dry-run]
 //   node scripts/evm-relayer.mjs points  --rpc URL --contract 0x.. --key 0x.. [--to 0x..]
 //   node scripts/evm-relayer.mjs open    --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json \
-//        [--seat-wallets a,b,c,d,e,f,g,h | --player1 0x..] [--host-address 0x..]
+//        [--seat-wallets a,b,... | '["0x..",...]' | seats.json | --player1 0x..] [--host-address 0x..]
 //        (--deadline unix | --ttl secs) [--reward-budget points] [--stake-per-player points]
 //        [--reward-scale N] [--fee-create N] [--fee-join N] [--dry-run]
 //   node scripts/evm-relayer.mjs join    --rpc URL --contract 0x.. --key 0x<seat> --sid <32hex>
@@ -343,11 +343,39 @@ function parseFrozenWinner(values) {
   return w;
 }
 
-/** --seat-wallets a,b,... (1..8 addresses, zero-padded to 8) or null when omitted. */
+/**
+ * --seat-wallets accepts comma-separated 1..8 addresses, a JSON array string, or a path to a
+ * JSON file containing an address array; fewer than 8 entries are zero-padded to 8.
+ * Returns null when omitted.
+ */
 function parseSeatWallets(values) {
   if (values['seat-wallets'] === undefined) return null;
-  const parts = String(values['seat-wallets']).split(',').map((s) => s.trim()).filter(Boolean);
-  if (parts.length < 1 || parts.length > 8) fail('--seat-wallets needs 1..8 comma-separated addresses');
+  const raw = values['seat-wallets'];
+  let parts = null;
+  if (Array.isArray(raw)) {
+    parts = raw.map((s) => String(s).trim());
+  } else {
+    const trimmed = String(raw).trim();
+    if (!trimmed) fail('--seat-wallets needs 1..8 addresses (CSV, JSON array string or JSON file array)');
+    if (trimmed.startsWith('[')) {
+      let parsed;
+      try { parsed = JSON.parse(trimmed); } catch (err) { fail(`--seat-wallets invalid JSON array: ${err.message}`); return null; }
+      if (!Array.isArray(parsed)) fail('--seat-wallets JSON value must be an array of addresses');
+      parts = parsed.map((s) => String(s).trim());
+    } else if (trimmed.endsWith('.json') || fs.existsSync(path.resolve(trimmed))) {
+      if (!fs.existsSync(path.resolve(trimmed)) || !fs.statSync(path.resolve(trimmed)).isFile()) {
+        fail(`--seat-wallets JSON file not found: ${trimmed}`);
+      }
+      const parsed = readJson(trimmed);
+      if (!Array.isArray(parsed)) fail('--seat-wallets JSON file must contain an array of addresses');
+      parts = parsed.map((s) => String(s).trim());
+    } else {
+      const csvParts = trimmed.split(',').map((s) => s.trim());
+      if (csvParts.some((s) => !s)) fail('--seat-wallets CSV contains an empty seat segment (refusing to shift seat positions)');
+      parts = csvParts;
+    }
+  }
+  if (!Array.isArray(parts) || parts.length < 1 || parts.length > 8) fail('--seat-wallets needs 1..8 addresses');
   const out = parts.map((s) => {
     try {
       return normalizeAddress(s);
@@ -381,7 +409,7 @@ Commands:
                                                                  owner-only demo point faucet
   points         --rpc URL --contract 0x.. --key 0x.. [--to 0x..] spendable points / credit / totalMinted
   open           --rpc URL --contract 0x.. --key 0x<host> --descriptor d.json
-                 [--seat-wallets a,b,c,d,e,f,g,h | --player1 0x..] [--host-address 0x..]
+                 [--seat-wallets a,b,... | '["0x..",...]' | seats.json | --player1 0x..] [--host-address 0x..]
                  (--deadline unix | --ttl secs) [--reward-budget points] [--stake-per-player points]
                  [--reward-scale N] [--fee-create N] [--fee-join N] [tx opts]
   join           --rpc URL --contract 0x.. --key 0x<seat> --sid <32hex> [tx opts]

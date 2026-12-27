@@ -22,6 +22,7 @@ import { DEFAULT_CHAIN_PARAMS } from '../src/chain/params.js';
 import { BROWSER_CHAIN_FILES } from '../src/shared/browser-chain-files.js';
 import { loadConfig } from '../src/server/config.js';
 import { createApp, listen } from '../src/server/http-app.js';
+import { freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -452,6 +453,10 @@ test('four RoomChainSession peers exchange real MinerRuntime heartbeats and reli
 
 test('signaling server serves only allowlisted /chain modules for the browser demo', async () => {
   const cfg = loadConfig({ env: {} });
+  const isoStore = freshIsolatedStorageConfig('p2p-room-session-');
+  cfg.identity = { ...cfg.identity, ...isoStore.identity };
+  cfg.ladder = { ...cfg.ladder, ...isoStore.ladder };
+  cfg.chainBank = { ...cfg.chainBank, ...isoStore.chainBank };
   cfg.server.host = '127.0.0.1';
   cfg.server.port = 0;
   const logger = { info() {}, warn() {}, error() {}, debug() {}, debugEnabled: false };

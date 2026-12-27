@@ -63,6 +63,9 @@ test('config: chainBank defaults merge, env overrides, ranges and default.json',
   assert.throws(bad({ stakePerPlayer: 100001 }));
   assert.throws(bad({ feeCreate: -1 }));
   assert.throws(bad({ rewardPerEpoch: -1 }));
+  assert.throws(bad({ rewardPerEpoch: 1001 }), 'config rewardPerEpoch max is 1000 per spec');
+  assert.equal(applyEnv(structuredClone(raw), { P2P_CHAIN_REWARD_PER_EPOCH: '1000' }).chainBank.rewardPerEpoch, 1000);
+  assert.throws(() => applyEnv(structuredClone(raw), { P2P_CHAIN_REWARD_PER_EPOCH: '1001' }), 'env rewardPerEpoch above 1000 rejected');
   assert.throws(bad({ initialTreasuryBalance: -1 }));
   assert.throws(bad({ maxSettleBodyBytes: 1024 }));
   assert.throws(bad({ maxSyncBodyBytes: 99999999 }));
@@ -132,7 +135,7 @@ test('bindKey + faucet: welcome once, bad secret 401, daily idempotency per UTC 
   assert.equal(again.balance, '10000');
   assert.equal(bank.ledger.events.length, evBefore + 1);
   // other player cannot steal the same pubkey
-  assert.throws(() => bank.bindKey({ playerId: accounts[1].playerId, playerSecret: accounts[1].playerSecret, chainPubkey: k0.publicKeyHex }), (e) => e.status === 409 || e.code === 'KEY_ALREADY_BOUND');
+  assert.throws(() => bank.bindKey({ playerId: accounts[1].playerId, playerSecret: accounts[1].playerSecret, chainPubkey: k0.publicKeyHex }), (e) => e.code === 'KEY_ALREADY_BOUND');
   // faucet: unbound rejected
   assert.throws(() => bank.claimDailyFaucet(accounts[1].playerId), (e) => e.code === 'PLAYER_KEY_NOT_BOUND');
   const f1 = bank.claimDailyFaucet(accounts[0].playerId);
@@ -352,14 +355,27 @@ test('input normalization: seat mismatch, bot bounds, profile/stake/whitelist se
   assert.equal(ok.plan.params.proposeTimeoutMs, 600);
   assert.equal(ok.plan.roster.length, 4);
   assert.equal(ok.plan.roster[3].name, '机器人1');
-  // invalid settings values are dropped, not persisted
-  // (fresh ledger for each room; settle by cancelling the pending session first)
+  // invalid values of whitelisted settings keys are explicitly rejected with 400 (never silently defaulted)
   bank.cancelSession({ sessionIdHex: ok.sessionIdHex, requesterPeerId: 'peer-a', hostPeerId: 'peer-a', reason: 'test' });
+  const badSettings = [
+    { boardId: 'not-a-board' },
+    { trophiesToWin: 99 },
+    { trophiesToWin: 0 },
+    { trophiesToWin: 1.5 },
+    { minigameEveryRounds: -1 },
+    { minigameEveryRounds: 6 },
+  ];
+  for (const s of badSettings) {
+    assert.throws(() => bank.createSessionRequest({
+      ...base, roomId: 'room-bad-s', seatPlayerIds, botCount: 0, settings: s,
+    }), (e) => e.status === 400 && e.code === 'BAD_SETTINGS', `settings ${JSON.stringify(s)} -> 400 BAD_SETTINGS`);
+  }
+  // omitted whitelisted keys are not written into cleanSettings (engine defaults apply); unknown keys ignored.
   const ok2 = bank.createSessionRequest({
     ...base, roomId: 'room-n2', seatPlayerIds, botCount: 0,
-    settings: { boardId: 'not-a-board', trophiesToWin: 99, minigameEveryRounds: -1 },
+    settings: { boardId: 'candy', unknownKey: 'ignored' },
   });
-  assert.deepEqual(ok2.plan.settings, {});
+  assert.deepEqual(ok2.plan.settings, { boardId: 'candy' });
   assert.equal(ok2.plan.roster.length, 3);
   bank.cancelSession({ sessionIdHex: ok2.sessionIdHex, requesterPeerId: 'peer-a', hostPeerId: 'peer-a' });
   // unbound human player -> 409 PLAYER_KEY_NOT_BOUND with details
@@ -375,4 +391,170 @@ test('input normalization: seat mismatch, bot bounds, profile/stake/whitelist se
   }), (e) => e.status === 409 && e.code === 'PLAYER_KEY_NOT_BOUND' && e.details.missingPlayerIds.length === 2);
   // cancelled pending session frees the room for a new request
   assert.equal(bank.activeSessionForRoom('room-n').session, null);
+});
+test('restart restores pending room session index and prevents double session / double debit', (t) => {
+  const dir = makeTmpDir(t);
+  const clock = makeClock(1_700_000_000_000);
+  const { identity, accounts } = makeIdentities(dir, clock, 2);
+  const bank = makeBank({ dir, clock, identity });
+  const chainKeys = [chainKeyPair(140), chainKeyPair(141)];
+  for (let i = 0; i < 2; i += 1) bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex });
+  const peers = makePeers([accounts[0], accounts[1], accounts[0], accounts[0]]).slice(0, 2);
+  const others = [accounts[1].playerId].sort();
+  const seatPlayerIds = [accounts[0].playerId, ...others];
+  const seatAccounts = seatPlayerIds.map((pid) => accounts.find((a) => a.playerId === pid));
+  const seatKeys = seatAccounts.map((a) => chainKeys[accounts.indexOf(a)]);
+
+  const req = bank.createSessionRequest({
+    roomId: 'room-pending', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a',
+    seatPlayerIds, botCount: 0, settings: { boardId: 'town', trophiesToWin: 3 }, profile: 'online',
+  });
+  const sid1 = req.sessionIdHex;
+  const mk = minerKeys(70);
+  for (const id of [0, 1, 2]) {
+    const slot = req.minerSlots.find((m) => m.id === id);
+    bank.submitMinerKey({ sessionIdHex: sid1, peerId: slot.ownerPeerId, minerId: id, pubkeyHex: mk[id].publicKeyHex });
+  }
+  const f0 = req.plan.feePlan[0];
+  bank.submitFee({
+    sessionIdHex: sid1, playerId: seatAccounts[0].playerId, pid: 0,
+    feeRecordHex: signFeeFor(seatKeys[0], sid1, 0, f0.kind, f0.amount, f0.nonce),
+  });
+  assert.equal(bank.ledger.sessions.get(sid1).status, 'pending');
+
+  // Simulate server restart from the same WAL + treasury file.
+  const bank2 = makeBank({ dir, clock, identity });
+  assert.equal(bank2.ledger.sessions.get(sid1).status, 'pending');
+  const activeAfterRestart = bank2.activeSessionForRoom('room-pending').session;
+  assert.ok(activeAfterRestart, 'activeSessionForRoom returns pending session after restart');
+  assert.equal(activeAfterRestart.sessionIdHex, sid1);
+  assert.equal(activeAfterRestart.status, 'pending');
+  const json2 = bank2.getSessionJson(sid1);
+  assert.deepEqual(json2.plan.pendingMinerIds, [3]);
+  assert.deepEqual(json2.plan.feeSubmittedPids, [0]);
+
+  // Second createSessionRequest must be rejected while pending session exists.
+  const reqArgs = {
+    roomId: 'room-pending', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a',
+    seatPlayerIds, botCount: 0, settings: {}, profile: 'online',
+  };
+  assert.throws(() => bank2.createSessionRequest(reqArgs), (e) => e.status === 409 && e.code === 'ROOM_CHAIN_SESSION_ACTIVE');
+  // Even if the in-memory index map lost the entry, ledger scan still blocks a duplicate session.
+  bank2.activeRoomSession.clear();
+  assert.throws(() => bank2.createSessionRequest(reqArgs), (e) => e.status === 409 && e.code === 'ROOM_CHAIN_SESSION_ACTIVE');
+  assert.equal(bank2.activeSessionForRoom('room-pending').session.sessionIdHex, sid1, 'activeSessionForRoom self-heals index from ledger');
+
+  // Late key/fee submissions on the restarted bank complete and activate the ORIGINAL session once.
+  const rM3 = bank2.submitMinerKey({
+    sessionIdHex: sid1, peerId: req.minerSlots.find((m) => m.id === 3).ownerPeerId, minerId: 3, pubkeyHex: mk[3].publicKeyHex,
+  });
+  assert.equal(rM3.activated, false);
+  const f1 = req.plan.feePlan[1];
+  const rFee1 = bank2.submitFee({
+    sessionIdHex: sid1, playerId: seatAccounts[1].playerId, pid: 1,
+    feeRecordHex: signFeeFor(seatKeys[1], sid1, 1, f1.kind, f1.amount, f1.nonce),
+  });
+  assert.equal(rFee1.activated, true);
+  assert.equal(bank2.ledger.sessions.get(sid1).status, 'active');
+  assert.equal(bank2.ledger.getAccount(seatKeys[0].publicKeyHex).balance, 10000n - 60n, 'host debited exactly once');
+  assert.equal(bank2.ledger.getAccount(seatKeys[1].publicKeyHex).balance, 10000n - 50n, 'guest debited exactly once');
+  assert.equal([...bank2.ledger.sessions.values()].filter((s) => s.kind === 'party' && s.meta?.roomId === 'room-pending').length, 1, 'only one party session exists for room');
+
+});
+
+test('expired pending session does not block room lookup or new session after restart', (t) => {
+  const dir = makeTmpDir(t);
+  const clock = makeClock(1_700_000_000_000);
+  const { identity, accounts } = makeIdentities(dir, clock, 2);
+  const bank = makeBank({ dir, clock, identity });
+  const chainKeys = [chainKeyPair(142), chainKeyPair(143)];
+  for (let i = 0; i < 2; i += 1) bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex });
+  const peers = [{ peerId: 'peer-a', playerId: accounts[0].playerId, role: 'player', name: 'P1' }, { peerId: 'peer-b', playerId: accounts[1].playerId, role: 'player', name: 'P2' }];
+  const seatPlayerIds = [accounts[0].playerId, accounts[1].playerId].sort();
+  const base = { roomId: 'room-exp', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a', botCount: 0, settings: {}, profile: 'online' };
+  const seatIdsOrdered = [accounts[0].playerId, ...seatPlayerIds.filter((p) => p !== accounts[0].playerId)];
+  const req1 = bank.createSessionRequest({ ...base, seatPlayerIds: seatIdsOrdered });
+  clock.advance(121000); // > pendingTtlMs (120000)
+  const bank2 = makeBank({ dir, clock, identity });
+  assert.equal(bank2.activeSessionForRoom('room-exp').session, null, 'expired pending is not returned as active room session after restart');
+  assert.equal(bank2.ledger.sessions.get(req1.sessionIdHex).status, 'cancelled', 'overdue pending is cancelled in ledger, not left activatable');
+  assert.throws(() => bank2.activateSessionIfReady(req1.sessionIdHex), (e) => e.status === 409, 'expired cancelled session cannot activate');
+  const req2 = bank2.createSessionRequest({ ...base, seatPlayerIds: seatIdsOrdered });
+  assert.notEqual(req2.sessionIdHex, req1.sessionIdHex);
+  assert.equal(req2.status, 'pending');
+});
+
+test('overdue uncancelled pending session is cancelled before reuse and can never activate or double-debit', (t) => {
+  const dir = makeTmpDir(t);
+  const clock = makeClock(1_700_000_000_000);
+  const { identity, accounts } = makeIdentities(dir, clock, 2);
+  const roomEvents = [];
+  const bank = makeBank({ dir, clock, identity, onRoomEvent: (roomId, type, payload) => roomEvents.push({ roomId, type, payload }) });
+  const chainKeys = [chainKeyPair(144), chainKeyPair(145)];
+  for (let i = 0; i < 2; i += 1) {
+    bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: chainKeys[i].publicKeyHex });
+  }
+  const peers = [
+    { peerId: 'peer-a', playerId: accounts[0].playerId, role: 'player', name: 'P1' },
+    { peerId: 'peer-b', playerId: accounts[1].playerId, role: 'player', name: 'P2' },
+  ];
+  const seatIds = [accounts[0].playerId, accounts[1].playerId];
+  const base = {
+    roomId: 'room-double', onlinePeers: peers, hostPlayerId: accounts[0].playerId, hostPeerId: 'peer-a',
+    seatPlayerIds: seatIds, botCount: 0, settings: {}, profile: 'online',
+  };
+  const mk = minerKeys(90);
+  const reqA = bank.createSessionRequest(base);
+  const sidA = reqA.sessionIdHex;
+  for (const slot of reqA.minerSlots) {
+    bank.submitMinerKey({ sessionIdHex: sidA, peerId: slot.ownerPeerId, minerId: slot.id, pubkeyHex: mk[slot.id].publicKeyHex });
+  }
+  const f0 = reqA.plan.feePlan[0];
+  bank.submitFee({
+    sessionIdHex: sidA, playerId: seatIds[0], pid: 0,
+    feeRecordHex: signFeeFor(chainKeys[0], sidA, 0, f0.kind, f0.amount, f0.nonce),
+  });
+  assert.equal(bank.ledger.sessions.get(sidA).status, 'pending', 'A has 4 miner keys + pid0 fee and is 1 fee away from active');
+
+  clock.advance(121000); // past pendingTtlMs=120000, sweep timer not run
+  const f1 = reqA.plan.feePlan[1];
+  assert.throws(() => bank.submitFee({
+    sessionIdHex: sidA, playerId: seatIds[1], pid: 1,
+    feeRecordHex: signFeeFor(chainKeys[1], sidA, 1, f1.kind, f1.amount, f1.nonce),
+  }), (e) => e.status === 409 && e.code === 'SESSION_EXPIRED', 'late fee on overdue pending cancels and rejects');
+  assert.equal(bank.ledger.sessions.get(sidA).status, 'cancelled', 'overdue A is cancelled in ledger, not left pending');
+  assert.throws(() => bank.activateSessionIfReady(sidA), (e) => e.status === 409, 'cancelled A cannot be manually activated');
+  assert.equal(bank.ledger.getAccount(chainKeys[0].publicKeyHex).balance, 10000n, 'host not debited for cancelled A');
+
+  // After lazy cancellation a fresh session B can be created and activated with a single debit.
+  const reqB = bank.createSessionRequest(base);
+  const sidB = reqB.sessionIdHex;
+  assert.notEqual(sidB, sidA);
+  const mkB = minerKeys(110);
+  for (const slot of reqB.minerSlots) {
+    bank.submitMinerKey({ sessionIdHex: sidB, peerId: slot.ownerPeerId, minerId: slot.id, pubkeyHex: mkB[slot.id].publicKeyHex });
+  }
+  for (let pid = 0; pid < 2; pid += 1) {
+    const f = reqB.plan.feePlan[pid];
+    const r = bank.submitFee({
+      sessionIdHex: sidB, playerId: seatIds[pid], pid,
+      feeRecordHex: signFeeFor(chainKeys[pid], sidB, pid, f.kind, f.amount, f.nonce),
+    });
+    assert.equal(bank.ledger.sessions.get(sidB).status, r.activated || pid === 1 ? 'active' : 'pending');
+  }
+  assert.equal(bank.ledger.sessions.get(sidB).status, 'active', 'B activated');
+  assert.equal(bank.ledger.sessions.get(sidA).status, 'cancelled', 'A stayed cancelled');
+  assert.equal(bank.ledger.getAccount(chainKeys[0].publicKeyHex).balance, 10000n - 60n, 'host debited exactly once (B only)');
+  assert.equal(bank.ledger.getAccount(chainKeys[1].publicKeyHex).balance, 10000n - 50n, 'guest debited exactly once (B only)');
+  assert.equal([...bank.ledger.sessions.values()].filter((s) => s.kind === 'party' && s.meta?.roomId === 'room-double' && s.status === 'active').length, 1);
+
+  // Restart path: a fresh overdue pending C is cancelled on startup or first room lookup before new session D.
+  const reqC = bank.createSessionRequest({ ...base, roomId: 'room-restart-exp' });
+  clock.advance(121000);
+  const bank2 = makeBank({ dir, clock, identity });
+  assert.equal(bank2.activeSessionForRoom('room-restart-exp').session, null, 'expired C not returned as blocking session');
+  assert.equal(bank2.ledger.sessions.get(reqC.sessionIdHex).status, 'cancelled', 'C persisted as cancelled in WAL');
+  assert.throws(() => bank2.submitMinerKey({
+    sessionIdHex: reqC.sessionIdHex, peerId: 'peer-a', minerId: 0, pubkeyHex: mk[0].publicKeyHex,
+  }), (e) => e.status === 409, 'cancelled C rejects late miner key');
 });

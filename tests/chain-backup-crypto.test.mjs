@@ -13,6 +13,14 @@ import {
   encryptBackupText, decryptBackupObject, encryptBackupFile, decryptBackupFile,
   rekeyBackupFile, readBackupObject, isEncryptedBackupObject,
 } from '../src/chain/backup-crypto.js';
+import { ChainBank } from '../src/server/chain-bank.js';
+import {
+  makeClock, makeIdentities, makeBank, makeLadder, minerKeys, chainKeyPair, buildPartyChain,
+} from './chain-bank-helpers.mjs';
+import { totalLedgerValueV4 } from './chain-ledger-party-helpers.mjs';
+import { signFeeRecord } from '../src/chain/protocol.js';
+import { signBytes } from '../src/chain/keys.js';
+import { hexToBytes, bytesToHex } from '../src/chain/bytes.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -147,6 +155,147 @@ test('chain-ledger-backup CLI: --encrypt backup, verify/restore, rekey key rotat
     assert.equal(JSON.parse(fs.readFileSync(decPath, 'utf8')).walText.includes('"seq":1'), true);
     const vPlain = run(['verify', decPath]);
     assert.equal(vPlain.status, 0, vPlain.stderr || vPlain.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test('ledger backup with all new Party/ChainBank WAL events: plain + encrypted + rekey + restore round-trip', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-bank-wal-backup-'));
+  const passphrase = 'bank-backup-pass-one';
+  try {
+    const clock = makeClock(1_700_000_000_000);
+    const { identity, accounts } = makeIdentities(dir, clock, 4);
+    const ladder = makeLadder(dir, clock);
+    const bank = makeBank({ dir, clock, identity, ladder, onRoomEvent: () => {} });
+    const walPath = path.join(dir, 'chain-bank.wal.jsonl');
+    const keys = [chainKeyPair(120), chainKeyPair(121), chainKeyPair(122)];
+    for (let i = 0; i < 3; i += 1) {
+      bank.bindKey({ playerId: accounts[i].playerId, playerSecret: accounts[i].playerSecret, chainPubkey: keys[i].publicKeyHex });
+    }
+    // bank_transfer via daily faucet.
+    const f = bank.claimDailyFaucet(accounts[1].playerId);
+    assert.equal(f.duplicate, false);
+
+    const mk = minerKeys(60);
+    const signFeeHexFor = (ck, sid, pid, kind, amount, nonce) => bytesToHex(signFeeRecord({
+      sessionId: hexToBytes(sid), pubkey: ck.publicKey, playerId: pid, kind, amount: BigInt(amount), nonce,
+    }, (m) => signBytes(ck.privateKey, m)).bytes);
+
+    const activateRoomSession = (roomId, peerBase, humanIdxs, minerSeedBase, botCount = 0) => {
+      const peers = humanIdxs.map((idx, i) => ({ peerId: `${peerBase}-${i}`, playerId: accounts[idx].playerId, role: 'player', name: accounts[idx].name }));
+      const hostPeerId = peers[0].peerId;
+      const seatPlayerIds = [humanIdxs[0] >= 0 ? accounts[humanIdxs[0]].playerId : '', ...humanIdxs.slice(1).map((idx) => accounts[idx].playerId).sort()];
+      const seatAccs = seatPlayerIds.map((pid) => accounts.find((a) => a.playerId === pid));
+      const seatKeys = seatAccs.map((a) => keys[accounts.indexOf(a)]);
+      const req = bank.createSessionRequest({
+        roomId, onlinePeers: peers, hostPlayerId: seatPlayerIds[0], hostPeerId, seatPlayerIds, botCount,
+        settings: { boardId: 'town', trophiesToWin: 1 }, profile: 'online',
+      });
+      const sid = req.sessionIdHex;
+      const mks = minerKeys(minerSeedBase);
+      for (const slot of req.minerSlots) bank.submitMinerKey({ sessionIdHex: sid, peerId: slot.ownerPeerId, minerId: slot.id, pubkeyHex: mks[slot.id].publicKeyHex });
+      for (let pid = 0; pid < seatPlayerIds.length; pid += 1) {
+        const fp = req.plan.feePlan[pid];
+        const r = bank.submitFee({ sessionIdHex: sid, playerId: seatPlayerIds[pid], pid, feeRecordHex: signFeeHexFor(seatKeys[pid], sid, pid, fp.kind, fp.amount, fp.nonce) });
+        if (pid === seatPlayerIds.length - 1) assert.equal(r.activated, true, `${roomId} session activated`);
+      }
+      return { sid, mks, hostPeerId, peers };
+    };
+
+    // Session A settles normally (produces party settle WAL event).
+    const sa = activateRoomSession('room-bak-A', 'pA', [0, 1], 60, 0);
+    const chainA = buildPartyChain({ session: bank.ledger.sessions.get(sa.sid), minerKeyPairs: sa.mks });
+    const settleRes = bank.settleSessionWithReplay({
+      sessionIdHex: sa.sid, endBlockHex: chainA.endBlockHex, rewards: chainA.rewards, blocks: chainA.blocks,
+    });
+    assert.equal(settleRes.duplicate, false);
+
+    // Session B continues into a new active session (produces session_continue + second session_activate).
+    const sb = activateRoomSession('room-bak-B', 'pB', [1, 2], 61, 0);
+    const chainB = buildPartyChain({ session: bank.ledger.sessions.get(sb.sid), minerKeyPairs: sb.mks });
+    const upB = bank.submitBlocks({ sessionIdHex: sb.sid, blocks: chainB.blocks.slice(0, 10) });
+    assert.equal(upB.accepted, 10);
+    const prep = bank.continuePrepare({ sessionIdHex: sb.sid, onlinePeerIds: sb.peers.map((p) => p.peerId), requesterPeerId: sb.hostPeerId, hostPeerId: sb.hostPeerId });
+    const nk = minerKeys(70);
+    for (const slot of prep.minerSlots) bank.submitMinerKey({ sessionIdHex: sb.sid, peerId: slot.ownerPeerId, minerId: slot.id, pubkeyHex: nk[slot.id].publicKeyHex, phase: 'continue' });
+    clock.advance(20000);
+    const cont = bank.continueSession({ sessionIdHex: sb.sid, requesterPeerId: sb.hostPeerId, hostPeerId: sb.hostPeerId });
+    const newSid = cont.sessionIdHex;
+    assert.notEqual(newSid, sb.sid);
+
+    // Also keep a second active session C (non-terminal escrow/pool liabilities present in backup).
+    activateRoomSession('room-bak-C', 'pC', [0, 2], 62, 1);
+    // Pending session cancelled via bank.cancelSession (session_cancel WAL event).
+    const peersC2 = [{ peerId: 'pD-0', playerId: accounts[0].playerId, role: 'player', name: accounts[0].name }];
+    const pendReq = bank.createSessionRequest({
+      roomId: 'room-bak-C2', onlinePeers: peersC2, hostPlayerId: accounts[0].playerId, hostPeerId: 'pD-0',
+      seatPlayerIds: [accounts[0].playerId], botCount: 1, settings: { trophiesToWin: 1 }, profile: 'online',
+    });
+    bank.cancelSession({ sessionIdHex: pendReq.sessionIdHex, requesterPeerId: 'pD-0', hostPeerId: 'pD-0', reason: 'test-cancel' });
+
+    const eventTypes = new Set(bank.ledger.events.map((e) => e.type));
+    for (const required of [
+      'bank_meta_init', 'bank_account_bind', 'bank_transfer', 'session_request', 'session_miner_key',
+      'session_fee_submit', 'session_activate', 'settle', 'session_continue', 'session_cancel',
+    ]) {
+      assert.ok(eventTypes.has(required), `WAL fixture must contain event type ${required} (has: ${[...eventTypes].join(',')})`);
+    }
+
+    const assertEquivalent = (restored) => {
+      const orig = bank.ledger;
+      assert.equal(restored.events.length, orig.events.length, 'replayed event count identical');
+      assert.equal(restored.bankFunderPubkey, orig.bankFunderPubkey);
+      assert.equal(restored.ledgerPubkey, orig.ledgerPubkey);
+      assert.equal(BigInt(restored.feesCollectedTotal), BigInt(orig.feesCollectedTotal));
+      assert.equal(BigInt(restored.slashedTotal), BigInt(orig.slashedTotal));
+      assert.equal(restored.accounts.size, orig.accounts.size);
+      for (const [pk, a] of orig.accounts) {
+        const b = restored.accounts.get(pk);
+        assert.ok(b, `restored account ${pk} exists`);
+        assert.equal(b.balance, a.balance, 'account balance identical');
+        assert.equal(b.staked, a.staked, 'account staked identical');
+        assert.equal(b.reputation, a.reputation, 'account reputation identical');
+      }
+      assert.equal(restored.accountBindings.size, orig.accountBindings.size);
+      for (const [pid, pk] of orig.accountBindings) assert.equal(restored.accountBindings.get(pid), pk, `binding ${pid} identical`);
+      assert.equal(restored.sessions.size, orig.sessions.size);
+      for (const sid of orig.sessions.keys()) {
+        assert.deepEqual(restored.getSession(sid), orig.getSession(sid), `session view ${sid} identical after restore`);
+      }
+      assert.equal(restored.settlements.size, orig.settlements.size);
+      for (const [k, v] of orig.settlements) assert.deepEqual(restored.settlements.get(k), v);
+      assert.equal(totalLedgerValueV4(restored), totalLedgerValueV4(orig), 'total ledger value conserved across backup restore');
+    };
+
+    // 1) Plain manifest backup / verify / restore / WAL replay.
+    const plainBackup = path.join(dir, 'plain-backup.json');
+    const createdPlain = createLedgerBackup({ walPath, outPath: plainBackup, createdAt: '2026-12-27T00:00:00.000Z' });
+    assert.equal(createdPlain.encrypted, false);
+    assert.equal(verifyLedgerBackup(plainBackup).ok, true);
+    const restoredPlainWal = path.join(dir, 'restored-plain.wal.jsonl');
+    restoreLedgerBackup({ backupPath: plainBackup, walPath: restoredPlainWal });
+    assertEquivalent(new LedgerService({ walPath: restoredPlainWal }));
+
+    // 2) Encrypted backup -> verify -> rekey -> verify -> restore -> WAL replay.
+    const encBackup = path.join(dir, 'enc-backup.json');
+    createLedgerBackup({ walPath, outPath: encBackup, passphrase, createdAt: '2026-12-27T00:00:00.000Z' });
+    assert.throws(() => verifyLedgerBackup(encBackup, { passphrase: 'wrong-pass' }), (e) => e.code === 'DECRYPT_FAILED');
+    assert.equal(verifyLedgerBackup(encBackup, { passphrase }).ok, true);
+    const rekeyedBackup = path.join(dir, 'rekeyed-backup.json');
+    rekeyBackupFile({ inPath: encBackup, outPath: rekeyedBackup, oldPassphrase: passphrase, newPassphrase: 'bank-backup-pass-two', kdfParams: { N: 1024 } });
+    const restoredEncWal = path.join(dir, 'restored-enc.wal.jsonl');
+    restoreLedgerBackup({ backupPath: rekeyedBackup, walPath: restoredEncWal, passphrase: 'bank-backup-pass-two' });
+    const restoredLedger = new LedgerService({ walPath: restoredEncWal });
+    assertEquivalent(restoredLedger);
+
+    // Restored ChainBank on top of restored WAL is operational (active room lookup and session views).
+    const restoredBank = new ChainBank({
+      config: bank._testCfg, ledger: restoredLedger, walPath: restoredEncWal,
+      treasuryKeyFile: bank._testCfg.chainBank.treasuryKeyFile, now: () => clock.t, identity, ladder,
+    });
+    assert.equal(restoredBank.activeSessionForRoom('room-bak-B').session.sessionIdHex, newSid);
+    assert.equal(restoredBank.getSessionJson(newSid).session.status, 'active');
+    restoredBank.stop();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

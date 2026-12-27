@@ -2,7 +2,9 @@
 // One-command local EVM E2E (points-escrow mode):
 //   anvil (Foundry) → fund deterministic test keys (gas only) → deploy PummelSettlement with
 //   the zero-dependency EvmRelayer → run scripts/e2e-chain-duel.mjs --evm (the stage mints
-//   demo points from the owner faucet before open/join).
+//   demo points from the owner faucet before open/join) → run scripts/lib/e2e-evm-multiseat.mjs
+//   (v4 non-zero stakePerPlayer multi-seat human win / bot-seat refund / draw winner=255 /
+//   audit-freeze + resolveFrozen payout conservation).
 //
 // Requires `anvil` on PATH (or ANVIL_PATH / %TEMP%\foundry-bin / ~/.foundry/bin).
 // No npm dependencies. Used by CI after installing Foundry and locally as:
@@ -13,6 +15,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { startLocalEvm, rpcCall, sendUnlocked } from './lib/local-evm.mjs';
+import { runEvmMultiSeatV4 } from './lib/e2e-evm-multiseat.mjs';
 import { EvmRelayer } from '../src/chain/evm-relayer.js';
 import { addressFromPrivateKey } from '../src/chain/secp256k1.js';
 
@@ -24,6 +27,8 @@ const KEYS = {
   host: keyOf('22'),
   player1: keyOf('33'),
   relayer: keyOf('44'),
+  seat2: keyOf('55'),
+  seat3: keyOf('66'),
 };
 const ADDR = Object.fromEntries(Object.entries(KEYS).map(([k, key]) => [k, addressFromPrivateKey(key)]));
 
@@ -67,6 +72,20 @@ try {
   ];
   const child = spawn(process.execPath, args, { cwd: ROOT, env: { ...process.env }, stdio: 'inherit' });
   exitCode = await new Promise((resolve) => child.on('close', (code) => resolve(code ?? 1)));
+  if (exitCode === 0) {
+    const multiSeatResult = await runEvmMultiSeatV4({
+      rpcUrl: evm.rpcUrl,
+      contract,
+      chainId,
+      ownerKey: KEYS.owner,
+      relayerKey: KEYS.relayer,
+      humanKeys: [KEYS.host, KEYS.seat2, KEYS.seat3],
+      validatorKeys: [keyOf('a1'), keyOf('a2'), keyOf('a3'), keyOf('a4')],
+    });
+    if (!multiSeatResult || multiSeatResult.count !== 49) {
+      throw new Error(`[local-evm] multi-seat phase assertion count mismatch: expected 49, got ${multiSeatResult && multiSeatResult.count}`);
+    }
+  }
 } catch (err) {
   console.error('[local-evm] FAIL:', err && err.stack ? err.stack : err);
   exitCode = 1;

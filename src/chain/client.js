@@ -87,25 +87,30 @@ export function applyVerifiedBlockToState(stateObj, record, verifyFn, engine) {
     });
     return { ok: false, mismatch: true, reason: 'prev root mismatch', anomaly: stateObj.anomaly };
   }
-  const payloads = Array.from({ length: playerCount }, (_, pid) => {
-    const p = record.payloads ? record.payloads[pid] : null;
-    if (p instanceof Uint8Array) return p;
-    if (typeof p === 'string') return hexToBytes(p);
-    return new Uint8Array(0);
-  });
-  let commits = null;
-  if (record.commits) {
-    commits = Array.from({ length: playerCount }, (_, pid) => {
-      const c = record.commits[pid];
-      return c instanceof Uint8Array ? c : hexToBytes(c || '');
-    });
-    if (commits.every((c) => c.length === 32)) {
-      const cr = computeCommitRoot(stateObj.sessionId, header.epoch, commits, playerCount);
-      if (!bytesEqual(cr, header.commitRoot)) {
-        recordMismatch(stateObj, header.epoch, 'commit_root_mismatch', { expected: bytesToHex(header.commitRoot), actual: bytesToHex(cr) });
-        return { ok: false, mismatch: true, reason: 'commit root mismatch', anomaly: stateObj.anomaly };
-      }
-    }
+  if (!Array.isArray(record.payloads) || record.payloads.length !== playerCount
+    || !record.payloads.every((p) => (p instanceof Uint8Array) || (typeof p === 'string' && /^(?:[0-9a-fA-F]{2})*$/.test(p)))) {
+    recordMismatch(stateObj, header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: null });
+    return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: stateObj.anomaly };
+  }
+  let payloads;
+  try {
+    payloads = record.payloads.map((p) => (p instanceof Uint8Array ? p : hexToBytes(p)));
+  } catch {
+    recordMismatch(stateObj, header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: null });
+    return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: stateObj.anomaly };
+  }
+  const commitsShapeOk = Array.isArray(record.commits) && record.commits.length === playerCount
+    && record.commits.every((c) => (c instanceof Uint8Array && c.length === 32)
+      || (typeof c === 'string' && /^[0-9a-fA-F]{64}$/.test(c)));
+  if (!commitsShapeOk) {
+    recordMismatch(stateObj, header.epoch, 'commit_root_mismatch', { expected: bytesToHex(header.commitRoot), actual: null });
+    return { ok: false, mismatch: true, reason: 'commit root mismatch', anomaly: stateObj.anomaly };
+  }
+  const commits = record.commits.map((c) => (c instanceof Uint8Array ? c : hexToBytes(c)));
+  const cr = computeCommitRoot(stateObj.sessionId, header.epoch, commits, playerCount);
+  if (!bytesEqual(cr, header.commitRoot)) {
+    recordMismatch(stateObj, header.epoch, 'commit_root_mismatch', { expected: bytesToHex(header.commitRoot), actual: bytesToHex(cr) });
+    return { ok: false, mismatch: true, reason: 'commit root mismatch', anomaly: stateObj.anomaly };
   }
   const rr = computeRevealRoot(payloads, playerCount);
   if (!bytesEqual(rr, header.revealRoot)) {

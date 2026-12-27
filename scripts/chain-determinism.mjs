@@ -11,6 +11,7 @@ import { bytesToHex, hexToBytes, utf8, concatBytes } from '../src/chain/bytes.js
 import { createSimulation, planEpochPayloads } from '../src/chain/simulation.js';
 import { DEFAULT_CHAIN_PARAMS } from '../src/chain/params.js';
 import { runDeterminism, runCoreGame } from '../src/chain/determinism.js';
+import { getArg } from './lib/cli-args.mjs';
 
 export { runDeterminism, runCoreGame };
 
@@ -55,16 +56,12 @@ export function runConsensusSample({ games = 1, k = 2, salt = 'default' } = {}) 
 const isMain = !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const args = process.argv.slice(2);
-  const getArg = (name, def) => {
-    const hit = args.find((a) => a.startsWith(`--${name}=`));
-    return hit ? hit.slice(name.length + 3) : def;
-  };
-  const games = Number(getArg('games', '1000'));
-  const k = Number(getArg('k', '4'));
-  const salt = getArg('salt', 'default');
-  const consensusGames = Number(getArg('consensus-games', '0'));
-  const expectCore = getArg('expect', null);
-  const expectConsensus = getArg('expect-consensus', null);
+  const games = Number(getArg(args, 'games', '1000'));
+  const k = Number(getArg(args, 'k', '4'));
+  const salt = getArg(args, 'salt', 'default');
+  const consensusGames = Number(getArg(args, 'consensus-games', '0'));
+  const expectCore = getArg(args, 'expect', null, { requireValue: true });
+  const expectConsensus = getArg(args, 'expect-consensus', null, { requireValue: true });
   if (!Number.isInteger(games) || games < 1 || games > 100000) { console.error('invalid --games'); process.exit(2); }
   const out = { core: runDeterminism({ games, k, salt }) };
   if (consensusGames > 0) out.consensus = runConsensusSample({ games: consensusGames, k: Math.min(k, 2), salt });

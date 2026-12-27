@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { loadConfig, deepMerge, PROJECT_ROOT } from '../src/server/config.js';
 import { createApp, listen } from '../src/server/http-app.js';
 import { silentLogger } from '../src/server/logger.js';
+import { freshIsolatedStorageConfig } from '../scripts/lib/isolated-server-storage.mjs';
 
 const SECRET = 'test-secret-abcdefghijklmnop';
 
 async function boot(overrides = {}) {
   let cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg = deepMerge(cfg, freshIsolatedStorageConfig('p2p-signaling-'));
   cfg = deepMerge(cfg, {
     server: { host: '127.0.0.1', port: 0, secret: SECRET },
     rateLimit: { enabled: false },
@@ -253,6 +255,10 @@ test('password rooms, ICE with ephemeral TURN, CORS, body limits, static safety'
   assert.equal(r.status, 200);
   assert.equal(r.data.hasTurn, true);
   assert.equal(r.data.iceServers.length, 2);
+  assert.equal(r.data.pathPolicy.directProbeMs, 6000);
+  assert.equal(r.data.pathPolicy.turnProbeMs, 5000);
+  assert.equal(r.data.pathPolicy.reprobeBaseMs, 30000);
+  assert.equal(r.data.pathPolicy.relayOnlyAfterFailures, 2);
   const turnEntry = r.data.iceServers[1];
   assert.equal(turnEntry.urls[0], 'turn:relay.example:3478');
   assert.match(turnEntry.username, /^\d+:player_host_21$/);

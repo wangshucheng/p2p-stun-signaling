@@ -1,0 +1,49 @@
+# coturn 示例配置（TCP + TLS/TURNS，use-auth-secret 临时凭证模式）
+# 适用场景：UDP 3478 被企业/校园/酒店网络封禁，或希望中继信令走 TLS。
+# 复制到 /etc/turnserver.conf 并按实际域名/证书/网卡修改。
+# 信令服务器需设置相同的 P2P_TURN_SECRET 与 P2P_TURN_URLS：
+#   P2P_TURN_URLS="turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp,turns:turn.example.com:5349?transport=tcp"
+# 防火墙/安全组放行：
+#   3478/udp, 3478/tcp, 5349/tcp, 以及中继端口段 49160-49200/udp（coturn 中继到对端仍默认走 UDP）
+
+# 明文 UDP/TCP 监听（同一端口同时监听 UDP 与 TCP）
+listening-port=3478
+# TLS/TURNS 监听
+tls-listening-port=5349
+
+# 多网卡/公网 NAT 环境请显式指定：
+# listening-ip=0.0.0.0
+# external-ip=公网IP/内网IP
+# relay-ip=内网IP（云主机 NAT 时）
+
+fingerprint
+lt-cred-mech
+use-auth-secret
+# 必须与信令服务 P2P_TURN_SECRET 完全一致（建议 openssl rand -hex 32，≥ 8 字符）
+static-auth-secret=replace-with-openssl-rand-hex-32
+realm=turn.example.com
+server-name=turn.example.com
+
+# TLS 证书（完整链 + 私钥；可用 Let's Encrypt certbot 或云厂商证书）
+cert=/etc/ssl/turn.example.com/fullchain.pem
+pkey=/etc/ssl/turn.example.com/privkey.pem
+# 只允许 TLS 1.2+（并禁用弱套件；如客户端均支持可只保留 TLS 1.3 套件）
+no-tlsv1
+no-tlsv1_1
+cipher-list="ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+
+# 中继端口范围（防火墙/安全组需要放行 udp）
+min-port=49160
+max-port=49200
+
+# 安全性
+no-multicast-peers
+no-cli
+# 禁止中继到内网（按需启用，注意内网 peer 可能无法互通）
+# denied-peer-ip=10.0.0.0-10.255.255.255
+# denied-peer-ip=192.168.0.0-192.168.255.255
+# denied-peer-ip=172.16.0.0-172.31.255.255
+
+# 日志
+log-file=stdout
+simple-log

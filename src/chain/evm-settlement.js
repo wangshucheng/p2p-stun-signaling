@@ -308,9 +308,11 @@ export function computeHeaderRoot(headers) {
  * @param {object} args.settlement  JSON settlement payload from buildSettlementPayload()
  * @param {object} [args.node]      miner node; node.tipStateRoot supplies stateRoot when `stateRoot` is omitted
  * @param {string|Uint8Array} [args.stateRoot] explicit stateRoot override (32 bytes / 64 hex)
- * @param {bigint|number|string} [args.prize=0n] legacy fallback for the player pool when neither
- *   `playerPool` nor `descriptor.playerPool` is supplied
- * @param {bigint|number|string} [args.playerPool] player pool (== humanCount * stakePerPlayer)
+ * @param {bigint|number|string} [args.prize] legacy fallback pool when no pool source is supplied; if a pool
+ *   source IS present an explicitly supplied `prize` must equal it (otherwise throws)
+ * @param {bigint|number|string} [args.playerPool] player pool (== humanCount * stakePerPlayer); cross-checked
+ *   for equality against `expectedPlayerPool`, `descriptor.playerPool` and `humanCount*stakePerPlayer`
+ * @param {bigint|number|string} [args.expectedPlayerPool] expected on-chain session playerPool (alias pool source)
  * @param {bigint|number|string} [args.feeCreate=10n] must match the session opened on-chain
  * @param {bigint|number|string} [args.feeJoin=5n]    must match the session opened on-chain
  * @param {bigint|number|string} [args.expectedTotalFee] EVM platform fee (feeCreate + (humanCount-1)*feeJoin)
@@ -330,12 +332,13 @@ export function buildEvmSettlement({
   settlement,
   node = null,
   stateRoot = null,
-  prize = 0n,
+  prize = undefined,
   feeCreate = EVM_FEE_CREATE,
   feeJoin = EVM_FEE_JOIN,
   rewardBudget = null,
   rewardScale = 1n,
   playerPool = undefined,
+  expectedPlayerPool = undefined,
   expectedTotalFee = undefined,
   expectedChainTotalFee = undefined,
 } = {}) {
@@ -456,12 +459,30 @@ export function buildEvmSettlement({
   }
 
   let prizeOut;
-  if (playerPool !== undefined && playerPool !== null) {
-    prizeOut = toBigIntUint(playerPool, 128, 'playerPool') * scale;
-  } else if (descriptor.playerPool !== undefined && descriptor.playerPool !== null) {
-    prizeOut = toBigIntUint(descriptor.playerPool, 128, 'descriptor.playerPool') * scale;
+  const poolSources = [];
+  if (playerPool !== undefined && playerPool !== null) poolSources.push(['playerPool', toBigIntUint(playerPool, 128, 'playerPool')]);
+  if (expectedPlayerPool !== undefined && expectedPlayerPool !== null) poolSources.push(['expectedPlayerPool', toBigIntUint(expectedPlayerPool, 128, 'expectedPlayerPool')]);
+  if (descriptor.playerPool !== undefined && descriptor.playerPool !== null) poolSources.push(['descriptor.playerPool', toBigIntUint(descriptor.playerPool, 128, 'descriptor.playerPool')]);
+  if (descriptor.humanCount !== undefined && descriptor.humanCount !== null
+    && descriptor.stakePerPlayer !== undefined && descriptor.stakePerPlayer !== null) {
+    const hc = Number(descriptor.humanCount);
+    if (!Number.isInteger(hc) || hc < 1 || hc > 8) throw new RangeError('descriptor.humanCount must be an integer in 1..8');
+    const stake = toBigIntUint(descriptor.stakePerPlayer, 128, 'descriptor.stakePerPlayer');
+    poolSources.push(['descriptor.humanCount*stakePerPlayer', BigInt(hc) * stake]);
+  }
+
+  if (poolSources.length > 0) {
+    const poolRaw = poolSources[0][1];
+    for (const [label, val] of poolSources) {
+      if (val !== poolRaw) throw new Error(`playerPool mismatch: ${label} (${val}) != expected playerPool (${poolRaw})`);
+    }
+    if (prize !== undefined && prize !== null) {
+      const explicitPrize = toBigIntUint(prize, 128, 'prize');
+      if (explicitPrize !== poolRaw) throw new Error(`prize ${explicitPrize} does not match expected playerPool ${poolRaw}`);
+    }
+    prizeOut = poolRaw * scale;
   } else {
-    prizeOut = toBigIntUint(prize, 128, 'prize') * scale;
+    prizeOut = toBigIntUint(prize === undefined || prize === null ? 0n : prize, 128, 'prize') * scale;
   }
   if (prizeOut >= (1n << 128n)) throw new RangeError('playerPool overflows uint128');
 

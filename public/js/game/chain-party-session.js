@@ -7,27 +7,24 @@
  * OnlineGuestSession (`state`, `mg`, `mgResult`, `controlledIds()`, `act()`,
  * `sendMgInput()`, `on('update'|'toast'|'sfx')`, `replay`, `destroy()`).
  *
- * Pure browser-safe module: top-level imports use the project's root-absolute
- * `/shared/...` and `/chain/...` specifiers (rewritten by build-site).
+ * Pure browser-safe module: chain imports use relative `../../chain/...` specifiers
+ * (browser URL `<base>/js/game/` + `../../chain/` = `<base>/chain/` in dev and on static
+ * subpaths without needing build-site rewriting; tsc resolves them via rootDirs to
+ * `types/chain/*.d.ts`). `/shared/...` imports use root-absolute (build-site rewrites).
  */
 import { appendReplayFrame, REPLAY_MAX_FRAMES } from '/shared/replay.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { partyInputMask } from '/chain/party-input.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { keyPairFromSeed, signBytes } from '/chain/keys-pure.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { blake3 } from '/chain/blake3.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { utf8, bytesToHex, hexToBytes, concatBytes } from '/chain/bytes.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { signFeeRecord, decodeBlockHeader } from '/chain/protocol.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
-import { makeEndpointKey, isChainEnvelope } from '/chain/party-router.js';
+import { partyInputMask } from '../../chain/party-input.js';
+import { keyPairFromSeed } from '../../chain/keys-pure.js';
+import { blake3 } from '../../chain/blake3.js';
+import { utf8, bytesToHex, hexToBytes, concatBytes } from '../../chain/bytes.js';
+import { decodeBlockHeader } from '../../chain/protocol.js';
+import { makeEndpointKey, isChainEnvelope } from '../../chain/party-router.js';
 import { ITEM_ORDER } from '/shared/items.js';
+import { chainPartyDefaultEnabled } from './chain-party-gate.js';
 
 /** @typedef {{ id: number, ownerPeerId?: string, isFallback?: boolean, endpointKey: string }} MinerSlot */
 
-/** @typedef {{ update: Function[], toast: Function[], sfx: Function[] }} SessionListeners */
+/** @typedef {{ update: Function[], toast: Function[], sfx: Function[], abort: Function[] }} SessionListeners */
 
 const LOCAL_CHAIN_PARAMS = Object.freeze({
   k: 24,
@@ -45,6 +42,7 @@ const LOCAL_CHAIN_PARAMS = Object.freeze({
 });
 
 const LOCAL_CHAIN_ROOT_KEY = 'pummel_local_chain_root_v1';
+const MINER_SEED_STORAGE_PREFIX = 'pummel_miner_seeds_v1:';
 const BIND_NUDGE_RETRY_MS = 800;
 const BIND_NUDGE_TIMEOUT_MS = 12000;
 const MG_INPUT_THROTTLE_MS = 45;
@@ -57,32 +55,10 @@ const MG_INPUT_THROTTLE_MS = 45;
  * @returns {boolean}
  */
 export function shouldUseChainParty({ search, storage } = {}) {
-  let s = search;
-  if (s === undefined) {
-    try {
-      s = typeof location !== 'undefined' && location ? String(location.search || '') : '';
-    } catch {
-      s = '';
-    }
-  }
-  let st = storage;
-  if (st === undefined) {
-    try {
-      st = typeof localStorage !== 'undefined' ? localStorage : null;
-    } catch {
-      return true;
-    }
-  }
-  try {
-    const params = new URLSearchParams(String(s || ''));
-    if (params.get('chain') === '1') return false;
-    if (params.get('chain') === '0') return false;
-    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
-  } catch {
-    return true;
-  }
-  return true;
+  return chainPartyDefaultEnabled({ search, storage });
 }
+
+export { chainPartyDefaultEnabled };
 
 /**
  * Derive the per-identity 32-byte Ed25519 chain seed from the login playerSecret.
@@ -99,6 +75,16 @@ function unrefTimer(timer) {
     if (timer && typeof timer.unref === 'function') timer.unref();
   } catch { /* ignore */ }
   return timer;
+}
+
+function firstNonEmptyArray(...vals) {
+  for (const v of vals) if (Array.isArray(v) && v.length > 0) return v;
+  return null;
+}
+
+function firstNonNullish(...vals) {
+  for (const v of vals) if (v !== undefined && v !== null) return v;
+  return undefined;
 }
 
 /** @param {number} ms */
@@ -132,6 +118,7 @@ function mgResultKeyOf(r) {
  * @property {boolean} [autoPrepare]
  * @property {any} [WorkerCtor]
  * @property {Storage | null} [storage]
+ * @property {Storage | null} [sessionStorage]
  */
 
 export class ChainPartySession {
@@ -153,6 +140,7 @@ export class ChainPartySession {
     autoPrepare = true,
     WorkerCtor = null,
     storage = undefined,
+    sessionStorage = undefined,
   } = /** @type {any} */ ({})) {
     this.mode = mode === 'local' ? 'local' : (mode === 'host' ? 'host' : 'guest');
     this.sourceMode = this.mode;
@@ -163,7 +151,10 @@ export class ChainPartySession {
     this._peers = Array.isArray(peers) ? peers : [];
     this.botCount = Number.isFinite(Number(botCount)) ? Number(botCount) : 0;
     this.localCfg = localCfg || null;
-    this.settings = settings && typeof settings === 'object' ? { ...settings } : {};
+    const localSettings = localCfg && typeof localCfg === 'object' && localCfg.settings && typeof localCfg.settings === 'object'
+      ? localCfg.settings : {};
+    const topSettings = settings && typeof settings === 'object' ? settings : {};
+    this.settings = { ...(this.mode === 'local' ? localSettings : {}), ...topSettings };
     this.getInput = typeof getInput === 'function' ? getInput : (() => null);
     this.api = api || null;
     this.playerId = typeof playerId === 'string' && playerId ? playerId : null;
@@ -181,16 +172,25 @@ export class ChainPartySession {
     } else {
       this.storage = storage || null;
     }
+    if (sessionStorage !== undefined) {
+      this._sessionStorage = sessionStorage || null;
+    } else {
+      try {
+        this._sessionStorage = typeof globalThis.sessionStorage !== 'undefined' ? globalThis.sessionStorage : null;
+      } catch {
+        this._sessionStorage = null;
+      }
+    }
 
     this._destroyed = false;
     /** @type {SessionListeners} */
-    this.listeners = { update: [], toast: [], sfx: [] };
+    this.listeners = { update: [], toast: [], sfx: [], abort: [] };
     /** @type {any} */
     this._snapshot = null;
     /** @type {any[]} */
     this.replay = [];
     this.phaseLabel = this.mode === 'local' ? 'playing' : 'preparing';
-    /** @type {{ phaseLabel: string, confirmedEpoch: number, logicFrame: number, independentMiners: number, fallbackMiners: number, totalMiners: number, playerPool: string, bankSettled: boolean, anomaly: boolean, needsSync: boolean }} */
+    /** @type {{ phaseLabel: string, confirmedEpoch: number, logicFrame: number, independentMiners: number, fallbackMiners: number, totalMiners: number, playerPool: string, bankSettled: boolean, anomaly: boolean, needsSync: boolean, feeSignedCount: number, feeRequiredCount: number, minerKeyCount: number, minerKeyTotal: number, continuing: boolean, stalled: boolean, prepareReason: string | null, settlement: any }} */
     this.chainStatus = {
       phaseLabel: this.phaseLabel,
       confirmedEpoch: -1,
@@ -202,6 +202,14 @@ export class ChainPartySession {
       bankSettled: false,
       anomaly: false,
       needsSync: false,
+      feeSignedCount: 0,
+      feeRequiredCount: 0,
+      minerKeyCount: 0,
+      minerKeyTotal: 4,
+      continuing: false,
+      stalled: false,
+      prepareReason: null,
+      settlement: null,
     };
 
     /** @type {MinerSlot[]} */
@@ -225,6 +233,8 @@ export class ChainPartySession {
     this._minerKeyInFlight = new Set();
     this._feeSubmittedPid = null;
     this._feeSubmittingPid = null;
+    this._feeSignRequests = new Map();
+    this._feeSignSeq = 0;
     this._keyRegistered = false;
     this._keyPromise = null;
     this._myChainSeed = null;
@@ -258,6 +268,12 @@ export class ChainPartySession {
     this._endpointMap = {};
     this._bankSettled = false;
     this._lastSnapshotAtMs = 0;
+    this.settlementInfo = null;
+    this._settledNotice = null;
+    this._balanceAtStart = null;
+    this._feeFaucetTried = false;
+    this._aborted = false;
+    this._prepPollInFlight = false;
     /** @type {any} */
     this._mgTimer = null;
     /** @type {any} */
@@ -291,7 +307,7 @@ export class ChainPartySession {
     if (this.mode === 'local') {
       this._startLocal();
     } else {
-      const statusTimer = setInterval(() => { this._autoContinueTick(); }, 2000);
+      const statusTimer = setInterval(() => { this._autoContinueTick(); this._pollPreparationProgress(); }, 2000);
       unrefTimer(statusTimer);
       this._statusTimer = statusTimer;
       this._ready = this._bootstrapOnline().catch((err) => {
@@ -329,7 +345,7 @@ export class ChainPartySession {
   /* ------------------------------- events ------------------------------- */
 
   /**
-   * @param {'update'|'toast'|'sfx'} event
+   * @param {'update'|'toast'|'sfx'|'abort'} event
    * @param {Function} fn
    * @returns {() => void}
    */
@@ -340,7 +356,7 @@ export class ChainPartySession {
     return () => { this.off(event, fn); };
   }
 
-  /** @param {'update'|'toast'|'sfx'} event @param {Function} fn */
+  /** @param {'update'|'toast'|'sfx'|'abort'} event @param {Function} fn */
   off(event, fn) {
     const list = this.listeners[event];
     if (!list) return;
@@ -348,7 +364,7 @@ export class ChainPartySession {
     if (i >= 0) list.splice(i, 1);
   }
 
-  /** @param {'update'|'toast'|'sfx'} event @param {...any} args */
+  /** @param {'update'|'toast'|'sfx'|'abort'} event @param {...any} args */
   _emit(event, ...args) {
     const list = this.listeners[event];
     if (!list || list.length === 0) return;
@@ -412,12 +428,16 @@ export class ChainPartySession {
         this._emit('update');
         break;
       case 'settleRequest': this._handleSettleRequest(msg); break;
+      case 'feeSignResult': this._onFeeSignResult(msg); break;
       default: break;
     }
   }
 
   /** @param {any} snap */
   _handleWorkerUpdate(snap) {
+    if (snap && typeof snap === 'object' && snap.minerDebug === undefined && this._snapshot && Array.isArray(this._snapshot.minerDebug)) {
+      snap = { ...snap, minerDebug: this._snapshot.minerDebug };
+    }
     this._snapshot = snap;
     if (snap && typeof snap === 'object') {
       if (snap.phaseLabel === 'done') this.phaseLabel = 'done';
@@ -430,6 +450,9 @@ export class ChainPartySession {
       this.chainStatus.needsSync = !!snap.needsSync;
       this.chainStatus.bankSettled = !!this._bankSettled || !!snap.bankSettled;
       this.chainStatus.playerPool = this._playerPool || this.chainStatus.playerPool;
+      this.chainStatus.continuing = !!this._continuing;
+      this.chainStatus.stalled = this.phaseLabel === 'playing' && !this._bankSettled
+        && (snap.needsSync === true || (this._lastConfirmedAtMs > 0 && Date.now() - this._lastConfirmedAtMs >= 8000));
       if (this.minerSlots && this.minerSlots.length > 0) {
         this._updateChainStatusFromSlots();
       } else {
@@ -455,24 +478,51 @@ export class ChainPartySession {
     this._emit('update');
   }
 
+  /** @param {string} sid @param {any} [data] */
+  async _applyBankSettled(sid, data = {}) {
+    if (this._destroyed || !sid || (this.sessionIdHex && this.sessionIdHex !== sid)) return;
+    this._bankSettled = true;
+    this.chainStatus.bankSettled = true;
+    this.phaseLabel = 'done';
+    this.chainStatus.phaseLabel = 'done';
+    const noticeData = { ...(data || {}) };
+    if (noticeData.poolPayouts === undefined && data && data.settlement && Array.isArray(data.settlement.poolPayouts)) {
+      noticeData.poolPayouts = data.settlement.poolPayouts;
+    }
+    this._settledNotice = { ...(this._settledNotice || {}), ...noticeData };
+    this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
+    await this._loadSettlementInfo(sid, this._settledNotice);
+    this._emit('update');
+  }
+
   /** @param {any} msg */
   _handleSettleRequest(msg) {
     if (this.mode === 'local' || !this.api || !this.sessionIdHex) return;
-    if (!this._myPids || this._myPids.length === 0) return;
     const sid = typeof msg.sessionIdHex === 'string' ? msg.sessionIdHex.toLowerCase() : this.sessionIdHex;
     if (sid !== this.sessionIdHex) return;
     if (this._settleInFlight) return;
     this._settleInFlight = true;
     Promise.resolve()
       .then(() => this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(sid)}/settle`, { body: msg.payload }))
-      .then(() => {
-        this.phaseLabel = 'settling';
-        this.chainStatus.phaseLabel = 'settling';
-        this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
-        this._emit('update');
+      .then(async (res) => {
+        if (this._destroyed || this.sessionIdHex !== sid) return;
+        const settledOnServer = !!(res && ((res.session && res.session.status === 'settled') || res.status === 'settled' || (res.ok === true && res.settlement)));
+        if (settledOnServer) {
+          const noticeData = res.settlement && typeof res.settlement === 'object' ? { ...res.settlement } : {};
+          if (res.ladderRecorded !== undefined) noticeData.ladderRecorded = res.ladderRecorded;
+          if (res.ladderSkipped !== undefined) noticeData.ladderSkipped = res.ladderSkipped;
+          if (res.result !== undefined && noticeData.result === undefined) noticeData.result = res.result;
+          if (res.winnerSeat !== undefined && noticeData.winnerSeat === undefined) noticeData.winnerSeat = res.winnerSeat;
+          await this._applyBankSettled(sid, noticeData);
+        } else {
+          this.phaseLabel = 'settling';
+          this.chainStatus.phaseLabel = 'settling';
+          this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
+          this._emit('update');
+        }
       })
       .catch(() => {
-        this._post({ t: 'settleResult', sessionIdHex: sid, ok: false });
+        if (!this._destroyed) this._post({ t: 'settleResult', sessionIdHex: sid, ok: false });
       })
       .finally(() => { this._settleInFlight = false; });
   }
@@ -502,9 +552,6 @@ export class ChainPartySession {
 
   /* ------------------------------- chain keys ------------------------------- */
 
-  /** @param {Uint8Array} seed */
-  _seedHex(seed) { return bytesToHex(seed); }
-
   /** Build local same-device chain seeds for pids 0..R-1 from pummel_local_chain_root_v1. */
   _buildLocalChainSeeds() {
     let rootHex = null;
@@ -532,22 +579,22 @@ export class ChainPartySession {
   }
 
   /**
-   * Ensure this page's chain identity key exists and is bound on the bank.
-   * Local mode returns Map<pid, seed>; online mode returns { seed, key }.
-   * @returns {Promise<any>}
+   * Ensure this page's chain identity public key is bound on the bank.
+   * Only the public key / binding promise is cached; the derived seed is zeroized immediately.
+   * @returns {Promise<{ publicKeyHex: string } | null>}
    */
   _ensureMyChainKey() {
-    if (this.mode === 'local') {
-      if (!this._localChainSeeds) this._localChainSeeds = this._buildLocalChainSeeds();
-      return Promise.resolve(this._localChainSeeds);
-    }
+    if (this.mode === 'local') return Promise.resolve(null);
     if (this._keyPromise) return this._keyPromise;
     this._keyPromise = (async () => {
       if (!this.playerSecret) throw new Error('需要先注册身份（缺少 playerSecret）');
       if (!this.playerId) throw new Error('缺少玩家身份（playerId）');
-      if (!this._myChainSeed) {
-        this._myChainSeed = deriveChainSeedFromSecret(this.playerSecret);
-        this._myChainKey = keyPairFromSeed(this._myChainSeed);
+      const seed = deriveChainSeedFromSecret(this.playerSecret);
+      let publicKeyHex = '';
+      try {
+        publicKeyHex = keyPairFromSeed(seed).publicKeyHex;
+      } finally {
+        seed.fill(0);
       }
       if (!this._keyRegistered) {
         if (!this.api || typeof this.api.request !== 'function') throw new Error('缺少服务端 API');
@@ -555,12 +602,13 @@ export class ChainPartySession {
           body: {
             playerId: this.playerId,
             playerSecret: this.playerSecret,
-            chainPubkey: this._myChainKey.publicKeyHex,
+            chainPubkey: publicKeyHex,
           },
         });
         this._keyRegistered = true;
       }
-      return { seed: this._myChainSeed, key: this._myChainKey };
+      this._myChainPubkeyHex = publicKeyHex;
+      return { publicKeyHex };
     })().catch((err) => {
       this._keyPromise = null;
       throw err;
@@ -594,13 +642,16 @@ export class ChainPartySession {
     }
 
     const seeds = this._buildLocalChainSeeds();
-    this._localChainSeeds = seeds;
     /** @type {Record<string, string>} */
     const myPlayerSeeds = {};
-    for (let pid = 0; pid < R; pid += 1) {
-      const seed = seeds.get(pid);
-      if (!seed) throw new Error('missing local chain seed for pid ' + pid);
-      myPlayerSeeds[String(pid)] = bytesToHex(seed);
+    try {
+      for (let pid = 0; pid < R; pid += 1) {
+        const seed = seeds.get(pid);
+        if (!seed) throw new Error('missing local chain seed for pid ' + pid);
+        myPlayerSeeds[String(pid)] = bytesToHex(seed);
+      }
+    } finally {
+      for (const seed of seeds.values()) seed.fill(0);
     }
     this._myPids = [];
     for (let pid = 0; pid < R; pid += 1) this._myPids.push(pid);
@@ -763,7 +814,48 @@ export class ChainPartySession {
       this._playerPool = String(Number(sess.stakePerPlayer) * this._seatPlayerIds.length);
     }
     this.chainStatus.playerPool = this._playerPool || this.chainStatus.playerPool;
+    if (plan) {
+      const seatTotal = Array.isArray(plan.seatPlayerIds) ? plan.seatPlayerIds.length
+        : (Array.isArray(plan.feePlan) ? plan.feePlan.length : 0);
+      if (seatTotal > 0) this.chainStatus.feeRequiredCount = seatTotal;
+      if (Array.isArray(plan.feeSubmittedPids)) this.chainStatus.feeSignedCount = plan.feeSubmittedPids.length;
+      else if (Array.isArray(plan.feeRecords)) this.chainStatus.feeSignedCount = plan.feeRecords.filter(Boolean).length;
+      if (Array.isArray(plan.minerKeySubmittedIds)) this.chainStatus.minerKeyCount = plan.minerKeySubmittedIds.length;
+      else if (Array.isArray(plan.pendingMinerIds)) this.chainStatus.minerKeyCount = Math.max(0, 4 - plan.pendingMinerIds.length);
+      this.chainStatus.minerKeyTotal = 4;
+    }
     this._updateChainStatusFromSlots();
+  }
+
+  async _pollPreparationProgress() {
+    if (this._destroyed || this.mode === 'local' || !this.api || !this.sessionIdHex) return;
+    if (this._bankSettled || this.phaseLabel === 'done' || this.phaseLabel === 'error' || this._prepPollInFlight) return;
+    if (this.phaseLabel !== 'preparing' && this.phaseLabel !== 'playing' && this.phaseLabel !== 'settling') return;
+    this._prepPollInFlight = true;
+    const sid = this.sessionIdHex;
+    try {
+      const json = await this.api.request('GET', `/api/chain/bank/session/${encodeURIComponent(sid)}`);
+      if (this._destroyed || this.sessionIdHex !== sid || !json || typeof json !== 'object') return;
+      this._absorbSessionJson(json);
+      const status = String(json.status || (json.session && json.session.status) || '');
+      if (status === 'settled' && !this._bankSettled) {
+        const noticeData = json.settlement && typeof json.settlement === 'object' ? { ...json.settlement } : {};
+        if (json.ladderRecorded !== undefined) noticeData.ladderRecorded = json.ladderRecorded;
+        if (json.ladderSkipped !== undefined) noticeData.ladderSkipped = json.ladderSkipped;
+        await this._applyBankSettled(sid, noticeData);
+        return;
+      }
+      if (status === 'active' && this.phaseLabel === 'preparing') {
+        await this._activateJoin();
+      } else if (status === 'cancelled' && this.phaseLabel === 'preparing') {
+        this._emit('toast', '链对局已取消或过期，积分已按规则退回');
+        this.phaseLabel = 'error';
+        this.chainStatus.phaseLabel = 'error';
+      }
+      this._emit('update');
+    } catch { /* transient poll failure; retried on next status tick */ } finally {
+      this._prepPollInFlight = false;
+    }
   }
 
   _updateChainStatusFromSlots() {
@@ -814,6 +906,76 @@ export class ChainPartySession {
     return { slots: localSlots, endpointMap, endpointOwners };
   }
 
+  _minerSeedStoreKey(sid) {
+    return `${MINER_SEED_STORAGE_PREFIX}${String(sid || '').toLowerCase()}:${this.myPeerId || ''}`;
+  }
+
+  _continueSeedStoreKey() {
+    return `pummel_continue_miner_seeds_v1:${this.myPeerId || ''}`;
+  }
+
+  _readMinerSeedMap(raw) {
+    try {
+      const obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Return { [minerId]: hexSeed } for locally hosted miner slots, reusing this tab's persisted
+   * seeds for THIS sessionId first. Continuation pre-registered endpointKeys (stored explicitly by
+   * `persistContinuation: true`) may be recovered on a reloaded continued session; fresh initial
+   * slots of a different sessionId never reuse an old session's initial miner seed.
+   * Seeds only travel main -> Worker and are never sent to HTTP or mesh peers.
+   */
+  _getOrCreateMinerSeeds(sid, localSlots, { persistContinuation = false } = {}) {
+    const out = {};
+    const own = (() => {
+      try {
+        const st = this._sessionStorage;
+        if (st && typeof st.getItem === 'function') return this._readMinerSeedMap(st.getItem(this._minerSeedStoreKey(sid)));
+      } catch { /* ignore */ }
+      return {};
+    })();
+    const contOwn = (() => {
+      try {
+        const st = this._sessionStorage;
+        if (st && typeof st.getItem === 'function') return this._readMinerSeedMap(st.getItem(this._continueSeedStoreKey()));
+      } catch { /* ignore */ }
+      return {};
+    })();
+    const nextMap = { ...own };
+    const nextCont = { ...contOwn };
+    for (const slot of Array.isArray(localSlots) ? localSlots : []) {
+      const id = Number(slot && slot.id);
+      const ep = slot && slot.endpointKey;
+      if (!Number.isInteger(id) || typeof ep !== 'string' || !ep) continue;
+      const validHex = (v) => (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v) ? v.toLowerCase() : null);
+      let hex = validHex(own[ep]) || validHex(contOwn[ep]);
+      if (!hex) {
+        const raw = new Uint8Array(32);
+        globalThis.crypto.getRandomValues(raw);
+        hex = bytesToHex(raw);
+        raw.fill(0);
+      }
+      out[String(id)] = hex;
+      nextMap[ep] = hex;
+      if (persistContinuation) nextCont[ep] = hex;
+    }
+    try {
+      if (this._sessionStorage && typeof this._sessionStorage.setItem === 'function') {
+        this._sessionStorage.setItem(this._minerSeedStoreKey(sid), JSON.stringify(nextMap));
+        if (persistContinuation) {
+          const trimmed = Object.fromEntries(Object.entries(nextCont).slice(-64));
+          this._sessionStorage.setItem(this._continueSeedStoreKey(), JSON.stringify(trimmed));
+        }
+      }
+    } catch { /* sessionStorage may be full/disabled: Worker still gets seeds for this page */ }
+    return out;
+  }
+
   /**
    * Join an existing chain session (host after request, guest/spectator via notice).
    * @param {string | any | null} [arg]
@@ -847,7 +1009,7 @@ export class ChainPartySession {
     this._absorbSessionJson(json);
     const ownSid = this.sessionIdHex || sid;
     this.sessionIdHex = ownSid;
-    const keyInfo = await this._ensureMyChainKey();
+    await this._ensureMyChainKey();
     if (this._destroyed) return;
     const plan = this._plan || {};
     const seatIds = Array.isArray(plan.seatPlayerIds) ? plan.seatPlayerIds : [];
@@ -855,7 +1017,10 @@ export class ChainPartySession {
     const myPids = idx >= 0 ? [idx] : [];
     /** @type {Record<string, string>} */
     const myPlayerSeeds = {};
-    if (idx >= 0 && keyInfo && keyInfo.seed) myPlayerSeeds[String(idx)] = bytesToHex(keyInfo.seed);
+    if (idx >= 0 && this.playerSecret) {
+      const seed = deriveChainSeedFromSecret(this.playerSecret);
+      try { myPlayerSeeds[String(idx)] = bytesToHex(seed); } finally { seed.fill(0); }
+    }
     this._myPids = myPids;
     this._memberPeerIds = this._collectMemberPeerIds();
     const params = plan.params || json.params || null;
@@ -879,6 +1044,7 @@ export class ChainPartySession {
       slots: assignment.slots,
       endpointMap: assignment.endpointMap,
       endpointOwners: assignment.endpointOwners,
+      minerSeeds: this._getOrCreateMinerSeeds(ownSid, assignment.slots),
     });
     this._joinedSid = ownSid;
     this._ensureInputTimer();
@@ -902,40 +1068,123 @@ export class ChainPartySession {
       this._emit('toast', '链会话费用参数缺失，无法签名');
       return;
     }
-    let keyInfo;
-    try {
-      keyInfo = await this._ensureMyChainKey();
-    } catch (err) {
-      this._emit('toast', '链身份绑定失败：' + this._errorText(err));
+    const sid = this.sessionIdHex;
+    if (typeof entry.sessionIdHex === 'string' && entry.sessionIdHex.toLowerCase() !== sid) {
+      this._emit('toast', '链会话费用记录会话号不一致，已拒绝签名');
       return;
     }
-    if (this._destroyed) return;
-    const key = keyInfo && keyInfo.key ? keyInfo.key : this._myChainKey;
-    const seed = keyInfo && keyInfo.seed ? keyInfo.seed : this._myChainSeed;
-    if (!key || !seed) return;
-    if (typeof entry.pubkeyHex === 'string' && entry.pubkeyHex.toLowerCase() !== key.publicKeyHex.toLowerCase()) {
-      this._emit('toast', '链会话费用公钥与本机身份不一致，已拒绝签名');
-      return;
-    }
+    const sess = (json && json.session) || this._rawSession || {};
+    const meta = sess.meta && typeof sess.meta === 'object' ? sess.meta : {};
+    const context = {
+      feeCreate: sess.feeCreate !== undefined ? String(sess.feeCreate) : String(meta.feeCreate ?? ''),
+      stakePerPlayer: sess.stakePerPlayer !== undefined ? String(sess.stakePerPlayer) : String(meta.stakePerPlayer ?? ''),
+      expectedFeeNonces: Array.isArray(sess.expectedFeeNonces) ? sess.expectedFeeNonces.slice() : null,
+      initialStateHex: plan.initialStateHex || meta.initialStateHex || sess.initialStateHex || null,
+      initialStateRootHex: plan.initialStateRootHex || meta.initialStateRootHex || sess.initialStateRoot || null,
+    };
     this._feeSubmittingPid = pid;
     try {
-      const rec = signFeeRecord({
-        sessionId: hexToBytes(this.sessionIdHex),
-        pubkey: key.publicKey,
-        playerId: pid,
-        kind: Number(entry.kind),
-        amount: BigInt(entry.amount),
-        nonce: Number(entry.nonce),
-      }, (/** @type {Uint8Array} */ m) => signBytes(seed, m));
-      const res = await this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(this.sessionIdHex)}/submit-fee`, {
-        body: { pid, feeRecordHex: bytesToHex(rec.bytes) },
+      const canProceed = await this._ensureFeeBalanceReady(entry);
+      if (!canProceed || this._destroyed) return;
+      const feeRecordHex = await this._requestWorkerFeeSign({
+        pid,
+        sessionIdHex: sid,
+        entry: {
+          pubkeyHex: typeof entry.pubkeyHex === 'string' ? entry.pubkeyHex.toLowerCase() : '',
+          kind: Number(entry.kind), amount: String(entry.amount), nonce: Number(entry.nonce),
+        },
+        context,
+      });
+      if (this._destroyed) return;
+      const res = await this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(sid)}/submit-fee`, {
+        body: { pid, feeRecordHex },
       });
       this._feeSubmittedPid = pid;
-      if (res && res.activated === true) this._activateJoin();
+      if (res && res.activated === true) {
+        this._activateJoin();
+      } else if (res && res.reason) {
+        this.chainStatus.prepareReason = String(res.reason);
+        if (res.reason === 'INSUFFICIENT_BALANCE') {
+          this._emit('toast', '费用已提交但激活未完成：积分不足（INSUFFICIENT_BALANCE），请领取每日水龙头或补充积分');
+        }
+        this._emit('update');
+      }
     } catch (err) {
-      this._emit('toast', '费用签名上报失败：' + this._errorText(err));
+      if (!this._destroyed) this._emit('toast', '费用签名上报失败：' + this._errorText(err));
     } finally {
       if (this._feeSubmittingPid === pid) this._feeSubmittingPid = null;
+    }
+  }
+
+  async _ensureFeeBalanceReady(entry) {
+    if (!this.api || !this.playerId || !entry || entry.amount === undefined || entry.amount === null) return true;
+    let needed;
+    try { needed = BigInt(String(entry.amount)); } catch { return true; }
+    const readBalance = async () => {
+      try {
+        const r = await this.api.request('GET', `/api/chain/bank/account?playerId=${encodeURIComponent(this.playerId)}`);
+        if (r && r.balance !== undefined && r.balance !== null && /^\d+$/.test(String(r.balance))) return String(r.balance);
+      } catch { /* fall through: bank activation remains authoritative */ }
+      return null;
+    };
+    let cur = await readBalance();
+    if (cur !== null && this._balanceAtStart === null) this._balanceAtStart = cur;
+    if (cur !== null && BigInt(cur) < needed) {
+      if (!this._feeFaucetTried) {
+        this._feeFaucetTried = true;
+        try { await this.api.request('POST', '/api/chain/bank/faucet'); } catch { /* faucet error handled by balance re-check */ }
+      }
+      cur = await readBalance();
+    }
+    if (cur !== null && BigInt(cur) < needed) {
+      await this._abortPreparation(`积分不足：支付链会话质押/手续费需 ${needed.toString()} 积分，当前 ${cur} 积分（每日水龙头已领取或不足），请补充积分后重试`);
+      return false;
+    }
+    return true;
+  }
+
+  async _abortPreparation(reason) {
+    if (this._aborted || this._destroyed) return;
+    this._aborted = true;
+    const text = String(reason || '链对局准备失败');
+    this.phaseLabel = 'error';
+    this.chainStatus.phaseLabel = 'error';
+    this.chainStatus.prepareReason = text;
+    if (this.mode === 'host' && this.api && this.sessionIdHex) {
+      try {
+        await this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(this.sessionIdHex)}/cancel`, { body: { reason: 'insufficient_balance' } });
+      } catch { /* best-effort server pending cancellation */ }
+    }
+    if (this._destroyed) return;
+    this._emit('toast', text);
+    this._emit('abort', text);
+    this._emit('update');
+  }
+
+  _requestWorkerFeeSign(payload) {
+    if (this._destroyed) return Promise.reject(new Error('会话已销毁'));
+    if (!this.worker || typeof this.worker.postMessage !== 'function') return Promise.reject(new Error('链 Worker 不可用'));
+    const requestId = `fee-${++this._feeSignSeq}-${Date.now().toString(36)}`;
+    return new Promise((resolve, reject) => {
+      const timer = unrefTimer(setTimeout(() => {
+        if (this._feeSignRequests.delete(requestId)) reject(new Error('链 Worker 签费超时'));
+      }, 15000));
+      this._feeSignRequests.set(requestId, { resolve, reject, timer });
+      this._post({ t: 'signFee', requestId, ...payload });
+    });
+  }
+
+  /** @param {any} msg */
+  _onFeeSignResult(msg) {
+    const id = msg && typeof msg.requestId === 'string' ? msg.requestId : '';
+    const pending = id ? this._feeSignRequests.get(id) : null;
+    if (!pending) return;
+    this._feeSignRequests.delete(id);
+    clearTimeout(pending.timer);
+    if (msg.ok && typeof msg.feeRecordHex === 'string' && /^[0-9a-fA-F]{218}$/.test(msg.feeRecordHex)) {
+      pending.resolve(msg.feeRecordHex.toLowerCase());
+    } else {
+      pending.reject(new Error(String(msg.error || 'Worker 拒绝签署费用记录')));
     }
   }
 
@@ -1049,12 +1298,7 @@ export class ChainPartySession {
       }
       if (subtype === 'settled') {
         if (this.sessionIdHex && this.sessionIdHex !== sid) return;
-        this._bankSettled = true;
-        this.chainStatus.bankSettled = true;
-        this.phaseLabel = 'done';
-        this.chainStatus.phaseLabel = 'done';
-        this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
-        this._emit('update');
+        await this._applyBankSettled(sid, data);
         return;
       }
       if (subtype === 'cancelled' || subtype === 'expired') {
@@ -1067,6 +1311,71 @@ export class ChainPartySession {
     } catch (err) {
       this._emit('toast', '处理链房间通知失败：' + this._errorText(err));
     }
+  }
+
+  async _loadSettlementInfo(sid, notice) {
+    const prev = this.settlementInfo || {};
+    let json = null;
+    let myAcct = null;
+    if (this.api && typeof this.api.request === 'function') {
+      try { json = await this.api.request('GET', `/api/chain/bank/session/${encodeURIComponent(sid)}`); } catch { json = null; }
+      if (this._destroyed || this.sessionIdHex !== sid) return;
+      try { myAcct = await this.api.request('GET', '/api/chain/bank/my-account'); } catch { myAcct = null; }
+    }
+    const sess = (json && json.session) || this._rawSession || {};
+    const stl = (json && json.settlement) || {};
+    const plan = (json && json.plan) || this._plan || {};
+    const result = Number(notice && notice.result !== undefined ? notice.result
+      : (stl.result !== undefined ? stl.result : (sess.result !== undefined ? sess.result : (prev.result ?? 0))));
+    const winnerSeat = notice && notice.winnerSeat !== undefined && notice.winnerSeat !== null ? Number(notice.winnerSeat)
+      : (stl.winnerSeat !== undefined && stl.winnerSeat !== null ? Number(stl.winnerSeat) : (prev.winnerSeat ?? null));
+    const poolPayouts = firstNonEmptyArray(notice && notice.poolPayouts, stl.poolPayouts, sess.poolPayouts, prev.poolPayouts) || [];
+    const seatPks = firstNonEmptyArray(sess.seatPubkeys, sess.meta && sess.meta.seatPubkeys) || [];
+    const seatPlayerIds = firstNonEmptyArray(plan.seatPlayerIds) || this._seatPlayerIds;
+    const roster = firstNonEmptyArray(plan.roster, sess.meta && sess.meta.roster) || [];
+    const feePlan = Array.isArray(plan.feePlan) ? plan.feePlan : [];
+    const R = seatPlayerIds.length || feePlan.length || (prev.humanPayouts ? prev.humanPayouts.length : 0);
+    const humanPayouts = [];
+    for (let seat = 0; seat < R; seat += 1) {
+      const pk = seatPks[seat] || (feePlan[seat] && feePlan[seat].pubkeyHex) || null;
+      const hit = pk ? poolPayouts.find((x) => x && x.pubkey && String(x.pubkey).toLowerCase() === String(pk).toLowerCase()) : null;
+      humanPayouts.push({
+        seat,
+        name: roster[seat] && roster[seat].name ? String(roster[seat].name) : `玩家${seat + 1}`,
+        pubkey: pk,
+        amount: hit ? String(hit.amount) : '0',
+      });
+    }
+    const credits = Array.isArray(stl.credits) ? stl.credits : (Array.isArray(prev.minerRewards) ? prev.minerRewards : []);
+    const isFreeze = result === 1;
+    const minerRewards = credits.map((c, i) => ({
+      minerId: Number.isInteger(Number(c.minerId)) ? Number(c.minerId) : i,
+      epochs: c.epochs !== undefined ? Number(c.epochs) : 0,
+      amount: isFreeze ? '0' : String(c.amount !== undefined ? c.amount : '0'),
+    }));
+    const rawPlatformFee = firstNonNullish(stl.platformFee, sess.feeCreate);
+    const platformFee = rawPlatformFee !== undefined ? String(rawPlatformFee) : String(prev.platformFee ?? '0');
+    const noticeLad = notice && typeof notice.ladderRecorded === 'boolean' ? notice.ladderRecorded : undefined;
+    const jsonLad = json && typeof json.ladderRecorded === 'boolean' ? json.ladderRecorded
+      : (stl && typeof stl.ladderRecorded === 'boolean' ? stl.ladderRecorded : undefined);
+    const ladderRecorded = noticeLad !== undefined ? noticeLad
+      : (jsonLad !== undefined ? jsonLad : prev.ladderRecorded === true);
+    const noticeSkip = notice && notice.ladderSkipped !== undefined ? notice.ladderSkipped : undefined;
+    const jsonSkip = json && json.ladderSkipped !== undefined ? json.ladderSkipped
+      : (stl && stl.ladderSkipped !== undefined ? stl.ladderSkipped : undefined);
+    const ladderSkipped = noticeSkip !== undefined && noticeSkip !== null ? String(noticeSkip)
+      : (jsonSkip !== undefined && jsonSkip !== null ? String(jsonSkip) : (prev.ladderSkipped !== undefined ? prev.ladderSkipped : null));
+    const balanceBefore = this._balanceAtStart !== null ? String(this._balanceAtStart) : (prev.balanceBefore ?? null);
+    const balanceAfter = myAcct && myAcct.balance !== undefined && myAcct.balance !== null ? String(myAcct.balance) : (prev.balanceAfter ?? null);
+    let balanceDelta = null;
+    if (balanceBefore !== null && balanceAfter !== null) {
+      try { balanceDelta = (BigInt(balanceAfter) - BigInt(balanceBefore)).toString(); } catch { balanceDelta = null; }
+    }
+    this.settlementInfo = {
+      result, winnerSeat, poolPayouts: poolPayouts.map((p) => ({ pubkey: p.pubkey, amount: String(p.amount) })),
+      humanPayouts, minerRewards, platformFee, ladderRecorded, ladderSkipped, balanceBefore, balanceAfter, balanceDelta,
+    };
+    this.chainStatus.settlement = this.settlementInfo;
   }
 
   /** @param {string} sid */
@@ -1093,28 +1402,15 @@ export class ChainPartySession {
       .join('|');
     if (this._preparedContinueKey === key) return;
     this._preparedContinueKey = key;
-    /** @type {Record<string, string>} */
-    const endpointMap = {};
-    /** @type {Record<string, string>} */
-    const endpointOwners = {};
-    /** @type {MinerSlot[]} */
-    const localSlots = [];
-    for (const raw of minerSlots) {
-      if (!raw || typeof raw !== 'object') continue;
-      const id = Number(raw.id);
-      if (!Number.isInteger(id) || typeof raw.endpointKey !== 'string' || !raw.endpointKey) continue;
-      endpointMap[String(id)] = raw.endpointKey;
-      if (typeof raw.ownerPeerId === 'string' && raw.ownerPeerId) endpointOwners[raw.endpointKey] = raw.ownerPeerId;
-      if (this.myPeerId && raw.ownerPeerId === this.myPeerId) {
-        localSlots.push({ id, isFallback: !!raw.isFallback, endpointKey: raw.endpointKey });
-      }
-    }
+    const assignment = this._buildMinerAssignment(minerSlots);
+    const localSlots = assignment.slots;
     this._post({
       t: 'prepareContinue',
       sessionIdHex: this.sessionIdHex,
       slots: localSlots,
-      endpointOwners,
-      endpointMap,
+      endpointOwners: assignment.endpointOwners,
+      endpointMap: assignment.endpointMap,
+      minerSeeds: this._getOrCreateMinerSeeds(this.sessionIdHex, localSlots, { persistContinuation: true }),
     });
   }
 
@@ -1232,15 +1528,14 @@ export class ChainPartySession {
     const advancedEnough = confirmed - this._lastSyncedEpoch >= 10;
     const staleEnough = this._lastUploadAtMs > 0 && now - this._lastUploadAtMs >= 5000;
     if (!advancedEnough && !staleEnough) return;
-    this._uploadSyncBlocks(snap, false);
+    this._uploadSyncBlocks(snap);
   }
 
   /**
    * @param {any} snap
-   * @param {boolean} force
    * @returns {Promise<void>}
    */
-  _uploadSyncBlocks(snap, force) {
+  _uploadSyncBlocks(snap) {
     if (this._destroyed || this.mode === 'local' || !this.api || !this.sessionIdHex) return Promise.resolve();
     if (this._syncUploadInFlight) return this._syncUploadInFlight;
     const recent = snap && Array.isArray(snap.recentBlocks) ? snap.recentBlocks : [];
@@ -1287,7 +1582,7 @@ export class ChainPartySession {
     this._continuing = true;
     this._lastContinueAttemptAt = Date.now();
     try {
-      await this._uploadSyncBlocks(this._snapshot, true);
+      await this._uploadSyncBlocks(this._snapshot);
     } catch { /* ignore */ }
     if (this._destroyed) return;
     try {
@@ -1329,10 +1624,13 @@ export class ChainPartySession {
     }
     const pids = this._myPids || [];
     if (pids.length === 0) return;
-    let inp = null;
-    try { inp = this.getInput(0); } catch { inp = null; }
     const now = this._now();
-    this._post({ t: 'maskSample', pid: pids[0], mask: partyInputMask(inp) & 31, atMs: now });
+    for (let i = 0; i < pids.length; i += 1) {
+      let inp = null;
+      try { inp = this.getInput(i); } catch { inp = null; }
+      if (!inp || typeof inp !== 'object') continue;
+      this._post({ t: 'maskSample', pid: pids[i], mask: partyInputMask(inp) & 31, atMs: now });
+    }
   }
 
   /**
@@ -1343,7 +1641,7 @@ export class ChainPartySession {
    * @returns {boolean}
    */
   sendMgInput(input, now = 0, force = false) {
-    if (this._destroyed || this.mode === 'local') return false;
+    if (this._destroyed || this.mode === 'local' || !input || typeof input !== 'object') return false;
     if (!this._snapshot || !this._snapshot.mg) return false;
     const pids = this._myPids || [];
     if (pids.length === 0) return false;
@@ -1414,6 +1712,7 @@ export class ChainPartySession {
     if (opName !== 'roll' && opName !== 'useItem' && opName !== 'shopBuy' && opName !== 'selfHost') return false;
     const st = this.state;
     if (!st || st.phase !== 'playing') return false;
+    if (opName !== 'selfHost' && st.turn && st.turn.phase === 'minigame') return false;
     let pid = -1;
     if (this.mode === 'local') {
       const seat = st.currentSeat;
@@ -1422,7 +1721,11 @@ export class ChainPartySession {
         pid = seat;
       }
     } else if (this._myPids && this._myPids.length > 0) {
-      pid = this._myPids[0];
+      const cand = this._myPids[0];
+      if (Number.isInteger(cand) && cand >= 0 && Array.isArray(st.players) && st.players[cand]
+        && !st.players[cand].isBot && this.controlledIds().has(st.players[cand].id)) {
+        pid = cand;
+      }
     }
     if (!Number.isInteger(pid) || pid < 0) return false;
     if (opName === 'useItem') {
@@ -1482,6 +1785,9 @@ export class ChainPartySession {
       nonEmptyPayloadCounts: snap && Array.isArray(snap.confirmedNonEmptyPayloadCounts) ? snap.confirmedNonEmptyPayloadCounts : [],
       bankSettled: !!(this._bankSettled || (snap && snap.bankSettled)),
       localMinerCount: snap && Number.isInteger(snap.localMinerCount) ? snap.localMinerCount : 0,
+      localMinerStarted: !!(snap && snap.localMinerStarted),
+      localMinerRuntimeCount: snap && Number.isInteger(snap.localMinerRuntimeCount) ? snap.localMinerRuntimeCount : 0,
+      minerDebug: snap && Array.isArray(snap.minerDebug) ? snap.minerDebug : [],
       minerSlots: this.minerSlots,
     };
   }
@@ -1489,6 +1795,16 @@ export class ChainPartySession {
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
+    for (const p of this._feeSignRequests.values()) {
+      clearTimeout(p.timer);
+      try { p.reject(new Error('链会话已销毁')); } catch { /* ignore */ }
+    }
+    this._feeSignRequests.clear();
+    this._myChainSeed = null;
+    this._myChainKey = null;
+    this._localChainSeeds = null;
+    this._myChainPubkeyHex = null;
+    this.playerSecret = null;
     if (this._mgTimer) { clearInterval(this._mgTimer); this._mgTimer = null; }
     if (this._statusTimer) { clearInterval(this._statusTimer); this._statusTimer = null; }
     this._stopContinuePolling();
@@ -1496,12 +1812,22 @@ export class ChainPartySession {
       try { this._meshUnsub(); } catch { /* ignore */ }
       this._meshUnsub = null;
     }
+    const worker = this.worker;
     try {
-      if (this.worker && typeof this.worker.postMessage === 'function') this.worker.postMessage({ t: 'destroy' });
+      if (worker && typeof worker.postMessage === 'function') worker.postMessage({ t: 'destroy' });
     } catch { /* ignore */ }
-    try {
-      if (this.worker && typeof this.worker.terminate === 'function') this.worker.terminate();
-    } catch { /* ignore */ }
-    this.listeners = { update: [], toast: [], sfx: [] };
+    // Give the Worker event loop a turn to run _handleDestroy (seed zeroization) + self.close();
+    // keep terminate() only as a delayed fallback so it cannot drop the queued destroy message.
+    const terminateWorker = () => {
+      try { if (worker && typeof worker.terminate === 'function') worker.terminate(); } catch { /* ignore */ }
+    };
+    if (worker) {
+      try {
+        unrefTimer(setTimeout(terminateWorker, 50));
+      } catch {
+        terminateWorker();
+      }
+    }
+    this.listeners = { update: [], toast: [], sfx: [], abort: [] };
   }
 }

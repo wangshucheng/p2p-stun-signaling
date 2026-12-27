@@ -513,3 +513,76 @@ test('buildEvmSettlement: rewardScale multiplies rewards, prize and the default 
     rewardScale: 1n << 125n,
   }), RangeError);
 });
+test('buildEvmSettlement v4 pool consistency: playerPool/expectedPlayerPool/descriptor.playerPool/humanCount must agree', () => {
+  const root = '55'.repeat(32);
+  const p2 = () => payload({ endBlockHex: endBlockHex({ outcomeCommit: true, winnerSeat: 2 }), winner: undefined });
+  const p1 = () => payload({ endBlockHex: endBlockHex({ outcomeCommit: true, winnerSeat: 1 }), winner: undefined });
+  // Matching explicit playerPool and descriptor.playerPool are fine.
+  const okBoth = buildEvmSettlement({
+    descriptor: { ...descriptor(), playerPool: 75n },
+    settlement: p2(),
+    stateRoot: root,
+    playerPool: 75n,
+    expectedTotalFee: 20n,
+  });
+  assert.equal(okBoth.prize, 75n);
+
+  // Arbitrary override over descriptor.playerPool is rejected.
+  assert.throws(() => buildEvmSettlement({
+    descriptor: { ...descriptor(), playerPool: 75n },
+    settlement: p2(),
+    stateRoot: root,
+    playerPool: 50n,
+  }), /playerPool/);
+
+  // expectedPlayerPool alias is supported and cross-checked.
+  const fromExpected = buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: p2(),
+    stateRoot: root,
+    expectedPlayerPool: 40n,
+  });
+  assert.equal(fromExpected.prize, 40n);
+  assert.throws(() => buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: p2(),
+    stateRoot: root,
+    playerPool: 40n,
+    expectedPlayerPool: 41n,
+  }), /playerPool/);
+
+  // Explicit arbitrary prize must not silently contradict a known pool.
+  assert.throws(() => buildEvmSettlement({
+    descriptor: { ...descriptor(), playerPool: 75n },
+    settlement: p2(),
+    stateRoot: root,
+    prize: 999n,
+  }), /prize|playerPool/);
+  assert.throws(() => buildEvmSettlement({
+    descriptor: descriptor(),
+    settlement: p2(),
+    stateRoot: root,
+    playerPool: 75n,
+    prize: 0n,
+  }), /prize|playerPool/);
+
+  // humanCount * stakePerPlayer derivation and cross-check when both present on descriptor.
+  const descHC = { ...descriptor(), humanCount: 3, stakePerPlayer: 20n };
+  const fromHC = buildEvmSettlement({
+    descriptor: descHC,
+    settlement: p1(),
+    stateRoot: root,
+  });
+  assert.equal(fromHC.prize, 60n);
+  assert.throws(() => buildEvmSettlement({
+    descriptor: descHC,
+    settlement: p1(),
+    stateRoot: root,
+    playerPool: 50n,
+  }), /playerPool/);
+  assert.throws(() => buildEvmSettlement({
+    descriptor: { ...descHC, playerPool: 59n },
+    settlement: p1(),
+    stateRoot: root,
+  }), /playerPool/);
+});

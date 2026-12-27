@@ -7,6 +7,7 @@ import { signFeeRecord, encodeGenesisPreimage } from '../src/chain/protocol.js';
 import { createPartyEngine, serializePartyState, deserializePartyState, partyStateRoot } from '../src/chain/party-engine.js';
 import { totalLedgerValueV4 } from './chain-ledger-party-helpers.mjs';
 import { assembleGenesisFields } from '../src/server/chain-bank.js';
+import { mockDeterministicRandom } from './chain-bank-helpers.mjs';
 import {
   makeTmpDir, makeClock, makeIdentities, makeBank, makeLadder, minerKeys, chainKeyPair, buildPartyChain,
 } from './chain-bank-helpers.mjs';
@@ -188,16 +189,24 @@ test('settle: tampered payloads / rewards / winnerSeat rejected with ledger unto
   const dup = settle();
   assert.equal(dup.ok, true);
   assert.equal(dup.duplicate, true);
-  assert.equal(dup.ladderRecorded, false);
+  const expectedLadRecorded = chain.result === 0 && chain.winnerSeat < R;
+  const expectedLadSkipped = expectedLadRecorded ? null : 'BOT_OR_DRAW';
+  assert.equal(dup.ladderRecorded, expectedLadRecorded, 'duplicate settle preserves actual ladderRecorded');
+  assert.equal(dup.ladderSkipped, expectedLadSkipped, 'duplicate settle preserves actual ladderSkipped');
+  const settledNotices = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.equal(settledNotices[settledNotices.length - 1].payload.ladderRecorded, expectedLadRecorded, 'duplicate settled broadcast preserves ladderRecorded');
+  assert.equal(bank.getSessionJson(sid).ladderRecorded, expectedLadRecorded, 'getSessionJson exposes real ladderRecorded');
+  assert.equal(bank.getSessionJson(sid).ladderSkipped, expectedLadSkipped, 'getSessionJson exposes real ladderSkipped');
   assert.equal(dup.winnerSeat, chain.winnerSeat);
   assert.equal(dup.result, chain.result);
   assert.equal(bank.ledger.events.length, evAfter, 'duplicate settle writes nothing');
   assert.deepEqual(balancesOf(bank, tracked), balAfter);
-  assert.equal(ladder.matches.size, 1);
+  assert.equal(ladder.matches.size, expectedLadRecorded ? 1 : 0);
   assert.equal(totalLedgerValueV4(bank.ledger), totalBefore);
 });
 
 test('settle: minMatchMs gate -> MIN_MATCH_DURATION; bot champion -> BOT_OR_DRAW and pool refunded to humans', (t) => {
+  mockDeterministicRandom(t, 'bot-label-0');
   // (a) human-hosted 3-human game with a 60s minimum match duration recorded after only a few ms
   const s1 = setupSession(t, { ladderMinMatchMs: 60000 });
   const chain1 = buildPartyChain({ session: s1.bank.ledger.sessions.get(s1.sid), minerKeyPairs: s1.mk });
@@ -233,6 +242,7 @@ test('settle: minMatchMs gate -> MIN_MATCH_DURATION; bot champion -> BOT_OR_DRAW
 });
 
 test('verified prefix -> continuePrepare/continueSession: new active session, no double charge, old session continued, new chain settles once, ladder once', (t) => {
+  mockDeterministicRandom(t, 'cont-label-0');
   const s = setupSession(t, { humanCount: 3, botCount: 0, settings: { boardId: 'town', trophiesToWin: 1 }, ladderMinMatchMs: 0, roomId: 'room-c' });
   const { bank, clock, sid, ladder, roomId } = s;
   const oldSession = bank.ledger.sessions.get(sid);
@@ -535,4 +545,193 @@ test('cancel + sweep: pending host-only cancel, pending TTL auto-expire (no debi
   assert.ok(bank3.timer);
   bank3.stop();
   assert.equal(bank3.timer, null);
+});
+test('submitBlocks rejects missing/empty/malformed commitsHex and never caches tampered commit blocks', (t) => {
+  const s = setupSession(t, { botCount: 0 });
+  const { bank, sid } = s;
+  const session = bank.ledger.sessions.get(sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  assert.ok(chain.blocks.length >= 2);
+  const b0 = chain.blocks[0];
+  const R = b0.commitsHex.length;
+  assert.ok(R >= 2);
+  assert.ok(b0.commitsHex.every((c) => /^[0-9a-f]{64}$/.test(c)));
+
+  assert.throws(() => bank.submitBlocks({ sessionIdHex: sid, blocks: [{ headerHex: b0.headerHex, payloadsHex: b0.payloadsHex }] }),
+    (e) => e.status === 400 && e.code === 'BAD_BLOCKS');
+  assert.throws(() => bank.submitBlocks({ sessionIdHex: sid, blocks: [{ ...b0, commitsHex: Array.from({ length: R }, () => '') }] }),
+    (e) => e.status === 400 && e.code === 'BAD_BLOCKS');
+  assert.equal(bank.getVerifiedBlocks(sid, 0).nextEpoch, 0, 'nothing cached after malformed commitsHex');
+
+  // Valid-hex commitsHex but wrong count or wrong commit values -> verified-block mismatch, accepted 0.
+  const wrongCount = bank.submitBlocks({ sessionIdHex: sid, blocks: [{ ...b0, commitsHex: [b0.commitsHex[0]] }] });
+  assert.equal(wrongCount.accepted, 0);
+  const wrongVal = bank.submitBlocks({
+    sessionIdHex: sid,
+    blocks: [{ ...b0, commitsHex: ['11'.repeat(32), b0.commitsHex[1]] }],
+  });
+  assert.equal(wrongVal.accepted, 0);
+  assert.equal(bank.getVerifiedBlocks(sid, 0).nextEpoch, 0, 'tampered commit blocks never enter verified prefix');
+
+  const ok = bank.submitBlocks({ sessionIdHex: sid, blocks: [b0] });
+  assert.equal(ok.accepted, 1);
+  assert.equal(bank.getVerifiedBlocks(sid, 0).nextEpoch, 1);
+  // settle full-chain replay must also reject tampered/missing commits on later blocks.
+  const badReplay = chain.blocks.map((b) => ({ ...b }));
+  badReplay[1] = { ...badReplay[1], commitsHex: badReplay[1].commitsHex.map((c, i) => (i === 0 ? '22'.repeat(32) : c)) };
+  assert.throws(() => bank.settleSessionWithReplay({ sessionIdHex: sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: badReplay }),
+    (e) => e.status === 400 && (e.code === 'REPLAY_VERIFICATION_FAILED' || e.code === 'BAD_BLOCKS'));
+});
+
+test('settled broadcast carries ladderSkipped, session JSON exposes settlement, _sweep clears settled prefixes by settledAtMs', (t) => {
+  mockDeterministicRandom(t, 'sweep-settled-label');
+  const s = setupSession(t, { botCount: 0 });
+  const { bank, clock, sid } = s;
+  const session = bank.ledger.sessions.get(sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  bank.submitBlocks({ sessionIdHex: sid, blocks: chain.blocks.slice(0, 3) });
+  assert.equal(bank.verifiedPrefixes.has(sid), true);
+  clock.advance(5000);
+  const res = bank.settleSessionWithReplay({ sessionIdHex: sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks });
+  assert.equal(res.ok, true);
+  const settledEvents = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.ok(settledEvents.length >= 1, 'settled broadcast emitted');
+  const lastPayload = settledEvents[settledEvents.length - 1].payload;
+  assert.ok(Object.prototype.hasOwnProperty.call(lastPayload, 'ladderSkipped'), 'settled broadcast carries ladderSkipped field');
+  assert.equal(typeof lastPayload.ladderRecorded, 'boolean');
+
+  const info = bank.getSessionJson(sid);
+  assert.ok(info.settlement && typeof info.settlement === 'object', 'getSessionJson exposes settlement detail');
+  assert.ok(Array.isArray(info.settlement.credits) && Array.isArray(info.settlement.poolPayouts));
+  assert.equal(typeof info.settlement.platformFee, 'string');
+
+  assert.equal(bank.ledger.getSession(sid).settledAtMs, clock.t, 'settledAtMs recorded at settle time');
+  const bankReload = makeBank({ dir: s.dir, clock, identity: s.identity });
+  assert.equal(bankReload.ledger.getSession(sid).settledAtMs, clock.t, 'settledAtMs persisted across WAL restart');
+
+  // Before 10 minutes prefix kept; after 10 minutes sweep frees verifiedPrefixes from memory.
+  clock.advance(599000);
+  bank._sweep();
+  assert.equal(bank.verifiedPrefixes.has(sid), true, 'prefix retained within 10 minutes after settle');
+  clock.advance(2000);
+  bank._sweep();
+  assert.equal(bank.verifiedPrefixes.has(sid), false, 'settled prefix evicted after 10 minutes');
+});
+
+test('settle: 1 human + bot human winner gets playerPool and ladder skipped with MIN_HUMANS', (t) => {
+  mockDeterministicRandom(t, 'min-humans-win-6');
+  const s = setupSession(t, {
+    humanCount: 1, botCount: 1, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 0, withLadder: true, roomId: 'room-mh',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  assert.equal(session.seatCount, 2);
+  assert.equal(session.playerPool, 50n);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  assert.equal(chain.result, 0);
+  assert.equal(chain.winnerSeat, 0, 'deterministic label makes human seat 0 win');
+
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.duplicate, false);
+  assert.equal(res.result, 0);
+  assert.equal(res.winnerSeat, 0);
+  assert.equal(res.ladderRecorded, false);
+  assert.equal(res.ladderSkipped, 'MIN_HUMANS');
+  assert.equal(s.ladder.matches.size, 0, 'MIN_HUMANS must not write ladder match record');
+  assert.deepEqual(res.settlement.poolPayouts, [{ pubkey: session.plannedPubkeys[0], amount: '50' }]);
+  // Human winner paid stake 50 + feeCreate 10, receives playerPool 50 -> net -10 (platform fee), ladder untouched.
+  assert.equal(s.bank.ledger.getAccount(session.plannedPubkeys[0]).balance, 10000n - 10n);
+  assert.equal(totalLedgerValueV4(s.bank.ledger), 100000000n);
+});
+
+test('settle: >=2 humans human champion below minMatchMs deterministically skips with MIN_MATCH_DURATION and still pays pool', (t) => {
+  mockDeterministicRandom(t, 'three-human-win-0');
+  const s = setupSession(t, {
+    humanCount: 3, botCount: 0, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 60000, withLadder: true, roomId: 'room-h3',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  assert.equal(chain.result, 0);
+  assert.ok(chain.winnerSeat >= 0 && chain.winnerSeat < 3, 'deterministic label makes a human seat win');
+  // clock is not advanced past activation, so matchMs = 0 < minMatchMs = 60000.
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.result, 0);
+  assert.equal(res.ladderRecorded, false);
+  assert.equal(res.ladderSkipped, 'MIN_MATCH_DURATION');
+  assert.equal(s.ladder.matches.size, 0);
+  assert.deepEqual(res.settlement.poolPayouts, [{ pubkey: session.plannedPubkeys[chain.winnerSeat], amount: '150' }]);
+  assert.equal(totalLedgerValueV4(s.bank.ledger), 100000000n);
+});
+
+test('MIN_HUMANS ladderSkipped is preserved on duplicate settle, broadcast, GET and restart', (t) => {
+  mockDeterministicRandom(t, 'min-humans-win-6');
+  const s = setupSession(t, {
+    humanCount: 1, botCount: 1, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 0, withLadder: true, roomId: 'room-dup-mh',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.ladderRecorded, false);
+  assert.equal(res.ladderSkipped, 'MIN_HUMANS');
+
+  const dup = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.ladderRecorded, false);
+  assert.equal(dup.ladderSkipped, 'MIN_HUMANS', 'duplicate settle preserves MIN_HUMANS skip reason');
+  const settledEvents = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.equal(settledEvents[settledEvents.length - 1].payload.ladderSkipped, 'MIN_HUMANS', 'duplicate broadcast preserves MIN_HUMANS');
+  const info = s.bank.getSessionJson(s.sid);
+  assert.equal(info.ladderRecorded, false);
+  assert.equal(info.ladderSkipped, 'MIN_HUMANS', 'getSessionJson exposes ladderSkipped');
+
+  const bankReload = makeBank({
+    dir: s.dir, clock: s.clock, identity: s.identity, ladder: makeLadder(s.dir, s.clock), ladderCfg: { minMatchMs: 0 },
+  });
+  const info2 = bankReload.getSessionJson(s.sid);
+  assert.equal(info2.ladderRecorded, false);
+  assert.equal(info2.ladderSkipped, 'MIN_HUMANS', 'ladderSkipped survives WAL restart via getSessionJson');
+});
+
+test('recorded ladder outcome stays true on duplicate settle, broadcast, GET and restart without double match', async (t) => {
+  mockDeterministicRandom(t, 'three-human-win-0');
+  const s = setupSession(t, {
+    humanCount: 3, botCount: 0, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 0, withLadder: true, roomId: 'room-dup-rec',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.ladderRecorded, true);
+  assert.equal(res.ladderSkipped, null);
+  assert.equal(s.ladder.matches.size, 1);
+
+  const dup = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.ladderRecorded, true, 'duplicate settle reports true for already-recorded ladder match');
+  assert.equal(dup.ladderSkipped, null);
+  assert.equal(s.ladder.matches.size, 1, 'duplicate settle still never double-records match');
+  const settledEvents = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.equal(settledEvents[settledEvents.length - 1].payload.ladderRecorded, true, 'duplicate broadcast keeps ladderRecorded true');
+  assert.equal(s.bank.getSessionJson(s.sid).ladderRecorded, true, 'getSessionJson reports ladderRecorded true');
+
+  await s.ladder.flush();
+  const bankReload = makeBank({
+    dir: s.dir, clock: s.clock, identity: s.identity, ladder: makeLadder(s.dir, s.clock), ladderCfg: { minMatchMs: 0 },
+  });
+  assert.equal(bankReload.getSessionJson(s.sid).ladderRecorded, true, 'ladderRecorded true derived from persisted LadderStore after restart');
+  assert.equal(bankReload.getSessionJson(s.sid).ladderSkipped, null);
 });

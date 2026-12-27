@@ -17,6 +17,7 @@ import {
   PROTOCOL_VERSION, END_RESULT, verifyFeeRecord, decodeFeeRecord,
 } from './protocol.js';
 import { LedgerArbitrationMixin } from './ledger-arbitration.js';
+import { deserializePartyState, partyStateRoot } from './party-engine.js';
 import {
   DEFAULT_PENDING_TTL_MS, DEFAULT_ACTIVE_TTL_MS, DEFAULT_ARBITRATION_TIMELOCK_MS,
   LedgerError, normalizeNowMs, normalizeTtlMs, normPubkey, toBytes32, toAmount, amountStr,
@@ -177,6 +178,7 @@ export class LedgerService extends LedgerArbitrationMixin {
           result: null,
           settledEpoch: null,
           settledKey: null,
+          settledAtMs: null,
           playerViolations: [],
           createdAtSeq: ev.seq,
           activatedAtSeq: null,
@@ -375,7 +377,8 @@ export class LedgerService extends LedgerArbitrationMixin {
         }
         // Parity with PummelSettlement (normal/draw -> _payout, result==1 -> Frozen / resolveFrozen):
         // a final settle (normal/draw) pays miner rewards and returns the unspent budget to host,
-        // emptying escrowRemaining. An audit-freeze pays NOTHING at settle time: the full rewardBudget
+        // emptying escrowRemaining. An audit-freeze pays NO miner rewards at settle time: player poolPayouts
+        // (refund of stakePerPlayer to each human) are still paid immediately, while the full rewardBudget
         // (escrowRemaining) stays locked and is allocated once by arbitration (openArbitration ->
         // proposeArbitration -> finalizeArbitration), while ev.credits keeps the certificate's reward
         // evidence for audit reference only.
@@ -402,6 +405,7 @@ export class LedgerService extends LedgerArbitrationMixin {
         s.result = ev.result;
         s.settledEpoch = ev.lastEpoch;
         s.settledKey = ev.idempotencyKey;
+        s.settledAtMs = ev.settledAtMs !== undefined && ev.settledAtMs !== null ? Number(ev.settledAtMs) : null;
         s.feesCollected = BigInt(ev.platformFee !== undefined ? ev.platformFee : ev.totalFee);
         this.feesCollectedTotal += s.feesCollected;
         this.settlements.set(ev.idempotencyKey, {
@@ -417,6 +421,7 @@ export class LedgerService extends LedgerArbitrationMixin {
           credits: ev.credits,
           endBlockHash: ev.endBlockHash,
           endBlockPreimage: ev.endBlockPreimage || null,
+          platformFee: amountStr(ev.platformFee !== undefined ? ev.platformFee : ev.totalFee),
           headerCount: ev.headerCount,
           settledAtSeq: ev.seq,
           winnerSeat: s.winnerSeat,
@@ -778,6 +783,23 @@ export class LedgerService extends LedgerArbitrationMixin {
       if (s.meta && s.meta.initialStateRootHex && bytesToHex(isr || new Uint8Array(0)) !== s.meta.initialStateRootHex.toLowerCase()) {
         throw new LedgerError('INITIAL_STATE_ROOT_MISMATCH', 'initialStateRoot does not match session request');
       }
+      const effInitHex = initialStateHex || (s.meta && s.meta.initialStateHex) || null;
+      if (typeof effInitHex !== 'string' || !effInitHex || effInitHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(effInitHex)) {
+        throw new LedgerError('INITIAL_STATE_ROOT_MISMATCH', 'initialStateHex must be non-empty hex bytes');
+      }
+      let decodedInitPs;
+      try {
+        decodedInitPs = deserializePartyState(hexToBytes(effInitHex));
+      } catch (err) {
+        throw new LedgerError('INITIAL_STATE_ROOT_MISMATCH', `initialStateHex is not a valid PartyState: ${err.message}`);
+      }
+      const computedInitRootHex = bytesToHex(partyStateRoot(decodedInitPs)).toLowerCase();
+      const expectedInitRootHex = (isr
+        ? bytesToHex(isr)
+        : (s.meta && s.meta.initialStateRootHex ? s.meta.initialStateRootHex : bytesToHex(s.initialStateRoot || new Uint8Array(32)))).toLowerCase();
+      if (computedInitRootHex !== expectedInitRootHex) {
+        throw new LedgerError('INITIAL_STATE_ROOT_MISMATCH', 'partyStateRoot(initialStateHex) does not match initialStateRoot');
+      }
       const playerPool = s.stakePerPlayer * BigInt(R);
       const totalFee = s.feeCreate + playerPool;
       const debits = normalizedPlayers.map((p) => ({ pubkey: p.pubkey, amount: p.feeAmount }));
@@ -792,7 +814,7 @@ export class LedgerService extends LedgerArbitrationMixin {
         activatedAtMs: activatedMs,
         debits, totalFee: totalFee.toString(), playerPool: playerPool.toString(),
         feesCollectedAmount: s.feeCreate.toString(), seatPubkeys, feeRecordBytesList,
-        initialStateHex: initialStateHex || (s.meta && s.meta.initialStateHex) || null,
+        initialStateHex: effInitHex,
       });
       return { ok: true, ...sessionView(this.sessions.get(sid)) };
     }
@@ -1077,7 +1099,7 @@ export class LedgerService extends LedgerArbitrationMixin {
       feesCollected: BigInt(n.feesCollected), players: JSON.parse(JSON.stringify(n.players)),
       miners: JSON.parse(JSON.stringify(n.miners)), params: JSON.parse(JSON.stringify(n.params)),
       genesisHash: hexToBytes(n.genesisHash), initialStateRoot: hexToBytes(n.initialStateRoot),
-      result: null, settledEpoch: null, settledKey: null, playerViolations: [],
+      result: null, settledEpoch: null, settledKey: null, settledAtMs: null, playerViolations: [],
       createdAtSeq: ev.seq, activatedAtSeq: ev.seq, createdAtMs: n.createdAtMs ?? null, activatedAtMs: n.activatedAtMs ?? null,
       cancelledAtSeq: null, cancelledAtMs: null, cancelReason: null, refunds: [], refundedTotal: 0n, arbitration: null,
       hostRefund: 0n, kind: 'party', funderPubkey: n.funderPubkey || ev.funderPubkey,
@@ -1139,7 +1161,7 @@ export class LedgerService extends LedgerArbitrationMixin {
    * (sessionId, lastEpoch, lastBlockHash). Verifies header chain continuity when headers are
    * provided; requires ≥3 distinct miner signatures, matching rewards_root, fees and escrow.
    */
-  settleSession(sessionId, { endBlock, rewards, headers = [] }) {
+  settleSession(sessionId, { endBlock, rewards, headers = [], nowMs = null }) {
     const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
     const s = this.sessions.get(sid);
     if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
@@ -1152,6 +1174,7 @@ export class LedgerService extends LedgerArbitrationMixin {
       version: decoded.version, sessionId: decoded.sessionId, lastEpoch: decoded.lastEpoch,
       lastBlockHash: decoded.lastBlockHash, rewardsRoot: decoded.rewardsRoot,
       totalFee: decoded.totalFee, result: decoded.result, minerSigs: decoded.minerSigs,
+      outcomeCommit: decoded.outcomeCommit === true, winnerSeat: decoded.winnerSeat,
     });
     if (!bytesEqual(decoded.sessionId, s.sessionId)) throw new LedgerError('SESSION_MISMATCH', 'EndBlock session_id mismatch');
     const lastBlockHashHex = bytesToHex(decoded.lastBlockHash);
@@ -1274,6 +1297,7 @@ export class LedgerService extends LedgerArbitrationMixin {
       totalFee: amountStr(totalFee), totalReward: amountStr(totalReward), credits,
       endBlockHash: incomingHash, endBlockPreimage: bytesToHex(decoded.preimage),
       headerCount: headerList.length,
+      settledAtMs: normalizeNowMs(nowMs),
       poolPayouts, playerPoolPayoutTotal: s.kind === 'party' ? s.playerPool.toString() : '0',
       winnerSeat, platformFee, minerBudgetRefundTo,
     });

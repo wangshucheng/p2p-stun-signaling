@@ -7,8 +7,9 @@
 //               ChainBank (key prebind, signed fees, 4 miner slots, non-empty pid payloads,
 //               confirmed root convergence, NORMAL settlement + payout conservation + ladder
 //               matchId uniqueness + idempotent duplicate settle).
+//   Scenario 2a: reload the host page (2 local miner slots) mid-match, restore miner runtimes/quorum.
 //   Scenario 2: reload the non-host human page mid-match and rejoin the same chain session.
-//   Scenario 3: background a miner tab (document.hidden) for 20s; consensus keeps advancing.
+//   Scenario 3: background a miner tab (document.hidden) for 30s; consensus keeps advancing.
 //   Scenario 4: URL gates: ?chain=0 legacy local, default / local chain-native (2 humans), ?chain=1 demo.
 //   Scenario 5: static subpath deploy (build:site output under /pummel-sub/) local chain Worker smoke.
 //
@@ -27,6 +28,7 @@ import { launchChromeCdp } from './lib/cdp-chrome.mjs';
 import { loadConfig, deepMerge, PROJECT_ROOT } from '../src/server/config.js';
 import { createApp, listen } from '../src/server/http-app.js';
 import { silentLogger } from '../src/server/logger.js';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -48,12 +50,18 @@ function assert(cond, msg) {
 
 function freePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 
@@ -414,10 +422,21 @@ async function debugStats(pg) {
       mode: d.mode, sessionIdHex: d.sessionIdHex, phaseLabel: d.phaseLabel,
       confirmedEpoch: d.confirmedEpoch, confirmedRootHex: d.confirmedRootHex,
       nonEmptyPayloadCounts: d.nonEmptyPayloadCounts, bankSettled: d.bankSettled,
-      localMinerCount: d.localMinerCount, hidden: document.hidden,
+      localMinerCount: d.localMinerCount,
+      localMinerStarted: !!(snap.localMinerStarted || d.localMinerStarted),
+      localMinerRuntimeCount: Number.isInteger(snap.localMinerRuntimeCount)
+        ? snap.localMinerRuntimeCount : (d.localMinerRuntimeCount || 0),
+      hidden: document.hidden,
       minerPhase: snap.minerPhase, view: snap.view,
       anomaly: snap.anomaly, needsSync: snap.needsSync, resultCode: snap.resultCode,
       frozenReason: snap.frozenReason, minerDebug: snap.minerDebug,
+      game: s.state ? {
+        round: s.state.round, phase: s.state.phase, turnPhase: s.state.turn && s.state.turn.phase,
+        currentSeat: s.state.currentSeat, trophies: (s.state.players || []).map((p) => p.trophies),
+        minigameIndex: s.state.minigameIndex,
+      } : null,
+      meshLinks: window.__p2pApp.mesh && window.__p2pApp.mesh.stats ? window.__p2pApp.mesh.stats().links : -1,
+      meshOpen: window.__p2pApp.mesh && window.__p2pApp.mesh.stats ? window.__p2pApp.mesh.stats().open : -1,
       peerId: window.__p2pApp.lobby ? window.__p2pApp.lobby.peerId : null,
       playerId: window.__p2pApp.me ? window.__p2pApp.me.playerId : null,
       chainStatus: s.chainStatus ? { ...s.chainStatus } : null,
@@ -462,9 +481,9 @@ async function runScenario1(ctx) {
   }
   assert(initialAccounts.every((a) => a.balance > 0n), 'all new accounts received a positive welcome balance');
 
-  // 20 trophies keeps the match alive through the 20s hidden-tab window and the mid-match reload
-  // (idle auto-play reaches ~6 trophies in the window) while still finishing well inside timeouts.
-  await startOnlineParty(host, { trophiesToWin: 20, minigameEveryRounds: 1 });
+  // 4 trophies (whitelisted 1..10; server rejects >10 with 400 BAD_SETTINGS rather than silently defaulting)
+  // survives the 20s idle/hidden window (idle turns take 15 epochs each) and finishes quickly with active driver.
+  await startOnlineParty(host, { trophiesToWin: 4, minigameEveryRounds: 1 });
   await waitAllInPlaying(pages, 60000);
   console.log('  ok - all 3 pages entered the chain-native party and confirmed genesis/playing');
 
@@ -509,11 +528,10 @@ async function runScenario1(ctx) {
 
   let driver = null;
   try {
-    // ---------- Scenario 3: background a miner tab for 20s ----------
-    // Run before any driver inputs / guest reload: all 4 miners are freshly active and the match
-    // is still waiting on the first human turn (turnTimeoutMs=30000 > hidden window), so consensus
-    // progress is isolated from game completion and from the reloaded guest's miner slot.
-    console.log('--- Scenario 3: background miner tab (document.hidden) for 20s, consensus keeps advancing ---');
+    // ---------- Scenario 3: background a miner tab for 30s ----------
+    // Run before any driver inputs / guest reload so consensus progress is isolated from active
+    // driver completion and from the reloaded guest's miner slot (Spec §13.2: 30s background tab).
+    console.log('--- Scenario 3: background miner tab (document.hidden) for 30s, consensus keeps advancing ---');
     const blocker = startHiddenBlocker(spec);
     await blocker.waitHidden();
     const hiddenFlag = await spec.eval('({ hidden: document.hidden, visibility: document.visibilityState })');
@@ -521,7 +539,7 @@ async function runScenario1(ctx) {
     const epochStart = (await debugStats(host)).confirmedEpoch;
     const samples = [];
     const t0 = Date.now();
-    while (Date.now() - t0 < 20000) {
+    while (Date.now() - t0 < 30000) {
       await sleep(1000);
       const d = await debugStats(host);
       if (d) samples.push(d.confirmedEpoch);
@@ -535,7 +553,7 @@ async function runScenario1(ctx) {
       }
     }
     assert(epochEnd >= epochStart + 2, `confirmedEpoch kept advancing while 1 miner tab was hidden (${epochStart} -> ${epochEnd}, samples ${samples.join(',')})`);
-    assert(await spec.eval('document.hidden === true'), 'hidden miner tab stayed hidden for the full 20s window');
+    assert(await spec.eval('document.hidden === true'), 'hidden miner tab stayed hidden for the full 30s window');
     await blocker.restore();
     await waitFor(async () => {
       const ds = await debugStats(spec);
@@ -543,6 +561,38 @@ async function runScenario1(ctx) {
       return !!(ds && dh && ds.confirmedEpoch >= dh.confirmedEpoch - 1);
     }, { timeout: 30000, interval: 300, label: 'restored miner tab catches up to chain height' });
     assert(true, 'restored miner tab caught up to the chain tip and rejoined');
+
+    // ---------- Scenario 2a: reload the HOST page (owns 2 miner slots incl. fallback) ----------
+    // Host owns 2 of 4 miners, so remaining pages hold only 2 miners (< quorum 3): chain can only
+    // resume if the reloaded host recovers the exact genesis miner keys from this tab's sessionStorage
+    // and restarts its local miner runtimes. No driver is running yet, and trophiesToWin=4 keeps
+    // the match far from finishing on its own during the reload window.
+    console.log('--- Scenario 2a: reload host page (multi-miner slots) and restore BFT quorum + runtime miners ---');
+    const beforeHostReloadHost = await debugStats(host);
+    const beforeHostReloadGuest = await debugStats(guest);
+    const hostSlotCount = beforeHostReloadHost.localMinerCount;
+    assert(hostSlotCount === 2, `host owns 2 miner slots before reload (got ${hostSlotCount})`);
+    await host.reload();
+    await muteAudio(host);
+    await host.waitFor(`(() => {
+      const s = window.__p2pApp.session;
+      return !!(s && s.isChainNative === true && s.sessionIdHex === ${JSON.stringify(sid)} && s.mode === 'host');
+    })()`, 'host reload auto-resumes same chain session as host', 45000);
+    await captureSettlePayload(host);
+    await waitFor(async () => {
+      const dh = await debugStats(host);
+      return !!(dh && dh.localMinerCount === hostSlotCount && dh.localMinerStarted === true
+        && dh.localMinerRuntimeCount === hostSlotCount);
+    }, { timeout: 30000, interval: 300, label: 'reloaded host restarts all its local miner runtimes with genesis-matching keys' });
+    assert(true, 'reloaded host restarted its 2 local miner runtimes (pubkeys match genesis)');
+    await waitFor(async () => {
+      const ds = await Promise.all(pages.map((pg) => debugStats(pg)));
+      if (!ds.every((d) => d && d.confirmedEpoch >= beforeHostReloadGuest.confirmedEpoch + 2 && !d.anomaly)) return false;
+      return ds.every((d) => d.confirmedRootHex && d.confirmedRootHex === ds[0].confirmedRootHex);
+    }, { timeout: 45000, interval: 300, label: 'chain resumes and converges on all 3 pages after host miner recovery' });
+    const afterHostReload = await debugStats(host);
+    assert(afterHostReload.confirmedEpoch >= beforeHostReloadGuest.confirmedEpoch + 2 && !afterHostReload.anomaly,
+      `chain progressed past pre-reload tip after host recovery (${beforeHostReloadGuest.confirmedEpoch} -> ${afterHostReload.confirmedEpoch})`);
 
     driver = startDriver([host, guest], { intervalMs: 240, label: 's1' });
     await waitFor(async () => {
@@ -611,6 +661,12 @@ async function runScenario1(ctx) {
       return false;
     }, { timeout: 45000, interval: 120, label: '3 pages converge on same confirmedEpoch + confirmedRootHex' });
     assert(converged && /^[0-9a-f]{64}$/.test(converged.confirmedRootHex), `3 pages agree on confirmedEpoch=${converged.confirmedEpoch} root=${converged.confirmedRootHex.slice(0, 12)}…`);
+    const hostHudTitle = await host.eval(`(() => {
+      const el = document.getElementById('chain-native-hud');
+      return el ? (el.getAttribute('title') || '') : '';
+    })()`);
+    assert(hostHudTitle.includes('同机故障域') && hostHudTitle.includes('补位'),
+      `host chain HUD exposes fault-domain tooltip (got "${hostHudTitle}")`);
 
     // Canvas sanity: at least one board/minigame canvas has non-empty pixels drawn.
     const canvasInk = await Promise.all(pages.map((pg) => pg.eval(`(() => {
@@ -644,6 +700,17 @@ async function runScenario1(ctx) {
       return true;
     }, { timeout: 20000, interval: 300, label: 'all 3 pages observe bankSettled' });
     assert(true, 'all 3 pages observed settlement (bankSettled === true)');
+    await waitFor(async () => {
+      for (const pg of pages) {
+        const ok = await pg.eval(`(() => {
+          const el = document.getElementById('chain-settlement-card');
+          return !!(el && !el.classList.contains('hidden') && el.textContent.includes('ChainBank') && el.textContent.includes('天梯'));
+        })()`);
+        if (!ok) return false;
+      }
+      return true;
+    }, { timeout: 15000, interval: 250, label: 'ChainBank settlement detail card visible with ladder info on all 3 pages' });
+    assert(true, 'ChainBank settlement detail card rendered on all 3 pages (human payouts, miner rewards, fee, ladder, balance)');
 
     const settled = await sessionJson(base, sid);
     const st = settled.session || {};
