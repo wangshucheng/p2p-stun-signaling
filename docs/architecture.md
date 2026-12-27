@@ -81,7 +81,7 @@
 - **发送策略**：`sendTo(peerId, data, { forceRelay })` 默认优先 DataChannel（`readyState === 'open'`），否则退回 `api.signal({type:'relay', to, data})`；`forceRelay: true` 强制走信令中继（用于刷新后补齐 `sync`，避免 DataChannel 刚打开时的首包竞态）；`sendBroadcast` 由 `planBroadcast()` 决定路径：全员 DataChannel 打开则直发；**全员都需中继时只发一条无 `to` 的广播 relay**（服务端按房间扇出，信令请求数与人数解耦）；仅部分成员需中继则只对这些成员定向 relay（避免广播重复投递给已走 DC 的成员）。访客的 `sendBroadcast` 仍只发给房主。中继发送遇 `429` 按 `Retry-After` 重试一次；`_loop` 轮询遇 `429` 同样按 `Retry-After` 退避（游标保证不丢消息）。
 - **强制纯中继模式**：`new PartyMesh({..., forceRelay:true})`（由 `?relay=1` 或 `window.__P2P_FORCE_RELAY__` 触发）跳过所有 offer/answer 建连与 DataChannel 发送，`sendTo` 一律走信令 relay；`stats()` 暴露 `{forceRelay, links, open, relayTx, relayRx}` 统计，用于调试无 TURN/对称 NAT 降级路径与 E2E 断言。
 - **启动即建连**：`start()` 在长轮询启动后立即调用 `_applyTopology`，访客第一时间向房主发 offer（不必等待下一次 `peers` 事件），刷新重连的 DataChannel 建立时间从数秒降到数百毫秒级。房主端启动时若已有其他成员，会广播 `{type:'reset'}` 通知访客丢弃旧连接；访客收到房主的 `reset` 后立刻 `_dropLink` 并重新 `_offerToHost()`（旧标签页刷新后原 RTCPeerConnection 已不存在，靠这一握手完成重协商）。
-- **ICE**：首个连接建立前请求 `/api/ice`（带令牌），拿到 STUN + 可能存在的临时 TURN 凭证；失败时仍可用空配置 + relay 兜底。
+- **ICE**：首个连接建立前请求 `/api/ice`（带令牌），拿到 STUN + 可能存在的临时 TURN 凭证；失败时仍可用空配置 + relay 兜底。候选采集、探测超时与中继回退的流程见 [docs/nat-traversal-flow.md](nat-traversal-flow.md)（已实现 P0/P1：尝试 deadline、不抢占、NAT 指纹、`iceTransportPolicy:'relay'` 升级、慢退避、凭证刷新与 `/api/ice.pathPolicy`）。
 - **生命周期**：`peers`/`host-changed`/`kicked`/`fatal` 事件驱动大厅与对局状态；`stop()` 中断长轮询并关闭所有连接；`pagehide` 时用 `sendBeacon(text/plain)` 通知 `/api/leave`（可恢复的访客刷新除外，由服务端 45s 超时兜底清理关闭的标签）。
 
 ## 4. 会话模型

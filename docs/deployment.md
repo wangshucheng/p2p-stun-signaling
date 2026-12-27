@@ -43,6 +43,8 @@
 | `P2P_TURN_SECRET` | 空 | coturn `static-auth-secret`，设置后签发**临时凭证** |
 | `P2P_TURN_USERNAME` / `P2P_TURN_CREDENTIAL` | 空 | 未设置 `P2P_TURN_SECRET` 时的静态凭证 |
 | `P2P_TURN_TTL_SEC` | `3600` | 临时凭证 TTL（60–86400） |
+| `P2P_ICE_PATH_POLICY` | 见 `config/default.json` | JSON 对象，覆盖 `ice.pathPolicy`（候选/探测超时/中继升级/慢重试阈值），经 `GET /api/ice` 下发 |
+| `P2P_PATH_METRICS` | `false` | `1`/`true` 开启聚合 NAT 路径指标 `POST /api/metrics/path`（默认关闭，返回 `503 PATH_METRICS_DISABLED`；需鉴权 + 每 peer 限流 `pathMetrics` 桶，仅存固定枚举计数） |
 | `P2P_RATE_LIMIT` | `true` | `0`/`false` 关闭（仅测试） |
 | `P2P_MAX_PEERS` | `8` | 房间人数上限（2–8） |
 | `P2P_MAX_ROOMS` | `500` | 房间总数上限 |
@@ -93,8 +95,9 @@ curl -s http://127.0.0.1:8000/api/health
 1. 安装：`sudo apt-get install -y coturn`，`/etc/default/coturn` 中 `TURNSTILE_ENABLED=1`（或直接跑 `turnserver -c`）。
 2. 参考 `deploy/coturn/turnserver.conf.example` 配置：`listening-port=3478`、`min-port/max-port`、`use-auth-secret`、`static-auth-secret`（与 `P2P_TURN_SECRET` 完全一致）、`realm`。
 3. 云服务器安全组/防火墙放行 `3478/udp`、`3478/tcp` 以及中继端口段（例如 `49160-49200` udp）。
-4. 信令服务器设置 `P2P_TURN_URLS="turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp"`、`P2P_TURN_SECRET=...`。
-5. 验证：`GET /api/ice` 返回 `hasTurn:true`，`iceServers` 中出现带 `username: "<到期时间戳>:<playerId>"` 的 turn 项；可用 https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/ 填入该临时凭证测试 relay 候选。
+4. 信令服务器设置 `P2P_TURN_URLS="turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp"`、`P2P_TURN_SECRET=...`。若希望覆盖“UDP 被完全封禁”的企业/校园网络，同时提供 `turns:turn.example.com:5349?transport=tcp` 并放行 `5349/tcp`，并参考完整 TCP+TLS 示例 **`deploy/coturn/turnserver-tls.conf.example`**（含 `tls-listening-port`、`cert`/`pkey`、TLS 版本与套件、`P2P_TURN_URLS` 写法与放行端口清单；简单场景也可在 `turnserver.conf.example` 中取消 TLS 段注释）。
+5. 验证：`GET /api/ice` 返回 `hasTurn:true` 与 `pathPolicy`，`iceServers` 中出现带 `username: "<到期时间戳>:<playerId>"` 的 turn 项；可用 https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/ 填入该临时凭证测试 relay 候选。自动化验收用 `npm run e2e:turn`（默认 Docker 自启临时 `coturn/coturn:4.6-alpine` 容器，`--transport=udp|tcp|both` 覆盖 UDP/TCP 中继；也可 `--turn-urls=... --turn-secret=...` 或 `P2P_TURN_E2E_URL`/`P2P_TURN_E2E_SECRET` 指向已部署 TURN；无 Chrome/Docker 且无外部 TURN 时 SKIP）；手工联调可在 URL 加 `?icepolicy=relay` 强制 guest 尝试 TURN 中继（路径状态、升级次数与 TURN 字节抽样见 `mesh.stats()`）。
+6. 可选调参：`config/default.json` 的 `ice.pathPolicy` 或环境变量 `P2P_ICE_PATH_POLICY`（JSON 对象）可覆写 `gatherBudgetMs/directProbeMs/turnProbeMs/restartProbeMs/reprobeBaseMs/reprobeMaxMs/relayOnlyAfterFailures/minStableOpenMs/credentialRefreshMarginMs`，经 `/api/ice` 下发给客户端；详见 [nat-traversal-flow.md](nat-traversal-flow.md)。
 
 > 没有 TURN 时，房主与访客若处于对称 NAT 会无法建立 DataChannel，应用会自动回退到信令中继（功能可用但延迟更高）。
 
@@ -161,12 +164,13 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 712 项自动化测试 / 79 个测试文件（链相关 496 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
+npm test                      # 724 项自动化测试 / 80 个测试文件（链相关 496 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
 npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；含房主离开→访客接管对局、房主刷新恢复、回放导入查看与非法回放拒绝）
 npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
+npm run e2e:turn              # 可选：真实 coturn + 双无头浏览器 TURN 中继 E2E（默认 Docker 自启临时 coturn 容器，覆盖 UDP/TCP；或 P2P_TURN_E2E_URL 指向外部 TURN；无 Chrome/Docker 且无外部 TURN 时 SKIP）
 npm run e2e:motion            # 可选：FX 预算门禁（默认页 full 且有无限动画、?fx=off 归零且不启动 aura、?chain=1 默认 low、?fx=full 覆盖生效）
 npm run screens:fx            # 可选：采集 fx=full 视觉验收截图到 docs/screenshots/（真实 server + 双无头页面走建房→加入→聊天→开局→掷骰→移动端；文档见 docs/screenshots/README.md）
 npm run e2e:postgres          # 可选：真实 PostgreSQL 16 端到端验证（Docker 自动拉起临时 postgres:16-alpine + 测试证书 TLS，或设置 P2P_PG_E2E_HOST/PORT/USER/PASSWORD/DATABASE 指向外部实例并跳过 Docker TLS 段；无 Docker/外部配置时 SKIP；覆盖 SCRAM/事务/错误/重试/超时/真实 TLSv1.3/连接池/存储并发迁移 advisory lock/快照/3 进程集群/代理/线性一致读/停 follower 后 InstallSnapshot/重启/备份恢复）；CI 中由每日 18:30 UTC `schedule` 自动触发（定时事件仅运行 `postgres-e2e`）或 workflow_dispatch 勾选 run_postgres_e2e 触发可选 postgres-e2e job（Docker 模式）

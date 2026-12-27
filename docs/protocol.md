@@ -28,7 +28,8 @@
 | `GET /api/poll?since=&wait=` | ip + poll（按 peer） | Bearer | `200 {ok, messages, peers, hostPeerId, seq, truncated}` |
 | `POST /api/signal` | ip + signal（按 peer） | Bearer + `{type, to?, data?}` | `200 {ok, seq, broadcast}` |
 | `POST /api/leave` | ip（按 peer） | Bearer 或 body `{token}`（text/plain 允许） | `200 {ok}` |
-| `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec}` |
+| `GET /api/ice` | ip + ice（按 peer） | Bearer | `200 {ok, iceServers, stunUrls, turnUrls, hasTurn, ttlSec, pathPolicy}`（`pathPolicy` 为候选采集/探测超时/中继升级/慢重试阈值，旧客户端可忽略；见 [nat-traversal-flow.md](nat-traversal-flow.md)） |
+| `POST /api/metrics/path` | ip + pathMetrics（按 peer；关闭时按 IP 仅过 ip 桶） | Bearer + `{event:{state, from?, to?, reason?, attemptMode?, natMapping?, at?}}` 或 `{events:[1..32]}` | 默认关闭（`metrics.path.enabled=false`）→ `503 PATH_METRICS_DISABLED`；未鉴权 `401`；限流 `429 RATE_LIMITED` + `Retry-After`；非法事件/空数组/超过 32 条 → `400 BAD_METRIC`（整批拒绝）；`200 {ok, accepted, totals}`（`totals` 为固定枚举聚合计数：`byState/byNatMapping/byAttemptMode/byTransition/byReason`，不返回 peer/room/IP） |
 | `GET /api/session` | ip（按 peer） | Bearer | `200 {ok, room, peerId, role, peers, hostPeerId, seq, expiresIn}`（校验令牌并恢复会话；见下） |
 | `GET /api/ladder?limit=` | ip（按 IP） | — | `200 {ok, players: LadderRow[], total, totalMatches, rules}`（公开；`limit` 缺省 `ladder.defaultLimit`，上限 `ladder.leaderboardLimit`；`players` 按 `points` 降序 → `wins` 降序 → `playerId` 升序，含 `rank`(1 起)/`playerId`/`name`/`points`/`wins`/`games`/`streak`/`bestStreak`/`tier`；`rules` 为 `{minPlayers, maxPlayers, winBase, winPerOpponent, lossPenalty, dailyPointCap, tiers[], text}`，`dailyPointCap` 取服务端 `ladder.dailyPointCap`） |
 | `GET /api/ladder/player/:playerId` | ip（按 IP） | — | `200 {ok, player}`（公开；`player: {playerId, name, ranked, points, wins, games, streak, bestStreak, rank, tier}`，未知玩家返回零值卡片 `ranked:false, rank:null, tier:青铜`；`playerId` 非法格式 404） |
@@ -46,7 +47,7 @@
 - `name` 清洗控制字符、`<>`、`#`/`＃` 与不可见格式字符后按 `limits.nameMaxLen` 截断（去掉 `#` 使未注册旧式玩家无法伪造服务端签发的 `昵称#四位数字` 形态）。
 - 请求体超过 `limits.maxBodyBytes` → `413 BODY_TOO_LARGE`；`Content-Type` 非 `application/json` → `415 UNSUPPORTED_MEDIA_TYPE`；非 JSON 对象 → `400 BAD_REQUEST`。
 - `POST /api/signal` 的 `data` 按 **UTF-8 字节**检查类型上限：`relay` 为 `limits.maxRelayBytes`（默认 32768），其余类型为 `limits.maxSignalBytes`（默认 16384）；超限 `413 DATA_TOO_LARGE`。
-- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶（`/api/identity*` 额外消耗独立的 `identity` 桶：默认容量 20、0.08 次/秒补充，防止单 IP 刷爆身份容量或把全量写盘拖成 DoS）；通过鉴权的 poll/signal/ice/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶）。**IP 归一化**：限流键与封禁 `ip:` 键均经 `normalizeIpKey`——IPv4-mapped IPv6（`::ffff:a.b.c.d`）折回 IPv4，IPv6 聚合到其 `/64` 前缀（同一前缀内轮换地址不会得到新桶），并去掉 `%zone` 与方括号。
+- 超限流 → `429 RATE_LIMITED` + 响应头 `Retry-After`（秒，向上取整）。限流键：未鉴权路由（`/api/health`、`/api/config`、房间列表/详情、建/加房、`/api/ladder` 与 `/api/ladder/player/:id`、三个 `/api/identity*` 接口）与非法/缺失令牌的请求按**客户端 IP** 计桶（`/api/identity*` 额外消耗独立的 `identity` 桶：默认容量 20、0.08 次/秒补充，防止单 IP 刷爆身份容量或把全量写盘拖成 DoS）；通过鉴权的 poll/signal/ice/metrics path/checkpoint/ladder report/leave/kick/patch/session 请求按 **`peer:<peerId>`** 独立计桶（同一 NAT 出口的多个成员互不影响；有效流量不再消耗共享 IP 桶；`POST /api/metrics/path` 开启时另耗每 peer 独立的 `pathMetrics` 桶：默认容量 120、1 次/秒补充）。**IP 归一化**：限流键与封禁 `ip:` 键均经 `normalizeIpKey`——IPv4-mapped IPv6（`::ffff:a.b.c.d`）折回 IPv4，IPv6 聚合到其 `/64` 前缀（同一前缀内轮换地址不会得到新桶），并去掉 `%zone` 与方括号。
 
 **RoomSummary**：`{id, name, phase, peers, spectators, totalPeers, maxPeers, maxSpectators, full, spectatorFull, hasPassword, createdAt, updatedAt}`（`peers` 为已占玩家座位数，`spectators` 为观战人数，均不含令牌、密码/盐/哈希、封禁表、peer IP、检查点）。
 
@@ -189,7 +190,18 @@ createSim({ players: [{id, isBot}], seed }) -> {
   "stunUrls": ["..."],
   "turnUrls": ["turn:turn.example.com:3478?transport=udp"],
   "hasTurn": true,
-  "ttlSec": 3600
+  "ttlSec": 3600,
+  "pathPolicy": {
+    "gatherBudgetMs": 3000,
+    "directProbeMs": 6000,
+    "turnProbeMs": 5000,
+    "restartProbeMs": 8000,
+    "reprobeBaseMs": 30000,
+    "reprobeMaxMs": 300000,
+    "relayOnlyAfterFailures": 2,
+    "minStableOpenMs": 2000,
+    "credentialRefreshMarginMs": 600000
+  }
 }
 ```
 ---

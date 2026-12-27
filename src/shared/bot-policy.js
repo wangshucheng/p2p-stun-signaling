@@ -20,7 +20,7 @@ const SHOP_CLOSE_ARG = 255;
  * Heuristic board bot (mirrors the online-session heuristic):
  *  - shop: 75% chance to buy one affordable item if the hand has room, then always close shop
  *  - roll: 55% chance to use a random held item (random other seat for target:'other'), then roll
- * @param {any} coreState plain GameCore.state object (read-only)
+ * @param {{ phase?: string, players?: Array<{ items?: string[], coins?: number }>, currentSeat?: number, turn?: { phase?: string, itemUsed?: boolean } | null }} coreState plain GameCore.state object (read-only)
  * @param {{ next(): number, int(min: number, max: number): number }} rng
  * @returns {BoardBotOp[]}
  */

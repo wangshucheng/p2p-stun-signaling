@@ -11,7 +11,19 @@ test('loadConfig loads and validates defaults', () => {
   assert.equal(cfg.server.port, 8000);
   assert.equal(cfg.limits.maxPeersPerRoom, 8);
   assert.ok(Array.isArray(cfg.ice.stunUrls) && cfg.ice.stunUrls.length > 0);
+  assert.equal(cfg.ice.pathPolicy.gatherBudgetMs, 3000);
+  assert.equal(cfg.ice.pathPolicy.directProbeMs, 6000);
+  assert.equal(cfg.ice.pathPolicy.turnProbeMs, 5000);
+  assert.equal(cfg.ice.pathPolicy.restartProbeMs, 8000);
+  assert.equal(cfg.ice.pathPolicy.reprobeBaseMs, 30000);
+  assert.equal(cfg.ice.pathPolicy.reprobeMaxMs, 300000);
+  assert.equal(cfg.ice.pathPolicy.relayOnlyAfterFailures, 2);
+  assert.equal(cfg.ice.pathPolicy.minStableOpenMs, 2000);
+  assert.equal(cfg.ice.pathPolicy.credentialRefreshMarginMs, 600000);
   assert.equal(cfg.rateLimit.enabled, true);
+  assert.equal(cfg.metrics.path.enabled, false);
+  assert.equal(cfg.rateLimit.pathMetrics.capacity, 120);
+  assert.equal(cfg.rateLimit.pathMetrics.refillPerSec, 1);
   assert.deepEqual(cfg.server.cors.allowedOrigins, ['https://wangshucheng.github.io', 'https://7yhxzikn4xk53.space.mcode.cn']);
 });
 
@@ -29,6 +41,8 @@ test('env overrides apply for ports, secrets, lists, TURN', () => {
     P2P_TURN_URLS: 'turn:relay.example:3478?transport=udp',
     P2P_TURN_SECRET: 'turn-secret-123',
     P2P_TURN_TTL_SEC: '600',
+    P2P_ICE_PATH_POLICY: JSON.stringify({ directProbeMs: 7000, relayOnlyAfterFailures: 3 }),
+    P2P_PATH_METRICS: 'true',
     P2P_CORS_ORIGINS: 'https://a.example,https://b.example',
     P2P_RATE_LIMIT: 'false',
     P2P_MAX_PEERS: '4',
@@ -39,6 +53,9 @@ test('env overrides apply for ports, secrets, lists, TURN', () => {
   assert.deepEqual(cfg.ice.turn.urls, ['turn:relay.example:3478?transport=udp']);
   assert.equal(cfg.ice.turn.secret, 'turn-secret-123');
   assert.equal(cfg.ice.turn.ttlSec, 600);
+  assert.equal(cfg.ice.pathPolicy.directProbeMs, 7000);
+  assert.equal(cfg.ice.pathPolicy.relayOnlyAfterFailures, 3);
+  assert.equal(cfg.ice.pathPolicy.gatherBudgetMs, 3000, 'unspecified pathPolicy keys keep defaults');
   assert.deepEqual(cfg.server.cors.allowedOrigins, [
     'https://wangshucheng.github.io',
     'https://7yhxzikn4xk53.space.mcode.cn',
@@ -46,6 +63,7 @@ test('env overrides apply for ports, secrets, lists, TURN', () => {
     'https://b.example',
   ]);
   assert.equal(cfg.rateLimit.enabled, false);
+  assert.equal(cfg.metrics.path.enabled, true);
   assert.equal(cfg.limits.maxPeersPerRoom, 4);
 });
 
@@ -87,6 +105,17 @@ test('validateConfig rejects invalid values', () => {
   const cfg2 = loadConfig({ env: {}, cwd: PROJECT_ROOT });
   cfg2.rateLimit.join.capacity = 0;
   assert.throws(() => validateConfig(cfg2), /rateLimit\.join\.capacity/);
+  const cfg3 = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg3.ice.pathPolicy.reprobeMaxMs = 1000;
+  assert.throws(() => validateConfig(cfg3), /ice\.pathPolicy\.reprobeMaxMs/);
+  const cfg4 = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg4.ice.pathPolicy.relayOnlyAfterFailures = 0;
+  assert.throws(() => validateConfig(cfg4), /ice\.pathPolicy\.relayOnlyAfterFailures/);
+  assert.throws(() => loadConfig({ env: { P2P_ICE_PATH_POLICY: 'not-json' }, cwd: PROJECT_ROOT }), /P2P_ICE_PATH_POLICY/);
+  assert.throws(() => loadConfig({ env: { P2P_ICE_PATH_POLICY: '[]' }, cwd: PROJECT_ROOT }), /P2P_ICE_PATH_POLICY/);
+  const cfg5 = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  cfg5.metrics.path.enabled = 'yes';
+  assert.throws(() => validateConfig(cfg5), /metrics\.path\.enabled/);
 });
 test('test-summary report builder and freshness gate accept fresh all-green report and reject stale/failed/mismatched ones', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-test-report-'));

@@ -253,6 +253,10 @@ test('password rooms, ICE with ephemeral TURN, CORS, body limits, static safety'
   assert.equal(r.status, 200);
   assert.equal(r.data.hasTurn, true);
   assert.equal(r.data.iceServers.length, 2);
+  assert.equal(r.data.pathPolicy.directProbeMs, 6000);
+  assert.equal(r.data.pathPolicy.turnProbeMs, 5000);
+  assert.equal(r.data.pathPolicy.reprobeBaseMs, 30000);
+  assert.equal(r.data.pathPolicy.relayOnlyAfterFailures, 2);
   const turnEntry = r.data.iceServers[1];
   assert.equal(turnEntry.urls[0], 'turn:relay.example:3478');
   assert.match(turnEntry.username, /^\d+:player_host_21$/);

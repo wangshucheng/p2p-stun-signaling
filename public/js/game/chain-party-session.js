@@ -11,17 +11,11 @@
  * `/shared/...` and `/chain/...` specifiers (rewritten by build-site).
  */
 import { appendReplayFrame, REPLAY_MAX_FRAMES } from '/shared/replay.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { partyInputMask } from '/chain/party-input.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { keyPairFromSeed } from '/chain/keys-pure.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { blake3 } from '/chain/blake3.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { utf8, bytesToHex, hexToBytes, concatBytes } from '/chain/bytes.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { decodeBlockHeader } from '/chain/protocol.js';
-// @ts-ignore -- browser-safe chain modules are not part of the frontend tsc program
 import { makeEndpointKey, isChainEnvelope } from '/chain/party-router.js';
 import { ITEM_ORDER } from '/shared/items.js';
 import { chainPartyDefaultEnabled } from './chain-party-gate.js';

@@ -12,10 +12,12 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": [],
     "baseUrl": ".",
+    "rootDirs": ["public", "types"],
     "paths": {
-      "/shared/*": ["./src/shared/*"]
+      "/shared/*": ["./src/shared/*"],
+      "/chain/*.js": ["./types/chain/*.d.ts"]
     }
   },
-  "include": ["public/js/**/*.js", "public/js/**/*.d.ts", "src/shared/**/*.js"],
+  "include": ["public/js/**/*.js", "public/js/**/*.d.ts", "src/shared/**/*.js", "types/**/*.d.ts", "types/**/*.ts"],
   "exclude": ["node_modules", "deploy-site"]
 }

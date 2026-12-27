@@ -136,3 +136,53 @@ test('build-site emits exactly the allowlisted chain modules, rewritten and Node
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
+test('typecheck contract (Spec §13.3): zero @ts-ignore in public/, Worker relative chain import, typed /chain declarations', () => {
+  const jsFiles = walkJs(PUBLIC_DIR).filter((f) => f.endsWith('.js'));
+  for (const f of jsFiles) {
+    const src = fs.readFileSync(f, 'utf8');
+    assert.ok(!src.includes('@ts-ignore') && !src.includes('@ts-nocheck'), `${path.relative(ROOT, f)} must not use @ts-ignore/@ts-nocheck`);
+  }
+
+  const workerEntry = fs.readFileSync(path.join(PUBLIC_DIR, 'js', 'chain-party-worker.js'), 'utf8');
+  assert.match(workerEntry, /import\s*\{\s*PartyWorkerHost\s*\}\s*from\s*'\.\.\/chain\/party-worker-core\.js'/,
+    "Worker entry uses Spec §8.1 relative import '../chain/party-worker-core.js'");
+
+  // Relative browser chain imports must also point into the published allowlist.
+  for (const f of jsFiles) {
+    const src = fs.readFileSync(f, 'utf8');
+    for (const m of src.matchAll(/['"]\.\.?\/(?:[^'"]*\/)?chain\/([a-z0-9-]+\.js)['"]/g)) {
+      assert.ok(ALLOW.has(m[1]), `${path.relative(ROOT, f)} relative chain import ${m[1]} must be in BROWSER_CHAIN_FILES`);
+    }
+  }
+
+  for (const rel of ['src/shared/bot-policy.js', 'src/chain/party-engine.js']) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(!src.includes('@param {any}') && !src.includes('@typedef {any}'), `${rel} must not use @param {any} / @typedef {any}`);
+  }
+
+  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'jsconfig.json'), 'utf8'));
+  const co = cfg.compilerOptions || {};
+  assert.deepEqual((co.paths || {})['/chain/*.js'], ['./types/chain/*.d.ts'], 'jsconfig paths maps /chain/*.js to typed .d.ts declarations');
+  assert.ok(Array.isArray(co.rootDirs) && co.rootDirs.includes('public') && co.rootDirs.includes('types'), 'jsconfig rootDirs merges public and types');
+
+  const typesDir = path.join(ROOT, 'types', 'chain');
+  const dtsFiles = fs.readdirSync(typesDir).filter((f) => f.endsWith('.d.ts'));
+  assert.ok(dtsFiles.length >= 8, 'typed declaration files exist for browser /chain modules');
+  for (const f of dtsFiles) {
+    const src = fs.readFileSync(path.join(typesDir, f), 'utf8');
+    assert.ok(!/\bany\b/.test(src), `types/chain/${f} must not use any in public declarations`);
+  }
+
+  // jsconfig resolves /chain/*.js imports in public to existing .d.ts declarations for each specifier.
+  const chainSpecifiers = new Set();
+  for (const f of jsFiles) {
+    for (const spec of specifiersOf(f)) {
+      if (spec.startsWith('/chain/') && spec.endsWith('.js')) chainSpecifiers.add(spec.slice('/chain/'.length));
+    }
+  }
+  assert.ok(chainSpecifiers.size > 0);
+  for (const name of chainSpecifiers) {
+    const dts = path.join(typesDir, name.replace(/\.js$/, '.d.ts'));
+    assert.ok(fs.existsSync(dts), `declaration file exists for /chain/${name} (${path.relative(ROOT, dts)})`);
+  }
+});

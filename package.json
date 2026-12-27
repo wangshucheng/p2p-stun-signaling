@@ -26,6 +26,7 @@
     "e2e:evm:presigned": "node scripts/e2e-evm-presigned.mjs",
     "e2e:postgres": "node scripts/e2e-postgres.mjs",
     "e2e:multi": "node scripts/e2e-multi.mjs",
+    "e2e:turn": "node scripts/e2e-turn.mjs",
     "e2e:motion": "node scripts/e2e-motion.mjs",
     "e2e:chain-ticker": "node scripts/e2e-chain-ticker.mjs",
     "screens:fx": "node scripts/capture-screens.mjs",

@@ -84,6 +84,14 @@ class App {
     let forceRelay = !!window.__P2P_FORCE_RELAY__;
     try { forceRelay = forceRelay || new URLSearchParams(location.search).get('relay') === '1'; } catch { /* ignore */ }
     this.forceRelay = forceRelay;
+    // ?icepolicy=relay (debug, requires TURN configured on the server) forces every guest
+    // attempt to use iceTransportPolicy:'relay' to exercise the TURN path end-to-end.
+    let forceIcePolicy = window.__P2P_FORCE_ICE_POLICY__ || null;
+    try {
+      if (new URLSearchParams(location.search).get('icepolicy') === 'relay') forceIcePolicy = 'relay';
+    } catch { /* ignore */ }
+    if (forceIcePolicy !== 'relay') forceIcePolicy = null;
+    this.forceIcePolicy = forceIcePolicy;
     // ?chain=1 opts into the browser chain-miner demo: a RoomChainSession instantiates
     // MinerRuntime in the live room (4+ online peers, dev-only deterministic genesis).
     let chainMode = !!window.__P2P_CHAIN_MODE__;
@@ -302,7 +310,6 @@ class App {
       .then(async () => {
         const [mod, keys] = await Promise.all([
           import('./game/chain-party-session.js'),
-          // @ts-ignore -- browser-safe chain module resolved at runtime
           import('/chain/keys-pure.js'),
         ]);
         const seed = mod.deriveChainSeedFromSecret(me.secret);
@@ -380,7 +387,6 @@ class App {
     if (!this.chainMode || !this.mesh || !this.lobby) return;
     const mesh = this.mesh;
     const lobby = this.lobby;
-    // @ts-ignore -- `/chain/*` comes from the browser-safe src/chain allowlist at runtime (outside jsconfig's TS graph).
     import('/chain/room-chain.js').then(({ RoomChainSession }) => {
       if (token !== this._chainToken || this.mesh !== mesh || this.lobby !== lobby) return;
       try {
@@ -759,6 +765,7 @@ class App {
       hostPeerId: data.hostPeerId,
       peers: data.peers || [],
       forceRelay: this.forceRelay,
+      forceIcePolicy: this.forceIcePolicy,
       onEvent: (type, payload) => this._onMeshEvent(type, payload),
     });
     this.mesh.setSeq(data.seq);
@@ -868,9 +875,30 @@ class App {
     return session;
   }
 
+  /** Aggregate-only NAT path telemetry; opt-in server-side (see docs/nat-traversal-flow.md §7). */
+  _reportPathMetric(ev) {
+    if (!this.caps || !this.caps.pathMetricsEnabled || !ev || typeof ev !== 'object' || !ev.state) return;
+    const now = Date.now();
+    if (this._lastPathMetricAt && now - this._lastPathMetricAt < 1000) return;
+    this._lastPathMetricAt = now;
+    this.api.reportPathMetric({
+      state: ev.state,
+      from: ev.from,
+      to: ev.to,
+      reason: ev.reason,
+      attemptMode: ev.attemptMode,
+      natMapping: ev.natMapping,
+      at: ev.at,
+    }).catch(() => {});
+  }
+
   _onMeshEvent(type, payload) {
     if (type === 'chain-bank') {
       this._handleChainBankNotice(payload);
+      return;
+    }
+    if (type === 'path') {
+      this._reportPathMetric(payload);
       return;
     }
     if (type === 'link') {
