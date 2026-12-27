@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import { bytesToHex, hexToBytes } from '../src/chain/bytes.js';
 import { blake3 } from '../src/chain/blake3.js';
 import { signBytes } from '../src/chain/keys.js';
@@ -8,6 +7,7 @@ import { signFeeRecord, encodeGenesisPreimage } from '../src/chain/protocol.js';
 import { createPartyEngine, serializePartyState, deserializePartyState, partyStateRoot } from '../src/chain/party-engine.js';
 import { totalLedgerValueV4 } from './chain-ledger-party-helpers.mjs';
 import { assembleGenesisFields } from '../src/server/chain-bank.js';
+import { mockDeterministicRandom } from './chain-bank-helpers.mjs';
 import {
   makeTmpDir, makeClock, makeIdentities, makeBank, makeLadder, minerKeys, chainKeyPair, buildPartyChain,
 } from './chain-bank-helpers.mjs';
@@ -74,23 +74,6 @@ function setupSession(t, { humanCount = 3, botCount = 1, settings = { boardId: '
 }
 
 function R0(feePlan) { return feePlan.length; }
-
-// Pin server-generated sessionId/genesisSeed/nonces for tests that assert a specific game outcome,
-// avoiding crypto.randomBytes-driven seed flakes (t.mock restores randomBytes after the test).
-function mockDeterministicRandom(t, label) {
-  let counter = 0;
-  t.mock.method(crypto, 'randomBytes', (size) => {
-    const out = Buffer.alloc(size);
-    let offset = 0;
-    while (offset < size) {
-      const chunk = crypto.createHash('sha256').update(`${label}:${counter++}`).digest();
-      const n = Math.min(chunk.length, size - offset);
-      chunk.copy(out, offset, 0, n);
-      offset += n;
-    }
-    return out;
-  });
-}
 
 function balancesOf(bank, addrs) {
   return addrs.map((a) => bank.ledger.accounts.get(a)?.balance ?? null);

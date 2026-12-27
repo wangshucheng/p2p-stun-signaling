@@ -241,3 +241,83 @@ test('B3 contract: every repo server.js spawn and test createApp boot helper use
     assert.ok(src.includes('freshIsolatedStorageConfig('), `${name} createApp boot helpers apply freshIsolatedStorageConfig()`);
   }
 });
+
+test('F1: validateConfig fills default rateLimit.pathMetrics bucket when omitted (even when metrics disabled)', () => {
+  for (const enabled of [false, true]) {
+    const cfg = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+    cfg.metrics = { path: { enabled } };
+    delete cfg.rateLimit.pathMetrics;
+    assert.doesNotThrow(() => validateConfig(cfg), `validateConfig fills pathMetrics bucket (enabled=${enabled})`);
+    assert.deepEqual(cfg.rateLimit.pathMetrics, { capacity: 120, refillPerSec: 1 });
+  }
+});
+
+test('listen() on ephemeral port 0 retries past WHATWG forbidden fetch ports (fake deterministic ports)', async () => {
+  const { listen } = await import('../src/server/http-app.js');
+  const { isForbiddenFetchPort } = await import('../src/server/port-policy.js');
+
+  assert.equal(isForbiddenFetchPort(6665), true);
+  assert.equal(isForbiddenFetchPort(6666), true);
+  assert.equal(isForbiddenFetchPort(6000), true);
+  assert.equal(isForbiddenFetchPort(10080), true);
+  assert.equal(isForbiddenFetchPort(2049), true);
+  assert.equal(isForbiddenFetchPort(15000), false);
+  assert.equal(isForbiddenFetchPort(8080), false);
+
+  let listenCalls = 0;
+  let closeCalls = 0;
+  const assigned = [{ port: 6665, address: '127.0.0.1', family: 'IPv4' }, { port: 18888, address: '127.0.0.1', family: 'IPv4' }];
+  const fakeServer = {
+    once() {},
+    removeListener() {},
+    listen(_p, _h, cb) { listenCalls += 1; cb(); },
+    close(cb) { closeCalls += 1; cb(); },
+    address() { return assigned[listenCalls - 1]; },
+  };
+  const app = { config: { server: { port: 0, host: '127.0.0.1' } }, server: fakeServer };
+  const addr = await listen(app);
+  assert.equal(listenCalls, 2, 'listen retried once after forbidden port 6665');
+  assert.equal(closeCalls, 1, 'closed first listener before retry');
+  assert.equal(addr.port, 18888);
+
+  // Fixed non-ephemeral port never retries.
+  listenCalls = 0;
+  closeCalls = 0;
+  const fixedApp = { config: { server: { port: 6665, host: '127.0.0.1' } }, server: { ...fakeServer, listen(_p, _h, cb) { listenCalls += 1; cb(); } } };
+  const fixedAddr = await listen(fixedApp);
+  assert.equal(listenCalls, 1);
+  assert.equal(fixedAddr.port, 6665);
+});
+
+test('listen() real ephemeral socket binds a non-forbidden port', async () => {
+  const http = await import('node:http');
+  const { listen } = await import('../src/server/http-app.js');
+  const { isForbiddenFetchPort } = await import('../src/server/port-policy.js');
+  const server = http.createServer((req, res) => res.end('ok'));
+  const app = { config: { server: { port: 0, host: '127.0.0.1' } }, server };
+  const addr = await listen(app);
+  try {
+    assert.ok(Number.isInteger(addr.port) && addr.port > 0);
+    assert.equal(isForbiddenFetchPort(addr.port), false);
+  } finally {
+    await new Promise((r) => server.close(() => r()));
+  }
+});
+
+test('port hygiene contract: all script freePort helpers reject WHATWG forbidden ports and server.js uses shared listen', () => {
+  const dir = path.join(PROJECT_ROOT, 'scripts');
+  const rels = [
+    'capture-screens.mjs', 'chain-browser-determinism.mjs', 'e2e-browser.mjs', 'e2e-chain-duel.mjs',
+    'e2e-chain-party.mjs', 'e2e-chain-ticker.mjs', 'e2e-motion.mjs', 'e2e-multi.mjs',
+    'party-browser-determinism.mjs', 'lib/local-evm.mjs',
+  ];
+  for (const rel of rels) {
+    const src = fs.readFileSync(path.join(dir, rel), 'utf8');
+    const m = src.match(/(?:async\s+)?function freePort\s*\([^)]*\)\s*\{/);
+    assert.ok(m, `${rel} defines freePort`);
+    const body = src.slice(m.index, m.index + 700);
+    assert.ok(body.includes('isForbiddenFetchPort('), `${rel} freePort skips forbidden fetch ports`);
+  }
+  const serverJs = fs.readFileSync(path.join(PROJECT_ROOT, 'server.js'), 'utf8');
+  assert.ok(serverJs.includes('listen('), 'server.js calls shared listen()');
+});

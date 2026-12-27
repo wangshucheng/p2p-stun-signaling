@@ -212,3 +212,40 @@ test('POST /api/metrics/path is opt-in, authenticated, per-peer rate limited, an
   assert.ok(!JSON.stringify(r.data.totals).includes(A.peerId));
   assert.ok(!JSON.stringify(r.data.totals).includes(B.peerId));
 });
+test('F1: PathMetrics constructor initializes _lastAtSeen, keeps peerIds out of snapshot and bounds byReason keys', () => {
+  const pm = new PathMetrics({ now: () => 12345 });
+  assert.ok(Object.prototype.hasOwnProperty.call(pm, '_lastAtSeen'), '_lastAtSeen explicitly initialized in constructor');
+  assert.equal(pm.snapshot().lastSeenAt, null);
+
+  assert.equal(pm.record('peer-secret-A', { state: 'turn', reason: 'r0' }).ok, true);
+  assert.equal(pm.record('peer-secret-B', { state: 'direct' }).ok, true);
+  for (let i = 0; i < 80; i += 1) pm.record('peer-secret-A', { state: 'idle', reason: 'custom-reason-' + i });
+  const snap = pm.snapshot();
+  assert.equal(snap.peers, 2, 'distinct reporter count preserved');
+  assert.equal(JSON.stringify(snap).includes('peer-secret'), false, 'no peerId strings appear in snapshot payload');
+  assert.equal(snap.lastSeenAt, 12345);
+  const reasonKeys = Object.keys(snap.byReason);
+  assert.ok(reasonKeys.length <= 65 && snap.byReason.other > 0, `byReason bounded to MAX_REASONS + other (got ${reasonKeys.length} keys)`);
+});
+
+test('F1 docs/comments: path metrics docs and code comments match bounded aggregate implementation', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (rel) => fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
+
+  const pmSrc = read('src/server/path-metrics.js');
+  const httpSrc = read('src/server/http-app.js');
+  assert.equal(pmSrc.includes('no room/peer ids'), false, 'path-metrics.js comment must not claim zero peer ids when _peers set stores them in memory');
+  assert.equal(httpSrc.includes('only fixed-enum counters are stored'), false, 'http-app path metrics comment must not claim only fixed enums when byReason accepts strings');
+
+  const protocol = read('docs/protocol.md');
+  const configRow = protocol.split('\n').find((l) => l.startsWith('| `GET /api/config`'));
+  assert.ok(configRow && configRow.includes('pathMetricsEnabled'), 'protocol.md /api/config row lists pathMetricsEnabled');
+
+  const metricsRow = protocol.split('\n').find((l) => l.startsWith('| `POST /api/metrics/path`'));
+  assert.ok(metricsRow, 'protocol.md has /api/metrics/path row');
+  assert.equal(metricsRow.includes('`totals` 为固定枚举聚合计数'), false, 'metrics row must not claim byReason is fixed enum');
+  for (const field of ['byReason', 'other', 'received', 'accepted', 'rejected', 'lastSeenAt']) {
+    assert.ok(metricsRow.includes(field), `metrics row documents field/behavior ${field}`);
+  }
+});

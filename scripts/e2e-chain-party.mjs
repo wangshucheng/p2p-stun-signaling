@@ -28,6 +28,7 @@ import { launchChromeCdp } from './lib/cdp-chrome.mjs';
 import { loadConfig, deepMerge, PROJECT_ROOT } from '../src/server/config.js';
 import { createApp, listen } from '../src/server/http-app.js';
 import { silentLogger } from '../src/server/logger.js';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,12 +50,18 @@ function assert(cond, msg) {
 
 function freePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 

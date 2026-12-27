@@ -164,7 +164,7 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 750 项自动化测试 / 80 个测试文件（链相关 522 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
+npm test                      # 769 项自动化测试 / 80 个测试文件（链相关 531 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟

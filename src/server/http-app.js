@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { PROJECT_ROOT, resolveProjectPath, DEFAULT_CHAIN_BANK_CONFIG } from './config.js';
+import { isForbiddenFetchPort } from './port-policy.js';
 import { ChainBank } from './chain-bank.js';
 import { LedgerError } from '../chain/ledger.js';
 import { createLogger } from './logger.js';
@@ -549,7 +550,7 @@ export function createApp(config, { logger, now = () => Date.now(), secret } = {
 
   /**
    * Aggregate-only NAT path telemetry (default off). Auth + per-peer buckets keep it from
-   * becoming an anonymous write endpoint; only fixed-enum counters are stored (no peer/room ids).
+   * becoming an anonymous write endpoint; stores fixed-enum counters plus bounded reason strings in memory (bounded reporter-count set, never returned in snapshots).
    */
   async function handlePathMetrics(req, res) {
     if (!pathMetrics) {
@@ -1089,14 +1090,19 @@ function logLevelDebug(log) {
   return Boolean(log && log.debugEnabled);
 }
 
-export function listen(app, { port, host } = {}) {
+export async function listen(app, { port, host } = {}) {
   const p = port === undefined ? app.config.server.port : port;
   const h = host === undefined ? app.config.server.host : host;
-  return new Promise((resolve, reject) => {
-    app.server.once('error', reject);
-    app.server.listen(p, h, () => {
-      app.server.removeListener('error', reject);
-      resolve(app.server.address());
+  const isEphemeral = Number(p) === 0;
+  for (let attempt = 0; ; attempt += 1) {
+    const addr = await new Promise((resolve, reject) => {
+      app.server.once('error', reject);
+      app.server.listen(p, h, () => {
+        app.server.removeListener('error', reject);
+        resolve(app.server.address());
+      });
     });
-  });
+    if (!isEphemeral || !addr || !isForbiddenFetchPort(addr.port) || attempt >= 19) return addr;
+    await new Promise((resolve) => app.server.close(() => resolve()));
+  }
 }

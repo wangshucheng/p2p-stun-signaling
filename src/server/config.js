@@ -68,6 +68,7 @@ export const DEFAULT_CHAIN_BANK_CONFIG = Object.freeze({
 });
 
 export const DEFAULT_CHAIN_BANK_RATE_LIMIT = Object.freeze({ capacity: 120, refillPerSec: 2 });
+export const DEFAULT_PATH_METRICS_RATE_LIMIT = Object.freeze({ capacity: 120, refillPerSec: 1 });
 
 /** Default NAT traversal path metrics config (docs/nat-traversal-flow.md §7); disabled by default. */
 export const DEFAULT_PATH_METRICS_CONFIG = Object.freeze({ path: Object.freeze({ enabled: false }) });
@@ -201,6 +202,7 @@ export function validateConfig(cfg) {
   toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
   if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
   if (!cfg.rateLimit.chainBank) cfg.rateLimit.chainBank = { ...DEFAULT_CHAIN_BANK_RATE_LIMIT };
+  if (!cfg.rateLimit.pathMetrics) cfg.rateLimit.pathMetrics = { ...DEFAULT_PATH_METRICS_RATE_LIMIT };
   for (const name of ['ip', 'identity', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder', 'chainBank', 'pathMetrics']) {
     const b = cfg.rateLimit[name];
     if (!b) fail(`rateLimit.${name} missing`);

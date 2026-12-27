@@ -3,8 +3,10 @@
  *
  * Clients that observe a `path` event in PartyMesh may POST a small summary to
  * `POST /api/metrics/path` when the host enables `metrics.path.enabled`. This store keeps
- * non-identifying counters in memory (no room/peer ids, no timestamps per event, no IPs) and
- * bounds its key space so a misbehaving client cannot grow memory without limit.
+ * aggregate counters in memory (no room ids, no IPs, no per-event timestamp log; a bounded
+ * in-memory Set of up to maxPeers reporter peerId strings is kept only to compute the `peers`
+ * count and is never returned in snapshots, persisted, or transmitted) and bounds its key
+ * space so a misbehaving client cannot grow memory without limit.
  */
 
 export const PATH_STATES = Object.freeze([
@@ -76,6 +78,7 @@ export class PathMetrics {
       byReason: {},
     };
     this._lastAt = null;
+    this._lastAtSeen = null;
   }
 
   /**

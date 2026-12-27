@@ -9,6 +9,7 @@ import { bytesToHex, hexToBytes } from '../src/chain/bytes.js';
 import { keyPairFromSeed, signBytes } from '../src/chain/keys.js';
 import { createPartyEngine, PARTY_DEFAULTS } from '../src/chain/party-engine.js';
 import { encodePartyBoardPayload, encodePartyMgPayload, PARTY_OP, SHOP_CLOSE_ARG } from '../src/chain/party-payload.js';
+import crypto from 'node:crypto';
 import {
   computeCommitRoot, computeRevealRoot, computeCommitHash, signBlockHeader, signEndBlock, computeRewardsRoot, headerHash,
   PROTOCOL_VERSION, END_RESULT, EMPTY_PAYLOAD, EMPTY_NONCE, computeProposerRewards,
@@ -156,4 +157,19 @@ export function buildPartyChain({ session, minerKeyPairs, proposerSeq = [0, 1, 2
     endBlockHex: buildEnd(result, winnerSeat), buildEnd,
     lastExec,
   };
+}
+// Pin server-generated sessionId/genesisSeed/nonces via t.mock (auto-restored after test).
+export function mockDeterministicRandom(t, label) {
+  let counter = 0;
+  t.mock.method(crypto, 'randomBytes', (size) => {
+    const out = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const chunk = crypto.createHash('sha256').update(`${label}:${counter++}`).digest();
+      const n = Math.min(chunk.length, size - offset);
+      chunk.copy(out, offset, 0, n);
+      offset += n;
+    }
+    return out;
+  });
 }

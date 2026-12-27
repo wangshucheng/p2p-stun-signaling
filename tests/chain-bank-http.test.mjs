@@ -13,6 +13,7 @@ import { deserializePartyState, partyStateRoot } from '../src/chain/party-engine
 import { assembleGenesisFields } from '../src/server/chain-bank.js';
 import { totalLedgerValueV4 } from './chain-ledger-party-helpers.mjs';
 import { makeTmpDir, makeClock, makeIdentities, makeBank, minerKeys, chainKeyPair, buildPartyChain } from './chain-bank-helpers.mjs';
+import { mockDeterministicRandom } from './chain-bank-helpers.mjs';
 
 const SECRET = 'test-secret-chain-bank-0123456789';
 
@@ -625,8 +626,9 @@ test('HTTP continuation routes: /sync-blocks, /continue-prepare, phase=continue 
   await registerChainKeyHttp(call, { playerId: hostPeer.playerId, secret: h0.playerSecret, token: hostToken }, ck0);
   await registerChainKeyHttp(call, { playerId: guestPeer.playerId, secret: h1.playerSecret, token: guestToken }, ck1);
 
+  mockDeterministicRandom(t, 'http-continue-fixture-12plus');
   const req = await call('POST', '/api/chain/bank/session/request', {
-    token: hostToken, body: { seatPlayerIds, botCount: 0, settings: { trophiesToWin: 1 }, profile: 'online' },
+    token: hostToken, body: { seatPlayerIds, botCount: 0, settings: { trophiesToWin: 2 }, profile: 'online' },
   });
   assert.equal(req.status, 200, JSON.stringify(req.data));
   const sid = req.data.sessionIdHex;

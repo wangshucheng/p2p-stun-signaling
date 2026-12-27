@@ -24,6 +24,7 @@ const PAGE_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>pummel-chain determinism</title></head>
 <body><script type="module">
 import { runDeterminism } from '/src/chain/determinism.js';
+import { isForbiddenFetchPort } from '../src/server/port-policy.js';
 window.__runChainDeterminism = async (opts) => {
   try { return { ok: true, result: runDeterminism(opts) }; }
   catch (err) { return { ok: false, error: String(err && err.stack ? err.stack : err) }; }
@@ -57,12 +58,18 @@ function findBrowser(explicit = null) {
 
 async function freePort() {
   return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.once('error', reject);
-    s.listen(0, '127.0.0.1', () => {
-      const port = s.address().port;
-      s.close(() => resolve(port));
-    });
+    const tryOnce = (left) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => {
+          if (isForbiddenFetchPort(port) && left > 0) tryOnce(left - 1);
+          else resolve(port);
+        });
+      });
+    };
+    tryOnce(25);
   });
 }
 
