@@ -236,7 +236,7 @@ export class MinerNode extends ConsensusFinalityMixin {
 
   _resetEpochState() {
     const R = this.playerCount;
-    this._canonPool = { epoch: this.epoch, commits: new Array(R).fill(null), reveals: new Array(R).fill(null) };
+    this._canonPool = { epoch: this.epoch, commits: Array.from({ length: R }, () => new Map()), reveals: Array.from({ length: R }, () => new Map()) };
     if (this._canonBroadcastKeys) this._canonBroadcastKeys.clear();
     this.commits = new Array(R).fill(null);
     this.directReveals = new Array(R).fill(null);
@@ -783,15 +783,37 @@ export class MinerNode extends ConsensusFinalityMixin {
     if (!pool || pool.epoch !== this.epoch) return;
     const R = this.playerCount;
     for (let pid = 0; pid < R; pid += 1) {
-      const cRaw = pool.commits[pid];
-      this.commits[pid] = cRaw ? { commit: decodeTxCommit(cRaw).commit, raw: cRaw.slice() } : null;
+      const cMapRaw = pool.commits[pid];
+      const rMapRaw = pool.reveals[pid];
+      const cMap = cMapRaw instanceof Map ? cMapRaw : new Map();
+      const rMap = rMapRaw instanceof Map ? rMapRaw : new Map();
+      // Union of commit-TX hashes and reveal-derived commit hashes: reveal arriving before its
+      // commit TX still contributes the exact same canonical commit hash, and fixed 64-hex lexicographic
+      // sort order is identical to 32-byte unsigned lexicographic order.
+      const hexSet = new Set();
+      for (const k of cMap.keys()) hexSet.add(k);
+      for (const k of rMap.keys()) hexSet.add(k);
+      const keys = [...hexSet].sort();
+      this.commits[pid] = keys.length > 0
+        ? { commit: hexToBytes(keys[0]), raw: cMap.get(keys[0]) || null }
+        : null;
     }
     this.effectiveCommits = Array.from({ length: R }, (_, pid) => (
       this.commits[pid] ? this.commits[pid].commit : computeCommitHash(this.sessionId, this.epoch, pid, EMPTY_PAYLOAD, EMPTY_NONCE)
     ));
     this.commitRoot = computeCommitRoot(this.sessionId, this.epoch, this.effectiveCommits, R);
     for (let pid = 0; pid < R; pid += 1) {
-      const rRaw = pool.reveals[pid];
+      const rMapRaw = pool.reveals[pid];
+      const rMap = rMapRaw instanceof Map ? rMapRaw : new Map();
+      const expectedCommit = this.effectiveCommits[pid];
+      const expectedHex = bytesToHex(expectedCommit);
+      // Look up reveal BY the chosen canonical commit hash instead of an independently selected
+      // min-reveal slot: a stray smaller-hash reveal for another pair can never evict or shadow it.
+      const rRaw = rMap.get(expectedHex) || null;
+      let strayHex = null;
+      for (const k of rMap.keys()) {
+        if (k !== expectedHex) { strayHex = k; break; }
+      }
       let rTx = null;
       let actual = null;
       if (rRaw) {
@@ -800,7 +822,7 @@ export class MinerNode extends ConsensusFinalityMixin {
           actual = computeCommitHash(this.sessionId, this.epoch, pid, rTx.payload, rTx.nonce);
         } catch { rTx = null; actual = null; }
       }
-      if (rTx && bytesEqual(actual, this.effectiveCommits[pid])) {
+      if (rTx && bytesEqual(actual, expectedCommit)) {
         this.reveals[pid] = { payload: rTx.payload.slice(), nonce: rTx.nonce.slice() };
         this.revealProcessed[pid] = true;
         this._localMissingReveal[pid] = false;
@@ -809,7 +831,8 @@ export class MinerNode extends ConsensusFinalityMixin {
         this.reveals[pid] = { payload: EMPTY_PAYLOAD, nonce: EMPTY_NONCE };
         this.revealProcessed[pid] = false;
         this._localMissingReveal[pid] = true;
-        this._unverifiedReveals[pid] = actual ? { epoch: this.epoch, commit: actual.slice() } : null;
+        const unverifiedCommit = strayHex ? hexToBytes(strayHex) : (actual ? actual.slice() : null);
+        this._unverifiedReveals[pid] = unverifiedCommit ? { epoch: this.epoch, commit: unverifiedCommit } : null;
       }
     }
     this.effectivePayloads = Array.from({ length: R }, (_, pid) => this.reveals[pid].payload);

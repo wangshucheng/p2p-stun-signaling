@@ -597,3 +597,95 @@ test('C3-dedup: shared minerPubkeyMapFromList used by LocalMinerSet and Worker w
   assert.ok(body.includes('minerPubkeyMapFromList('), 'Worker _localMinerKeysMatchGenesis uses shared helper');
   assert.equal(body.includes('m.pubkey instanceof Uint8Array'), false, 'Worker no longer duplicates inline pubkey hex loop');
 });
+
+async function buildCanonPairFixture(label) {
+  const { bytesToHex } = await import('../src/chain/bytes.js');
+  const { PROTOCOL_VERSION } = await import('../src/chain/protocol.js');
+  const params = partyTestParams({ k: 4, wcMs: 120, wrMs: 80, proposeTimeoutMs: 150, voteTimeoutMs: 120, maxView: 3, heartbeatTimeoutMs: 500 });
+  const R = 2;
+  const engine = makeMockNEngine(R, { finishEpoch: 9999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const info = buildPartyGenesis({ R, engine, initialState, params, seedLabel: label });
+  const { sessionId, playerKeys } = info;
+  const payload1 = new Uint8Array([7, 8, 9]);
+  const payload2 = new Uint8Array([4, 5]);
+  const nonce1 = new Uint8Array(16).fill(0x11);
+  const n1hex = (n) => {
+    const arr = new Uint8Array(16);
+    arr[15] = n & 0xff; arr[14] = (n >> 8) & 0xff;
+    return arr;
+  };
+  let nonce2 = null;
+  let c1 = null;
+  let c2 = null;
+  const c1hash = computeCommitHash(sessionId, 0, 0, payload1, nonce1);
+  for (let n = 1; n < 5000; n += 1) {
+    const candNonce = n1hex(n);
+    const candCommit = computeCommitHash(sessionId, 0, 0, payload2, candNonce);
+    if (bytesToHex(candCommit) < bytesToHex(c1hash)) {
+      nonce2 = candNonce; c2 = candCommit; c1 = c1hash; break;
+    }
+  }
+  if (!nonce2) throw new Error('could not find smaller commit hash nonce');
+  const signP = (m) => nodeSignBytes(playerKeys[0].privateKey, m);
+  const c1Bytes = signTxCommit({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: 0, commit: c1 }, signP);
+  const r1Bytes = signTxReveal({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: 0, payload: payload1, nonce: nonce1 }, signP);
+  const r2Bytes = signTxReveal({ version: PROTOCOL_VERSION, sessionId, epoch: 0, playerId: 0, payload: payload2, nonce: nonce2 }, signP);
+  return { info, engine, params, payload1, payload2, c1Bytes, r1Bytes, r2Bytes };
+}
+
+function makeCanonTestMiner(id, info, engine) {
+  return new MinerNode({
+    id, sign: (m) => nodeSignBytes(info.minerKeys[id].privateKey, m), verify: verifyBytes,
+    genesis: info.genesis, engine, now: 0, canonicalCommitConvergence: true,
+    send: () => {},
+  });
+}
+
+test('canon pool pair-consistency: equal candidate sets in different arrival orders converge to pair-valid roots', async () => {
+  const { bytesToHex, bytesEqual } = await import('../src/chain/bytes.js');
+  const { computeCommitHash } = await import('../src/chain/protocol.js');
+  const { info, engine, c1Bytes, r1Bytes, r2Bytes } = await buildCanonPairFixture('canon-pair-consist');
+  const a = makeCanonTestMiner(0, info, engine);
+  const b = makeCanonTestMiner(1, info, engine);
+  a.start(0);
+  b.start(0);
+
+  // Same candidate set {C1 commit, R1, R2} (C2 = hash(R2) < C1) in DIFFERENT arrival orders.
+  a._onCommitCanonical(c1Bytes);
+  a._onRevealCanonical(r2Bytes);
+  a._onRevealCanonical(r1Bytes);
+  b._onRevealCanonical(r2Bytes);
+  b._onCommitCanonical(c1Bytes);
+  b._onRevealCanonical(r1Bytes);
+
+  a._rebuildCanonicalEpochInputsFromPool();
+  b._rebuildCanonicalEpochInputsFromPool();
+
+  assert.ok(bytesEqual(a.commitRoot, b.commitRoot), 'commitRoot converges across nodes with equal candidate set');
+  assert.equal(bytesToHex(a.revealRoot), bytesToHex(b.revealRoot), 'revealRoot converges identically');
+  assert.equal(a._localMissingReveal[0], false, 'no poisoned missing-reveal fallback when valid pairs exist in pool');
+  assert.equal(b._localMissingReveal[0], false);
+  const pairHashA = computeCommitHash(info.sessionId, 0, 0, a.effectivePayloads[0], a.effectiveNonces[0]);
+  assert.ok(bytesEqual(pairHashA, a.effectiveCommits[0]), 'chosen reveal payload+nonce hashes to chosen effectiveCommit (no C1/EMPTY mismatch)');
+});
+
+test('canon pool reveal-derived commit candidates: node with reveal-only first converges commitRoot with node holding C1 commit', async () => {
+  const { bytesToHex } = await import('../src/chain/bytes.js');
+  const { info, engine, payload1, c1Bytes, r1Bytes } = await buildCanonPairFixture('canon-reveal-first');
+  const c = makeCanonTestMiner(0, info, engine);
+  const d = makeCanonTestMiner(1, info, engine);
+  c.start(0);
+  d.start(0);
+
+  c._onRevealCanonical(r1Bytes); // reveal arrived before its commit TX message
+  d._onCommitCanonical(c1Bytes);
+  d._onRevealCanonical(r1Bytes);
+
+  c._rebuildCanonicalEpochInputsFromPool();
+  d._rebuildCanonicalEpochInputsFromPool();
+
+  assert.equal(bytesToHex(c.commitRoot), bytesToHex(d.commitRoot), 'commitRoot includes reveal-derived commit candidate C1');
+  assert.equal(bytesToHex(c.revealRoot), bytesToHex(d.revealRoot), 'revealRoot converges with matching payload1');
+  void payload1;
+});

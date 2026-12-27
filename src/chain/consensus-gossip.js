@@ -62,12 +62,11 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
     if (!this.verify(pub, tx.preimage, tx.sig)) { this.dropped.invalid += 1; return; }
 
     if (isCurrent && this._canonPool && this._canonPool.epoch === this.epoch) {
-      const prevRaw = this._canonPool.commits[tx.playerId];
-      let keep = !prevRaw;
-      if (prevRaw) {
-        try { keep = cmpBytes32(tx.commit, decodeTxCommit(prevRaw).commit) < 0; } catch { keep = true; }
+      const cmap = this._canonPool.commits[tx.playerId];
+      if (cmap && typeof cmap.set === 'function') {
+        const keyHex = bytesToHex(tx.commit);
+        if (!cmap.has(keyHex) && cmap.size < 16) cmap.set(keyHex, bytes.slice());
       }
-      if (keep) this._canonPool.commits[tx.playerId] = bytes.slice();
     }
 
     this._broadcastCanonTx(bytes, tx.commit, 'c');
@@ -135,15 +134,11 @@ export class ConsensusGossipMixin extends ConsensusSyncMixin {
 
     const actualCommit = computeCommitHash(this.sessionId, tx.epoch, tx.playerId, tx.payload, tx.nonce);
     if (isCurrent && this._canonPool && this._canonPool.epoch === this.epoch) {
-      const prevRaw = this._canonPool.reveals[tx.playerId];
-      let keep = !prevRaw;
-      if (prevRaw) {
-        try {
-          const prev = decodeTxReveal(prevRaw);
-          keep = cmpBytes32(actualCommit, computeCommitHash(this.sessionId, tx.epoch, tx.playerId, prev.payload, prev.nonce)) < 0;
-        } catch { keep = true; }
+      const rmap = this._canonPool.reveals[tx.playerId];
+      if (rmap && typeof rmap.set === 'function') {
+        const keyHex = bytesToHex(actualCommit);
+        if (!rmap.has(keyHex) && rmap.size < 16) rmap.set(keyHex, bytes.slice());
       }
-      if (keep) this._canonPool.reveals[tx.playerId] = bytes.slice();
     }
     this._broadcastCanonTx(bytes, actualCommit, 'r');
 
