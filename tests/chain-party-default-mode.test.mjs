@@ -226,6 +226,8 @@ test('chain-native fault domain tooltip, ladder skip text, banner model and sett
 
   const anomBanner = party.chainBannerModel({ chainStatus: { phaseLabel: 'playing', anomaly: true } });
   assert.ok(anomBanner.anomalyText && /anomaly|分歧|异常/.test(anomBanner.anomalyText), 'anomaly red banner text');
+  assert.ok(!anomBanner.anomalyText.includes('已标记异常/审计') && anomBanner.anomalyText.includes('服务端'),
+    'anomaly banner accurately describes local detection and server-side independent replay (no false audit-upload claim)');
 
   const stallBanner = party.chainBannerModel({ chainStatus: { phaseLabel: 'playing', needsSync: true, continuing: false } });
   assert.ok(stallBanner.statusText && /同步|恢复/.test(stallBanner.statusText));

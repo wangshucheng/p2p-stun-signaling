@@ -1570,3 +1570,56 @@ test('Worker _handleAct drops board ops during minigame phase (no cross-minigame
   host.handleMainMessage({ t: 'act', pid: 0, op: 'roll', payload: {} });
   assert.equal(slot.driver.pendingBoardOps.length, 2, 'board roll enqueues once back in roll phase');
 });
+
+test('B2-A: Party Worker drops next-epoch invalid-signature blocks before ChainClient anomaly counters', () => {
+  const { sessionIdHex, genesisHex, genesisHashHex, records } = buildThirtyValidRecords(10);
+  const { host } = makeIsolatedHost(sessionIdHex, genesisHashHex);
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'csyncRes', sid: sessionIdHex, genesisHex, records: records.slice(0, 3) },
+  });
+  assert.equal(host.chainClient.confirmedEpoch, 2);
+
+  const goodHex = records[3].headerHex;
+  const badSigHex = goodHex.slice(0, -2) + (goodHex.slice(-2).toLowerCase() === '00' ? '01' : '00');
+  const badSigRec = { ...records[3], headerHex: badSigHex };
+  for (let i = 0; i < 5; i += 1) {
+    host.handleMainMessage({
+      t: 'inChainEnvelope', fromPeerId: 'peerB',
+      data: { __pc: 1, k: 'cblock', sid: sessionIdHex, rec: badSigRec },
+    });
+  }
+  assert.equal(host.chainClient.confirmedEpoch, 2, 'forged signature blocks never applied');
+  assert.equal(host.chainClient.consecutiveMismatches, 0, 'forged signature blocks do not increment consecutiveMismatches');
+  assert.equal(host.chainClient.anomaly, false, '5 bad-sig gossip blocks must NOT flip local anomaly red banner');
+  assert.equal(host.chainClient.auditTriggered, false, 'forged signature blocks never set auditTriggered');
+  assert.equal(host.chainClient.divergences.length, 0, 'no divergence records pushed for bad signatures');
+  assert.equal(host._droppedBadSigCount, 5, 'Worker tracks dropped bad-signature count for diagnostics');
+
+  host.handleMainMessage({
+    t: 'inChainEnvelope', fromPeerId: 'peerA',
+    data: { __pc: 1, k: 'cblock', sid: sessionIdHex, rec: records[3] },
+  });
+  assert.equal(host.chainClient.confirmedEpoch, 3, 'subsequent honest block at nextEpoch still applies cleanly');
+  assert.equal(host.chainClient.anomaly, false);
+
+  // Signed by real proposer key but wrong prevStateRoot: passes sig pre-filter, still reaches ChainClient mismatch path.
+  const miner0Seed = makeSeed('sync30:miner:0');
+  const sidBytes = hexToBytes(sessionIdHex);
+  const makeSignedBadRoot = () => {
+    const hb = signBlockHeader({
+      version: PROTOCOL_VERSION, sessionId: sidBytes, epoch: 4,
+      prevStateRoot: new Uint8Array(32).fill(0x99),
+      commitRoot: new Uint8Array(32).fill(1), revealRoot: new Uint8Array(32).fill(2),
+      newStateRoot: new Uint8Array(32).fill(3), proposerId: 0,
+    }, (m) => signBytes(miner0Seed, m));
+    return { epoch: 4, view: 0, headerHex: bytesToHex(hb), payloadsHex: records[4].payloadsHex, commitsHex: records[4].commitsHex };
+  };
+  for (let i = 0; i < 70; i += 1) {
+    const r = host._applyClientRecord(makeSignedBadRoot());
+    assert.equal(r, false);
+  }
+  assert.equal(host.chainClient.consecutiveMismatches, 70, 'valid-signature wrong-root blocks still count mismatches');
+  assert.equal(host.chainClient.anomaly, true, 'genuine signed divergence still raises anomaly');
+  assert.ok(host.chainClient.divergences.length <= 64, `divergences bounded to 64 in Party Worker (got ${host.chainClient.divergences.length})`);
+});

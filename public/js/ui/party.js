@@ -69,7 +69,7 @@ export function formatLadderSkipReason(code) {
 export function chainBannerModel(s) {
   const cs = (s && s.chainStatus) || {};
   const anomalyText = cs.anomaly
-    ? '⚠ 链状态异常分歧告警（anomaly）：确认区块与本地重算不一致，已标记异常/审计，请勿视为正常对局'
+    ? '⚠ 链状态异常分歧告警（anomaly）：有效签名区块与本地重算状态不一致，已标记本地异常（以服务端 ChainBank 独立重放结算为准）'
     : null;
   let statusText = null;
   let statusKind = 'info';

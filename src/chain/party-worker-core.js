@@ -21,7 +21,7 @@ import {
 } from './party-payload.js';
 import {
   encodeGenesis, decodeGenesis, verifyGenesis, encodeGenesisPreimage, signFeeRecord,
-  decodeEndBlock, computeRewardsRoot, decodeBlockHeader, assembleGenesisFields, computeProposerRewards,
+  decodeEndBlock, computeRewardsRoot, decodeBlockHeader, headerPreimageFromBytes, assembleGenesisFields, computeProposerRewards,
 } from './protocol.js';
 import { keyPairFromSeed, signBytes, verifyBytes } from './keys-pure.js';
 import { makeCachedVerify } from './verify-cache.js';
@@ -137,6 +137,7 @@ export class PartyWorkerHost {
     this._lastSyncCheckAtMs = null;
     this._remoteTipEpoch = null;
     this._cendTarget = null;
+    this._droppedBadSigCount = 0;
     this._unansweredPull = false;
     this._announcedStartedAtMs = null;
     this._dirty = true;
@@ -933,11 +934,40 @@ export class PartyWorkerHost {
     } catch {
       return false;
     }
+    // Party-only ingress hygiene: filter bad-signature candidates at the exact next expected epoch
+    // before they reach shared ChainClient mismatch/anomaly counters. Duplicate/gap heights are left
+    // to ChainClient's existing cheap checks (no extra signature work on them). Signed divergence
+    // (wrong prev/new state root with a valid proposer signature) still goes through ChainClient.
+    const cc = this.chainClient;
+    let candHdr = null;
+    try {
+      const decoded = decodeBlockHeader(record.headerBytes);
+      if (decoded.epoch === cc.nextEpoch) candHdr = decoded;
+    } catch {
+      candHdr = null;
+    }
+    if (candHdr) {
+      let sigOk = false;
+      try {
+        const seated = Array.isArray(cc.minerIds) && cc.minerIds.includes(candHdr.proposerId);
+        const pk = seated && cc.minerPubKeys ? cc.minerPubKeys[candHdr.proposerId] : null;
+        sigOk = !!(pk && this.verify(pk, headerPreimageFromBytes(record.headerBytes), candHdr.sig));
+      } catch {
+        sigOk = false;
+      }
+      if (!sigOk) {
+        this._droppedBadSigCount += 1;
+        return false;
+      }
+    }
     let res;
     try {
       res = this.chainClient.applyConfirmedBlock(record);
     } catch {
       return false;
+    }
+    if (Array.isArray(cc.divergences) && cc.divergences.length > 64) {
+      cc.divergences.splice(0, cc.divergences.length - 64);
     }
     if (!res || res.ok === false) {
       if (res && res.gap) {
