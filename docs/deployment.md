@@ -164,11 +164,11 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 724 项自动化测试 / 80 个测试文件（链相关 496 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
+npm test                      # 725 项自动化测试 / 80 个测试文件（链相关 497 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
-npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；含房主离开→访客接管对局、房主刷新恢复、回放导入查看与非法回放拒绝）
+npm run e2e:browser           # 可选：双无头浏览器真实联机 E2E（需 Node ≥ 22 与本机 Chrome/Edge；默认裸 / 链原生线上派对自动 ChainBank 结算 + 显式 ?chain=0 legacy 专测：房主离开→访客接管、房主刷新恢复、触控、音效、回放导入导出与非法回放拒绝）
 npm run e2e:multi             # 可选：3 浏览器观战 + 三人同房 + 纯中继（?relay=1）E2E
 npm run e2e:turn              # 可选：真实 coturn + 双无头浏览器 TURN 中继 E2E（默认 Docker 自启临时 coturn 容器，覆盖 UDP/TCP；或 P2P_TURN_E2E_URL 指向外部 TURN；无 Chrome/Docker 且无外部 TURN 时 SKIP）
 npm run e2e:motion            # 可选：FX 预算门禁（默认页 full 且有无限动画、?fx=off 归零且不启动 aura、?chain=1 默认 low、?fx=full 覆盖生效）

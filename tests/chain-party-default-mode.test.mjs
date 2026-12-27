@@ -338,3 +338,28 @@ test('renderChainStatusExtras + HUD tooltip render real DOM nodes for progress, 
     else globalThis.document = prevDoc;
   }
 });
+
+test('e2e:browser contract: default chain-native online party flow on bare / + explicit ?chain=0 legacy scope', () => {
+  const src = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts/e2e-browser.mjs'), 'utf8');
+  assert.match(src, /async function runChainNativeDefaultOnlineParty\(/, 'defines runChainNativeDefaultOnlineParty');
+  assert.ok(src.includes('await runChainNativeDefaultOnlineParty('), 'main flow awaits runChainNativeDefaultOnlineParty');
+  assert.match(src, /async function runLegacyHostAuthoritativeFlow\(/, 'legacy host-authority flow isolated in named function');
+  assert.ok(src.includes('await runLegacyHostAuthoritativeFlow('), 'main flow awaits legacy regression explicitly');
+
+  const chainStart = src.indexOf('async function runChainNativeDefaultOnlineParty(');
+  const chainEnd = src.indexOf('\nasync function main(', chainStart + 20);
+  const legacyStart = src.indexOf('async function runLegacyHostAuthoritativeFlow(');
+  assert.ok(chainStart >= 0 && chainEnd > chainStart && legacyStart > chainEnd, 'chain-native and legacy functions are separate top-level functions in source');
+  const chainBody = src.slice(chainStart, chainEnd);
+  assert.equal(chainBody.includes('?chain=0'), false, 'default chain-native flow body contains NO ?chain=0 opt-out anywhere');
+  assert.ok(chainBody.includes('host.goto(BASE + \'/\')'), 'host enters default / without chain query flag');
+  assert.ok(chainBody.includes('guest.goto(BASE + \'/#room=\''), 'guest enters via default invite hash on bare /');
+  for (const marker of ['isChainNative', 'bankSettled', 'chain-settlement-card', 'ChainBank', 'poolPayouts']) {
+    assert.ok(chainBody.includes(marker), `default chain-native flow asserts ${marker}`);
+  }
+  const legacyBody = src.slice(legacyStart);
+  assert.ok(legacyBody.includes("host.goto(BASE + '/?chain=0')") && legacyBody.includes("guest.goto(BASE + '/?chain=0#room=' + code)"),
+    'legacy host-authority regression explicitly navigates ?chain=0');
+  assert.ok(src.includes('legacy 房主权威') || src.includes('legacy host-authoritative') || src.includes('legacy host-authority'),
+    'file header documents legacy ?chain=0 scope per Spec §13.2');
+});
