@@ -203,3 +203,15 @@ test('C5-A: chain-party-session.js uses relative ../../chain/ imports for browse
     assert.equal(subPath, `/pummel-sub/chain/${modName}`, `${s} resolves to subpath static /chain/ file`);
   }
 });
+
+test('C1-basic: public chain .d.ts interfaces have no loose [key: string] index signatures or bare object/unknown msg params', () => {
+  const rc = fs.readFileSync(path.join(ROOT, 'types', 'chain', 'room-chain.d.ts'), 'utf8');
+  assert.ok(!/\[key:\s*string\]/.test(rc), 'room-chain.d.ts has no [key: string] index signature fallback');
+  assert.ok(!/constructor\(options:\s*object\)/.test(rc), 'RoomChainSession constructor takes a typed options interface, not bare object');
+  assert.ok(!/\bany\b/.test(rc), 'room-chain.d.ts has no any');
+
+  const pw = fs.readFileSync(path.join(ROOT, 'types', 'chain', 'party-worker-core.d.ts'), 'utf8');
+  assert.ok(!/\[key:\s*string\]/.test(pw), 'party-worker-core.d.ts has no [key: string] index signature fallback');
+  assert.ok(pw.includes('handleMainMessage(msg: { t: string } & Record<string, unknown>): void'),
+    'PartyWorkerHost.handleMainMessage requires tagged message object type');
+});
