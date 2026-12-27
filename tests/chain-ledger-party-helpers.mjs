@@ -45,7 +45,11 @@ export function buildHeaders({ sessionIdHex, initialStateRootHex, minerKeys, pro
 }
 
 export function rewardsFromProposerSeq(proposerSeq, rewardPerEpoch = 2n) {
-  return computeProposerRewards(proposerSeq, rewardPerEpoch);
+  const counts = new Map();
+  for (const pid of Array.isArray(proposerSeq) ? proposerSeq : []) {
+    if (Number.isInteger(pid) && pid >= 0) counts.set(pid, (counts.get(pid) || 0) + 1);
+  }
+  return computeProposerRewards(counts, rewardPerEpoch);
 }
 
 export function makePartyEndBlock({

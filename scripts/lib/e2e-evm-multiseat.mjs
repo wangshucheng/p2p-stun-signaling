@@ -54,8 +54,12 @@ export async function runEvmMultiSeatV4({
   await owner.setValidators(validatorAddrs, TX_OPTS);
   await owner.setChallengeConfig({ window: 0, bond: 0 }, TX_OPTS);
   eqBig(await owner.getValEpoch(), valEpochBefore + 1, 'multi-seat setValidators advanced valEpoch by +1');
+  const pointsBeforeMint = [];
+  for (const h of humans) pointsBeforeMint.push(await h.getPoints(h.address));
   for (const h of humans) await owner.mintPoints(h.address, 2_000_000n, TX_OPTS);
-  ok(true, 'owner faucet minted spendable points to all 3 human seat wallets (no ETH value sent)');
+  const mintedDeltas = [];
+  for (let i = 0; i < humans.length; i += 1) mintedDeltas.push((await humans[i].getPoints(humans[i].address)) - pointsBeforeMint[i]);
+  ok(mintedDeltas.every((d) => d === 2_000_000n), 'owner faucet minted +2,000,000 spendable points to each of the 3 human seat wallets');
 
   const involvedUniverse = [...new Set([...humanAddrs, ...validatorAddrs, treasury, humanAddrs[0]])];
   const snapCredits = async (addrs) => {
@@ -150,6 +154,18 @@ export async function runEvmMultiSeatV4({
     return { d, feeTotal, rewardSum };
   };
 
+  const matchesFullDelta = (watch, actualDelta, expected) => {
+    for (const addr of watch) {
+      const k = addr.toLowerCase();
+      if ((actualDelta.get(k) || 0n) !== (expected.get(k) || 0n)) return false;
+    }
+    let sumActual = 0n;
+    let sumExpected = 0n;
+    for (const v of actualDelta.values()) sumActual += v;
+    for (const v of expected.values()) sumExpected += v;
+    return sumActual === sumExpected;
+  };
+
   const assertPayout = async (label, { sid, sessBefore, escrowBefore, rewards, winner, specific = [] }) => {
     const watch = [...new Set([...involvedUniverse, sessBefore.host.toLowerCase(), ...sessBefore.seatWallets.map((a) => a.toLowerCase())])];
     const before = await snapCredits(watch);
@@ -162,11 +178,7 @@ export async function runEvmMultiSeatV4({
     let sumExpected = 0n;
     for (const v of expected.values()) sumExpected += v;
     eqBig(sumExpected, escrowBefore, `${label} payout conserves escrow: Σ all recipient deltas == escrowOf ${escrowBefore}`);
-    let allMatch = true;
-    for (const [addr, exp] of expected) {
-      if ((actualDelta.get(addr) || 0n) !== exp) allMatch = false;
-    }
-    ok(allMatch, `${label} every validator/treasury/seat/host credit delta matches contract _payout (fee=${feeTotal}, rewards=${rewardSum})`);
+    ok(matchesFullDelta(watch, actualDelta, expected), `${label} every watched account credit delta (incl. 0-reward validators) matches contract _payout (fee=${feeTotal}, rewards=${rewardSum})`);
     for (const s of specific) {
       eqBig(actualDelta.get(s.addr.toLowerCase()) || 0n, s.amount, `${label} ${s.label}`);
     }
@@ -277,7 +289,7 @@ export async function runEvmMultiSeatV4({
     let sumRes = 0n;
     for (const v of expectedRes.values()) sumRes += v;
     eqBig(sumRes, await owner.getEscrow(ctx.sid), 'M4 resolveFrozen payout conserves full escrow');
-    ok([...expectedRes.entries()].every(([k, v]) => (resolveDelta.get(k) || 0n) === v), 'M4 resolveFrozen per-account credit deltas match arbiter split');
+    ok(matchesFullDelta(watch, resolveDelta, expectedRes), 'M4 resolveFrozen per-account credit deltas (incl. 0-reward validator) match arbiter split');
     eqBig(resolveDelta.get(humanAddrs[1]), 150n, 'M4 arbiter-chosen seat-1 wallet receives playerPool 150');
   }
 

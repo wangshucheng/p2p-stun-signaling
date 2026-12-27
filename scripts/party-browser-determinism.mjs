@@ -211,7 +211,7 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve
 if (isMain) {
   const args = process.argv.slice(2);
   const games = Number(getArg(args, 'games', '1000'));
-  const expect = getArg(args, 'expect', null);
+  const expect = getArg(args, 'expect', null, { requireValue: true });
   const chromePath = getArg(args, 'chrome', null);
   const timeoutMs = Number(getArg(args, 'timeout-ms', '180000'));
   if (!Number.isInteger(games) || games < 1 || games > 100000) {

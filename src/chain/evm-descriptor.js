@@ -1,5 +1,5 @@
 /**
- * Pure-data descriptor serialization for EVM settlement (Node/browser server-side helper).
+ * Pure-data descriptor serialization for EVM settlement (browser-safe pure helper, Node + browser).
  *
  * Carries only plain data needed by buildEvmSettlement / buildOpenParams:
  * function fields (keyPairFor* / settleKeyForMiner) are dropped and private keys
@@ -242,13 +242,17 @@ export function descriptorFromJson(json) {
     })),
   };
 
+  const isV4 = json.version === 4;
+  if (isV4 && (!Array.isArray(json.seatWallets) || json.seatWallets.length !== 8)) {
+    throw new RangeError('version 4 descriptor requires seatWallets with 8 addresses');
+  }
   if (json.seatWallets !== undefined && json.seatWallets !== null) {
     if (!Array.isArray(json.seatWallets) || json.seatWallets.length !== 8) {
       throw new RangeError('descriptor.seatWallets must have 8 addresses');
     }
     const candidate = { seatWallets: json.seatWallets, humanCount: json.humanCount, nonzeroMask: json.nonzeroMask };
-    for (const field of V4_AMOUNT_FIELDS) candidate[field] = parseOptionalUint(json[field], field);
-    const v = validateEvmDescriptor(candidate, { requireFields: false });
+    for (const field of V4_AMOUNT_FIELDS) candidate[field] = json[field];
+    const v = validateEvmDescriptor(candidate, { requireFields: isV4 });
     const out = { ...base, seatWallets: v.seatWallets, humanCount: v.humanCount };
     for (const field of V4_AMOUNT_FIELDS) if (v.amounts[field] !== undefined) out[field] = v.amounts[field];
     return out;

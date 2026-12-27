@@ -551,3 +551,25 @@ test('canonicalCommitConvergence rebuilds proposal roots on view rotation from l
     assert.equal(bytesToHex(n.chain[0].stateRoot), bytesToHex(expectedRoot), `miner ${n.id} block 0 stateRoot matches full canonical payloads`);
   }
 });
+
+test('_canonBroadcastKeys is cleared on epoch reset so canonical relay never permanently saturates at 8192', () => {
+  const params = partyTestParams({
+    k: 4, wcMs: 60, wrMs: 60, proposeTimeoutMs: 90, voteTimeoutMs: 90, maxView: 3, heartbeatTimeoutMs: 400,
+  });
+  const R = 2;
+  const engine = makeMockNEngine(R, { finishEpoch: 9999 });
+  const initialState = { slots: [0, 0], epoch: 0, winnerSeat: 0 };
+  const info = buildPartyGenesis({ R, engine, initialState, params, seedLabel: 'canon-broadcast-reset' });
+  const sent = [];
+  const n = new MinerNode({
+    id: 0, sign: (m) => nodeSignBytes(info.minerKeys[0].privateKey, m), verify: verifyBytes,
+    genesis: info.genesis, engine, now: 0, canonicalCommitConvergence: true,
+    send: (bytes, opts) => { sent.push({ bytes, opts }); },
+  });
+  n._canonBroadcastKeys = new Set(Array.from({ length: 8192 }, (_, i) => 'c:' + i));
+  n.epoch = 1;
+  n._resetEpochState();
+  assert.equal(n._canonBroadcastKeys.size, 0, '_canonBroadcastKeys cleared on epoch transition');
+  n._broadcastCanonTx(new Uint8Array([1, 2, 3]), new Uint8Array(32).fill(7), 'c');
+  assert.ok(sent.length > 0, 'canonical tx relay resumes in new epoch instead of staying muted after 8192');
+});

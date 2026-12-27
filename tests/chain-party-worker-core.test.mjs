@@ -1547,3 +1547,26 @@ test('Worker zeroizes replaced player seeds and preparedContinue seed buffers on
   host.handleMainMessage({ t: 'destroy' });
   assert.equal(seed2Ref.every((b) => b === 0), true, 'preparedContinue seed2 buffer zeroed on destroy');
 });
+
+test('Worker _handleAct drops board ops during minigame phase (no cross-minigame stale queue)', () => {
+  const seed = makeSeed('act-mg-guard:p0');
+  const host = new PartyWorkerHost({ postToMain: () => {}, clock: () => 10000, autoLoop: false });
+  host.handleMainMessage({
+    t: 'init', sessionKind: 'local', myPlayerSeeds: { 0: bytesToHex(seed) }, myPids: [0],
+    memberPeerIds: ['p0'], myPeerId: 'p0', params: T_PARAMS, bankSessionIdHex: 'ab'.repeat(16),
+  });
+  const slot = host.players.get(0);
+  slot.driver = { pendingBoardOps: [], enqueueBoardOps(ops) { this.pendingBoardOps.push(...ops); } };
+  host.chainClient = { confirmedState: { core: { phase: 'playing', turn: { phase: 'minigame' } } }, nextEpoch: 1 };
+
+  host.handleMainMessage({ t: 'act', pid: 0, op: 'roll', payload: {} });
+  host.handleMainMessage({ t: 'act', pid: 0, op: 'useItem', payload: { itemId: 'rocketDice' } });
+  host.handleMainMessage({ t: 'act', pid: 0, op: 'shopBuy', payload: { itemId: null } });
+  assert.equal(slot.driver.pendingBoardOps.length, 0, 'no board ops enqueued while core is in minigame phase');
+
+  host.handleMainMessage({ t: 'act', pid: 0, op: 'selfHost', payload: {} });
+  assert.equal(slot.driver.pendingBoardOps.length, 1, 'SELF_HOST still enqueues during minigame');
+  host.chainClient.confirmedState.core.turn.phase = 'roll';
+  host.handleMainMessage({ t: 'act', pid: 0, op: 'roll', payload: {} });
+  assert.equal(slot.driver.pendingBoardOps.length, 2, 'board roll enqueues once back in roll phase');
+});

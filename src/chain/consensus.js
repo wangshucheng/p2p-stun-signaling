@@ -237,6 +237,7 @@ export class MinerNode extends ConsensusFinalityMixin {
   _resetEpochState() {
     const R = this.playerCount;
     this._canonPool = { epoch: this.epoch, commits: new Array(R).fill(null), reveals: new Array(R).fill(null) };
+    if (this._canonBroadcastKeys) this._canonBroadcastKeys.clear();
     this.commits = new Array(R).fill(null);
     this.directReveals = new Array(R).fill(null);
     this.reveals = new Array(R).fill(null);

@@ -60,8 +60,8 @@ if (isMain) {
   const k = Number(getArg(args, 'k', '4'));
   const salt = getArg(args, 'salt', 'default');
   const consensusGames = Number(getArg(args, 'consensus-games', '0'));
-  const expectCore = getArg(args, 'expect', null);
-  const expectConsensus = getArg(args, 'expect-consensus', null);
+  const expectCore = getArg(args, 'expect', null, { requireValue: true });
+  const expectConsensus = getArg(args, 'expect-consensus', null, { requireValue: true });
   if (!Number.isInteger(games) || games < 1 || games > 100000) { console.error('invalid --games'); process.exit(2); }
   const out = { core: runDeterminism({ games, k, salt }) };
   if (consensusGames > 0) out.consensus = runConsensusSample({ games: consensusGames, k: Math.min(k, 2), salt });

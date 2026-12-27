@@ -440,9 +440,9 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken, linearizableReads=false
 ## 运行命令
 
 ```bash
-# 全量测试（非链 228 项（含 PartyMesh NAT 路径流程/ICE 重探测与 guest→host 自动重连、`POST /api/metrics/path` 聚合与限流、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 497 项 = 725 项）
+# 全量测试（非链 228 项（含 PartyMesh NAT 路径流程/ICE 重探测与 guest→host 自动重连、`POST /api/metrics/path` 聚合与限流、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 522 项 = 750 项）
 npm test
-npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（497 项 / 56 个测试文件）
+npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（522 项 / 56 个测试文件）
 
 # 静态站点（含 39 个浏览器安全链模块复制到 deploy-site/chain/）
 node scripts/build-site.mjs
@@ -598,12 +598,12 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 ### 23.5 ChainBank 生命周期、WAL 与续链守恒
 
 - 会话状态机：`pending → active → settled`，分支 `cancelled` / `continued`；`session/request`（仅房主，校验 profile∈{`online`,`online-far`}、座位表与全员绑钥）→ `miner-key`/`submit-fee`/`activate`（4 矿工公钥 + 全部真人 `feeRecord` 齐备即激活，一次性扣款）→ `blocks`/`sync-blocks` → `settle`（重放 + 验签 + 派奖 + 天梯）或 `cancel`；30s `_sweep` 按 `pendingTtlMs=120000`、`activeTtlMs=7200000` 自动过期退款。
-- 经济：激活时房主扣 `stakePerPlayer + feeCreate`、其他真人各扣 `stakePerPlayer`，构成 `playerPool = R × stakePerPlayer`；银行金库 `funderPubkey` 出 `rewardBudget = rewardPerEpoch × maxEpochs`。结算：真人冠军得 `playerPool`；bot 夺冠或平局按每名真人 `stakePerPlayer` 退款（`poolPayouts` 合计必须等于 `playerPool`）；`feeCreate` 计 `feesCollected`（平台费）；矿工奖励 `credits` 按 `rewards` 入账，未消耗 `escrowRemaining` 退回金库；`result=AUDIT_FREEZE (1)` 不向矿工入账、不派奖、`escrowRemaining` 全额保持锁定待 `openArbitration/proposeArbitration/finalizeArbitration` 仲裁。
-- 续链：仅当前房主可触发；当 3-of-4 停滞且 `continueMinIdleMs=15000` 满足（同房间另有 30s 续链冷却）时，`continue-prepare` 校验已有已验证连续前缀（确保未终局，终局会返回 `ALREADY_FINISHED_SETTLE_INSTEAD`）、生成 `continuationGen+1` 的矿工槽位与 `feePlan` 供客户端提交 4 个新矿工公钥；`continue` 以**单条复合 WAL 事件 `session_continue`** 原子完成：按旧出块提案计数从旧 `escrowRemaining` 向旧矿工入账 `prevCredits`、把未消耗旧奖励预算退回金库、旧会话置 `continued`（全部负债清零，不可再 settle）；金库再为新会话出资 `rewardBudget = rewardPerEpoch × maxEpochs`，新会话以当前已确认 `PartyState` 为初态、直接 `active` 并完整结转 `playerPool`、平台费与座位映射（不向玩家重复扣款，`totalFee` 不变），`rootMatchId` 沿用旧家族（天梯家族幂等只记一次，不双派）。
+- 经济：激活时房主扣 `stakePerPlayer + feeCreate`、其他真人各扣 `stakePerPlayer`，构成 `playerPool = R × stakePerPlayer`；银行金库 `funderPubkey` 出 `rewardBudget = rewardPerEpoch × maxEpochs`。结算：真人冠军得 `playerPool`；bot 夺冠或平局按每名真人 `stakePerPlayer` 退款（`poolPayouts` 合计必须等于 `playerPool`）；`feeCreate` 计 `feesCollected`（平台费）；矿工奖励 `credits` 按 `rewards` 入账，未消耗 `escrowRemaining` 退回金库；`result=AUDIT_FREEZE (1)` 不付矿工奖励、玩家池 `playerPool` 立即按每名真人原质押 `stakePerPlayer` 全退真人、`escrowRemaining`（矿工奖励预算余款）全额保持锁定待 `openArbitration/proposeArbitration/finalizeArbitration` 仲裁。
+- 续链：仅当前房主可触发；当 3-of-4 停滞且 `continueMinIdleMs=15000` 满足（同房间另有 30s 续链冷却）时，`continue-prepare` 仅校验请求者为当前房主且会话为 `active` 链会话，递增 `continuationGen` 并生成新矿工槽位（不校验前缀、不生成 `feePlan`），客户端经 `miner-key`（`phase=continue`）提交 4 个新矿工公钥；`continue` 以**单条复合 WAL 事件 `session_continue`** 原子完成：按旧出块提案计数从旧 `escrowRemaining` 向旧矿工入账 `prevCredits`、把未消耗旧奖励预算退回金库、旧会话置 `continued`（全部负债清零，不可再 settle）；金库再为新会话出资 `rewardBudget = rewardPerEpoch × maxEpochs`，新会话以当前已确认 `PartyState` 为初态、直接 `active` 并完整结转 `playerPool`、平台费与座位映射（不向玩家重复扣款，`totalFee` 不变），`rootMatchId` 沿用旧家族（天梯家族幂等只记一次，不双派）。
 - 账本持久化：`LedgerService` 事件溯源 JSONL WAL（`data/chain-bank.wal.jsonl`）追加写并重启重放；金库密钥 `data/chain-bank-treasury.json`（Ed25519，`0600`）与 WAL 中 `bankFunderPubkey` 强绑定，不匹配抛 `TREASURY_KEY_MISMATCH`、损坏抛 `BAD_TREASURY_FILE`。
-- 防冒领：`register-key` 用身份 `playerId + playerSecret` 认证（可选附房间 Bearer token 做一致性校验）；`session/request` 要求所有真人已绑钥；`submit-fee` 只能提交自己的 `pid`；`settle` 与所有结算只信服务端重放 + ≥3 矿工验签的 `EndBlock`，不信任客户端自报；`ChainBank` 与 EVM `PummelSettlement` v4 是互斥后端，同一局不双派。
+- 防冒领：`POST /api/chain/bank/register-key` 强制双因子认证：必须携带有效房间 Bearer token（服务端校验 `peer.playerId === body.playerId`）且通过身份 `playerId + playerSecret` 的 `IdentityStore.authenticate` 校验（缺一返回 401）；`session/request` 要求所有真人已绑钥；`submit-fee` 只能提交自己的 `pid`；`settle` 与所有结算只信服务端重放 + ≥3 矿工验签的 `EndBlock`，不信任客户端自报；Party 链原生会话只走 `ChainBank` 账本后端，EVM `PummelSettlement` v4 由独立 relayer/CLI/daemon 路径驱动，同一局不与 Party 默认账本同时派发（Party 级 `settlementBackend='evm'` 后端切换字段尚未实现）。
 
 ### 23.6 共识边界与测试验收
 
 - 3-of-4 边界：任一矿工离线/作恶仍可确认；≥2 席离线或对同一块无法达成 3 票时链停止确认（不牺牲一致性出坏块），由 `ChainBank` 验证连续前缀后走 `continue` 续链（新委员会、新信任假设，不改变已确认历史）。房主本机若控制 ≥3 矿工槽位，理论上可审查/扣留玩家输入或拒绝出块（活性攻击），但 `ChainBank` 逐块重放 `PartyEngine` 会拒绝任何与输入不符的状态根/`winnerSeat`，且 `EndBlock` 需 ≥3 签名 + 服务端重放才派奖，无法伪造结果或盗取 `playerPool`。
-- 验收：`npm test` 725 项 / 80 个测试文件（链 56 个测试文件 497 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/162/117 断言）覆盖 EVM v4 互斥后端。
+- 验收：`npm test` 750 项 / 80 个测试文件（链 56 个测试文件 522 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/162/117 断言）覆盖 EVM v4 合约与 relayer 链路（独立于 Party 默认账本后端）。

@@ -1439,3 +1439,54 @@ test('evm-relayer CLI open --seat-wallets accepts JSON array string and JSON fil
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('descriptorFromJson enforces version:4 required fields and seatWallets while keeping version:1 compat', () => {
+  const addr2 = '0x' + '22'.repeat(20);
+  const zero = '0x' + '00'.repeat(20);
+  const seats = [ADDR1, addr2, zero, zero, zero, zero, zero, zero];
+  const v4 = {
+    version: 4, sessionIdHex: '11'.repeat(16), rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+    rewardPerEpoch: 0, seatWallets: seats, humanCount: 2, nonzeroMask: 3,
+    stakePerPlayer: '25', playerPool: '50', totalFee: '15', feeCreate: '10', feeJoin: '5',
+  };
+  const okRound = descriptorFromJson(v4);
+  assert.equal(String(okRound.playerPool), '50');
+  assert.equal(okRound.humanCount, 2);
+
+  assert.throws(() => descriptorFromJson({ ...v4, seatWallets: undefined }), /seatWallets/);
+  for (const missingField of ['stakePerPlayer', 'playerPool', 'totalFee', 'feeCreate', 'feeJoin']) {
+    const broken = { ...v4, [missingField]: undefined };
+    assert.throws(() => descriptorFromJson(broken), undefined, `version:4 missing ${missingField} must throw`);
+  }
+
+  // Legacy version:1 with seatWallets keeps optional-field compatibility.
+  const v1Partial = { ...v4, version: 1, feeJoin: undefined };
+  assert.doesNotThrow(() => descriptorFromJson(v1Partial), 'version:1 with seatWallets remains optional-field compatible');
+});
+
+test('evm-relayer CLI open rejects CSV --seat-wallets with empty segments instead of shifting seats', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-open-seats-csv-empty-'));
+  try {
+    const descriptorPath = path.join(dir, 'descriptor.json');
+    fs.writeFileSync(descriptorPath, JSON.stringify({
+      sessionIdHex: SID, rulesHash: 'aa'.repeat(32), genesisHashHex: 'bb'.repeat(32),
+      rewardPerEpoch: 100, miners: [{ id: 0 }, { id: 1 }, { id: 2 }, { id: 3 }],
+    }));
+    const base = [
+      'scripts/evm-relayer.mjs', 'open', '--rpc', 'http://127.0.0.1:1', '--chain-id', '31337',
+      '--contract', CONTRACT, '--key', KEY1, '--descriptor', descriptorPath,
+      '--gas-limit', '200000', '--max-fee', '2000000000', '--priority-fee', '1000000', '--nonce', '0', '--dry-run',
+      '--stake-per-player', '25', '--deadline', '2000000000', '--reward-budget', '1000',
+    ];
+    for (const csv of [`${ADDR1},,${ADDR1}`, `,${ADDR1}`, `${ADDR1},`]) {
+      const res = spawnSync(process.execPath, [...base, '--seat-wallets', csv], { encoding: 'utf8' });
+      assert.notEqual(res.status, 0, `CSV '${csv}' with empty seat segment must fail`);
+      assert.match(res.stderr, /--seat-wallets/);
+    }
+    const addr2 = '0x' + '22'.repeat(20);
+    const good = spawnSync(process.execPath, [...base, '--seat-wallets', `${ADDR1},${addr2}`], { encoding: 'utf8' });
+    assert.equal(good.status, 0, good.stderr || good.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

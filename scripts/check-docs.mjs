@@ -194,8 +194,12 @@ check(
   'positioning.md distinguishes playerSecret login credential (HTTPS auth) from never-uploaded chainSeed',
 );
 check(
-  !/\/register-key[^\n]*若附房间 Bearer/.test(protocolDocForKeys) && /\/register-key[^\n]*Bearer[^\n]*playerId/.test(protocolDocForKeys),
-  'protocol.md register-key row requires Bearer token matching playerId (not optional)',
+  !/\/register-key[^\n]*(若附房间 Bearer|可选附房间 Bearer)/.test(protocolDocForKeys)
+    && /\/register-key[^\n]*Bearer[^\n]*playerId/.test(protocolDocForKeys)
+    && !/可选附房间 Bearer|若附房间 Bearer/.test(lockstepDoc)
+    && !/\/register-key[^\n]*可选附[^\n]*Bearer/.test(lockstepDoc)
+    && /\/register-key[^\n]*Bearer[^\n]*playerId/.test(lockstepDoc),
+  'protocol.md and lockstep-chain.md register-key rows require Bearer token matching playerId (not optional)',
 );
 
 // ---- 5. package scripts referenced by docs / CI actually exist --------------

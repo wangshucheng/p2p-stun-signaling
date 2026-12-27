@@ -370,7 +370,9 @@ function parseSeatWallets(values) {
       if (!Array.isArray(parsed)) fail('--seat-wallets JSON file must contain an array of addresses');
       parts = parsed.map((s) => String(s).trim());
     } else {
-      parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+      const csvParts = trimmed.split(',').map((s) => s.trim());
+      if (csvParts.some((s) => !s)) fail('--seat-wallets CSV contains an empty seat segment (refusing to shift seat positions)');
+      parts = csvParts;
     }
   }
   if (!Array.isArray(parts) || parts.length < 1 || parts.length > 8) fail('--seat-wallets needs 1..8 addresses');

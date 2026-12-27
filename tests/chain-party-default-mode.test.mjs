@@ -430,3 +430,22 @@ test('main.js shares chainPartyDefaultEnabled gate, refreshes chainAccount and h
   assert.ok(partySrc.slice(extrasStart, extrasStart + 1500).includes('formatChainHudTitleTooltip('),
     'renderChainStatusExtras writes formatChainHudTitleTooltip with chainAccount');
 });
+
+test('docs red-line consistency: register-key Bearer mandatory in lockstep too, freeze refund wording, honest EVM backend boundary', () => {
+  const lockstep = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/lockstep-chain.md'), 'utf8');
+  assert.equal(/\/register-key[^\n]*若附房间 Bearer|可选附房间 Bearer/.test(lockstep), false, 'lockstep-chain.md must not claim register-key Bearer optional');
+  const checkDocsSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts/check-docs.mjs'), 'utf8');
+  assert.ok(checkDocsSrc.includes('lockstepDoc') && checkDocsSrc.includes('可选附房间 Bearer|若附房间 Bearer') || checkDocsSrc.includes('lockstepDocForKeys'),
+    'check-docs.mjs enforces register-key Bearer rule on lockstep-chain.md as well as protocol.md');
+
+  const positioning = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/positioning.md'), 'utf8');
+  const arch = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/architecture.md'), 'utf8');
+  for (const [name, text] of [['positioning.md', positioning], ['architecture.md', arch], ['lockstep-chain.md', lockstep]]) {
+    assert.equal(/不派奖/.test(text), false, `${name} must not say unqualified 不派奖 for AUDIT_FREEZE (player pool refunds immediately)`);
+    assert.ok(text.includes('玩家池') && text.includes('退'), `${name} states player pool is refunded on AUDIT_FREEZE`);
+  }
+  assert.ok(positioning.includes('settlementBackend') && positioning.includes('尚未实现'),
+    'positioning.md explicitly discloses Party settlementBackend=evm switch is not yet implemented');
+  assert.ok(positioning.includes('pummel-chain.evm-wallet.v1') && positioning.includes('尚未实现'),
+    'positioning.md explicitly discloses browser EVM wallet derivation is not yet implemented');
+});

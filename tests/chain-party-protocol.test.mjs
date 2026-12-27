@@ -274,13 +274,12 @@ test('shared assembleGenesisFields and computeProposerRewards pure helpers match
   assert.ok(fields.players[0].feeRecord.bytes.length === 109);
   assert.equal(b2h(proto.encodeGenesisPreimage(fields)), b2h(proto.encodeGenesisPreimage(bankMod.assembleGenesisFields(jsonG))));
 
-  // computeProposerRewards: Map, block objects, header objects and numeric proposerId arrays all converge sorted.
+  // computeProposerRewards: Map<number, number> (minerId -> epochs) input only, sorted output; array adapters live in test helpers.
   const expected = [{ minerId: 0, epochs: 1, amount: '2' }, { minerId: 2, epochs: 3, amount: '6' }];
   assert.deepEqual(proto.computeProposerRewards(new Map([[2, 3], [0, 1]]), 2n), expected);
-  assert.deepEqual(proto.computeProposerRewards([
-    { header: { proposerId: 2 } }, { header: { proposerId: 2 } }, { header: { proposerId: 0 } }, { header: { proposerId: 2 } },
-  ], 2), expected);
-  assert.deepEqual(proto.computeProposerRewards([{ proposerId: 2 }, { proposerId: 0 }, { proposerId: 2 }, { proposerId: 2 }], '2'), expected);
-  assert.deepEqual(proto.computeProposerRewards([2, 0, 2, 2], 2n), expected);
+  assert.deepEqual(proto.computeProposerRewards(new Map([[0, 1], [2, 3]]), '2'), expected);
   assert.deepEqual(proto.computeProposerRewards(new Map(), 2n), []);
+  assert.deepEqual(proto.computeProposerRewards([2, 0, 2, 2], 2n), [], 'non-Map input yields empty rewards instead of polymorphic guessing');
+  const fsMod = await import('node:fs');
+  assert.equal(/Iterable<any>/.test(fsMod.readFileSync(new URL('../src/chain/protocol.js', import.meta.url), 'utf8')), false, 'protocol.js has no Iterable<any> JSDoc');
 });

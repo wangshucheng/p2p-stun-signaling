@@ -74,10 +74,10 @@ export function chainBannerModel(s) {
   let statusText = null;
   let statusKind = 'info';
   if (cs.phaseLabel === 'preparing' || (s && s.phaseLabel === 'preparing')) {
-    const x = Number.isInteger(cs.feeSignedCount) ? cs.feeSignedCount : 0;
-    const R = Number.isInteger(cs.feeRequiredCount) ? cs.feeRequiredCount : 0;
-    const y = Number.isInteger(cs.minerKeyCount) ? cs.minerKeyCount : 0;
-    statusText = `链准备中 · fee 签名 ${x}/${R} · 矿工就绪 ${y}/4${cs.prepareReason ? `（${cs.prepareReason}）` : ''}`;
+    const feeSigned = Number.isInteger(cs.feeSignedCount) ? cs.feeSignedCount : 0;
+    const feeTotal = Number.isInteger(cs.feeRequiredCount) ? cs.feeRequiredCount : 0;
+    const minerReady = Number.isInteger(cs.minerKeyCount) ? cs.minerKeyCount : 0;
+    statusText = `链准备中 · fee 签名 ${feeSigned}/${feeTotal} · 矿工就绪 ${minerReady}/4${cs.prepareReason ? `（${cs.prepareReason}）` : ''}`;
     statusKind = cs.prepareReason ? 'warn' : 'info';
   } else if (cs.continuing) {
     statusText = '触发委员会续链（本金与奖池安全结转）…';
@@ -103,11 +103,11 @@ export function chainSettlementViewModel(s, app) {
   const result = Number(info.result !== undefined ? info.result : 0);
   const resultLabel = result === 0 ? '正常结算' : result === 1 ? '审计冻结结算' : result === 2 ? '平局结算' : '已结算';
   const title = `ChainBank 结算明细 · ${resultLabel}`;
-  const humanRows = (Array.isArray(info.humanPayouts) ? info.humanPayouts : []).map((r) => ({
-    name: String(r.name || `玩家${(r.seat ?? 0) + 1}`),
-    amount: String(r.amount ?? '0'),
-    label: `${r.name || '玩家'}${result === 0 && info.winnerSeat === r.seat ? ' 🏆' : ''}：${r.amount ?? '0'} 积分`,
-  }));
+  const humanRows = (Array.isArray(info.humanPayouts) ? info.humanPayouts : []).map((r) => {
+    const name = String(r.name || `玩家${(r.seat ?? 0) + 1}`);
+    const amount = String(r.amount ?? '0');
+    return { name, amount, label: `${name}${result === 0 && info.winnerSeat === r.seat ? ' 🏆' : ''}：${amount} 积分` };
+  });
   const minerRows = (Array.isArray(info.minerRewards) ? info.minerRewards : []).map((r) => ({
     minerId: r.minerId,
     amount: String(r.amount ?? '0'),

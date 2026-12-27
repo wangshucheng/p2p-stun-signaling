@@ -1082,6 +1082,10 @@ export class PartyWorkerHost {
     } else if (msg.op === 'selfHost') {
       opObj = { op: PARTY_OP.SELF_HOST, argA: 0, argB: 0 };
     }
+    if (opObj && msg.op !== 'selfHost') {
+      const ps = this.chainClient.confirmedState;
+      if (ps && ps.core && ps.core.phase === 'playing' && ps.core.turn && ps.core.turn.phase === 'minigame') return;
+    }
     if (opObj) slot.driver.enqueueBoardOps([opObj]);
   }
 
@@ -1443,8 +1447,8 @@ export class PartyWorkerHost {
       }
     }
     if (this.genesisFields && this._genesisPreimage && this.localMiners.slots.size > 0
-      && !this.localMiners.started && this.sessionIdHex && this._localMinerKeysMatchGenesis()
-      && nowMs - this._lastGenesisSigSentAt >= GENESIS_SIG_RESEND_MS) {
+      && !this.localMiners.started && this.sessionIdHex
+      && nowMs - this._lastGenesisSigSentAt >= GENESIS_SIG_RESEND_MS && this._localMinerKeysMatchGenesis()) {
       this._sendLocalGenesisSigs();
     }
     const since = nowMs - this._lastUpdateAt;

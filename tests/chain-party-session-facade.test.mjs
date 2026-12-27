@@ -1271,3 +1271,29 @@ test('_loadSettlementInfo and _handleSettleRequest read real ladder outcome from
   assert.equal(s.settlementInfo.ladderSkipped, 'BOT_OR_DRAW');
   s.destroy();
 });
+
+test('online/local act rejects board roll/useItem/shopBuy during minigame phase but allows selfHost', () => {
+  const s = new ChainPartySession({
+    mode: 'local', myPeerId: 'peerLocal',
+    localCfg: { humans: ['甲', '乙'], bots: 0, settings: {} },
+    getInput: () => ({}), WorkerCtor: FakeWorker,
+    storage: memoryStorage(), sessionStorage: memoryStorage(), api: null,
+  });
+  s._localR = 2;
+  const coreState = {
+    phase: 'playing', currentSeat: 0, turn: { phase: 'minigame' },
+    players: [{ id: 'h1', isBot: false }, { id: 'h2', isBot: false }],
+  };
+  s._snapshot = { renderCoreState: coreState };
+  s._myPids = [0];
+  const w = s.worker;
+  w.sent.length = 0;
+  assert.equal(s.act('roll'), false, 'roll during minigame rejected');
+  assert.equal(s.act('useItem', { itemId: 'rocketDice' }), false, 'useItem during minigame rejected');
+  assert.equal(s.act('shopBuy', { itemId: null }), false, 'shopBuy during minigame rejected');
+  assert.equal(w.sent.filter((m) => m.t === 'act').length, 0, 'no board act messages posted to Worker during minigame');
+  assert.equal(s.act('selfHost'), true, 'selfHost allowed during minigame');
+  coreState.turn.phase = 'roll';
+  assert.equal(s.act('roll'), true, 'roll allowed in board roll phase');
+  s.destroy();
+});

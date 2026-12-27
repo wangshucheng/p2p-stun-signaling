@@ -16,7 +16,7 @@ if (isMain) {
   const args = process.argv.slice(2);
   const games = Number(getArg(args, 'games', '1000'));
   const printOnly = args.includes('--print');
-  const expect = getArg(args, 'expect', null);
+  const expect = getArg(args, 'expect', null, { requireValue: true });
   if (!Number.isInteger(games) || games < 1 || games > 100000) { console.error('invalid --games'); process.exit(2); }
   const started = Date.now();
   const result = runPartyDeterminism({ games });

@@ -73,7 +73,7 @@ try {
   const child = spawn(process.execPath, args, { cwd: ROOT, env: { ...process.env }, stdio: 'inherit' });
   exitCode = await new Promise((resolve) => child.on('close', (code) => resolve(code ?? 1)));
   if (exitCode === 0) {
-    await runEvmMultiSeatV4({
+    const multiSeatResult = await runEvmMultiSeatV4({
       rpcUrl: evm.rpcUrl,
       contract,
       chainId,
@@ -82,7 +82,9 @@ try {
       humanKeys: [KEYS.host, KEYS.seat2, KEYS.seat3],
       validatorKeys: [keyOf('a1'), keyOf('a2'), keyOf('a3'), keyOf('a4')],
     });
-    exitCode = 0;
+    if (!multiSeatResult || multiSeatResult.count !== 49) {
+      throw new Error(`[local-evm] multi-seat phase assertion count mismatch: expected 49, got ${multiSeatResult && multiSeatResult.count}`);
+    }
   }
 } catch (err) {
   console.error('[local-evm] FAIL:', err && err.stack ? err.stack : err);

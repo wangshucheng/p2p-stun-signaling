@@ -205,7 +205,7 @@ if (isMain) {
   const games = Number(getArg(args, 'games', '1000'));
   const k = Number(getArg(args, 'k', '4'));
   const salt = getArg(args, 'salt', 'default');
-  const expect = getArg(args, 'expect', null);
+  const expect = getArg(args, 'expect', null, { requireValue: true });
   const chromePath = getArg(args, 'chrome', null);
   const timeoutMs = Number(getArg(args, 'timeout-ms', '120000'));
   if (!Number.isInteger(games) || games < 1 || games > 100000 || !Number.isInteger(k) || k < 1 || k > 64) {

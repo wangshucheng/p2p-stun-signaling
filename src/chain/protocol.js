@@ -773,29 +773,18 @@ export function assembleGenesisFields(genesisJson) {
 
 /**
  * Aggregate proposer epoch counts into minerId-sorted reward rows.
- * Accepts a Map (minerId -> epochs) or an iterable of proposerId numbers / `{ proposerId }` headers /
- * `{ header: { proposerId } }` blocks. Pure and non-mutating.
- * @param {Map<number, number>|Iterable<any>} source
+ * Accepts a single `Map<number, number>` (minerId -> confirmed block count). Pure and non-mutating.
+ * @param {Map<number, number>} source
  * @param {bigint|number|string} rewardPerEpoch
  * @returns {Array<{ minerId: number, epochs: number, amount: string }>}
  */
 export function computeProposerRewards(source, rewardPerEpoch) {
   const counts = new Map();
-  const bump = (pid) => {
-    if (!Number.isInteger(pid) || pid < 0) return;
-    counts.set(pid, (counts.get(pid) || 0) + 1);
-  };
   if (source instanceof Map) {
     for (const [k, v] of source) {
       const n = Number(k);
       const epochs = Number(v);
-      if (Number.isInteger(n) && epochs > 0) counts.set(n, epochs);
-    }
-  } else if (source && typeof source[Symbol.iterator] === 'function') {
-    for (const item of source) {
-      if (typeof item === 'number') bump(item);
-      else if (item && typeof item.proposerId === 'number') bump(item.proposerId);
-      else if (item && item.header && typeof item.header.proposerId === 'number') bump(item.header.proposerId);
+      if (Number.isInteger(n) && n >= 0 && Number.isInteger(epochs) && epochs > 0) counts.set(n, epochs);
     }
   }
   const rpe = BigInt(rewardPerEpoch);

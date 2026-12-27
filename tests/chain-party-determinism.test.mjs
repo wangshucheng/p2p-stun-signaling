@@ -67,3 +67,12 @@ test('getArg supports --name=value, --name value, defaults and bare flag boundar
   assert.equal(getArg(['--games', '5', '--expect', 'ff'], 'expect', null), 'ff');
   assert.equal(getArg([], 'missing', 42), 42);
 });
+
+test('getArg requireValue throws on bare --expect / flag-followed value while default stays backward compatible', () => {
+  assert.throws(() => getArg(['--expect'], 'expect', null, { requireValue: true }), /--expect/);
+  assert.throws(() => getArg(['--expect', '--print'], 'expect', null, { requireValue: true }), /--expect/);
+  assert.equal(getArg(['--expect'], 'expect', 'def'), 'def', 'default mode unchanged for boolean-flag callers');
+  assert.equal(getArg(['--expect', 'abcd'], 'expect', null, { requireValue: true }), 'abcd');
+  assert.equal(getArg(['--expect=abcd'], 'expect', null, { requireValue: true }), 'abcd');
+  assert.equal(getArg([], 'expect', null, { requireValue: true }), null, 'absent flag still returns default');
+});

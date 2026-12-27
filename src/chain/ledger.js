@@ -377,7 +377,8 @@ export class LedgerService extends LedgerArbitrationMixin {
         }
         // Parity with PummelSettlement (normal/draw -> _payout, result==1 -> Frozen / resolveFrozen):
         // a final settle (normal/draw) pays miner rewards and returns the unspent budget to host,
-        // emptying escrowRemaining. An audit-freeze pays NOTHING at settle time: the full rewardBudget
+        // emptying escrowRemaining. An audit-freeze pays NO miner rewards at settle time: player poolPayouts
+        // (refund of stakePerPlayer to each human) are still paid immediately, while the full rewardBudget
         // (escrowRemaining) stays locked and is allocated once by arbitration (openArbitration ->
         // proposeArbitration -> finalizeArbitration), while ev.credits keeps the certificate's reward
         // evidence for audit reference only.

@@ -1704,6 +1704,7 @@ export class ChainPartySession {
     if (opName !== 'roll' && opName !== 'useItem' && opName !== 'shopBuy' && opName !== 'selfHost') return false;
     const st = this.state;
     if (!st || st.phase !== 'playing') return false;
+    if (opName !== 'selfHost' && st.turn && st.turn.phase === 'minigame') return false;
     let pid = -1;
     if (this.mode === 'local') {
       const seat = st.currentSeat;

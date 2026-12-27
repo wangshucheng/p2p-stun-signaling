@@ -51,3 +51,8 @@
 - IPv6 限流按 `/64` 聚合：同一客户前缀下的所有地址（以及 IPv4-mapped 与对应 IPv4 写法）共用一个桶与一个封禁 `ip:` 键；对固定宽带用户等同于 NAT 口径，对用隐私地址轮换的脚本不再放行。代价是同一 `/64` 内多台设备共享突发额度（默认 `ip` 900 突发 / 15 次/秒、`identity` 20 突发，对家庭/小型办公足够）。
 - 天梯防刷是**抬高成本**而非强防作弊：`matchId` 绑定房间、`minMatchMs` 60s 节拍、`dailyPointCap` 500/UTC 日 之后，单号脚本无法在数秒内刷到王者；但多身份协作（房主 + 小号）仍可缓慢刷榜，且 `dailyPointCap` 达到后胜场仍累计。若运营上发现刷榜，可在 `config/local.json` 下调 `ladder.dailyPointCap`/`ladder.minMatchMs` 并清理 `data/ladder.json` 中可疑记录。
 - `claimPlayerId` 只拦「正在房间里」的 id：离线旧号（不在任何活跃房间、未被注册、无天梯记录）仍可在他人在线前被抢注——这是「无凭证认领旧号」的固有权衡；旧号一旦被抢注，原主仍可用新身份继续游玩（只丢旧 `playerId` 关联，天梯从未记录过该旧号）。
+## 4. ChainBank 链密钥、矿工种子与凭证边界
+
+- **三类秘密严格分离**：`playerSecret` 是身份登录凭证，只允许经 HTTPS POST JSON body 发给服务端 `IdentityStore` 鉴权接口（如 `/api/chain/bank/register-key`），绝不经 P2P 消息、房间广播、URL query 或链上载荷发送，也不得写入日志。`chainSeed`（玩家链 Ed25519 签名种子）与矿工私钥 seed 绝不上传服务端、绝不发网络；主线程派生玩家链种子只用于临时生成一次性状态或发给本页自己的 Worker，用后 `fill(0)`，`feeRecord` 在 Worker 内核对 `kind`/`amount`/`nonce`（对 `expectedFeeNonces` fail-closed）/`pubkey`/本地重算 `initialStateRoot` 后才签名，主线程不常驻链私钥。
+- **`register-key` 强制双因子**：必须同时携带有效房间 Bearer token（服务端校验 `auth.peer.playerId === body.playerId`）与匹配的 `playerId + playerSecret`（`IdentityStore.authenticate`），缺一返回 401；`KEY_ALREADY_BOUND` 与在途活跃托管换绑 `KEY_REBIND_BLOCKED` 均返回 HTTP 409（换绑另有冷却窗口）。
+- **矿工种子生命周期**：本页托管矿工的 seed 按 `sessionId` + `myPeerId` 持久化在本标签页 `sessionStorage`（关标签页由浏览器清除，跨标签页隔离），主线程只经 `postMessage` 单向传给本页 Worker；续链预注册种子单独按精确 `endpointKey` 记录，普通新会话（`continuationGen=0`）不复用上一局矿工种子。Worker 在 `_handleInit` 换钥、`prepareContinue` 覆盖/拒绝、`destroy` 以及 `LocalMinerSet.closeAll` 中显式 `fill(0)`；浏览器门面 `destroy()` 先发 `destroy` 再延迟 50ms 执行兜底 `terminate()`，保证 Worker 先完成清零并 `self.close()`。启动矿工 runtime 前强校验本地矿工公钥与创世 `genesis.miners` 一致，不符只读同步、不发创世签名。
