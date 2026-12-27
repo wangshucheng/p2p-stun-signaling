@@ -161,7 +161,7 @@ test('default-mode integration source contracts: mesh/main/lobby/home/party/styl
   // lobby: async default chain-native host start, legacy branch intact
   assert.match(lobby, /export async function startOnlineGame\(app\)/);
   assert.match(lobby, /await import\('\.\.\/game\/chain-party-session\.js'\)/);
-  assert.match(lobby, /new mod\.ChainPartySession\(\{/);
+  assert.match(lobby, /new mod\.ChainPartySession\(buildChainPartySessionOptions\(\{/);
   assert.match(lobby, /autoPrepare: true/);
   assert.match(lobby, /new OnlineHostSession\(\{/);
   assert.match(lobby, /onInput: \(entry\) => app\._recordChainPartyInput\(entry\)/);
@@ -169,7 +169,7 @@ test('default-mode integration source contracts: mesh/main/lobby/home/party/styl
   // home: async default chain-native local launch, legacy branch intact
   assert.match(home, /export async function launchLocal\(app\)/);
   assert.match(home, /await import\('\.\.\/game\/chain-party-session\.js'\)/);
-  assert.match(home, /new mod\.ChainPartySession\(\{/);
+  assert.match(home, /new mod\.ChainPartySession\(buildChainPartySessionOptions\(\{/);
   assert.match(home, /mode: 'local'/);
   assert.match(home, /new LocalSession\(\{/);
 
@@ -450,4 +450,18 @@ test('docs red-line consistency: register-key Bearer mandatory in lockstep too, 
     'positioning.md explicitly discloses Party settlementBackend=evm switch is not yet implemented');
   assert.ok(positioning.includes('pummel-chain.evm-wallet.v1') && positioning.includes('尚未实现'),
     'positioning.md explicitly discloses browser EVM wallet derivation is not yet implemented');
+});
+
+test('C2 wiring: lobby/home/main all construct ChainPartySession via shared pure buildChainPartySessionOptions', () => {
+  const optFile = 'chain-party-' + 'options.js';
+  const callSites = ['public/js/ui/lobby.js', 'public/js/ui/home.js', 'public/js/main.js'];
+  for (const rel of callSites) {
+    const src = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
+    assert.ok(src.includes('buildChainPartySessionOptions') && src.includes(optFile), `${rel} imports shared options factory module`);
+    assert.ok(src.includes('new mod.ChainPartySession(buildChainPartySessionOptions('), `${rel} constructs ChainPartySession with factory options`);
+    assert.equal(/new\s+mod\.ChainPartySession\(\{/.test(src), false, `${rel} has no hand-written ChainPartySession options bag left`);
+  }
+  const factorySrc = fs.readFileSync(path.join(PROJECT_ROOT, 'public/js/game/chain-party-options.js'), 'utf8');
+  const facadeMod = 'chain-party-' + 'session';
+  assert.ok(!factorySrc.includes(facadeMod), 'options factory source never mentions chain-party-session module (no type or runtime pull-in)');
 });

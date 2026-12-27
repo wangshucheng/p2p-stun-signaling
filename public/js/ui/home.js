@@ -5,6 +5,7 @@ import { SCHEME_LABELS } from '../game/input.js';
 import { BOARD_IDS } from '/shared/constants.js';
 import { describeLadderRules } from '/shared/ladder.js';
 import { chainPartyDefaultEnabled } from '../game/chain-party-gate.js';
+import { buildChainPartySessionOptions } from '../game/chain-party-options.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 
@@ -327,12 +328,12 @@ export async function launchLocal(app) {
     if (app.localCfg !== cfg) return;
     if (mod.shouldUseChainParty()) {
       try {
-        const session = new mod.ChainPartySession({
+        const session = new mod.ChainPartySession(buildChainPartySessionOptions({
           mode: 'local',
-          localCfg: { ...cfg },
+          localCfg: cfg,
           getInput: (scheme) => app.input.inputFor(scheme),
           api: app.api,
-        });
+        }));
         app._attachSession(session);
         app.showParty(session);
       } catch (err) {

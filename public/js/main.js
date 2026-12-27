@@ -4,6 +4,7 @@ import { InputManager } from './game/input.js';
 import { OnlineHostSession, OnlineGuestSession } from './game/online-session.js';
 import { Sfx } from './game/sfx.js';
 import { chainPartyDefaultEnabled } from './game/chain-party-gate.js';
+import { buildChainPartySessionOptions } from './game/chain-party-options.js';
 import { pickRestoreSnapshot, buildHostMigrationState, chooseRestoreState } from '/shared/restore.js';
 import { LADDER_RULES } from '/shared/ladder.js';
 import { buildIdentityCode, formatDisplayName, normalizeIdentityName, parseIdentityCode } from '/shared/identity.js';
@@ -858,7 +859,7 @@ class App {
 
   _mountChainPartyFacade(mod, sid, lobby, mesh) {
     const isHost = lobby.hostPeerId === lobby.peerId || this._isHost();
-    const session = new mod.ChainPartySession({
+    const session = new mod.ChainPartySession(buildChainPartySessionOptions({
       mode: isHost ? 'host' : 'guest',
       mesh,
       myPeerId: lobby.peerId,
@@ -870,7 +871,7 @@ class App {
       sessionIdHex: sid,
       getInput: (scheme) => this.input.inputFor(scheme),
       autoPrepare: false,
-    });
+    }));
     lobby.chainNativeSessionId = sid;
     this._attachSession(session);
     this.showParty(session);

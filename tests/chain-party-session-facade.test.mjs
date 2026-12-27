@@ -1307,3 +1307,36 @@ test('online/local act rejects board roll/useItem/shopBuy during minigame phase 
   assert.equal(s.act('roll'), true, 'roll allowed in board roll phase');
   s.destroy();
 });
+
+test('C2: buildChainPartySessionOptions pure factory wires getInput and per-mode fields without chain imports', async () => {
+  const { buildChainPartySessionOptions: buildOpts } = await import('../public/js/game/chain-party-options.js');
+  assert.throws(() => buildOpts({ mode: 'host' }), /getInput/, 'missing getInput throws fail-fast TypeError');
+  assert.throws(() => buildOpts({ mode: 'local', getInput: null }), /getInput/, 'non-function getInput throws TypeError');
+
+  const getInput = (scheme) => ({ scheme, left: true });
+  const settings = { trophiesToWin: 2, boardId: 'town' };
+  const hostOpts = buildOpts({
+    mode: 'host', mesh: { id: 'm' }, myPeerId: 'pH', peers: [{ peerId: 'pH' }], botCount: 2, settings,
+    getInput, api: { id: 'api' }, playerId: 'u1', playerSecret: 'sec', roomId: 'r1', autoPrepare: true,
+  });
+  assert.equal(hostOpts.mode, 'host');
+  assert.equal(hostOpts.getInput, getInput);
+  assert.equal(hostOpts.botCount, 2);
+  assert.deepEqual(hostOpts.settings, settings);
+  assert.notEqual(hostOpts.settings, settings, 'settings cloned so caller mutation does not alias');
+  assert.equal(hostOpts.sessionIdHex, undefined, 'fresh initial host session omits sessionIdHex');
+  assert.equal(hostOpts.autoPrepare, true);
+
+  const resumeOpts = buildOpts({
+    mode: 'guest', myPeerId: 'pG', sessionIdHex: 'ab'.repeat(16), getInput, autoPrepare: false,
+  });
+  assert.equal(resumeOpts.sessionIdHex, 'ab'.repeat(16));
+  assert.equal(resumeOpts.autoPrepare, false);
+
+  const localCfg = { humans: ['甲', '乙'], bots: 1, settings: { trophiesToWin: 3 } };
+  const localOpts = buildOpts({ mode: 'local', localCfg, getInput });
+  assert.equal(localOpts.mode, 'local');
+  assert.deepEqual(localOpts.localCfg, localCfg);
+  assert.notEqual(localOpts.localCfg, localCfg, 'localCfg cloned like previous home.js spread');
+  assert.equal(localOpts.autoPrepare, true);
+});

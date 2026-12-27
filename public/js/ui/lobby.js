@@ -4,6 +4,7 @@ import { mountScreen, staggerIn } from './motion.js';
 import { OnlineHostSession } from '../game/online-session.js';
 import { BOARD_IDS } from '/shared/constants.js';
 import { chainPartyDefaultEnabled } from '../game/chain-party-gate.js';
+import { buildChainPartySessionOptions } from '../game/chain-party-options.js';
 
 const BOARD_NAMES = { town: '欢乐小镇', volcano: '火山岛', candy: '糖果乐园', space: '太空站', pirate: '海盗湾' };
 const CHAT_MAX = 80;
@@ -230,20 +231,20 @@ export async function startOnlineGame(app) {
     if (app.lobby !== l || !app._isHost() || !app.mesh) return;
     if (mod.shouldUseChainParty()) {
       try {
-        const session = new mod.ChainPartySession({
+        const session = new mod.ChainPartySession(buildChainPartySessionOptions({
           mode: 'host',
           mesh: app.mesh,
           myPeerId: l.peerId,
           peers: players,
           botCount: l.botCount,
-          settings: { ...l.settings },
+          settings: l.settings,
           getInput: (scheme) => app.input.inputFor(scheme),
           api: app.api,
           playerId: app.me ? app.me.playerId : null,
           playerSecret: app.me && app.me.secret ? app.me.secret : null,
           roomId: l.roomId,
           autoPrepare: true,
-        });
+        }));
         app._attachSession(session);
         app.showParty(session);
         app._patchResume({ inParty: true });
