@@ -186,3 +186,20 @@ test('typecheck contract (Spec §13.3): zero @ts-ignore in public/, Worker relat
     assert.ok(fs.existsSync(dts), `declaration file exists for /chain/${name} (${path.relative(ROOT, dts)})`);
   }
 });
+
+test('C5-A: chain-party-session.js uses relative ../../chain/ imports for browser URL roots and typed .d.ts', () => {
+  const f = path.join(PUBLIC_DIR, 'js', 'game', 'chain-party-session.js');
+  const chainSpecs = specifiersOf(f).filter((s) => s.includes('/chain/') && !s.startsWith('/api/'));
+  assert.ok(chainSpecs.length >= 6, `facade imports chain modules (${chainSpecs.length})`);
+  for (const s of chainSpecs) {
+    assert.ok(s.startsWith('../../chain/'), `facade chain import ${s} is relative ../../chain/ (no root-absolute /chain/)`);
+    const modName = s.slice('../../chain/'.length);
+    assert.ok(ALLOW.has(modName), `${s} module is in BROWSER_CHAIN_FILES`);
+    const dts = path.join(ROOT, 'types', 'chain', modName.replace(/\.js$/, '.d.ts'));
+    assert.ok(fs.existsSync(dts), `declaration exists for ${s}`);
+    const devPath = new URL(s, 'http://127.0.0.1:8000/js/game/chain-party-session.js').pathname;
+    const subPath = new URL(s, 'https://example.com/pummel-sub/js/game/chain-party-session.js').pathname;
+    assert.equal(devPath, `/chain/${modName}`, `${s} resolves to dev /chain/ route`);
+    assert.equal(subPath, `/pummel-sub/chain/${modName}`, `${s} resolves to subpath static /chain/ file`);
+  }
+});

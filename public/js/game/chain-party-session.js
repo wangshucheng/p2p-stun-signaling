@@ -7,16 +7,18 @@
  * OnlineGuestSession (`state`, `mg`, `mgResult`, `controlledIds()`, `act()`,
  * `sendMgInput()`, `on('update'|'toast'|'sfx')`, `replay`, `destroy()`).
  *
- * Pure browser-safe module: top-level imports use the project's root-absolute
- * `/shared/...` and `/chain/...` specifiers (rewritten by build-site).
+ * Pure browser-safe module: chain imports use relative `../../chain/...` specifiers
+ * (browser URL `<base>/js/game/` + `../../chain/` = `<base>/chain/` in dev and on static
+ * subpaths without needing build-site rewriting; tsc resolves them via rootDirs to
+ * `types/chain/*.d.ts`). `/shared/...` imports use root-absolute (build-site rewrites).
  */
 import { appendReplayFrame, REPLAY_MAX_FRAMES } from '/shared/replay.js';
-import { partyInputMask } from '/chain/party-input.js';
-import { keyPairFromSeed } from '/chain/keys-pure.js';
-import { blake3 } from '/chain/blake3.js';
-import { utf8, bytesToHex, hexToBytes, concatBytes } from '/chain/bytes.js';
-import { decodeBlockHeader } from '/chain/protocol.js';
-import { makeEndpointKey, isChainEnvelope } from '/chain/party-router.js';
+import { partyInputMask } from '../../chain/party-input.js';
+import { keyPairFromSeed } from '../../chain/keys-pure.js';
+import { blake3 } from '../../chain/blake3.js';
+import { utf8, bytesToHex, hexToBytes, concatBytes } from '../../chain/bytes.js';
+import { decodeBlockHeader } from '../../chain/protocol.js';
+import { makeEndpointKey, isChainEnvelope } from '../../chain/party-router.js';
 import { ITEM_ORDER } from '/shared/items.js';
 import { chainPartyDefaultEnabled } from './chain-party-gate.js';
 

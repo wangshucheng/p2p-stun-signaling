@@ -20,6 +20,16 @@ registerHooks({
         shortCircuit: true,
       };
     }
+    if (specifier.startsWith('.') && context.parentURL && context.parentURL.startsWith('file:')) {
+      const fromDisk = path.resolve(path.dirname(fileURLToPath(context.parentURL)), specifier);
+      const virtualChainRoot = path.join(ROOT, 'public', 'chain') + path.sep;
+      if (fromDisk.startsWith(virtualChainRoot) && fromDisk.endsWith('.js')) {
+        return {
+          url: pathToFileURL(path.join(ROOT, 'src', 'chain', fromDisk.slice(virtualChainRoot.length))).href,
+          shortCircuit: true,
+        };
+      }
+    }
     return next(specifier, context);
   },
 });
