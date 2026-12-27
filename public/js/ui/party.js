@@ -541,7 +541,7 @@ export function startPartyLoop(app) {
       }
       els.mgHint.textContent = meta ? `${meta.desc || ''} ｜ 操作：${meta.controls || ''}` : '';
       drawMinigame(els.mgCtx, mg, st, { t: ts / 1000 });
-      if (s.mode === 'guest' && st) {
+      if (s.mode === 'guest' && !s.isChainNative && st) {
         const meP = st.players.find((p) => p.id === s.myPeerId);
         if (meP && !meP.isBot) {
           const inp = app.input.inputFor(0);

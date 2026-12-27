@@ -866,6 +866,7 @@ class App {
       playerSecret: this.me && this.me.secret ? this.me.secret : null,
       roomId: lobby.roomId,
       sessionIdHex: sid,
+      getInput: (scheme) => this.input.inputFor(scheme),
       autoPrepare: false,
     });
     lobby.chainNativeSessionId = sid;

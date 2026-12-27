@@ -363,3 +363,17 @@ test('e2e:browser contract: default chain-native online party flow on bare / + e
   assert.ok(src.includes('legacy 房主权威') || src.includes('legacy host-authoritative') || src.includes('legacy host-authority'),
     'file header documents legacy ?chain=0 scope per Spec §13.2');
 });
+
+test('online party wiring passes getInput on resume mount and avoids duplicate chain sendMgInput loop', () => {
+  const mainSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'public/js/main.js'), 'utf8');
+  const mStart = mainSrc.indexOf('_mountChainPartyFacade(mod, sid, lobby, mesh) {');
+  assert.ok(mStart >= 0, '_mountChainPartyFacade method found');
+  const mEnd = mainSrc.indexOf('\n  _', mStart + 10);
+  const mBody = mainSrc.slice(mStart, mEnd > mStart ? mEnd : mStart + 1500);
+  assert.ok(/getInput:\s*\(scheme\)\s*=>\s*this\.input\.inputFor\(scheme\)/.test(mBody),
+    '_mountChainPartyFacade passes getInput so resumed host/guest sample real keyboard/touch input');
+
+  const partySrc = fs.readFileSync(path.join(PROJECT_ROOT, 'public/js/ui/party.js'), 'utf8');
+  assert.ok(/if \(s\.mode === 'guest' && !s\.isChainNative\b/.test(partySrc),
+    'party.js legacy guest rAF sendMgInput skips chain-native sessions (facade _sampleInputs is single source)');
+});

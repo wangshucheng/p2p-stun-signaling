@@ -1576,10 +1576,13 @@ export class ChainPartySession {
     }
     const pids = this._myPids || [];
     if (pids.length === 0) return;
-    let inp = null;
-    try { inp = this.getInput(0); } catch { inp = null; }
     const now = this._now();
-    this._post({ t: 'maskSample', pid: pids[0], mask: partyInputMask(inp) & 31, atMs: now });
+    for (let i = 0; i < pids.length; i += 1) {
+      let inp = null;
+      try { inp = this.getInput(i); } catch { inp = null; }
+      if (!inp || typeof inp !== 'object') continue;
+      this._post({ t: 'maskSample', pid: pids[i], mask: partyInputMask(inp) & 31, atMs: now });
+    }
   }
 
   /**
@@ -1590,7 +1593,7 @@ export class ChainPartySession {
    * @returns {boolean}
    */
   sendMgInput(input, now = 0, force = false) {
-    if (this._destroyed || this.mode === 'local') return false;
+    if (this._destroyed || this.mode === 'local' || !input || typeof input !== 'object') return false;
     if (!this._snapshot || !this._snapshot.mg) return false;
     const pids = this._myPids || [];
     if (pids.length === 0) return false;

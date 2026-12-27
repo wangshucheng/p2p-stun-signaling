@@ -1030,3 +1030,39 @@ test('facade caches last minerDebug across snapshots that omit it and exposes mi
   assert.deepEqual(s.debugStats().minerDebug, [{ id: 0, phase: 2, view: 0 }]);
   s.destroy();
 });
+
+const { partyInputMask: inputMaskForTest } = await import('/chain/party-input.js');
+
+test('online ChainPartySession _sampleInputs samples myPids via getInput and skips null input (no mask:0 flood)', async () => {
+  const inp = { left: true, action: true };
+  let currentInput = inp;
+  const s = new ChainPartySession({
+    mode: 'guest',
+    myPeerId: 'peerGuest',
+    peers: [{ peerId: 'peerHost', playerId: 'p_host', role: 'player' }, { peerId: 'peerGuest', playerId: 'p_guest', role: 'player' }],
+    api: { request: async () => ({ ok: true }) },
+    sessionIdHex: 'ab'.repeat(16),
+    getInput: () => currentInput,
+    autoPrepare: false,
+    WorkerCtor: FakeWorker,
+    storage: memoryStorage(),
+    sessionStorage: memoryStorage(),
+  });
+  await s.ready().catch(() => {});
+  const w = s.worker;
+  s._myPids = [1];
+  w.sent.length = 0;
+  s._sampleInputs();
+  let masks = w.sent.filter((m) => m.t === 'maskSample');
+  assert.equal(masks.length, 1, 'one online sample emitted per tick for myPids[0]');
+  assert.equal(masks[0].pid, 1);
+  assert.equal(masks[0].mask, inputMaskForTest(inp) & 31);
+  assert.ok(masks[0].mask > 0, 'pressed keys produce non-zero mask');
+
+  currentInput = null;
+  w.sent.length = 0;
+  s._sampleInputs();
+  masks = w.sent.filter((m) => m.t === 'maskSample');
+  assert.equal(masks.length, 0, 'null getInput result emits no maskSample (no zero-mask flood into maskRing)');
+  s.destroy();
+});

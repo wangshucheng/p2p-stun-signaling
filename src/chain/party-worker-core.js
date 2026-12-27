@@ -1103,7 +1103,9 @@ export class PartyWorkerHost {
     }
     slot.latestMask = mask;
     if (slot.driver) {
-      const atMs = Number.isFinite(msg.atMs) ? msg.atMs : this.clock();
+      const now = this.clock();
+      const rawAt = Number.isFinite(msg.atMs) ? Number(msg.atMs) : now;
+      const atMs = Math.max(now - 250, Math.min(now, rawAt));
       slot.driver.pushMaskSample(mask, atMs);
     }
   }

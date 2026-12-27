@@ -1310,3 +1310,24 @@ test('Worker snapshots include minerDebug on dirty updates and throttled diagnos
   assert.ok(Array.isArray(diagUpdates[0].minerDebug), 'diagnostic interval refresh re-attaches minerDebug');
   host.handleMainMessage({ t: 'destroy' });
 });
+
+test('Worker maskSample clamps atMs into recent window of Worker clock (no cross-realm clock skew poisoning)', () => {
+  const seed = makeSeed('mask-clamp:p1');
+  const now = 10000;
+  const host = new PartyWorkerHost({ postToMain: () => {}, clock: () => now, autoLoop: false });
+  host.handleMainMessage({
+    t: 'init', sessionKind: 'online', myPlayerSeeds: { 1: bytesToHex(seed) }, myPids: [1],
+    memberPeerIds: ['p1'], myPeerId: 'p1', params: T_PARAMS, bankSessionIdHex: 'ab'.repeat(16),
+  });
+  const slot = host.players.get(1);
+  slot.driver = { maskRing: [], pushMaskSample(mask, atMs) { this.maskRing.push({ mask, atMs }); } };
+  host.handleMainMessage({ t: 'maskSample', pid: 1, mask: 3, atMs: now + 600000 });
+  host.handleMainMessage({ t: 'maskSample', pid: 1, mask: 5, atMs: now - 600000 });
+  host.handleMainMessage({ t: 'maskSample', pid: 1, mask: 7, atMs: now - 30 });
+  assert.deepEqual(slot.driver.maskRing, [
+    { mask: 3, atMs: 10000 },
+    { mask: 5, atMs: 9750 },
+    { mask: 7, atMs: 9970 },
+  ]);
+  host.handleMainMessage({ t: 'destroy' });
+});
