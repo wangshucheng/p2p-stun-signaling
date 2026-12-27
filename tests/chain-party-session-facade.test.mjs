@@ -1127,3 +1127,147 @@ test('miner seeds are reused on same-session reload but never shared across diff
   assert.equal(seedsReload['0'], seedsA['0'], 'same sessionId reload recovers identical miner seed');
   assert.notEqual(seedsNextRound['0'], seedsA['0'], 'different sessionId does not reuse prior session miner seed via endpointKey');
 });
+
+function makeStatusPollFixture(sid) {
+  const pk0 = '11'.repeat(32);
+  const pk1 = '22'.repeat(32);
+  const baseJson = (status) => ({
+    ok: true, sessionIdHex: sid, status,
+    session: {
+      sessionIdHex: sid, status, playerPool: '100', stakePerPlayer: '50', feeCreate: '10',
+      seatPubkeys: [pk0, pk1], expectedFeeNonces: [1, 2], meta: { roomId: 'room-poll' },
+    },
+    minerSlots: [],
+    plan: {
+      seatPlayerIds: ['p_host', 'p_guest'], roster: [{ name: '房主' }, { name: '访客' }],
+      feePlan: [
+        { pid: 0, pubkeyHex: pk0, kind: 0, amount: '60', nonce: 1 },
+        { pid: 1, pubkeyHex: pk1, kind: 1, amount: '50', nonce: 2 },
+      ],
+      feeSubmittedPids: [0, 1], feeRecords: ['x', 'y'], feeSignedCount: 2,
+    },
+    settlement: null,
+  });
+  const api = {
+    requests: [],
+    handler: null,
+    async request(method, p, opts) {
+      this.requests.push({ method, path: p, body: opts ? opts.body : undefined });
+      if (this.handler) return this.handler(method, p, opts);
+      return baseJson('pending');
+    },
+  };
+  return { api, baseJson, pk0, pk1 };
+}
+
+test('status GET poll fallback catches settled without room broadcast and active without activated broadcast', async () => {
+  const sid = 'cd'.repeat(16);
+  const { api, baseJson, pk0 } = makeStatusPollFixture(sid);
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerGuest',
+    peers: [{ peerId: 'peerHost', playerId: 'p_host', role: 'player' }, { peerId: 'peerGuest', playerId: 'p_guest', role: 'player' }],
+    api, playerId: 'p_guest', playerSecret: 'guest-secret-abcdefghijklmno', roomId: 'room-poll',
+    sessionIdHex: sid, autoPrepare: false, WorkerCtor: FakeWorker,
+    storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  await s.ready().catch(() => {});
+  await flush(10);
+  const w = s.worker;
+
+  // 1. Missed 'activated' broadcast: session still preparing locally, server already active.
+  s.phaseLabel = 'preparing';
+  s.chainStatus.phaseLabel = 'preparing';
+  s._genesisSentSid = null;
+  s._activationPromise = null;
+  const activeJson = { ...baseJson('active'), genesis: { sessionIdHex: sid, tag: 'g' }, genesisHashHex: 'ab'.repeat(32), genesisPreimageHex: 'cd'.repeat(64) };
+  api.handler = (method, p) => (method === 'GET' && p.endsWith(`/session/${sid}`) ? activeJson : { ok: true });
+  w.sent.length = 0;
+  await s._pollPreparationProgress();
+  await flush(10);
+  assert.equal(w.sent.some((m) => m.t === 'setGenesisContext'), true, 'poll active fallback feeds genesis context to Worker');
+  assert.equal(s._genesisSentSid, sid);
+
+  // 2. Missed 'settled' broadcast: local playing, server already settled.
+  s.phaseLabel = 'playing';
+  s.chainStatus.phaseLabel = 'playing';
+  s._bankSettled = false;
+  s.chainStatus.bankSettled = false;
+  s.settlementInfo = null;
+  const settledJson = {
+    ...baseJson('settled'),
+    session: { ...baseJson('settled').session, status: 'settled' },
+    settlement: { result: 0, winnerSeat: 0, poolPayouts: [{ pubkey: pk0, amount: '100' }], credits: [], platformFee: '10' },
+    ladderRecorded: false,
+    ladderSkipped: 'MIN_HUMANS',
+  };
+  api.handler = (method, p) => {
+    if (method === 'GET' && p.endsWith(`/session/${sid}`)) return settledJson;
+    if (method === 'GET' && p.endsWith('/my-account')) return { balance: '10040' };
+    return { ok: true };
+  };
+  await s._pollPreparationProgress();
+  await flush(10);
+  assert.equal(s._bankSettled, true, 'poll settled fallback sets bankSettled');
+  assert.equal(s.phaseLabel, 'done');
+  assert.equal(s.chainStatus.phaseLabel, 'done');
+  assert.ok(s.settlementInfo, 'poll settled fallback loads settlement detail');
+  assert.equal(s.settlementInfo.ladderSkipped, 'MIN_HUMANS');
+  s.destroy();
+});
+
+test('_loadSettlementInfo and _handleSettleRequest read real ladder outcome from GET/POST bodies without notice', async () => {
+  const sid = 'ef'.repeat(16);
+  const { api, baseJson, pk0 } = makeStatusPollFixture(sid);
+  let ladRecorded = true;
+  let ladSkipped = null;
+  const makeSettled = () => ({
+    ...baseJson('settled'),
+    session: { ...baseJson('settled').session, status: 'settled' },
+    settlement: { result: 0, winnerSeat: 0, poolPayouts: [{ pubkey: pk0, amount: '100' }], credits: [], platformFee: '10' },
+    ladderRecorded: ladRecorded,
+    ladderSkipped: ladSkipped,
+  });
+  api.handler = (method, p) => {
+    if (method === 'GET' && p.endsWith(`/session/${sid}`)) return makeSettled();
+    if (method === 'GET' && p.endsWith('/my-account')) return { balance: '10040' };
+    if (method === 'POST' && p.endsWith('/settle')) {
+      return { ok: true, duplicate: false, ...makeSettled(), result: 2, winnerSeat: 255, ladderRecorded: false, ladderSkipped: 'BOT_OR_DRAW' };
+    }
+    return { ok: true };
+  };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerGuest',
+    peers: [{ peerId: 'peerHost', playerId: 'p_host', role: 'player' }, { peerId: 'peerGuest', playerId: 'p_guest', role: 'player' }],
+    api, playerId: 'p_guest', playerSecret: 'guest-secret-abcdefghijklmno', roomId: 'room-poll',
+    sessionIdHex: sid, autoPrepare: false, WorkerCtor: FakeWorker,
+    storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  await s.ready().catch(() => {});
+  await flush(10);
+
+  s.settlementInfo = null;
+  await s._loadSettlementInfo(sid, null);
+  assert.equal(s.settlementInfo.ladderRecorded, true, 'refresh with no notice reads ladderRecorded=true from GET json');
+  assert.equal(s.settlementInfo.ladderSkipped, null);
+
+  s.settlementInfo = null;
+  ladRecorded = false;
+  ladSkipped = 'MIN_MATCH_DURATION';
+  await s._loadSettlementInfo(sid, null);
+  assert.equal(s.settlementInfo.ladderRecorded, false);
+  assert.equal(s.settlementInfo.ladderSkipped, 'MIN_MATCH_DURATION', 'refresh with no notice reads ladderSkipped from GET json');
+
+  // POST /settle response body triggers settlement state directly even if room broadcast never arrives.
+  ladRecorded = false;
+  ladSkipped = 'BOT_OR_DRAW';
+  s.phaseLabel = 'playing';
+  s._bankSettled = false;
+  s.settlementInfo = null;
+  s._settleInFlight = false;
+  s._handleSettleRequest({ sessionIdHex: sid, payload: { endBlock: '00' } });
+  await flush(30);
+  assert.equal(s._bankSettled, true, 'POST /settle success response marks bankSettled without waiting for room broadcast');
+  assert.equal(s.phaseLabel, 'done');
+  assert.equal(s.settlementInfo.ladderSkipped, 'BOT_OR_DRAW');
+  s.destroy();
+});

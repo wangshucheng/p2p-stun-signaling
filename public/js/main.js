@@ -3,6 +3,7 @@ import { PartyMesh } from './net/mesh.js';
 import { InputManager } from './game/input.js';
 import { OnlineHostSession, OnlineGuestSession } from './game/online-session.js';
 import { Sfx } from './game/sfx.js';
+import { chainPartyDefaultEnabled } from './game/chain-party-gate.js';
 import { pickRestoreSnapshot, buildHostMigrationState, chooseRestoreState } from '/shared/restore.js';
 import { LADDER_RULES } from '/shared/ladder.js';
 import { buildIdentityCode, formatDisplayName, normalizeIdentityName, parseIdentityCode } from '/shared/identity.js';
@@ -23,17 +24,10 @@ const RESUME_KEY = 'pummel-p2p.session';
 const CHECKPOINT_INTERVAL_MS = 800;
 
 /**
- * Synchronous gate mirroring `shouldUseChainParty()` from chain-party-session.js.
- * Kept inline so legacy `?chain=0` / `?chain=1` pages never load the chain runtime.
+ * Synchronous gate mirroring `shouldUseChainParty()` via pure `chain-party-gate.js` (zero chain runtime imports).
  */
 function isChainPartyUrlEnabled() {
-  try {
-    const params = new URLSearchParams(typeof location !== 'undefined' && location ? String(location.search || '') : '');
-    if (params.get('chain') === '1' || params.get('chain') === '0') return false;
-    const st = typeof localStorage !== 'undefined' ? localStorage : null;
-    if (st && typeof st.getItem === 'function' && st.getItem('pummel_chain_disabled') === '1') return false;
-  } catch { return true; }
-  return true;
+  return chainPartyDefaultEnabled();
 }
 
 function randomPlayerId() {
@@ -331,6 +325,7 @@ class App {
   /** Refresh the bank account view after a chain settlement (best effort UI state only). */
   _refreshChainAccount() {
     if (!this.api || typeof this.api.request !== 'function') return;
+    this._lastChainAccountAt = Date.now();
     Promise.resolve()
       .then(() => this.api.request('GET', '/api/chain/bank/my-account'))
       .then((data) => {
@@ -448,7 +443,13 @@ class App {
 
   showParty(session) { partyUi.showParty(this, session); }
   _startPartyLoop() { partyUi.startPartyLoop(this); }
-  _renderPartyChrome() { partyUi.renderPartyChrome(this); }
+  _renderPartyChrome() {
+    if (this.session && this.session.isChainNative && this.screen === 'party' && this.api) {
+      const now = Date.now();
+      if (!this._lastChainAccountAt || now - this._lastChainAccountAt >= 5000) this._refreshChainAccount();
+    }
+    partyUi.renderPartyChrome(this);
+  }
   _renderChainStatus() { chainUi.renderChainStatus(this); }
   _renderAction() { partyUi.renderAction(this); }
   _renderOverlays() { partyUi.renderOverlays(this); }
@@ -772,6 +773,7 @@ class App {
     this.mesh.start();
     this._startChainSession();
     this._prebindChainKey();
+    this._refreshChainAccount();
     if (!isHost && data.hostPeerId && !isChainPartyUrlEnabled()) {
       // Legacy host-authoritative lobby: ask the host for a snapshot right away: harmless in a fresh lobby, and lets a
       // late joiner (spectator) or relay-only guest get state even if a peers change was missed.
@@ -873,6 +875,7 @@ class App {
     this._attachSession(session);
     this.showParty(session);
     this._patchResume({ inParty: true });
+    this._refreshChainAccount();
     return session;
   }
 
@@ -1134,6 +1137,8 @@ class App {
         if (data.balance !== undefined && data.balance !== null) {
           this.chainAccount = { ...(this.chainAccount || {}), balance: String(data.balance) };
         }
+        this._refreshChainAccount();
+      } else if (subtype === 'activated') {
         this._refreshChainAccount();
       } else if ((subtype === 'cancelled' || subtype === 'expired')
         && preparing && this.session === session && this.lobby === lobby && this.screen === 'party') {

@@ -206,12 +206,19 @@ test('settle: tampered payloads / rewards / winnerSeat rejected with ledger unto
   const dup = settle();
   assert.equal(dup.ok, true);
   assert.equal(dup.duplicate, true);
-  assert.equal(dup.ladderRecorded, false);
+  const expectedLadRecorded = chain.result === 0 && chain.winnerSeat < R;
+  const expectedLadSkipped = expectedLadRecorded ? null : 'BOT_OR_DRAW';
+  assert.equal(dup.ladderRecorded, expectedLadRecorded, 'duplicate settle preserves actual ladderRecorded');
+  assert.equal(dup.ladderSkipped, expectedLadSkipped, 'duplicate settle preserves actual ladderSkipped');
+  const settledNotices = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.equal(settledNotices[settledNotices.length - 1].payload.ladderRecorded, expectedLadRecorded, 'duplicate settled broadcast preserves ladderRecorded');
+  assert.equal(bank.getSessionJson(sid).ladderRecorded, expectedLadRecorded, 'getSessionJson exposes real ladderRecorded');
+  assert.equal(bank.getSessionJson(sid).ladderSkipped, expectedLadSkipped, 'getSessionJson exposes real ladderSkipped');
   assert.equal(dup.winnerSeat, chain.winnerSeat);
   assert.equal(dup.result, chain.result);
   assert.equal(bank.ledger.events.length, evAfter, 'duplicate settle writes nothing');
   assert.deepEqual(balancesOf(bank, tracked), balAfter);
-  assert.equal(ladder.matches.size, 1);
+  assert.equal(ladder.matches.size, expectedLadRecorded ? 1 : 0);
   assert.equal(totalLedgerValueV4(bank.ledger), totalBefore);
 });
 
@@ -676,4 +683,72 @@ test('settle: >=2 humans human champion below minMatchMs deterministically skips
   assert.equal(s.ladder.matches.size, 0);
   assert.deepEqual(res.settlement.poolPayouts, [{ pubkey: session.plannedPubkeys[chain.winnerSeat], amount: '150' }]);
   assert.equal(totalLedgerValueV4(s.bank.ledger), 100000000n);
+});
+
+test('MIN_HUMANS ladderSkipped is preserved on duplicate settle, broadcast, GET and restart', (t) => {
+  mockDeterministicRandom(t, 'min-humans-win-6');
+  const s = setupSession(t, {
+    humanCount: 1, botCount: 1, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 0, withLadder: true, roomId: 'room-dup-mh',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.ladderRecorded, false);
+  assert.equal(res.ladderSkipped, 'MIN_HUMANS');
+
+  const dup = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.ladderRecorded, false);
+  assert.equal(dup.ladderSkipped, 'MIN_HUMANS', 'duplicate settle preserves MIN_HUMANS skip reason');
+  const settledEvents = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.equal(settledEvents[settledEvents.length - 1].payload.ladderSkipped, 'MIN_HUMANS', 'duplicate broadcast preserves MIN_HUMANS');
+  const info = s.bank.getSessionJson(s.sid);
+  assert.equal(info.ladderRecorded, false);
+  assert.equal(info.ladderSkipped, 'MIN_HUMANS', 'getSessionJson exposes ladderSkipped');
+
+  const bankReload = makeBank({
+    dir: s.dir, clock: s.clock, identity: s.identity, ladder: makeLadder(s.dir, s.clock), ladderCfg: { minMatchMs: 0 },
+  });
+  const info2 = bankReload.getSessionJson(s.sid);
+  assert.equal(info2.ladderRecorded, false);
+  assert.equal(info2.ladderSkipped, 'MIN_HUMANS', 'ladderSkipped survives WAL restart via getSessionJson');
+});
+
+test('recorded ladder outcome stays true on duplicate settle, broadcast, GET and restart without double match', async (t) => {
+  mockDeterministicRandom(t, 'three-human-win-0');
+  const s = setupSession(t, {
+    humanCount: 3, botCount: 0, settings: { boardId: 'town', trophiesToWin: 1 },
+    ladderMinMatchMs: 0, withLadder: true, roomId: 'room-dup-rec',
+  });
+  const session = s.bank.ledger.sessions.get(s.sid);
+  const chain = buildPartyChain({ session, minerKeyPairs: s.mk });
+  const res = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(res.ladderRecorded, true);
+  assert.equal(res.ladderSkipped, null);
+  assert.equal(s.ladder.matches.size, 1);
+
+  const dup = s.bank.settleSessionWithReplay({
+    sessionIdHex: s.sid, endBlockHex: chain.endBlockHex, rewards: chain.rewards, blocks: chain.blocks,
+  });
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.ladderRecorded, true, 'duplicate settle reports true for already-recorded ladder match');
+  assert.equal(dup.ladderSkipped, null);
+  assert.equal(s.ladder.matches.size, 1, 'duplicate settle still never double-records match');
+  const settledEvents = s.roomEvents.filter((e) => e.payload && e.payload.subtype === 'settled');
+  assert.equal(settledEvents[settledEvents.length - 1].payload.ladderRecorded, true, 'duplicate broadcast keeps ladderRecorded true');
+  assert.equal(s.bank.getSessionJson(s.sid).ladderRecorded, true, 'getSessionJson reports ladderRecorded true');
+
+  await s.ladder.flush();
+  const bankReload = makeBank({
+    dir: s.dir, clock: s.clock, identity: s.identity, ladder: makeLadder(s.dir, s.clock), ladderCfg: { minMatchMs: 0 },
+  });
+  assert.equal(bankReload.getSessionJson(s.sid).ladderRecorded, true, 'ladderRecorded true derived from persisted LadderStore after restart');
+  assert.equal(bankReload.getSessionJson(s.sid).ladderSkipped, null);
 });

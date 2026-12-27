@@ -195,7 +195,6 @@ function renderChainNativeHud(els, s) {
   hud.classList.remove('hidden');
   hud.classList.toggle('preparing', cs.phaseLabel === 'preparing');
   hud.classList.toggle('settled', !!cs.bankSettled);
-  if (typeof hud.setAttribute === 'function') hud.setAttribute('title', formatChainFaultDomainTooltip(cs, s.mode));
   hud.textContent = formatChainNativeHud(cs, s.mode);
 }
 

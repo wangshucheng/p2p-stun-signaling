@@ -139,6 +139,7 @@ export class ChainBank {
     this.verifiedPrefixes = new Map();
     /** @type {Map<string, { minerSlots: any[], continuationGen: number, pubkeys: Record<string, string>, createdAtMs: number }>} */
     this.continuePlans = new Map();
+    this._ladderOutcomeBySid = new Map();
     /** @type {Map<string, number>} */
     this.lastContinueAtByRoom = new Map();
     /** @type {Map<string, number>} */
@@ -372,7 +373,12 @@ export class ChainBank {
     };
     if (s.settledKey) {
       const stl = this.ledger.getSettlement(s.settledKey);
-      if (stl) out.settlement = { ...stl };
+      if (stl) {
+        out.settlement = { ...stl };
+        const ladOut = this._ladderOutcomeForSettled(s, { result: stl.result, winnerSeat: stl.winnerSeat });
+        out.ladderRecorded = ladOut.ladderRecorded;
+        out.ladderSkipped = ladOut.ladderSkipped;
+      }
     }
     if (s.genesisHash && meta && meta.initialStateRootHex && (s.feeRecordBytesList || []).length === R && R > 0) {
       const gJson = jsonSafeGenesis(s);
@@ -764,17 +770,16 @@ export class ChainBank {
     };
   }
 
-  _maybeRecordLadder(s, decodedEnd, settlement) {
+  _ladderEligibility(s, result, winnerSeat, nowMs = this.now()) {
     const ladderCfg = this.ladderCfg || {};
-    if (ladderCfg.enabled === false || !this.ladder) return { recorded: false, skipped: 'LADDER_DISABLED' };
-    if (decodedEnd.result !== END_RESULT.NORMAL) return { recorded: false, skipped: 'BOT_OR_DRAW' };
-    const winPk = (s.seatPubkeys || [])[decodedEnd.winnerSeat];
-    if (!winPk) return { recorded: false, skipped: 'BOT_OR_DRAW' };
-    const winnerId = this.ledger.bindingOwners.get(winPk);
-    if (!winnerId) return { recorded: false, skipped: 'BOT_OR_DRAW' };
+    if (ladderCfg.enabled === false || !this.ladder) return { reason: 'LADDER_DISABLED', humans: [], winnerId: null };
+    if (Number(result) !== END_RESULT.NORMAL) return { reason: 'BOT_OR_DRAW', humans: [], winnerId: null };
+    const seatPks = s.seatPubkeys || [];
+    const winPk = seatPks[Number(winnerSeat)];
+    const winnerId = winPk ? this.ledger.bindingOwners.get(winPk) : null;
+    if (!winnerId) return { reason: 'BOT_OR_DRAW', humans: [], winnerId: null };
     const humans = [];
     const seen = new Set();
-    const seatPks = s.seatPubkeys || [];
     for (let i = 0; i < seatPks.length; i += 1) {
       const pk = seatPks[i];
       if (!pk) continue;
@@ -784,13 +789,36 @@ export class ChainBank {
       const rosterEntry = s.meta && Array.isArray(s.meta.roster) ? s.meta.roster[i] : null;
       humans.push({ playerId: pid, name: (rosterEntry && rosterEntry.name) ? rosterEntry.name : `玩家${i + 1}` });
     }
-    if (humans.length < LADDER_RULES.minPlayers) return { recorded: false, skipped: 'MIN_HUMANS' };
-    if (!humans.some((h) => h.playerId === winnerId)) return { recorded: false, skipped: 'BOT_OR_DRAW' };
+    if (humans.length < LADDER_RULES.minPlayers) return { reason: 'MIN_HUMANS', humans, winnerId };
+    if (!humans.some((h) => h.playerId === winnerId)) return { reason: 'BOT_OR_DRAW', humans, winnerId };
     const minMatchMs = Number(ladderCfg.minMatchMs || 0);
     const started = Number(s.rootActivatedAtMs !== null && s.rootActivatedAtMs !== undefined ? s.rootActivatedAtMs : (s.activatedAtMs || 0));
-    if (this.now() - started < minMatchMs) return { recorded: false, skipped: 'MIN_MATCH_DURATION' };
+    if (nowMs - started < minMatchMs) return { reason: 'MIN_MATCH_DURATION', humans, winnerId };
+    return { reason: null, humans, winnerId };
+  }
+
+  _ladderOutcomeForSettled(s, { result, winnerSeat }) {
+    const sid = s.sessionIdHex;
+    const cached = this._ladderOutcomeBySid.get(sid);
+    if (cached) return { ...cached };
+    let outcome;
+    if (this.ladder && s.rootMatchId && typeof this.ladder.hasMatch === 'function' && this.ladder.hasMatch(s.rootMatchId)) {
+      outcome = { ladderRecorded: true, ladderSkipped: null };
+    } else {
+      const atMs = Number.isFinite(Number(s.settledAtMs)) && s.settledAtMs !== null && s.settledAtMs !== undefined
+        ? Number(s.settledAtMs) : this.now();
+      const el = this._ladderEligibility(s, result, winnerSeat, atMs);
+      outcome = { ladderRecorded: false, ladderSkipped: el.reason || 'LADDER_ERROR' };
+    }
+    this._ladderOutcomeBySid.set(sid, { ...outcome });
+    return outcome;
+  }
+
+  _maybeRecordLadder(s, decodedEnd, settlement) {
+    const el = this._ladderEligibility(s, decodedEnd.result, decodedEnd.winnerSeat);
+    if (el.reason) return { recorded: false, skipped: el.reason };
     try {
-      this.ladder.recordMatch({ matchId: s.rootMatchId, roomId: (s.meta && s.meta.roomId) || '', players: humans, winnerId });
+      this.ladder.recordMatch({ matchId: s.rootMatchId, roomId: (s.meta && s.meta.roomId) || '', players: el.humans, winnerId: el.winnerId });
       return { recorded: true, skipped: null };
     } catch (err) {
       this.logger?.warn?.('ladder record failed', err);
@@ -812,13 +840,14 @@ export class ChainBank {
     if (s.status === 'settled') {
       const r = this.ledger.settleSession(sid, { endBlock: rawEnd, rewards: Array.isArray(rewards) ? rewards : [], headers: [], nowMs: this.now() });
       const st = r.settlement || {};
+      const lad = this._ladderOutcomeForSettled(s, { result: st.result, winnerSeat: st.winnerSeat });
       this.onRoomEvent(roomId, 'chain-bank', {
         subtype: 'settled', sessionIdHex: sid, status: 'settled', result: st.result, winnerSeat: st.winnerSeat,
-        poolPayouts: st.poolPayouts || [], ladderRecorded: false, ladderSkipped: null,
+        poolPayouts: st.poolPayouts || [], ladderRecorded: lad.ladderRecorded, ladderSkipped: lad.ladderSkipped,
       });
       return {
         ok: true, duplicate: true, settlement: r.settlement, session: this.ledger.getSession(sid),
-        ladderRecorded: false, ladderSkipped: null, winnerSeat: st.winnerSeat, result: st.result,
+        ladderRecorded: lad.ladderRecorded, ladderSkipped: lad.ladderSkipped, winnerSeat: st.winnerSeat, result: st.result,
       };
     }
     if (s.status !== 'active') throw bankError(409, 'BAD_STATUS', `session is ${s.status}`);
@@ -880,6 +909,13 @@ export class ChainBank {
       const lad = this._maybeRecordLadder(s, decodedEnd, res.settlement);
       ladderRecorded = lad.recorded;
       ladderSkipped = lad.skipped;
+      this._ladderOutcomeBySid.set(sid, { ladderRecorded, ladderSkipped });
+    } else {
+      const lad = this._ladderOutcomeForSettled(s, {
+        result: res.settlement && res.settlement.result, winnerSeat: res.settlement && res.settlement.winnerSeat,
+      });
+      ladderRecorded = lad.ladderRecorded;
+      ladderSkipped = lad.ladderSkipped;
     }
     if (roomId && this.activeRoomSession.get(roomId) === sid) this.activeRoomSession.delete(roomId);
     if (roomId) this.lastSettledByRoom.set(roomId, { sessionIdHex: sid, atMs: this.now() });

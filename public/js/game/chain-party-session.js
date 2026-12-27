@@ -466,6 +466,23 @@ export class ChainPartySession {
     this._emit('update');
   }
 
+  /** @param {string} sid @param {any} [data] */
+  async _applyBankSettled(sid, data = {}) {
+    if (this._destroyed || !sid || (this.sessionIdHex && this.sessionIdHex !== sid)) return;
+    this._bankSettled = true;
+    this.chainStatus.bankSettled = true;
+    this.phaseLabel = 'done';
+    this.chainStatus.phaseLabel = 'done';
+    const noticeData = { ...(data || {}) };
+    if (noticeData.poolPayouts === undefined && data && data.settlement && Array.isArray(data.settlement.poolPayouts)) {
+      noticeData.poolPayouts = data.settlement.poolPayouts;
+    }
+    this._settledNotice = { ...(this._settledNotice || {}), ...noticeData };
+    this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
+    await this._loadSettlementInfo(sid, this._settledNotice);
+    this._emit('update');
+  }
+
   /** @param {any} msg */
   _handleSettleRequest(msg) {
     if (this.mode === 'local' || !this.api || !this.sessionIdHex) return;
@@ -475,14 +492,25 @@ export class ChainPartySession {
     this._settleInFlight = true;
     Promise.resolve()
       .then(() => this.api.request('POST', `/api/chain/bank/session/${encodeURIComponent(sid)}/settle`, { body: msg.payload }))
-      .then(() => {
-        this.phaseLabel = 'settling';
-        this.chainStatus.phaseLabel = 'settling';
-        this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
-        this._emit('update');
+      .then(async (res) => {
+        if (this._destroyed || this.sessionIdHex !== sid) return;
+        const settledOnServer = !!(res && ((res.session && res.session.status === 'settled') || res.status === 'settled' || (res.ok === true && res.settlement)));
+        if (settledOnServer) {
+          const noticeData = res.settlement && typeof res.settlement === 'object' ? { ...res.settlement } : {};
+          if (res.ladderRecorded !== undefined) noticeData.ladderRecorded = res.ladderRecorded;
+          if (res.ladderSkipped !== undefined) noticeData.ladderSkipped = res.ladderSkipped;
+          if (res.result !== undefined && noticeData.result === undefined) noticeData.result = res.result;
+          if (res.winnerSeat !== undefined && noticeData.winnerSeat === undefined) noticeData.winnerSeat = res.winnerSeat;
+          await this._applyBankSettled(sid, noticeData);
+        } else {
+          this.phaseLabel = 'settling';
+          this.chainStatus.phaseLabel = 'settling';
+          this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
+          this._emit('update');
+        }
       })
       .catch(() => {
-        this._post({ t: 'settleResult', sessionIdHex: sid, ok: false });
+        if (!this._destroyed) this._post({ t: 'settleResult', sessionIdHex: sid, ok: false });
       })
       .finally(() => { this._settleInFlight = false; });
   }
@@ -789,13 +817,29 @@ export class ChainPartySession {
 
   async _pollPreparationProgress() {
     if (this._destroyed || this.mode === 'local' || !this.api || !this.sessionIdHex) return;
-    if (this.phaseLabel !== 'preparing' || this._prepPollInFlight) return;
+    if (this._bankSettled || this.phaseLabel === 'done' || this.phaseLabel === 'error' || this._prepPollInFlight) return;
+    if (this.phaseLabel !== 'preparing' && this.phaseLabel !== 'playing' && this.phaseLabel !== 'settling') return;
     this._prepPollInFlight = true;
     const sid = this.sessionIdHex;
     try {
       const json = await this.api.request('GET', `/api/chain/bank/session/${encodeURIComponent(sid)}`);
-      if (this._destroyed || this.sessionIdHex !== sid) return;
+      if (this._destroyed || this.sessionIdHex !== sid || !json || typeof json !== 'object') return;
       this._absorbSessionJson(json);
+      const status = String(json.status || (json.session && json.session.status) || '');
+      if (status === 'settled' && !this._bankSettled) {
+        const noticeData = json.settlement && typeof json.settlement === 'object' ? { ...json.settlement } : {};
+        if (json.ladderRecorded !== undefined) noticeData.ladderRecorded = json.ladderRecorded;
+        if (json.ladderSkipped !== undefined) noticeData.ladderSkipped = json.ladderSkipped;
+        await this._applyBankSettled(sid, noticeData);
+        return;
+      }
+      if (status === 'active' && this.phaseLabel === 'preparing') {
+        await this._activateJoin();
+      } else if (status === 'cancelled' && this.phaseLabel === 'preparing') {
+        this._emit('toast', '链对局已取消或过期，积分已按规则退回');
+        this.phaseLabel = 'error';
+        this.chainStatus.phaseLabel = 'error';
+      }
       this._emit('update');
     } catch { /* transient poll failure; retried on next status tick */ } finally {
       this._prepPollInFlight = false;
@@ -1242,14 +1286,7 @@ export class ChainPartySession {
       }
       if (subtype === 'settled') {
         if (this.sessionIdHex && this.sessionIdHex !== sid) return;
-        this._bankSettled = true;
-        this.chainStatus.bankSettled = true;
-        this.phaseLabel = 'done';
-        this.chainStatus.phaseLabel = 'done';
-        this._settledNotice = { ...(this._settledNotice || {}), ...data };
-        this._post({ t: 'settleResult', sessionIdHex: sid, ok: true });
-        await this._loadSettlementInfo(sid, this._settledNotice);
-        this._emit('update');
+        await this._applyBankSettled(sid, data);
         return;
       }
       if (subtype === 'cancelled' || subtype === 'expired') {
@@ -1310,9 +1347,16 @@ export class ChainPartySession {
     }));
     const platformFee = stl.platformFee !== undefined && stl.platformFee !== null ? String(stl.platformFee)
       : (sess.feeCreate !== undefined && sess.feeCreate !== null ? String(sess.feeCreate) : String(prev.platformFee ?? '0'));
-    const ladderRecorded = !!(prev.ladderRecorded || (notice && notice.ladderRecorded));
-    const ladderSkipped = notice && notice.ladderSkipped !== undefined && notice.ladderSkipped !== null
-      ? String(notice.ladderSkipped) : (prev.ladderSkipped !== undefined ? prev.ladderSkipped : null);
+    const noticeLad = notice && typeof notice.ladderRecorded === 'boolean' ? notice.ladderRecorded : undefined;
+    const jsonLad = json && typeof json.ladderRecorded === 'boolean' ? json.ladderRecorded
+      : (stl && typeof stl.ladderRecorded === 'boolean' ? stl.ladderRecorded : undefined);
+    const ladderRecorded = noticeLad !== undefined ? noticeLad
+      : (jsonLad !== undefined ? jsonLad : prev.ladderRecorded === true);
+    const noticeSkip = notice && notice.ladderSkipped !== undefined ? notice.ladderSkipped : undefined;
+    const jsonSkip = json && json.ladderSkipped !== undefined ? json.ladderSkipped
+      : (stl && stl.ladderSkipped !== undefined ? stl.ladderSkipped : undefined);
+    const ladderSkipped = noticeSkip !== undefined && noticeSkip !== null ? String(noticeSkip)
+      : (jsonSkip !== undefined && jsonSkip !== null ? String(jsonSkip) : (prev.ladderSkipped !== undefined ? prev.ladderSkipped : null));
     const balanceBefore = this._balanceAtStart !== null ? String(this._balanceAtStart) : (prev.balanceBefore ?? null);
     const balanceAfter = myAcct && myAcct.balance !== undefined && myAcct.balance !== null ? String(myAcct.balance) : (prev.balanceAfter ?? null);
     let balanceDelta = null;

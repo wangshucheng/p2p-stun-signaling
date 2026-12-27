@@ -377,3 +377,56 @@ test('online party wiring passes getInput on resume mount and avoids duplicate c
   assert.ok(/if \(s\.mode === 'guest' && !s\.isChainNative\b/.test(partySrc),
     'party.js legacy guest rAF sendMgInput skips chain-native sessions (facade _sampleInputs is single source)');
 });
+
+const { chainPartyDefaultEnabled: chainGateFn } = await import('../public/js/game/chain-party-gate.js');
+
+test('chainPartyDefaultEnabled honors ?chain=0/1 before touching localStorage even when getter throws', () => {
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  try {
+    if (!prevDesc || prevDesc.configurable) {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        get() { throw new Error('SecurityError: storage disabled'); },
+      });
+      assert.equal(chainGateFn({ search: '?chain=0' }), false, '?chain=0 opt-out survives throwing localStorage getter');
+      assert.equal(chainGateFn({ search: '?chain=1&duel=1' }), false, '?chain=1 survives throwing localStorage getter');
+      assert.equal(chainGateFn({ search: '' }), true, 'no explicit opt-out still defaults to chain-native when storage unavailable');
+    }
+    assert.equal(chainGateFn({ search: '?chain=0', storage: { getItem() { throw new Error('denied'); } } }), false);
+  } finally {
+    if (prevDesc) Object.defineProperty(globalThis, 'localStorage', prevDesc);
+  }
+});
+
+test('main.js shares chainPartyDefaultEnabled gate, refreshes chainAccount and has single HUD tooltip writer', () => {
+  const mainSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'public/js/main.js'), 'utf8');
+  const gateRel = './game/' + 'chain-party-gate.js';
+  assert.ok(mainSrc.includes("chainPartyDefaultEnabled } from '" + gateRel + "';"),
+    'main.js statically imports pure chain-party-gate (no chain runtime)');
+  const fnStart = mainSrc.indexOf('function isChainPartyUrlEnabled() {');
+  assert.ok(fnStart >= 0);
+  const fnBody = mainSrc.slice(fnStart, fnStart + 260);
+  assert.ok(fnBody.includes('chainPartyDefaultEnabled('), 'isChainPartyUrlEnabled delegates to shared chainPartyDefaultEnabled');
+
+  const joinedStart = mainSrc.indexOf('_onJoined(data, { resumed = false, wasInParty = false } = {}) {');
+  assert.ok(joinedStart >= 0);
+  assert.ok(mainSrc.slice(joinedStart, joinedStart + 2600).includes('this._refreshChainAccount()'),
+    '_onJoined refreshes chainAccount so first HUD balance tooltip has data');
+  const mountStart = mainSrc.indexOf('_mountChainPartyFacade(mod, sid, lobby, mesh) {');
+  assert.ok(mainSrc.slice(mountStart, mountStart + 1400).includes('this._refreshChainAccount()'),
+    '_mountChainPartyFacade refreshes chainAccount');
+  const chromeStart = mainSrc.indexOf('  _renderPartyChrome() {');
+  assert.ok(chromeStart >= 0);
+  assert.ok(mainSrc.slice(chromeStart, chromeStart + 500).includes('this._refreshChainAccount()'),
+    '_renderPartyChrome periodically refreshes chainAccount during chain-native play');
+
+  const partySrc = fs.readFileSync(path.join(PROJECT_ROOT, 'public/js/ui/party.js'), 'utf8');
+  const hudStart = partySrc.indexOf('function renderChainNativeHud(els, s) {');
+  assert.ok(hudStart >= 0);
+  const hudEnd = partySrc.indexOf('\nexport function ', hudStart + 10);
+  const hudBody = partySrc.slice(hudStart, hudEnd > hudStart ? hudEnd : hudStart + 600);
+  assert.equal(hudBody.includes("setAttribute('title'"), false, 'renderChainNativeHud does not write title (renderChainStatusExtras owns it)');
+  const extrasStart = partySrc.indexOf('export function renderChainStatusExtras(app, els) {');
+  assert.ok(partySrc.slice(extrasStart, extrasStart + 1500).includes('formatChainHudTitleTooltip('),
+    'renderChainStatusExtras writes formatChainHudTitleTooltip with chainAccount');
+});
