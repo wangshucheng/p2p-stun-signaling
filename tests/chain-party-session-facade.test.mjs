@@ -1340,3 +1340,61 @@ test('C2: buildChainPartySessionOptions pure factory wires getInput and per-mode
   assert.notEqual(localOpts.localCfg, localCfg, 'localCfg cloned like previous home.js spread');
   assert.equal(localOpts.autoPrepare, true);
 });
+
+test('C3-characterization: _loadSettlementInfo field precedence preserved exactly', async () => {
+  const sid = '12'.repeat(16);
+  const pk0 = 'aa'.repeat(32);
+  const pk1 = 'bb'.repeat(32);
+  const noticePool = [{ pubkey: pk0, amount: '80' }];
+  const stlPool = [{ pubkey: pk0, amount: '50' }, { pubkey: pk1, amount: '50' }];
+  const apiJson = {
+    session: {
+      seatPubkeys: [pk0, pk1], feeCreate: '11', result: 2,
+      poolPayouts: [{ pubkey: pk0, amount: '40' }],
+      meta: { seatPubkeys: ['cc'.repeat(32)] },
+    },
+    settlement: {
+      result: 0, winnerSeat: 1, poolPayouts: stlPool, platformFee: '0', credits: [],
+      ladderRecorded: true, ladderSkipped: null,
+    },
+    plan: {
+      seatPlayerIds: ['p0', 'p1'], roster: [{ name: '甲' }, { name: '乙' }],
+      feePlan: [{ pubkeyHex: pk0 }, { pubkeyHex: pk1 }],
+    },
+    ladderRecorded: true,
+    ladderSkipped: null,
+  };
+  const api = { async request(method, p) { return p.endsWith('/my-account') ? { balance: '200' } : apiJson; } };
+  const s = new ChainPartySession({
+    mode: 'guest', myPeerId: 'peerB', sessionIdHex: sid, api, playerSecret: 'secret-abcdefghijklmno',
+    peers: [{ peerId: 'peerB', playerId: 'p1' }], autoPrepare: false, WorkerCtor: FakeWorker,
+    storage: memoryStorage(), sessionStorage: memoryStorage(),
+  });
+  await s.ready().catch(() => {});
+  await flush(5);
+  s._balanceAtStart = '150';
+
+  await s._loadSettlementInfo(sid, {
+    result: 0, winnerSeat: 1, poolPayouts: noticePool, ladderRecorded: false, ladderSkipped: null,
+  });
+  const info1 = s.settlementInfo;
+  assert.equal(info1.result, 0);
+  assert.equal(info1.winnerSeat, 1);
+  assert.deepEqual(info1.poolPayouts, [{ pubkey: pk0, amount: '80' }], 'non-empty notice poolPayouts wins over stl/sess');
+  assert.equal(info1.humanPayouts.length, 2);
+  assert.equal(info1.humanPayouts[0].name, '甲');
+  assert.equal(info1.platformFee, '0', 'stl.platformFee "0" not skipped as falsy');
+  assert.equal(info1.ladderRecorded, false, 'explicit notice ladderRecorded=false beats json true');
+  assert.equal(info1.balanceBefore, '150');
+  assert.equal(info1.balanceAfter, '200');
+  assert.equal(info1.balanceDelta, '50');
+
+  // notice empty poolPayouts -> stl pool; notice missing result -> stl.result; json null ladderSkipped -> prev ladderSkipped.
+  s.settlementInfo.ladderSkipped = 'MIN_HUMANS';
+  await s._loadSettlementInfo(sid, { poolPayouts: [] });
+  const info2 = s.settlementInfo;
+  assert.deepEqual(info2.poolPayouts, stlPool.map((p) => ({ pubkey: p.pubkey, amount: p.amount })));
+  assert.equal(info2.result, 0, 'stl.result fallback');
+  assert.equal(info2.ladderRecorded, true, 'json ladderRecorded fallback after prev true');
+  s.destroy();
+});

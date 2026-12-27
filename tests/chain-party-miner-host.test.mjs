@@ -573,3 +573,27 @@ test('_canonBroadcastKeys is cleared on epoch reset so canonical relay never per
   n._broadcastCanonTx(new Uint8Array([1, 2, 3]), new Uint8Array(32).fill(7), 'c');
   assert.ok(sent.length > 0, 'canonical tx relay resumes in new epoch instead of staying muted after 8192');
 });
+
+test('C3-dedup: shared minerPubkeyMapFromList used by LocalMinerSet and Worker with matching pubkey logic', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('../src/chain/party-miner-host.js');
+  assert.equal(typeof mod.minerPubkeyMapFromList, 'function', 'party-miner-host exports minerPubkeyMapFromList');
+  const pkA = new Uint8Array(32).fill(0xab);
+  const map = mod.minerPubkeyMapFromList([
+    { id: 1, pubkey: pkA },
+    { id: 2, pubkeyHex: 'CD'.repeat(32) },
+    null,
+    { id: 3, pubkey: null },
+  ]);
+  assert.ok(map instanceof Map);
+  assert.equal(map.get(1), 'ab'.repeat(32), 'Uint8Array pubkey normalized to lowercase hex');
+  assert.equal(map.get(2), 'cd'.repeat(32), 'pubkeyHex normalized to lowercase');
+  assert.equal(map.has(3), false, 'entries without valid hex pubkey omitted');
+
+  const hostSrc = fs.readFileSync(new URL('../src/chain/party-worker-core.js', import.meta.url), 'utf8');
+  const s = hostSrc.indexOf('  _localMinerKeysMatchGenesis() {');
+  const e = hostSrc.indexOf('\n  _', s + 10);
+  const body = hostSrc.slice(s, e > s ? e : s + 1200);
+  assert.ok(body.includes('minerPubkeyMapFromList('), 'Worker _localMinerKeysMatchGenesis uses shared helper');
+  assert.equal(body.includes('m.pubkey instanceof Uint8Array'), false, 'Worker no longer duplicates inline pubkey hex loop');
+});

@@ -77,6 +77,16 @@ function unrefTimer(timer) {
   return timer;
 }
 
+function firstNonEmptyArray(...vals) {
+  for (const v of vals) if (Array.isArray(v) && v.length > 0) return v;
+  return null;
+}
+
+function firstNonNullish(...vals) {
+  for (const v of vals) if (v !== undefined && v !== null) return v;
+  return undefined;
+}
+
 /** @param {number} ms */
 function sleep(ms) {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -1319,14 +1329,10 @@ export class ChainPartySession {
       : (stl.result !== undefined ? stl.result : (sess.result !== undefined ? sess.result : (prev.result ?? 0))));
     const winnerSeat = notice && notice.winnerSeat !== undefined && notice.winnerSeat !== null ? Number(notice.winnerSeat)
       : (stl.winnerSeat !== undefined && stl.winnerSeat !== null ? Number(stl.winnerSeat) : (prev.winnerSeat ?? null));
-    const noticePool = notice && Array.isArray(notice.poolPayouts) && notice.poolPayouts.length > 0 ? notice.poolPayouts : null;
-    const poolPayouts = noticePool || (Array.isArray(stl.poolPayouts) && stl.poolPayouts.length ? stl.poolPayouts
-      : (Array.isArray(sess.poolPayouts) && sess.poolPayouts.length ? sess.poolPayouts : (prev.poolPayouts || [])));
-    const seatPks = Array.isArray(sess.seatPubkeys) && sess.seatPubkeys.length ? sess.seatPubkeys
-      : (sess.meta && Array.isArray(sess.meta.seatPubkeys) ? sess.meta.seatPubkeys : []);
-    const seatPlayerIds = Array.isArray(plan.seatPlayerIds) && plan.seatPlayerIds.length ? plan.seatPlayerIds : this._seatPlayerIds;
-    const roster = Array.isArray(plan.roster) && plan.roster.length ? plan.roster
-      : (sess.meta && Array.isArray(sess.meta.roster) ? sess.meta.roster : []);
+    const poolPayouts = firstNonEmptyArray(notice && notice.poolPayouts, stl.poolPayouts, sess.poolPayouts, prev.poolPayouts) || [];
+    const seatPks = firstNonEmptyArray(sess.seatPubkeys, sess.meta && sess.meta.seatPubkeys) || [];
+    const seatPlayerIds = firstNonEmptyArray(plan.seatPlayerIds) || this._seatPlayerIds;
+    const roster = firstNonEmptyArray(plan.roster, sess.meta && sess.meta.roster) || [];
     const feePlan = Array.isArray(plan.feePlan) ? plan.feePlan : [];
     const R = seatPlayerIds.length || feePlan.length || (prev.humanPayouts ? prev.humanPayouts.length : 0);
     const humanPayouts = [];
@@ -1347,8 +1353,8 @@ export class ChainPartySession {
       epochs: c.epochs !== undefined ? Number(c.epochs) : 0,
       amount: isFreeze ? '0' : String(c.amount !== undefined ? c.amount : '0'),
     }));
-    const platformFee = stl.platformFee !== undefined && stl.platformFee !== null ? String(stl.platformFee)
-      : (sess.feeCreate !== undefined && sess.feeCreate !== null ? String(sess.feeCreate) : String(prev.platformFee ?? '0'));
+    const rawPlatformFee = firstNonNullish(stl.platformFee, sess.feeCreate);
+    const platformFee = rawPlatformFee !== undefined ? String(rawPlatformFee) : String(prev.platformFee ?? '0');
     const noticeLad = notice && typeof notice.ladderRecorded === 'boolean' ? notice.ladderRecorded : undefined;
     const jsonLad = json && typeof json.ladderRecorded === 'boolean' ? json.ladderRecorded
       : (stl && typeof stl.ladderRecorded === 'boolean' ? stl.ladderRecorded : undefined);

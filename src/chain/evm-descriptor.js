@@ -141,6 +141,18 @@ export function validateEvmDescriptor(json, { requireFields = true } = {}) {
 
 export { validateEvmDescriptor as validate };
 
+function writeV4Fields(out, v, { stringAmounts = false, includeMask = false } = {}) {
+  out.seatWallets = v.seatWallets;
+  out.humanCount = v.humanCount;
+  if (includeMask) out.nonzeroMask = v.nonzeroMask;
+  for (const field of V4_AMOUNT_FIELDS) {
+    if (v.amounts[field] !== undefined) {
+      out[field] = stringAmounts ? v.amounts[field].toString() : v.amounts[field];
+    }
+  }
+  return out;
+}
+
 /** Serialize a room-chain descriptor to a plain JSON object (no private keys). */
 export function descriptorToJson(descriptor) {
   if (!descriptor || typeof descriptor !== 'object') throw new TypeError('descriptor is required');
@@ -194,13 +206,7 @@ export function descriptorToJson(descriptor) {
     };
     const v = validateEvmDescriptor(candidate, { requireFields: true });
     out.version = 4;
-    out.seatWallets = v.seatWallets;
-    out.humanCount = v.humanCount;
-    out.nonzeroMask = v.nonzeroMask;
-    for (const field of V4_AMOUNT_FIELDS) {
-      if (v.amounts[field] !== undefined) out[field] = v.amounts[field].toString();
-    }
-    return out;
+    return writeV4Fields(out, v, { stringAmounts: true, includeMask: true });
   }
 
   for (const field of V4_AMOUNT_FIELDS) {
@@ -253,9 +259,8 @@ export function descriptorFromJson(json) {
     const candidate = { seatWallets: json.seatWallets, humanCount: json.humanCount, nonzeroMask: json.nonzeroMask };
     for (const field of V4_AMOUNT_FIELDS) candidate[field] = json[field];
     const v = validateEvmDescriptor(candidate, { requireFields: isV4 });
-    const out = { ...base, seatWallets: v.seatWallets, humanCount: v.humanCount };
-    for (const field of V4_AMOUNT_FIELDS) if (v.amounts[field] !== undefined) out[field] = v.amounts[field];
-    return out;
+    const out = { ...base };
+    return writeV4Fields(out, v, { stringAmounts: false, includeMask: false });
   }
 
   const out = { ...base };

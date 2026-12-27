@@ -38,6 +38,18 @@ function validateSlot(slot, label = 'slot') {
   }
 }
 
+export function minerPubkeyMapFromList(list) {
+  const map = new Map();
+  for (const m of Array.isArray(list) ? list : []) {
+    if (!m) continue;
+    const pkHex = m.pubkey instanceof Uint8Array
+      ? bytesToHex(m.pubkey).toLowerCase()
+      : (typeof m.pubkeyHex === 'string' ? m.pubkeyHex.toLowerCase() : null);
+    if (pkHex) map.set(Number(m.id), pkHex);
+  }
+  return map;
+}
+
 export function validateMinerSeedsMap(minerSeeds, slots) {
   if (minerSeeds === null || minerSeeds === undefined) return null;
   if (typeof minerSeeds !== 'object' || Array.isArray(minerSeeds)) {
@@ -183,14 +195,7 @@ export class LocalMinerSet {
         throw new Error(`endpointMap[${slot.id}] does not match slot endpointKey`);
       }
     }
-    const genPubById = new Map();
-    for (const m of (genesis && Array.isArray(genesis.miners) ? genesis.miners : [])) {
-      if (!m) continue;
-      const pkHex = m.pubkey instanceof Uint8Array
-        ? bytesToHex(m.pubkey).toLowerCase()
-        : (typeof m.pubkeyHex === 'string' ? m.pubkeyHex.toLowerCase() : null);
-      if (pkHex) genPubById.set(Number(m.id), pkHex);
-    }
+    const genPubById = minerPubkeyMapFromList(genesis && genesis.miners);
     for (const [id, pubHex] of this.pubkeys) {
       if (genPubById.get(Number(id)) !== String(pubHex).toLowerCase()) {
         throw new Error(`local miner ${id} pubkey does not match genesis miner pubkey`);
@@ -225,6 +230,7 @@ export class LocalMinerSet {
         nodeOptions: {
           startBarrier: false,
           maxFutureCommitBufferEpochs: 64,
+          // Keep followProposerHeaderImmediately paired with canonicalCommitConvergence (early close needs shared canonical pool).
           canonicalCommitConvergence: true,
           followProposerHeaderImmediately: true,
           pauseViewTimeoutWithoutQuorum: true,

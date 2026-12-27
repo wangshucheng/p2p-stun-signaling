@@ -9,7 +9,7 @@
 import { bytesToHex, hexToBytes, bytesEqual } from './bytes.js';
 import { blake3 } from './blake3.js';
 import { MinerBusRouter, isChainEnvelope } from './party-router.js';
-import { LocalMinerSet, validateMinerSeedsMap } from './party-miner-host.js';
+import { LocalMinerSet, validateMinerSeedsMap, minerPubkeyMapFromList } from './party-miner-host.js';
 import { PartyPlayerDriver } from './party-player-driver.js';
 import { ChainClient } from './client.js';
 import {
@@ -510,14 +510,7 @@ export class PartyWorkerHost {
       ? this.genesis.miners
       : (this.genesisFields && Array.isArray(this.genesisFields.miners) ? this.genesisFields.miners : null);
     if (!list) return false;
-    const byId = new Map();
-    for (const m of list) {
-      if (!m) continue;
-      const pkHex = m.pubkey instanceof Uint8Array
-        ? bytesToHex(m.pubkey).toLowerCase()
-        : (typeof m.pubkeyHex === 'string' ? m.pubkeyHex.toLowerCase() : null);
-      byId.set(Number(m.id), pkHex);
-    }
+    const byId = minerPubkeyMapFromList(list);
     for (const [id, pubHex] of this.localMiners.pubkeys) {
       if (byId.get(Number(id)) !== String(pubHex).toLowerCase()) return false;
     }

@@ -1490,3 +1490,32 @@ test('evm-relayer CLI open rejects CSV --seat-wallets with empty segments instea
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('C3-dedup: descriptorToJson and descriptorFromJson share V4 field writer and keep exact output shapes', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/chain/evm-descriptor.js', import.meta.url), 'utf8');
+  const toJsonStart = src.indexOf('export function descriptorToJson(');
+  const fromJsonStart = src.indexOf('export function descriptorFromJson(');
+  assert.ok(toJsonStart >= 0 && fromJsonStart > toJsonStart);
+  assert.ok(src.slice(toJsonStart, fromJsonStart).includes('writeV4Fields('), 'descriptorToJson uses shared writeV4Fields helper');
+  assert.ok(src.slice(fromJsonStart).includes('writeV4Fields('), 'descriptorFromJson uses shared writeV4Fields helper');
+
+  const addr2 = '0x' + '22'.repeat(20);
+  const seats = [ADDR1, addr2, '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20), '0x' + '00'.repeat(20)];
+  const desc = {
+    sessionIdHex: '33'.repeat(16), rulesHash: new Uint8Array(32).fill(0xaa), genesisHashHex: 'bb'.repeat(32),
+    params: { rewardPerEpoch: 5 }, escrowRef: null, players: [], miners: [],
+    seatWallets: seats, humanCount: 2, stakePerPlayer: 25n, feeCreate: 10n, feeJoin: 5n, rewardBudget: 100n,
+  };
+  const json = descriptorToJson(desc);
+  assert.equal(json.version, 4);
+  assert.equal(json.playerPool, '50');
+  assert.equal(json.totalFee, '15');
+  assert.equal(json.nonzeroMask, 3);
+  assert.ok(json.seatWallets && json.stakePerPlayer === '25' && json.feeCreate === '10' && json.feeJoin === '5' && json.rewardBudget === '100');
+  const round = descriptorFromJson(json);
+  assert.equal(String(round.playerPool), '50');
+  assert.equal(String(round.totalFee), '15');
+  assert.equal('nonzeroMask' in round, false, 'descriptorFromJson output shape intentionally omits nonzeroMask (compat)');
+  assert.equal('version' in round, false, 'descriptorFromJson output shape keeps no version field (compat)');
+});
