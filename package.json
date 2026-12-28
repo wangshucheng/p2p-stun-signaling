@@ -13,6 +13,7 @@
     "stun": "node src/stun/stun-server.js",
     "stun:self-test": "node src/stun/stun-server.js --self-test",
     "build:site": "node scripts/build-site.mjs",
+    "build:source": "node scripts/build-source-snapshot.mjs",
     "lint": "node scripts/lint.mjs",
     "typecheck": "tsc -p jsconfig.json",
     "signaling:test": "node scripts/signal-test.mjs",

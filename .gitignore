@@ -1,5 +1,6 @@
 node_modules/
 deploy-site/
+deploy-source/
 .screenshots/
 config/local.json
 config/prod.json
