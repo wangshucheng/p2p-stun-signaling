@@ -237,7 +237,15 @@ test('settle: minMatchMs gate -> MIN_MATCH_DURATION; bot champion -> BOT_OR_DRAW
   assert.deepEqual(r2.settlement.poolPayouts, [{ pubkey: session2.plannedPubkeys[0], amount: '50' }]);
   assert.equal(s2.bank.ledger.getAccount(session2.plannedPubkeys[0]).balance, 10000n - 10n);
   const totalReward = BigInt(r2.settlement.totalReward);
-  assert.equal(s2.bank.ledger.getAccount(s2.bank.funderPubkey).balance, 100000000n - 10000n - 4800n + (4800n - totalReward));
+  // Miner-subsidy filter: only the non-fallback slot (the human peer) is paid to the miner; the
+  // bot/fallback slots' rewards are redirected back to the treasury (the bank funder) in the same
+  // settlement, so the funder keeps the redirected share.
+  const redirected = r2.settlement.credits
+    .filter((c) => c.toTreasury === true)
+    .reduce((acc, c) => acc + BigInt(c.amount), 0n);
+  assert.ok(redirected > 0n, 'fallback-slot rewards must be redirected to treasury');
+  assert.equal(redirected + r2.settlement.credits.filter((c) => c.toTreasury !== true).reduce((acc, c) => acc + BigInt(c.amount), 0n), totalReward);
+  assert.equal(s2.bank.ledger.getAccount(s2.bank.funderPubkey).balance, 100000000n - 10000n - 4800n + (4800n - totalReward) + redirected);
   assert.equal(totalLedgerValueV4(s2.bank.ledger), 100000000n);
 });
 

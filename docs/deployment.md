@@ -36,7 +36,8 @@
 | `P2P_TOKEN_TTL_SEC` | `43200` | 令牌有效期（60–31536000） |
 | `P2P_TRUST_PROXY` | `false` | 在反向代理后设为 `1`/`true` |
 | `P2P_TRUST_PROXY_HOPS` | `1` | 信任 `X-Forwarded-For` 从右数第 N 项（1–10）为真实客户端 IP；对应实际代理层数，需与代理“追加写 XFF”的配置匹配 |
-| `P2P_CORS_ORIGINS` | `https://wangshucheng.github.io, https://7yhxzikn4xk53.space.mcode.cn`（`config/default.json`） | 跨域前端来源，逗号分隔；设置后与配置里的列表**取并集**（追加、去重、保持顺序），不会移除默认来源 |
+| `P2P_CORS_ORIGINS` | `https://wangshucheng.github.io, https://7yhxzikn4xk53.space.mcode.cn`（`config/default.json`） | 跨域前端来源，逗号分隔；设置后与配置里的列表**取并集**（追加、去重、保持顺序），不会移除默认来源；回环开发来源 `http://localhost:*` / `http://127.0.0.1:*` / `http://[::1]:*` 默认由 `server.cors.allowLocalhost` 放行（`false` 可关闭） |
+| `P2P_API_BASE` | 空（同源） | 前端要调用的 API 源（绝对 http/https URL），设置后服务端动态生成 `/config.js` 的 `apiBase` 并自动将该源加入 CSP `connect-src`；用于本地前端连接线上后端同玩 |
 | `P2P_CSP_CONNECT_SRC` | 空 | 追加 CSP connect-src，逗号分隔 |
 | `P2P_STUN_URLS` | 内置 3 个公共 STUN | 逗号分隔 |
 | `P2P_TURN_URLS` | 空 | 逗号分隔，如 `turn:turn.example.com:3478?transport=udp` |
@@ -45,9 +46,17 @@
 | `P2P_TURN_TTL_SEC` | `3600` | 临时凭证 TTL（60–86400） |
 | `P2P_ICE_PATH_POLICY` | 见 `config/default.json` | JSON 对象，覆盖 `ice.pathPolicy`（候选/探测超时/中继升级/慢重试阈值），经 `GET /api/ice` 下发 |
 | `P2P_PATH_METRICS` | `false` | `1`/`true` 开启聚合 NAT 路径指标 `POST /api/metrics/path`（默认关闭，返回 `503 PATH_METRICS_DISABLED`；需鉴权 + 每 peer 限流 `pathMetrics` 桶，仅存固定枚举计数） |
-| `P2P_RATE_LIMIT` | `true` | `0`/`false` 关闭（仅测试） |
+| `P2P_RATE_LIMIT` | `true` | `0`/`false` 关闭（仅测试）：同时关闭全部令牌桶（含 `static`/重接口主体桶）与房间配额（`maxRoomsPerIp`/`anonymousRoomQuota`） |
 | `P2P_MAX_PEERS` | `8` | 房间人数上限（2–8） |
 | `P2P_MAX_ROOMS` | `500` | 房间总数上限 |
+
+> 仅配置文件可调（`config/default.json` 默认值，可用 `config/local.json`/`P2P_CONFIG` 覆盖，无独立环境变量）：
+> - `limits.maxRoomsPerIp`（默认 `2`，同出口同时持房上限，超出 `429 ROOM_QUOTA`）、`limits.anonymousRoomQuota`（默认 `350`，匿名主机可占房池上限，超出 `503 ROOM_LIMIT`；注册主机始终可用剩余席位）。
+> - `rateLimit.static`（默认 `{"capacity":600,"refillPerSec":50}`，静态文件独立桶）、`rateLimit.chainBank` 等重接口按 `heavyKey` 计桶：已注册身份走 `id:<playerId>`，匿名/legacy 走 `ip:<IP>`（IPv6 聚合 `/64`）。
+> - `server.maxConnections`（默认 `4096`，`0` 不限）、`server.maxConnectionsPerIp`（默认 `32`，仅 `P2P_TRUST_PROXY` 未启用时在 Node 层生效；反代部署请用 nginx `limit_conn` 承担每 IP 并发连接上限）；单连接最多 `1000` 个请求（`maxRequestsPerSocket`，固定）。
+> - `chainBank.sessionRetentionMs`（默认 `86400000`，终态会话 24h 后淘汰）、`chainBank.welcomeDailyPerCid`（默认 `2`，每 CID 每 UTC 日欢迎金上限）、`chainBank.welcomeDailyPerIp`（默认 `10`，每 IP 每 UTC 日上限）、`chainBank.minerRewardDailyCap`（默认 `1000`，每 `playerId` 每 UTC 日矿工补贴上限；不合规槽与超额部分转国库）。
+> - `limits.passwordFailWindowMs`（默认 `10000`）、`limits.passwordFailThreshold`（默认 `5`）、`limits.passwordBackoffMs`（默认 `30000`）、`limits.passwordBackoffMaxMs`（默认 `300000`）：有密码房间加入失败退避（`429 PASSWORD_BACKOFF` + `Retry-After`）。
+> - `chainBank.sessionRetryCooldownMs`（默认 `5000`，显式取消后同房再次请求的冷却）、`chainBank.sessionRequestPerMinute`（默认 `12`，每 host `playerId` 每 60s 成功 request 上限，`0` 关闭）、`chainBank.maxVerifiedPrefixBytes`（默认 `67108864`，verifiedPrefixes 全局字节预算，`0` 关闭）、`chainBank.walCompaction`（默认 `false`）与 `chainBank.walCompactionMinBytes`（默认 `16777216`）：WAL sidecar 压缩开关与阈值。
 | `P2P_MAX_BODY_BYTES` | `65536` | 请求体上限（256–1048576） |
 | `P2P_MAX_SIGNAL_BYTES` | `16384` | 非 `relay` 信令 `data` 的 UTF-8 字节上限（512–1048576） |
 | `P2P_MAX_RELAY_BYTES` | `32768` | `relay` 信令 `data` 的 UTF-8 字节上限（512–1048576） |
@@ -88,6 +97,7 @@ curl -s http://127.0.0.1:8000/api/health
 - `proxy_buffering off;`（长轮询响应立即透传）
 - `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 并设置 `P2P_TRUST_PROXY=1`（服务端取 XFF 从右数第 `P2P_TRUST_PROXY_HOPS=1` 项；前面还有 CDN/负载均衡时把 `P2P_TRUST_PROXY_HOPS` 调为实际代理层数，避免取到客户端可伪造的最左项）。同时加 `proxy_set_header X-Forwarded-Proto $scheme;`——服务端据此下发 HSTS（`Strict-Transport-Security`）与 `Secure` cookie。客户端 IP 会经 `normalizeIpKey` 归一化：IPv4-mapped IPv6 折回 IPv4、IPv6 聚合到 `/64`。
 - 服务端已限制慢请求：`headersTimeout` 10s、`requestTimeout` 30s、`keepAliveTimeout` 5s、`maxHeadersCount` 100；反向代理侧建议同样设置 `client_header_timeout`/`client_body_timeout`（如 10s/30s）并在上游启用 HTTP/1.1 keep-alive 复用。
+- **每 IP 并发连接上限**：`P2P_TRUST_PROXY=1` 时 Node 层 `maxConnectionsPerIp` 自动停用（反代后对端地址都是 127.0.0.1），需在 nginx 配置 `limit_conn_zone $binary_remote_addr zone=p2p_conn:10m;` 与 `limit_conn p2p_conn 32;`（与默认 `server.maxConnectionsPerIp=32` 对齐；示例见 `deploy/nginx.conf.example`），并保持 `client_max_body_size` ≥ 8m（结算体上限）。
 - 若信令与前端不同源，给信令域名配好 CORS 白名单并让前端 `config.js` 的 `apiBase` 指向信令域名。
 
 ## 4. coturn（TURN 中继）
@@ -111,6 +121,25 @@ node scripts/check-site-bundle.mjs --require-api   # 发布前自检：apiBase �
 ```
 
 信令服务器侧设置 `P2P_CORS_ORIGINS=https://game.example.com`（可多个逗号分隔）即可追加来源；它与 `config/default.json` 的列表取并集，不会覆盖默认来源。`config.js` 也可以不重新打包而直接在静态站覆盖（它只是赋 `window.__P2P_CONFIG__`）。跨域部署必须使用 HTTPS：命中白名单的响应带 `Access-Control-Allow-Origin: <origin>` + `Access-Control-Allow-Credentials: true`，`p2p_cid` 以 `SameSite=None; Secure` 下发并由前端 `fetch` 以 `credentials:'include'` 携带；若浏览器禁用第三方 cookie，`p2p_cid` 会被丢弃，封禁退化为 `playerId`（及 `banByIp` 的 IP 键）。
+
+### 本地运行页面连接线上后端（与线上玩家同房间）
+
+房间是单个信令实例的内存态，本地启动的 Node 服务与线上是两套独立房间。要让**本地页面看到线上房间并与线上玩家同玩**，保持本地静态资源/前端代码由本地服务提供，但把 API 指向线上站点：
+
+```bash
+# Git Bash / macOS / Linux
+P2P_API_BASE=https://37m9qaoacddhv2uo9b5.traesite.cn npm start
+# PowerShell
+$env:P2P_API_BASE='https://37m9qaoacddhv2uo9b5.traesite.cn'; npm start
+```
+
+也可以写入本地 `config/local.json`（已 gitignore）：
+
+```json
+{ "server": { "apiBase": "https://37m9qaoacddhv2uo9b5.traesite.cn" } }
+```
+
+打开 `http://localhost:8000`：本地服务动态生成 `/config.js`（`apiBase` 指向线上）并自动把该源加入 CSP `connect-src`；线上服务端默认允许 `http://localhost:*`、`http://127.0.0.1:*`、`http://[::1]:*` 回环来源跨域（`server.cors.allowLocalhost` 默认 `true`，设 `false` 可关闭；其他跨域来源仍需 `P2P_CORS_ORIGINS`）。此时房间列表、建房/加房、身份与天梯、链账本都走线上，本地改前端代码刷新即可生效，本地服务自己的房间/身份接口不被页面使用。线上部署需包含 `allowLocalhost` 与回环来源放行逻辑（当前版本已包含）。
 
 ## 6. Docker / docker-compose
 
@@ -146,7 +175,14 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 | --- | --- |
 | 启动报 `EACCES` 绑定端口失败 | Windows 保留端口段或 1024 以下端口无权限，换高端口（如 `P2P_PORT=18765`）或授权 |
 | 客户端 401 `UNAUTHORIZED` | 服务端 `P2P_SECRET` 是否改变；令牌 TTL 是否过期；时钟是否偏差 |
-| 客户端 429 | 已鉴权路由（poll/signal/ice/checkpoint 等）按每个 `peer:<peerId>` 独立计桶，同 NAT 多成员不再共享配额；未鉴权路由（health/rooms 列表/建加房/identity/ladder 读取）与非法令牌仍按出口 IP 限流（IPv6 按 `/64` 聚合）。客户端会按 `Retry-After` 自动退避重试；`GET /api/health` 看 `rateLimited` 是否持续增长；按需调大 `rateLimit.*`（默认 `poll` 600/16 每秒、`signal` 900/20 每秒、`checkpoint` 240/4 每秒为纯中继 10Hz `mgsync` 与检查点节流留的余量；`identity` 20 突发 / 0.08 次/秒补充，大 NAT 出口签发身份集中失败时调大） |
+| 客户端 429 | `poll/signal/ice` 按每个 `peer:<peerId>` 独立计桶，同 NAT 多成员互不共享配额；`checkpoint/ladder/pathMetrics/chainBank/register-key` 等重接口按注册身份（`id:<playerId>`）或匿名出口 IP（`ip:<IP>`，IPv6 按 `/64` 聚合）计桶，`/api/*` 与 `/`/`/js/*` 等静态资源分桶；未鉴权路由与非法令牌仍按出口 IP 限流。客户端会按 `Retry-After` 自动退避重试；`GET /api/health` 看 `rateLimited` 是否持续增长；按需调大 `rateLimit.*`（默认 `poll` 600/16 每秒、`signal` 900/20 每秒、`checkpoint` 240/4 每秒、`static` 600/50 每秒；`identity` 20 突发 / 0.08 次/秒补充，大 NAT 出口签发身份集中失败时调大） |
+| `429 ROOM_QUOTA` / `503 ROOM_LIMIT` | 同出口同时持有房间超过 `limits.maxRoomsPerIp`（默认 2，`429 ROOM_QUOTA`），或匿名主机可占房池（`limits.anonymousRoomQuota` 默认 350）耗尽（`503 ROOM_LIMIT`）。用已注册身份建房不受匿名配额限制；`P2P_RATE_LIMIT=0` 会同时关闭两项配额（仅测试） |
+| 绑定链密钥返回 `welcomeGranted:"0"` / 没收到欢迎金 | 防女巫规则：同一 `playerId` 终身只领一次；同一 CID 每 UTC 日最多 2 次、同一 IP 每 UTC 日最多 10 次（`chainBank.welcomeDailyPerCid` / `welcomeDailyPerIp`，`0` 关闭）；次日 UTC 重置每日计数。换绑（rebind）后不会再次领取 |
+| 矿工奖励变少 / `settlement.credits` 出现 `toTreasury:true` | P1 补贴规则：仅派对会话中已注册身份、非 fallback、槽主互不相同的槽位可获补贴，每人每 UTC 日补贴上限 `chainBank.minerRewardDailyCap`（默认 1000，`0` 关闭）；不合规/超额部分转国库，`dailyCapped:true` 表示按日上限截断，奖励总额与 `rewards_root` 不变 |
+| 隔日重报已结算会话返回 `404 NO_SESSION` | 终态会话默认只保留 `chainBank.sessionRetentionMs`（24h）供查询/幂等重报，之后由后台清扫淘汰（`settlements` 幂等键、房间等索引一并清除）；需保留更久可调大该值（会增加内存与重放表体积） |
+| 加入有密码房返回 `429 PASSWORD_BACKOFF` | 该房或当前 IP 在 10s 内输错口令 ≥5 次触发退避（30s 起指数增长，上限 300s）；按 `Retry-After` 等待，成功后只清除当前 IP 与房间的失败计数；阈值由 `limits.passwordFail*` 配置 |
+| `session/request` 返回 `429 SESSION_RATE_LIMIT` | 显式取消后同房冷却 `chainBank.sessionRetryCooldownMs`（默认 5s），或同一 host `playerId` 每 60s 超过 `chainBank.sessionRequestPerMinute`（默认 12）次；按 `details.retryAfterMs` 重试 |
+| 开启 `walCompaction` 后备份/回滚 | 备份必须同时包含 `.wal.jsonl`、`.wal.jsonl.snapshot.json`（若存在）与 `.wal.jsonl.bak`；回滚旧版本前先把 `.bak` 覆盖回 `walPath` 并移走 `.snapshot.json`。压缩失败会自动记录告警并继续保留原 WAL |
 | 身份签发 429 / 家庭多设备「切换设备」失败 | `POST/PATCH /api/identity*` 除 `ip` 桶外还消耗 `rateLimit.identity`（默认容量 20、0.08 次/秒补充，约每 12.5 秒回 1 个）。家庭/网吧共用出口一次性给很多新设备签发时可临时调大 `rateLimit.identity.capacity`，或让新设备改用「复制身份码 → 切换设备导入」复用已有身份 |
 | 天梯上报 `409 MATCH_TOO_SOON` | 新结算受 `ladder.minMatchMs`（默认 60s）节拍限制：房间刚建（或同房上一局刚结算）不足 60s。正常打完一局通常远超 60s；测试/内网可设 `P2P_LADDER_MIN_MATCH_MS=0` 关闭。同一 `matchId` 的重报不受影响（返回 `duplicate: true`） |
 | 天梯上报 `400 INVALID_MATCH_ID` | `matchId` 必须以 `<房间码>-` 开头（客户端生成 `<roomId>-<state.gameId>`）；跨房/手填 id 会被拒 |
@@ -235,6 +271,9 @@ P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
     "treasuryKeyFile": "data/chain-bank-treasury.json",
     "initialTreasuryBalance": 100000000,
     "welcomeGrant": 10000,
+    "welcomeDailyPerCid": 2,
+    "welcomeDailyPerIp": 10,
+    "minerRewardDailyCap": 1000,
     "faucetDaily": 500,
     "stakePerPlayer": 50,
     "feeCreate": 10,
@@ -242,6 +281,12 @@ P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
     "rebindCooldownMs": 60000,
     "pendingTtlMs": 120000,
     "activeTtlMs": 7200000,
+    "sessionRetentionMs": 86400000,
+    "maxVerifiedPrefixBytes": 67108864,
+    "sessionRetryCooldownMs": 5000,
+    "sessionRequestPerMinute": 12,
+    "walCompaction": false,
+    "walCompactionMinBytes": 16777216,
     "maxSettleBodyBytes": 8388608,
     "maxSyncBodyBytes": 2097152,
     "continueMinIdleMs": 15000
@@ -254,10 +299,12 @@ P2P_LEDGER_ADMIN_TOKEN=change-admin-token npm run chain:ledger
 - `rateLimit.chainBank` 默认容量 120、2 次/秒补充；`maxSettleBodyBytes` 默认 8 MiB（完整区块历史+EndBlock 结算体）、`maxSyncBodyBytes` 默认 2 MiB（分块同步体）。若前面有 nginx，需将 `client_max_body_size` 调到 ≥ 8m（nginx 默认 1m 会直接返回 413，结算失败）。
 - `profile` 由客户端在 `session/request` 请求，服务端仅接受 `online` / `online-far` 两档白名单（其他值返回 `400 BAD_PROFILE`；`local` 仅用于本地非托管链原派对/确定性工具），共识超时参数由服务端白名单固定，不接受任意自定义参数；`rewardPerEpoch` 强制取 `chainBank.rewardPerEpoch` 配置，`stakePerPlayer` 若随请求传入必须与服务端 `chainBank.stakePerPlayer` 一致（否则 `400 STAKE_MISMATCH`）。
 - 托管扣款发生在会话 `activate`（4 个矿工公钥与全部真人 `SessionFeeRecord` 齐备）时：房主付 `stakePerPlayer + feeCreate`，其他真人各付 `stakePerPlayer`；奖励预算 `rewardPerEpoch × maxEpochs` 由银行金库出资。`feeCreate` 记为平台费用，不返还；未消耗的奖励预算在正常/平局结算时退回金库；`frozen` 冻结结算不向矿工入账、不派奖，奖励托管保持锁定待仲裁。
+- **经济与输入边界（P1）**：`welcomeGrant` 每 `playerId` 终身一次，并受每 UTC 日 CID 上限 `welcomeDailyPerCid`（2）与 IP 上限 `welcomeDailyPerIp`（10）限制（`0` 关闭对应上限；请求未携带 cid/ip 的旧客户端不受每日上限限制）。矿工补贴仅发给已注册、非 fallback 且槽主互不相同的槽位，每人每日（UTC）补贴上限 `minerRewardDailyCap`（默认 1000，`0` 关闭）；不合规与超额部分转入国库，`settlement.credits` 标注 `toTreasury:true`（截断项另有 `dailyCapped:true` 与 `originalPubkey`），不改变奖励总额与 `rewards_root`。区块 payload 在读体/验签前按 `max(13, k+1)` 字节（通用客户端 16 KiB）预检，区块数超过 `maxEpochs+8` 拒绝；终态会话默认保留 24h（`sessionRetentionMs`）后连同幂等键与索引一并清理。
 
 ### 11.2 持久化与备份（重要）
 
-- **WAL**：`data/chain-bank.wal.jsonl` 为 `LedgerService` 事件溯源追加式 JSONL，记录账户/欢迎金/水龙头/绑钥换钥/Party 会话请求/激活/区块/结算/取消/续链（`session_continue` 单事件原子结转）/冻结仲裁。**它包含 `playerId ↔ chainPubkey` 绑定、余额/质押与派奖账本**；丢失 WAL 等于丢失全部链上积分、绑定与对局结算历史。
+- **WAL**：`data/chain-bank.wal.jsonl` 为 `LedgerService` 事件溯源追加式 JSONL，记录账户/欢迎金/水龙头/绑钥换钥/Party 会话请求/激活/区块/结算/取消/续链（`session_continue` 单事件原子结转）/冻结仲裁。**它包含 `playerId ↔ chainPubkey` 绑定、余额/质押与派奖账本**；丢失 WAL 等于丢失全部链上积分、绑定与对局结算历史。开启 `walCompaction` 后完整状态由 `.snapshot.json` + 启动后的 WAL 尾部共同构成。
+- **WAL 压缩（可选，默认关闭）**：`chainBank.walCompaction=true` 后，`_sweep` 在 WAL 超过 `walCompactionMinBytes`（默认 16 MiB）或启动时超过 2× 阈值时调用 `ledger.compact()`：写 `chain-bank.wal.jsonl.snapshot.json`（当前状态快照，含 seq/账户/绑定/会话/幂等结算/反女巫索引），把压缩前 WAL 保留为 `chain-bank.wal.jsonl.bak`，新 WAL 从 `seq+1` 继续追加。加载时优先读 snapshot 再重放其后 WAL 事件；snapshot 损坏自动回退 `.bak`。**开启后备份必须同时包含 `chain-bank.wal.jsonl`、`chain-bank.wal.jsonl.snapshot.json`（若存在）与 `chain-bank.wal.jsonl.bak`**；回滚旧版本时先把 `.bak` 还原为 `walPath` 并删除/移走 `.snapshot.json`。
 - **金库密钥**：`data/chain-bank-treasury.json` 存放 `ChainBank` 的 Ed25519 金库种子（`seedHex`，首次初始化自动生成，文件权限 `0600`，不得提交仓库或暴露给客户端）。WAL 会记录首次入账时的 `bankFunderPubkey`；**重启时若 `treasuryKeyFile` 缺失（自动生成新密钥）或与 WAL 中 `bankFunderPubkey` 不一致，`ChainBank` 会抛出 `TREASURY_KEY_MISMATCH` 并拒绝为该账本提供服务**（同理金库文件损坏报 `BAD_TREASURY_FILE`）。
 - **备份要求**：`data/chain-bank.wal.jsonl` 与 `data/chain-bank-treasury.json` 必须**成对**备份/恢复/迁移，并在同一备份点取样（建议停服或 `docker compose stop app` 后同时拷贝 `/app/data` 下这两个文件；在线热备至少保持文件时间点一致，且恢复后先校验 `bankFunderPubkey` 与密钥公钥匹配）。仅备份 WAL 不备份密钥会让恢复后的账本无法通过启动校验；仅备份密钥不备份 WAL 则丢失账本。WAL 中还有未结算 `pending`/`active` 会话的托管状态，恢复后 TTL 清扫会按原始时间戳自动取消超时会话并退回未消费本金。
 - WAL 与 `identities.json`、`ladder.json` 同属服务器私有状态，置于 `/app/data` 卷或 `P2P_CHAIN_BANK_WAL` 指定目录，需限制文件系统权限并纳入与身份/天梯同级的备份策略；当前 `ChainBank` 账本是链下积分/测试资产托管，**不托管真实资产**。

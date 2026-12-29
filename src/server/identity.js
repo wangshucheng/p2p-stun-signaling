@@ -47,6 +47,8 @@ export class IdentityStore {
     this.maxIdentities = Math.max(1, Math.floor(Number(maxIdentities) || DEFAULT_MAX_IDENTITIES));
     this.logger = logger;
     this.identities = new Map();
+    /** @type {Map<string, Set<string>>} normalized nickname key -> assigned discriminators (O(1) allocation) */
+    this.nameIndex = new Map();
     this.persister = createJsonPersister({
       file: this.file,
       snapshot: () => this._serialize(),
@@ -78,21 +80,36 @@ export class IdentityStore {
     };
   }
 
+  _indexName(nameKey, discriminator) {
+    let set = this.nameIndex.get(nameKey);
+    if (!set) { set = new Set(); this.nameIndex.set(nameKey, set); }
+    set.add(discriminator);
+    return set;
+  }
+
+  _unindexName(nameKey, discriminator) {
+    const set = this.nameIndex.get(nameKey);
+    if (!set) return;
+    set.delete(discriminator);
+    if (set.size === 0) this.nameIndex.delete(nameKey);
+  }
+
   _load() {
     if (!this.file || !fs.existsSync(this.file)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (!raw || raw.version !== IDENTITY_FILE_VERSION || !Array.isArray(raw.identities)) throw new Error('unsupported identity file format');
-      const tags = new Set();
+      this.identities.clear();
+      this.nameIndex.clear();
       for (const p of raw.identities) {
         if (!p || typeof p.playerId !== 'string' || !IDENTITY_PLAYER_ID_RE.test(p.playerId)) continue;
         if (this.identities.has(p.playerId)) continue;
         if (typeof p.secretHash !== 'string' || !/^[a-f0-9]{64}$/.test(p.secretHash)) continue;
         const name = normalizeIdentityName(p.name) || DEFAULT_NAME;
         if (typeof p.discriminator !== 'string' || !DISCRIMINATOR_RE.test(p.discriminator)) continue;
-        const tagKey = `${identityNameKey(name)}#${p.discriminator}`;
-        if (tags.has(tagKey)) continue;
-        tags.add(tagKey);
+        const nameKey = identityNameKey(name);
+        const used = this.nameIndex.get(nameKey);
+        if (used && used.has(p.discriminator)) continue;
         this.identities.set(p.playerId, {
           playerId: p.playerId,
           name,
@@ -101,10 +118,12 @@ export class IdentityStore {
           createdAt: Math.max(0, Math.floor(Number(p.createdAt) || 0)),
           updatedAt: Math.max(0, Math.floor(Number(p.updatedAt) || 0)),
         });
+        this._indexName(nameKey, p.discriminator);
       }
     } catch (err) {
       if (this.logger) this.logger.warn(`identity store: ignoring unreadable file ${this.file}: ${err && err.message ? err.message : err}`);
       this.identities.clear();
+      this.nameIndex.clear();
     }
   }
 
@@ -129,11 +148,7 @@ export class IdentityStore {
   }
 
   _usedDiscriminators(nameKey) {
-    const used = new Set();
-    for (const rec of this.identities.values()) {
-      if (identityNameKey(rec.name) === nameKey) used.add(rec.discriminator);
-    }
-    return used;
+    return this.nameIndex.get(nameKey) || new Set();
   }
 
   /** Random 4-digit tag not yet used by any identity with the same normalized nickname. */
@@ -163,7 +178,8 @@ export class IdentityStore {
     let pid = null;
     if (typeof playerId === 'string' && IDENTITY_PLAYER_ID_RE.test(playerId) && !this.identities.has(playerId)) pid = playerId;
     if (!pid) pid = this._newPlayerId();
-    const discriminator = this._allocateDiscriminator(identityNameKey(clean));
+    const nameKey = identityNameKey(clean);
+    const discriminator = this._allocateDiscriminator(nameKey);
     const secret = crypto.randomBytes(32).toString('base64url');
     const t = this.now();
     const rec = {
@@ -175,6 +191,7 @@ export class IdentityStore {
       updatedAt: t,
     };
     this.identities.set(pid, rec);
+    this._indexName(nameKey, discriminator);
     this._persist();
     return { identity: this.view(rec), playerSecret: secret };
   }
@@ -200,6 +217,10 @@ export class IdentityStore {
     const oldKey = identityNameKey(rec.name);
     const newKey = identityNameKey(clean);
     const discriminator = newKey === oldKey ? rec.discriminator : this._allocateDiscriminator(newKey);
+    if (newKey !== oldKey) {
+      this._unindexName(oldKey, rec.discriminator);
+      this._indexName(newKey, discriminator);
+    }
     rec.name = clean;
     rec.discriminator = discriminator;
     rec.updatedAt = this.now();

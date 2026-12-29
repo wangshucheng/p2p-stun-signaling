@@ -299,6 +299,38 @@ test('password rooms, ICE with ephemeral TURN, CORS, body limits, static safety'
   assert.equal(shared.headers.get('x-frame-options'), 'DENY');
 });
 
+test('local frontend can target a remote API: loopback CORS, injected config.js and CSP connect-src', async (t) => {
+  const { base, close } = await boot({
+    server: { apiBase: 'https://online.example', cors: { allowedOrigins: ['https://allowed.example'], allowLocalhost: true } },
+  });
+  t.after(close);
+
+  for (const origin of ['http://localhost:8000', 'http://127.0.0.1:5173', 'http://[::1]:8000']) {
+    const r = await call(base, 'GET', '/api/health', { headers: { Origin: origin } });
+    assert.equal(r.headers.get('access-control-allow-origin'), origin);
+    assert.equal(r.headers.get('access-control-allow-credentials'), 'true');
+  }
+  let r = await call(base, 'OPTIONS', '/api/rooms', { headers: { Origin: 'http://localhost:8000' } });
+  assert.equal(r.status, 204);
+  r = await call(base, 'GET', '/api/health', { headers: { Origin: 'http://localhost.evil.example' } });
+  assert.equal(r.headers.get('access-control-allow-origin'), null);
+  r = await call(base, 'GET', '/config.js');
+  assert.equal(r.status, 200);
+  assert.match(String(r.data), /apiBase: "https:\/\/online\.example"/);
+  r = await call(base, 'GET', '/');
+  assert.match(r.headers.get('content-security-policy'), /connect-src 'self' https:\/\/online\.example/);
+
+  // allowLocalhost:false keeps loopback origins out of CORS
+  const strict = await boot({
+    server: { apiBase: '', cors: { allowedOrigins: ['https://allowed.example'], allowLocalhost: false } },
+  });
+  t.after(strict.close);
+  r = await call(strict.base, 'GET', '/api/health', { headers: { Origin: 'http://localhost:8000' } });
+  assert.equal(r.headers.get('access-control-allow-origin'), null);
+  r = await call(strict.base, 'GET', '/config.js');
+  assert.match(String(r.data), /apiBase: ''/);
+});
+
 test('session resume endpoint validates tokens and restores peer identity', async (t) => {
   const { base, close } = await boot();
   t.after(close);

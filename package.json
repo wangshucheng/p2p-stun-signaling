@@ -16,6 +16,7 @@
     "build:source": "node scripts/build-source-snapshot.mjs",
     "check:site": "node scripts/check-site-bundle.mjs",
     "lint": "node scripts/lint.mjs",
+    "bench:attack": "node scripts/attack-bench.mjs",
     "typecheck": "tsc -p jsconfig.json",
     "signaling:test": "node scripts/signal-test.mjs",
     "e2e:browser": "node scripts/e2e-browser.mjs",

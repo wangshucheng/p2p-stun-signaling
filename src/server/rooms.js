@@ -55,6 +55,96 @@ export class RoomManager {
     this.now = now;
     this.logger = logger;
     this.rooms = new Map();
+    /** @type {Map<string, number>} playerId -> number of online peers using it (O(1) isPlayerIdActive) */
+    this.playerIdCounts = new Map();
+    /** @type {Map<string, { failures: number[], strikes: number, backoffUntil: number, lastFailAt: number }>} roomId\0ip -> guard */
+    this.passwordGuards = new Map();
+  }
+
+  _passwordGuardConfig() {
+    const l = this.config.limits || {};
+    return {
+      windowMs: Number(l.passwordFailWindowMs ?? 10000),
+      threshold: Math.max(1, Number(l.passwordFailThreshold ?? 5)),
+      baseMs: Number(l.passwordBackoffMs ?? 30000),
+      maxMs: Number(l.passwordBackoffMaxMs ?? 300000),
+    };
+  }
+
+  _newPasswordGuard() {
+    return { failures: [], strikes: 0, backoffUntil: 0, lastFailAt: 0 };
+  }
+
+  _passwordGuardKey(roomId, ip) {
+    return roomId + '\0' + (ip || '');
+  }
+
+  _passwordBackoffRemaining(room, ip) {
+    const now = this.now();
+    const roomUntil = room.passwordGuard ? Number(room.passwordGuard.backoffUntil || 0) : 0;
+    const ipGuard = this.passwordGuards.get(this._passwordGuardKey(room.id, ip));
+    const ipUntil = ipGuard ? Number(ipGuard.backoffUntil || 0) : 0;
+    const until = Math.max(roomUntil, ipUntil);
+    return until > now ? until - now : 0;
+  }
+
+  _bumpPasswordGuard(g, now) {
+    const { windowMs, threshold, baseMs, maxMs } = this._passwordGuardConfig();
+    // Long quiet period fully resets escalation.
+    if (g.lastFailAt && now - g.lastFailAt > Math.max(windowMs * 60, maxMs)) g.strikes = 0;
+    if (g.backoffUntil && now >= g.backoffUntil) { g.backoffUntil = 0; g.failures = []; }
+    g.lastFailAt = now;
+    g.failures.push(now);
+    while (g.failures.length && now - g.failures[0] > windowMs) g.failures.shift();
+    if (g.failures.length >= threshold) {
+      g.strikes = Math.min(g.strikes + 1, 10);
+      const backoff = Math.min(maxMs, baseMs * (2 ** (g.strikes - 1)));
+      g.backoffUntil = now + backoff;
+      g.failures.length = 0;
+    }
+    return g.backoffUntil > now ? g.backoffUntil : 0;
+  }
+
+  _recordPasswordFailure(room, ip) {
+    const now = this.now();
+    if (!room.passwordGuard) room.passwordGuard = this._newPasswordGuard();
+    let until = this._bumpPasswordGuard(room.passwordGuard, now);
+    const key = this._passwordGuardKey(room.id, ip);
+    let g = this.passwordGuards.get(key);
+    if (!g) {
+      if (this.passwordGuards.size >= 10000) this._prunePasswordGuards(now);
+      if (this.passwordGuards.size >= 10000) {
+        // Bound memory under a distributed attack: do not grow the per-IP map further.
+        return until;
+      }
+      g = this._newPasswordGuard();
+      this.passwordGuards.set(key, g);
+    }
+    until = Math.max(until, this._bumpPasswordGuard(g, now));
+    return until;
+  }
+
+  _clearPasswordFailures(room, ip) {
+    if (room.passwordGuard) room.passwordGuard = this._newPasswordGuard();
+    this.passwordGuards.delete(this._passwordGuardKey(room.id, ip));
+  }
+
+  _prunePasswordGuards(now) {
+    const { maxMs } = this._passwordGuardConfig();
+    const idleMs = Math.max(60000, maxMs);
+    for (const [key, g] of [...this.passwordGuards.entries()]) {
+      const until = Number(g.backoffUntil || 0);
+      if (until > now) continue;
+      if (!g.lastFailAt || now - g.lastFailAt > idleMs) this.passwordGuards.delete(key);
+    }
+  }
+
+  _passwordBackoffError(remainingMs) {
+    const err = new RoomError(429, 'PASSWORD_BACKOFF', 'too many wrong password attempts, try again later', {
+      retryAfterMs: remainingMs,
+    });
+    err.retryAfterMs = remainingMs;
+    return err;
   }
 
   get size() {
@@ -133,9 +223,30 @@ export class RoomManager {
     for (const [peerId, until] of room.kicked) if (until <= now) room.kicked.delete(peerId);
   }
 
-  createRoom({ name, roomName, hostName, playerId, isPublic = true, password = '', maxPeers, cid = null, ip = null }) {
+  createRoom({ name, roomName, hostName, playerId, isPublic = true, password = '', maxPeers, cid = null, ip = null, registered = false }) {
     if (this.rooms.size >= this.config.limits.maxRooms) {
       throw new RoomError(503, 'ROOM_LIMIT', 'server room capacity reached, try again later');
+    }
+    // Abuse-control quotas follow the global rateLimit switch (P2P_RATE_LIMIT=false turns them off
+    // together with the token buckets, e.g. for tests/benchmarks).
+    const quotasOn = !this.config.rateLimit || this.config.rateLimit.enabled !== false;
+    if (quotasOn) {
+      const maxRoomsPerIp = Number(this.config.limits.maxRoomsPerIp ?? 0);
+      if (maxRoomsPerIp > 0 && ip) {
+        let held = 0;
+        for (const r of this.rooms.values()) if (r.creatorIp === ip) held += 1;
+        if (held >= maxRoomsPerIp) {
+          throw new RoomError(429, 'ROOM_QUOTA', `at most ${maxRoomsPerIp} active rooms can be hosted per address; close an existing room first`);
+        }
+      }
+      const anonQuota = Number(this.config.limits.anonymousRoomQuota ?? 0);
+      if (anonQuota > 0 && registered !== true) {
+        let anonRooms = 0;
+        for (const r of this.rooms.values()) if (r.creatorRegistered !== true) anonRooms += 1;
+        if (anonRooms >= anonQuota) {
+          throw new RoomError(503, 'ROOM_LIMIT', 'anonymous room pool is full, try again later');
+        }
+      }
     }
     const maxP = Number.isInteger(maxPeers) ? maxPeers : this.config.limits.defaultMaxPeers;
     if (maxP < 2 || maxP > this.config.limits.maxPeersPerRoom) {
@@ -167,14 +278,17 @@ export class RoomManager {
       // Last authoritative snapshot uploaded by the current host (memory only, cleared when
       // the host leaves/times out). Lets a reloading host recover without trusting a single guest.
       checkpoint: null,
+      creatorIp: ip || null,
+      creatorRegistered: registered === true,
+      passwordGuard: password ? this._newPasswordGuard() : null,
     };
     this.rooms.set(room.id, room);
-    const peer = this._addPeer(room, { name: hostName, playerId, cid, ip });
+    const peer = this._addPeer(room, { name: hostName, playerId, cid, ip, registered });
     room.hostPeerId = peer.peerId;
     return { room, peer };
   }
 
-  _addPeer(room, { name, playerId, role = 'player', cid = null, ip = null }) {
+  _addPeer(room, { name, playerId, role = 'player', cid = null, ip = null, registered = false }) {
     const now = this.now();
     const peer = {
       peerId: this._newPeerId(room),
@@ -183,19 +297,26 @@ export class RoomManager {
       role: role === 'spectator' ? 'spectator' : 'player',
       cid: cid || null,
       ip: ip || null,
+      // true when the peer joined with a playerSecret-verified registered identity (miner-subsidy eligibility).
+      registered: registered === true,
       joinedAt: now,
       lastSeen: now,
       waiter: null,
     };
     room.peers.set(peer.peerId, peer);
+    this.playerIdCounts.set(peer.playerId, (this.playerIdCounts.get(peer.playerId) || 0) + 1);
     room.updatedAt = now;
     return peer;
   }
 
-  joinRoom(roomId, { name, playerId, password = '', spectator = false, ip = null, cid = null }) {
+  joinRoom(roomId, { name, playerId, password = '', spectator = false, ip = null, cid = null, registered = false }) {
     const room = this.getRoom(roomId);
     if (!room) throw new RoomError(404, 'ROOM_NOT_FOUND', 'room not found');
     this._purgeBans(room);
+    if (room.passwordHash) {
+      const remaining = this._passwordBackoffRemaining(room, ip);
+      if (remaining > 0) throw this._passwordBackoffError(remaining);
+    }
     for (const key of banKeysFor({ playerId, cid, ip }, this.config.limits)) {
       if (room.banned.has(key)) throw new RoomError(403, 'BANNED', 'you were kicked from this room');
     }
@@ -211,9 +332,13 @@ export class RoomManager {
       throw new RoomError(409, 'ROOM_FULL', `room is full (${room.maxPeers}); a closed tab is cleaned up within ${Math.round(this.config.limits.peerStaleMs / 1000)}s`);
     }
     if (room.passwordHash && !digestEquals(hashPassword(password || '', room.passwordSalt), room.passwordHash)) {
+      const until = this._recordPasswordFailure(room, ip);
+      const nowMs = this.now();
+      if (until > nowMs) throw this._passwordBackoffError(until - nowMs);
       throw new RoomError(403, 'BAD_PASSWORD', 'wrong room password');
     }
-    const peer = this._addPeer(room, { name, playerId, role, cid, ip });
+    if (room.passwordHash) this._clearPasswordFailures(room, ip);
+    const peer = this._addPeer(room, { name, playerId, role, cid, ip, registered });
     this.addMessage(room, peer.peerId, null, 'peer-joined', {
       peerId: peer.peerId, name: peer.name, playerId: peer.playerId, role: peer.role, isHost: room.hostPeerId === peer.peerId,
     });
@@ -223,13 +348,16 @@ export class RoomManager {
   addMessage(room, from, to, type, data) {
     room.seq += 1;
     const message = { seq: room.seq, from: from || null, to: to || null, type, data: data === undefined ? null : data, ts: this.now() };
-    const bytes = Buffer.byteLength(JSON.stringify(message), 'utf8');
+    const messageJson = JSON.stringify(message);
+    // Pre-serialize once per message; poll responses splice this exact JSON instead of re-stringifying history.
+    Object.defineProperty(message, '__json', { value: messageJson, enumerable: false, writable: false, configurable: false });
+    const bytes = Buffer.byteLength(messageJson, 'utf8');
     room.history.push(message);
     room.historyBytes = (room.historyBytes || 0) + bytes;
     const maxBytes = this.config.limits.maxHistoryBytes ?? 2 * 1024 * 1024;
     while (room.history.length > 1 && (room.history.length > this.config.limits.maxHistory || room.historyBytes > maxBytes)) {
       const removed = room.history.shift();
-      room.historyBytes -= Buffer.byteLength(JSON.stringify(removed), 'utf8');
+      room.historyBytes -= Buffer.byteLength(removed.__json || JSON.stringify(removed), 'utf8');
     }
     if (room.historyBytes < 0) room.historyBytes = 0;
     room.updatedAt = this.now();
@@ -264,6 +392,9 @@ export class RoomManager {
       peer.waiter = null;
     }
     room.peers.delete(peerId);
+    const left = (this.playerIdCounts.get(peer.playerId) || 0) - 1;
+    if (left > 0) this.playerIdCounts.set(peer.playerId, left);
+    else this.playerIdCounts.delete(peer.playerId);
     room.updatedAt = this.now();
     return peer;
   }
@@ -396,14 +527,10 @@ export class RoomManager {
       const messages = room.history.filter(matches);
       const oldest = room.history.length ? room.history[0].seq : room.seq + 1;
       const truncated = cursor > 0 && oldest > cursor + 1;
-      json(res, 200, {
-        ok: true,
-        messages,
-        peers: this.publicPeers(room),
-        hostPeerId: room.hostPeerId,
-        seq: room.seq,
-        truncated,
-      });
+      const messagesJson = messages.map((m) => m.__json || JSON.stringify(m)).join(',');
+      const peersJson = JSON.stringify(this.publicPeers(room));
+      const body = `{"ok":true,"messages":[${messagesJson}],"peers":${peersJson},"hostPeerId":${JSON.stringify(room.hostPeerId)},"seq":${room.seq},"truncated":${truncated ? 'true' : 'false'}}`;
+      json(res, 200, { rawJson: body });
     };
 
     if (waitMs === 0 || room.history.some(matches)) {
@@ -440,12 +567,7 @@ export class RoomManager {
    * the id in a public room view could register it and lock the real player out).
    */
   isPlayerIdActive(playerId) {
-    for (const room of this.rooms.values()) {
-      for (const p of room.peers.values()) {
-        if (p.playerId === playerId) return true;
-      }
-    }
-    return false;
+    return (this.playerIdCounts.get(playerId) || 0) > 0;
   }
 
   /** Aggregate, non-identifying counters for /api/health. */
@@ -485,9 +607,12 @@ export class RoomManager {
       }
       if (hostGone) this._afterHostGone(room, room.hostPeerId);
       if (room.peers.size === 0 && now - room.updatedAt > this.config.limits.roomIdleMs) {
+        const prefix = room.id + '\0';
+        for (const key of [...this.passwordGuards.keys()]) if (key.startsWith(prefix)) this.passwordGuards.delete(key);
         this.rooms.delete(room.id);
       }
     }
+    this._prunePasswordGuards(now);
   }
 
   startSweeper() {
@@ -503,6 +628,7 @@ export class RoomManager {
         if (peer.waiter) { clearTimeout(peer.waiter.timer); peer.waiter = null; }
       }
     }
+    this.playerIdCounts.clear();
     this.rooms.clear();
   }
 }

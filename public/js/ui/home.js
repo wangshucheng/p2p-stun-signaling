@@ -78,12 +78,8 @@ export function showHome(app) {
     if (!code) { app.toast('请输入房间码'); return; }
     try {
       syncNick();
-      await app.ensureIdentity();
+      const data = await app.joinRoom(code, { password: joinPass.value.trim(), spectator });
       updateIdentityTag();
-      const data = await app.api.joinRoom(code, {
-        name: app.me.name, playerId: app.me.playerId, playerSecret: app.me.secret,
-        password: joinPass.value.trim(), spectator,
-      });
       app._onJoined(data);
     } catch (err) { app._apiError(err); }
   };
@@ -116,12 +112,11 @@ export function showHome(app) {
           onclick: async () => {
             try {
               syncNick();
-              await app.ensureIdentity();
-              updateIdentityTag();
-              const data = await app.api.createRoom({
-                name: app.me.name, playerId: app.me.playerId, playerSecret: app.me.secret, roomName: roomName.value.trim(),
+              const data = await app.createRoom({
+                roomName: roomName.value.trim(),
                 password: roomPass.value.trim(), maxPeers: Number(roomMax.value),
               });
+              updateIdentityTag();
               app._onJoined(data);
             } catch (err) { app._apiError(err); }
           },

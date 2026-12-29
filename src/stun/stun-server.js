@@ -179,26 +179,56 @@ export function parseResponse(msg) {
 /**
  * Start a STUN UDP server. Returns { socket, port, host, family, stats, close() }.
  */
-export function createStunServer({ host, port = 3478, family = 4, maxPerSecPerIp = 50, logger = null } = {}) {
-  const bindHost = host || (family === 6 ? '::' : '0.0.0.0');
-  const socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
-  const stats = { requests: 0, replied: 0, ignored: 0, rateLimited: 0, sendErrors: 0 };
+/** Bounded per-IP token bucket limiter for the STUN server (exported for unit tests). */
+export function createStunRateLimiter({ maxPerSecPerIp = 50, maxBuckets = 65536, now = () => Date.now() } = {}) {
   const buckets = new Map(); // ip -> { tokens, updatedAt }
-
+  const bucketCap = Number.isFinite(Number(maxBuckets)) && Number(maxBuckets) > 0 ? Math.floor(Number(maxBuckets)) : 65536;
+  let lastOverflowAt = 0;
+  let overflowCount = 0;
+  function prune(idleMs = 60000) {
+    const t = now();
+    for (const [ip, b] of buckets) if (t - b.updatedAt > idleMs) buckets.delete(ip);
+  }
   function allow(ip) {
     if (!maxPerSecPerIp || maxPerSecPerIp <= 0) return true;
-    const now = Date.now();
+    const t = now();
     let b = buckets.get(ip);
-    if (!b) { b = { tokens: maxPerSecPerIp, updatedAt: now }; buckets.set(ip, b); }
-    const elapsed = Math.max(0, (now - b.updatedAt) / 1000);
+    if (!b) {
+      if (buckets.size >= bucketCap) {
+        prune();
+        if (buckets.size >= bucketCap) {
+          if (t - lastOverflowAt > 1000) { overflowCount += 1; lastOverflowAt = t; }
+          return false;
+        }
+      }
+      b = { tokens: maxPerSecPerIp, updatedAt: t };
+      buckets.set(ip, b);
+    }
+    const elapsed = Math.max(0, (t - b.updatedAt) / 1000);
     b.tokens = Math.min(maxPerSecPerIp, b.tokens + elapsed * maxPerSecPerIp);
-    b.updatedAt = now;
+    b.updatedAt = t;
     if (b.tokens >= 1) { b.tokens -= 1; return true; }
     return false;
   }
+  return {
+    allow, prune,
+    get size() { return buckets.size; },
+    get overflowCount() { return overflowCount; },
+  };
+}
+
+/**
+ * Start a STUN UDP server. Returns { socket, port, host, family, stats, close() }.
+ */
+export function createStunServer({ host, port = 3478, family = 4, maxPerSecPerIp = 50, maxBuckets = 65536, logger = null } = {}) {
+  const bindHost = host || (family === 6 ? '::' : '0.0.0.0');
+  const socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+  const stats = { requests: 0, replied: 0, ignored: 0, rateLimited: 0, sendErrors: 0, bucketOverflow: 0 };
+  const limiter = createStunRateLimiter({ maxPerSecPerIp, maxBuckets });
+  let lastOverflowSnapshot = 0;
+
   const sweepTimer = setInterval(() => {
-    const now = Date.now();
-    for (const [ip, b] of buckets) if (now - b.updatedAt > 60000) buckets.delete(ip);
+    limiter.prune();
   }, 30000);
   if (sweepTimer.unref) sweepTimer.unref();
 
@@ -206,7 +236,14 @@ export function createStunServer({ host, port = 3478, family = 4, maxPerSecPerIp
     stats.requests += 1;
     const request = parseBindingRequest(msg);
     if (!request) { stats.ignored += 1; return; }
-    if (!allow(rinfo.address)) { stats.rateLimited += 1; return; }
+    if (!limiter.allow(rinfo.address)) {
+      stats.rateLimited += 1;
+      if (limiter.overflowCount !== lastOverflowSnapshot) {
+        stats.bucketOverflow += limiter.overflowCount - lastOverflowSnapshot;
+        lastOverflowSnapshot = limiter.overflowCount;
+      }
+      return;
+    }
     const reply = buildBindingSuccess(rinfo.address, rinfo.port, request.transactionId);
     socket.send(reply, rinfo.port, rinfo.address, (err) => {
       if (err) stats.sendErrors += 1;

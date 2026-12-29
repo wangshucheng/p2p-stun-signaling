@@ -28,6 +28,97 @@ export {
   DEFAULT_PENDING_TTL_MS, DEFAULT_ACTIVE_TTL_MS, DEFAULT_ARBITRATION_TIMELOCK_MS, LedgerError,
 } from './ledger-common.js';
 
+/** UTC day key ('YYYY-MM-DD') for daily caps; null for missing/invalid timestamps. */
+function utcDayKey(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n).toISOString().slice(0, 10);
+}
+
+export const LEDGER_SNAPSHOT_FORMAT = 'pummel-chain.ledger-snapshot';
+export const LEDGER_SNAPSHOT_VERSION = 1;
+
+/** Encode in-memory ledger state (BigInt / Uint8Array / Map / Set) as JSON-safe tagged values. */
+function encodeSnapshotValue(v) {
+  if (v === null) return null;
+  const t = typeof v;
+  if (t === 'bigint') return { $t: 'bigint', v: v.toString() };
+  if (t === 'undefined') return { $t: 'undef' };
+  if (t !== 'object') return v;
+  if (v instanceof Uint8Array) return { $t: 'bytes', v: Buffer.from(v).toString('hex') };
+  if (v instanceof Date) return { $t: 'date', v: v.toISOString() };
+  if (Array.isArray(v)) return v.map(encodeSnapshotValue);
+  if (v instanceof Map) return { $t: 'map', v: [...v.entries()].map(([k, val]) => [encodeSnapshotValue(k), encodeSnapshotValue(val)]) };
+  if (v instanceof Set) return { $t: 'set', v: [...v].map(encodeSnapshotValue) };
+  const keys = Object.keys(v);
+  if (Object.prototype.hasOwnProperty.call(v, '$t')) {
+    return { $t: 'object', v: keys.map((k) => [k, encodeSnapshotValue(v[k])]) };
+  }
+  const out = {};
+  for (const k of keys) out[k] = encodeSnapshotValue(v[k]);
+  return out;
+}
+
+function decodeSnapshotValue(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(decodeSnapshotValue);
+  if (Object.prototype.hasOwnProperty.call(v, '$t') && typeof v.$t === 'string') {
+    switch (v.$t) {
+      case 'bigint': return BigInt(v.v);
+      case 'undef': return undefined;
+      case 'bytes': return new Uint8Array(Buffer.from(String(v.v), 'hex'));
+      case 'date': return new Date(v.v);
+      case 'map': return new Map(v.v.map(([k, val]) => [decodeSnapshotValue(k), decodeSnapshotValue(val)]));
+      case 'set': return new Set(v.v.map(decodeSnapshotValue));
+      case 'object': {
+        const out = {};
+        for (const [k, val] of v.v) out[k] = decodeSnapshotValue(val);
+        return out;
+      }
+      default: throw new Error(`unknown snapshot tag ${v.$t}`);
+    }
+  }
+  const out = {};
+  for (const k of Object.keys(v)) out[k] = decodeSnapshotValue(v[k]);
+  return out;
+}
+
+function fsyncDirBestEffort(dir) {
+  try {
+    const fd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch {
+    // Directory fsync is not supported on every platform (e.g. Windows); file fsync + atomic rename still holds.
+  }
+}
+
+/** Write a file atomically (temp + fsync + rename) and best-effort fsync the parent directory. */
+function writeFileAtomic(filePath, text) {
+  const dir = path.dirname(path.resolve(filePath));
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, text, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, filePath);
+  fsyncDirBestEffort(dir);
+}
+
+function copyFileAtomic(src, dst) {
+  const dir = path.dirname(path.resolve(dst));
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${dst}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.copyFileSync(src, tmp);
+  const fd = fs.openSync(tmp, 'r+');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, dst);
+  fsyncDirBestEffort(dir);
+}
+
 /**
  * True when an EndBlock's signed 95-byte preimage matches an already settled EndBlock.
  * Different valid signature subsets (e.g. 3-of-4 vs 4-of-4 after finality gossip) decode
@@ -66,23 +157,167 @@ export class LedgerService extends LedgerArbitrationMixin {
     this.bindingOwners = new Map(); // chainPubkeyHex -> playerId
     this.accountBindingMeta = new Map(); // playerId -> { chainPubkey, boundAtMs }
     this.bankClaims = new Map(); // claimKey -> { playerId, amount, atMs }
+    // Derived anti-sybil indices (rebuilt from WAL replay, no migration needed):
+    this.welcomeClaimed = new Set(); // playerIds that ever received a welcomeGrant (lifetime once)
+    this.welcomeDailyByCid = new Map(); // '<utcDay>\0<cid>' -> count of welcome grants
+    this.welcomeDailyByIp = new Map(); // '<utcDay>\0<ip>' -> count of welcome grants
+    this.minerSubsidyDaily = new Map(); // '<utcDay>\0<playerId>' -> BigInt credited miner subsidy
     if (walPath) {
       fs.mkdirSync(path.dirname(path.resolve(walPath)), { recursive: true });
-      if (fs.existsSync(walPath)) this._loadWal();
+      if (fs.existsSync(walPath) || fs.existsSync(`${walPath}.snapshot.json`)) this._loadWal();
     }
   }
 
+  _resetState() {
+    this.accounts = new Map();
+    this.sessions = new Map();
+    this.settlements = new Map();
+    this.events = [];
+    this.seq = 0;
+    this.feesCollectedTotal = 0n;
+    this.slashedTotal = 0n;
+    this.bankFunderPubkey = null;
+    this.accountBindings = new Map();
+    this.bindingOwners = new Map();
+    this.accountBindingMeta = new Map();
+    this.bankClaims = new Map();
+    this.welcomeClaimed = new Set();
+    this.welcomeDailyByCid = new Map();
+    this.welcomeDailyByIp = new Map();
+    this.minerSubsidyDaily = new Map();
+  }
+
   _loadWal() {
-    const lines = fs.readFileSync(this.walPath, 'utf8').split('\n').filter(Boolean);
+    const snapPath = `${this.walPath}.snapshot.json`;
+    const bakPath = `${this.walPath}.bak`;
+    if (fs.existsSync(snapPath)) {
+      try {
+        const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+        const restored = this._decodeSnapshot(snap);
+        this._applySnapshotState(restored.state, restored.seq);
+        this._replayWalFile(this.walPath, this.seq);
+        return;
+      } catch (err) {
+        // Snapshot unreadable/corrupt: fall back to the pre-compaction WAL backup (+ any tail WAL).
+        this._resetState();
+        if (fs.existsSync(bakPath)) {
+          this._replayWalFile(bakPath, 0);
+          if (fs.existsSync(this.walPath)) this._replayWalFile(this.walPath, this.seq);
+          return;
+        }
+        // Without a backup, only a complete legacy WAL (starting at seq 1) can recover state.
+        this._resetState();
+        const walText = fs.existsSync(this.walPath) ? fs.readFileSync(this.walPath, 'utf8').trim() : '';
+        if (walText) {
+          this._replayWalFile(this.walPath, 0);
+          return;
+        }
+        throw err instanceof LedgerError ? err : new LedgerError('WAL_CORRUPT', `unreadable ledger snapshot: ${err.message}`);
+      }
+    }
+    if (fs.existsSync(this.walPath)) this._replayWalFile(this.walPath, 0);
+  }
+
+  /** Replay JSONL events with seq > minSeq, enforcing contiguous seq after the baseline. */
+  _replayWalFile(filePath, minSeq = 0) {
+    if (!fs.existsSync(filePath)) return;
+    const lines = fs.readFileSync(filePath, 'utf8').split('\n').filter(Boolean);
     for (const line of lines) {
       let ev;
       try { ev = JSON.parse(line); } catch (err) {
         throw new LedgerError('WAL_CORRUPT', `invalid WAL line: ${err.message}`);
       }
+      const seq = Number(ev && ev.seq);
+      if (minSeq > 0 && Number.isFinite(seq) && seq <= minSeq) continue; // already folded into the snapshot
+      if (!Number.isInteger(seq) || seq !== this.seq + 1) {
+        throw new LedgerError('WAL_CORRUPT', `WAL sequence gap: expected seq ${this.seq + 1}, got ${ev && ev.seq}`);
+      }
       this._applyEvent(ev);
       this.events.push(ev);
-      this.seq = Math.max(this.seq, ev.seq || 0);
+      this.seq = seq;
     }
+  }
+
+  _decodeSnapshot(snap) {
+    if (!snap || snap.format !== LEDGER_SNAPSHOT_FORMAT || snap.version !== LEDGER_SNAPSHOT_VERSION) {
+      throw new LedgerError('WAL_CORRUPT', 'unsupported ledger snapshot format');
+    }
+    const seq = Number(snap.seq);
+    if (!Number.isInteger(seq) || seq < 0) throw new LedgerError('WAL_CORRUPT', 'snapshot seq invalid');
+    const state = decodeSnapshotValue(snap.state);
+    const needMap = ['accounts', 'sessions', 'settlements', 'accountBindings', 'bindingOwners', 'accountBindingMeta', 'bankClaims', 'welcomeDailyByCid', 'welcomeDailyByIp', 'minerSubsidyDaily'];
+    for (const key of needMap) {
+      if (!state || !(state[key] instanceof Map)) throw new LedgerError('WAL_CORRUPT', `snapshot missing map ${key}`);
+    }
+    if (!(state.welcomeClaimed instanceof Set)) throw new LedgerError('WAL_CORRUPT', 'snapshot missing welcomeClaimed');
+    return { state, seq };
+  }
+
+  _applySnapshotState(state, seq) {
+    this.accounts = state.accounts;
+    this.sessions = state.sessions;
+    this.settlements = state.settlements;
+    this.seq = seq;
+    this.feesCollectedTotal = BigInt(state.feesCollectedTotal ?? 0n);
+    this.slashedTotal = BigInt(state.slashedTotal ?? 0n);
+    this.bankFunderPubkey = state.bankFunderPubkey ?? null;
+    this.accountBindings = state.accountBindings;
+    this.bindingOwners = state.bindingOwners;
+    this.accountBindingMeta = state.accountBindingMeta;
+    this.bankClaims = state.bankClaims;
+    this.welcomeClaimed = state.welcomeClaimed;
+    this.welcomeDailyByCid = state.welcomeDailyByCid;
+    this.welcomeDailyByIp = state.welcomeDailyByIp;
+    this.minerSubsidyDaily = state.minerSubsidyDaily;
+    this.events = [];
+  }
+
+  /**
+   * Compact the WAL into a state snapshot sidecar (`walPath + '.snapshot.json'`), keep the
+   * pre-compaction WAL as `walPath + '.bak'`, and start a new empty WAL whose events continue
+   * at seq+1. WAL line format is unchanged (old code can read `.bak`).
+   */
+  compact() {
+    if (!this.walPath) throw new LedgerError('NO_WAL', 'ledger has no WAL path');
+    const seq = this.seq;
+    const state = encodeSnapshotValue({
+      accounts: this.accounts,
+      sessions: this.sessions,
+      settlements: this.settlements,
+      feesCollectedTotal: this.feesCollectedTotal,
+      slashedTotal: this.slashedTotal,
+      bankFunderPubkey: this.bankFunderPubkey,
+      accountBindings: this.accountBindings,
+      bindingOwners: this.bindingOwners,
+      accountBindingMeta: this.accountBindingMeta,
+      bankClaims: this.bankClaims,
+      welcomeClaimed: this.welcomeClaimed,
+      welcomeDailyByCid: this.welcomeDailyByCid,
+      welcomeDailyByIp: this.welcomeDailyByIp,
+      minerSubsidyDaily: this.minerSubsidyDaily,
+    });
+    const snapshotText = JSON.stringify({ format: LEDGER_SNAPSHOT_FORMAT, version: LEDGER_SNAPSHOT_VERSION, seq, savedAtMs: Date.now(), state }) + '\n';
+    const snapPath = `${this.walPath}.snapshot.json`;
+    const bakPath = `${this.walPath}.bak`;
+    const walBytesBefore = fs.existsSync(this.walPath) ? fs.statSync(this.walPath).size : 0;
+    // 1) snapshot sidecar first: until it is active the old WAL is still the source of truth.
+    writeFileAtomic(snapPath, snapshotText);
+    // 2) keep the replaced WAL as `.bak` (rollback path for old binaries).
+    if (fs.existsSync(this.walPath)) copyFileAtomic(this.walPath, bakPath);
+    // 3) start a fresh WAL containing only events after the snapshot seq (normally none).
+    const tailEvents = this.events.filter((ev) => Number(ev && ev.seq) > seq);
+    const tailText = tailEvents.map((ev) => JSON.stringify(ev)).join('\n') + (tailEvents.length ? '\n' : '');
+    writeFileAtomic(this.walPath, tailText);
+    this.events = tailEvents;
+    return {
+      ok: true,
+      seq,
+      snapshotPath: snapPath,
+      backupPath: fs.existsSync(bakPath) ? bakPath : null,
+      snapshotBytes: Buffer.byteLength(snapshotText, 'utf8'),
+      walBytesBefore,
+      walBytesAfter: Buffer.byteLength(tailText, 'utf8'),
+    };
   }
 
   _commit(ev) {
@@ -267,6 +502,16 @@ export class LedgerService extends LedgerArbitrationMixin {
           if (!f || !t) throw new LedgerError('NO_ACCOUNT', 'welcome transfer account missing in WAL');
           f.balance -= BigInt(ev.welcomeTransfer.amount);
           t.balance += BigInt(ev.welcomeTransfer.amount);
+          this.welcomeClaimed.add(ev.playerId);
+          const day = ev.welcomeDay || utcDayKey(ev.boundAtMs);
+          if (day && ev.welcomeCid) {
+            const ck = day + '\0' + String(ev.welcomeCid);
+            this.welcomeDailyByCid.set(ck, (this.welcomeDailyByCid.get(ck) || 0) + 1);
+          }
+          if (day && ev.welcomeIp) {
+            const ik = day + '\0' + String(ev.welcomeIp);
+            this.welcomeDailyByIp.set(ik, (this.welcomeDailyByIp.get(ik) || 0) + 1);
+          }
         }
         break;
       }
@@ -368,11 +613,14 @@ export class LedgerService extends LedgerArbitrationMixin {
         if (!s) throw new LedgerError('NO_SESSION', 'session missing in WAL');
         const isFreeze = Number(ev.result) === 1;
         if (!isFreeze) {
+          const dayKey = utcDayKey(ev.settledAtMs);
           for (const r of ev.credits) {
             const a = this.accounts.get(r.pubkey);
             if (!a) throw new LedgerError('NO_ACCOUNT', `miner account ${r.pubkey} missing`);
             a.balance += BigInt(r.amount);
+            if (r.toTreasury === true) continue; // redirected subsidy: no reputation / no daily-cap consumption
             a.reputation += 1;
+            if (r.playerId) this._noteMinerSubsidy(dayKey, r.playerId, BigInt(r.amount));
           }
         }
         // Parity with PummelSettlement (normal/draw -> _payout, result==1 -> Frozen / resolveFrozen):
@@ -621,8 +869,75 @@ export class LedgerService extends LedgerArbitrationMixin {
     return { ok: true, duplicate: false, from, to, amount: amountStr(amt) };
   }
 
+  _noteMinerSubsidy(dayKey, playerId, amount) {
+    if (!dayKey || !playerId || amount <= 0n) return;
+    const k = dayKey + '\0' + String(playerId);
+    this.minerSubsidyDaily.set(k, (this.minerSubsidyDaily.get(k) || 0n) + amount);
+  }
+
+  /**
+   * Route consensus miner rewards (already validated against rewards_root) to final credit
+   * recipients. Without a `subsidy` policy (duel sessions, direct ledger callers, legacy WAL)
+   * every credit goes to its miner pubkey unchanged. With a policy (ChainBank party sessions):
+   * only minerIds present in `subsidy.eligible` are paid to the miner pubkey; the rest are
+   * redirected to `subsidy.treasuryPubkey` with `toTreasury: true` / `originalPubkey` kept.
+   * When `subsidy.dailyCap` is a BigInt, eligible credits are further capped per playerId per
+   * UTC day (`dayKey`) — any excess is redirected to the treasury in the same way.
+   */
+  _routeMinerCredits(credits, subsidy, dayKey) {
+    if (!subsidy || !subsidy.eligible || !subsidy.treasuryPubkey) return credits;
+    const treasury = normPubkey(subsidy.treasuryPubkey);
+    const cap = subsidy.dailyCap === null || subsidy.dailyCap === undefined ? null : BigInt(subsidy.dailyCap);
+    const out = [];
+    for (const c of credits) {
+      const amt = BigInt(c.amount);
+      const key = String(c.minerId);
+      const eligible = Object.prototype.hasOwnProperty.call(subsidy.eligible, key);
+      const pid = eligible ? subsidy.eligible[key] : null;
+      if (!eligible || amt <= 0n) {
+        out.push({
+          minerId: c.minerId, pubkey: treasury, originalPubkey: c.pubkey, toTreasury: true,
+          epochs: c.epochs, amount: amt.toString(),
+        });
+        continue;
+      }
+      let payable = amt;
+      if (cap !== null && cap >= 0n && pid) {
+        const used = (dayKey && this.minerSubsidyDaily.get(dayKey + '\0' + String(pid))) || 0n;
+        const remaining = cap > used ? cap - used : 0n;
+        if (payable > remaining) payable = remaining;
+      }
+      if (payable > 0n) {
+        const paid = { minerId: c.minerId, pubkey: c.pubkey, epochs: c.epochs, amount: payable.toString() };
+        if (pid) paid.playerId = String(pid);
+        out.push(paid);
+      }
+      if (payable < amt) {
+        const redirected = {
+          minerId: c.minerId, pubkey: treasury, originalPubkey: c.pubkey, toTreasury: true,
+          epochs: c.epochs, amount: (amt - payable).toString(),
+        };
+        if (payable > 0n) redirected.dailyCapped = true;
+        out.push(redirected);
+      }
+    }
+    return out;
+  }
+
+  /** Evict a terminal (settled / cancelled / continued) session and its idempotency entry. */
+  evictTerminalSession(sessionId) {
+    const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
+    const s = this.sessions.get(sid);
+    if (!s) return false;
+    if (s.status !== 'settled' && s.status !== 'cancelled' && s.status !== 'continued') return false;
+    this.sessions.delete(sid);
+    if (s.settledKey) this.settlements.delete(s.settledKey);
+    return true;
+  }
+
   bindAccountKey({
     playerId, chainPubkey, nowMs = null, cooldownMs = 0, welcomeGrant = 0n, funderPubkey = null,
+    cid = null, ip = null, welcomeDailyPerCid = 0, welcomeDailyPerIp = 0,
   } = {}) {
     const pid = String(playerId ?? '').trim();
     if (!pid) throw new LedgerError('BAD_FIELD', 'playerId required');
@@ -654,10 +969,24 @@ export class LedgerService extends LedgerArbitrationMixin {
     const accountExists = this.accounts.has(pk);
     let welcomeTransfer = null;
     let granted = 0n;
+    const day = utcDayKey(ts);
+    const cleanCid = cid === null || cid === undefined ? null : String(cid).slice(0, 128);
+    const cleanIp = ip === null || ip === undefined ? null : String(ip).slice(0, 128);
     if (!accountExists && wg > 0n && funderPubkey !== null && funderPubkey !== undefined) {
       const fpk = normPubkey(funderPubkey);
       const f = this.accounts.get(fpk);
-      if (f && f.balance >= wg) {
+      let allow = true;
+      // Welcome grant anti-sybil: once per playerId (lifetime), plus per-UTC-day CID / IP caps.
+      if (this.welcomeClaimed.has(pid)) allow = false;
+      const capCid = Number(welcomeDailyPerCid) || 0;
+      if (allow && capCid > 0 && cleanCid && day) {
+        if ((this.welcomeDailyByCid.get(day + '\0' + cleanCid) || 0) >= capCid) allow = false;
+      }
+      const capIp = Number(welcomeDailyPerIp) || 0;
+      if (allow && capIp > 0 && cleanIp && day) {
+        if ((this.welcomeDailyByIp.get(day + '\0' + cleanIp) || 0) >= capIp) allow = false;
+      }
+      if (allow && f && f.balance >= wg) {
         welcomeTransfer = { fromPubkey: fpk, toPubkey: pk, amount: amountStr(wg) };
         granted = wg;
       }
@@ -665,6 +994,7 @@ export class LedgerService extends LedgerArbitrationMixin {
     this._commit({
       type: 'bank_account_bind', playerId: pid, chainPubkey: pk, previousPubkey: existing,
       boundAtMs: ts, createAccountBalance: accountExists ? null : '0', welcomeTransfer,
+      ...(welcomeTransfer ? { welcomeDay: day, welcomeCid: cleanCid, welcomeIp: cleanIp } : {}),
     });
     return {
       ok: true, duplicate: false, rebound: !!existing, chainPubkey: pk,
@@ -986,7 +1316,7 @@ export class LedgerService extends LedgerArbitrationMixin {
    */
   continueSession(oldSessionId, {
     newSessionId, newMiners, newParams, newGenesisHash, newInitialStateRoot, newInitialStateHex,
-    prevCredits, newRewardBudget, newMeta, nowMs = null,
+    prevCredits, newRewardBudget, newMeta, nowMs = null, subsidy = null,
   } = {}) {
     const oldSid = typeof oldSessionId === 'string' ? oldSessionId.toLowerCase() : bytesToHex(oldSessionId);
     const s = this.sessions.get(oldSid);
@@ -1046,6 +1376,9 @@ export class LedgerService extends LedgerArbitrationMixin {
     if (!newMeta || typeof newMeta !== 'object' || Array.isArray(newMeta)) throw new LedgerError('BAD_FIELD', 'newMeta object required');
     if (typeof newInitialStateHex !== 'string' || newInitialStateHex.length === 0) throw new LedgerError('BAD_FIELD', 'newInitialStateHex required');
     const ts = normalizeNowMs(nowMs);
+    // Miner-subsidy policy (party sessions settled via ChainBank): non-eligible / capped
+    // portions are redirected to the treasury, keeping totalRewardPrev unchanged.
+    const finalPrevCredits = this._routeMinerCredits(normCredits, subsidy, utcDayKey(ts));
     const P = s.playerPool;
     const F = s.feesCollected;
     const metaCopy = JSON.parse(JSON.stringify(newMeta));
@@ -1065,24 +1398,27 @@ export class LedgerService extends LedgerArbitrationMixin {
     };
     const ev = this._commit({
       type: 'session_continue', sessionIdHex: oldSid, oldSessionIdHex: oldSid, newSessionIdHex: newSid, funderPubkey: funderPk,
-      continuedAtMs: ts, prevCredits: normCredits, totalRewardPrev: totalRewardPrev.toString(),
+      continuedAtMs: ts, prevCredits: finalPrevCredits, totalRewardPrev: totalRewardPrev.toString(),
       oldMinerBudgetRefund: oldMinerBudgetRefund.toString(), newRewardBudget: newBudget.toString(),
       newMinerAccounts: normNewMiners.map((m) => m.pubkey).filter((pk) => !this.accounts.has(pk)),
       newSession,
     });
     return {
       ok: true, seq: ev.seq, oldSession: sessionView(this.sessions.get(oldSid)),
-      session: sessionView(this.sessions.get(newSid)), prevCredits: normCredits,
+      session: sessionView(this.sessions.get(newSid)), prevCredits: finalPrevCredits,
     };
   }
 
   _applySessionContinue(ev) {
     const sOld = this.sessions.get(ev.oldSessionIdHex);
     if (!sOld) throw new LedgerError('NO_SESSION', 'session missing in WAL');
+    const dayKey = utcDayKey(ev.continuedAtMs);
     for (const c of ev.prevCredits || []) {
       const a = this.accounts.get(c.pubkey);
       if (!a) throw new LedgerError('NO_ACCOUNT', `prev credit account ${c.pubkey} missing in WAL`);
       a.balance += BigInt(c.amount);
+      if (c.toTreasury === true) continue;
+      if (c.playerId) this._noteMinerSubsidy(dayKey, c.playerId, BigInt(c.amount));
     }
     const funder = this.accounts.get(ev.funderPubkey);
     if (!funder) throw new LedgerError('NO_ACCOUNT', 'funder account missing in WAL');
@@ -1161,7 +1497,7 @@ export class LedgerService extends LedgerArbitrationMixin {
    * (sessionId, lastEpoch, lastBlockHash). Verifies header chain continuity when headers are
    * provided; requires ≥3 distinct miner signatures, matching rewards_root, fees and escrow.
    */
-  settleSession(sessionId, { endBlock, rewards, headers = [], nowMs = null }) {
+  settleSession(sessionId, { endBlock, rewards, headers = [], nowMs = null, subsidy = null }) {
     const sid = typeof sessionId === 'string' ? sessionId.toLowerCase() : bytesToHex(sessionId);
     const s = this.sessions.get(sid);
     if (!s) throw new LedgerError('NO_SESSION', 'unknown session');
@@ -1229,6 +1565,9 @@ export class LedgerService extends LedgerArbitrationMixin {
       credits.push({ minerId: mid, pubkey: miner.pubkey, epochs: Number(r.epochs || 0), amount: amountStr(amt) });
     }
     if (totalReward > s.escrowRemaining) throw new LedgerError('INSUFFICIENT_ESCROW', 'rewards exceed escrow balance');
+    const settledAtMs = normalizeNowMs(nowMs);
+    // Miner-subsidy policy (ChainBank party sessions): non-eligible / daily-capped portions go to treasury.
+    const finalCredits = this._routeMinerCredits(credits, s.kind === 'party' ? subsidy : null, utcDayKey(settledAtMs));
     const root = computeRewardsRoot(rewardList.map((r) => ({ minerId: Number(r.minerId), epochs: Number(r.epochs || 0), amount: amountStr(r.amount || 0) })));
     if (!bytesEqual(root, decoded.rewardsRoot)) throw new LedgerError('REWARDS_ROOT_MISMATCH', 'rewards_root does not match payout list');
     // Party-specific settlement rules (99B EndBlock with outcome commit + pool payout matrix).
@@ -1294,10 +1633,10 @@ export class LedgerService extends LedgerArbitrationMixin {
     this._commit({
       type: 'settle', sessionIdHex: sid, idempotencyKey: idemKey, result: decoded.result,
       lastEpoch: decoded.lastEpoch, lastBlockHash: lastBlockHashHex, rewardsRoot: bytesToHex(decoded.rewardsRoot),
-      totalFee: amountStr(totalFee), totalReward: amountStr(totalReward), credits,
+      totalFee: amountStr(totalFee), totalReward: amountStr(totalReward), credits: finalCredits,
       endBlockHash: incomingHash, endBlockPreimage: bytesToHex(decoded.preimage),
       headerCount: headerList.length,
-      settledAtMs: normalizeNowMs(nowMs),
+      settledAtMs,
       poolPayouts, playerPoolPayoutTotal: s.kind === 'party' ? s.playerPool.toString() : '0',
       winnerSeat, platformFee, minerBudgetRefundTo,
     });

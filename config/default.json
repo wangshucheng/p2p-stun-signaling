@@ -9,7 +9,10 @@
     "trustedProxyHops": 1,
     "secret": "",
     "tokenTtlSec": 43200,
-    "cors": { "allowedOrigins": ["https://wangshucheng.github.io", "https://7yhxzikn4xk53.space.mcode.cn"] },
+    "apiBase": "",
+    "maxConnections": 4096,
+    "maxConnectionsPerIp": 32,
+    "cors": { "allowedOrigins": ["https://wangshucheng.github.io", "https://7yhxzikn4xk53.space.mcode.cn"], "allowLocalhost": true },
     "csp": { "connectSrc": [] }
   },
   "limits": {
@@ -19,6 +22,8 @@
     "maxHistoryBytes": 2097152,
     "maxCheckpointBytes": 49152,
     "maxRooms": 500,
+    "maxRoomsPerIp": 2,
+    "anonymousRoomQuota": 350,
     "defaultMaxPeers": 8,
     "maxPeersPerRoom": 8,
     "maxSpectatorsPerRoom": 4,
@@ -32,7 +37,11 @@
     "nameMaxLen": 24,
     "roomNameMaxLen": 32,
     "banMs": 600000,
-    "banByIp": "auto"
+    "banByIp": "auto",
+    "passwordFailWindowMs": 10000,
+    "passwordFailThreshold": 5,
+    "passwordBackoffMs": 30000,
+    "passwordBackoffMaxMs": 300000
   },
   "rateLimit": {
     "enabled": true,
@@ -46,7 +55,8 @@
     "checkpoint": { "capacity": 240, "refillPerSec": 4 },
     "ladder": { "capacity": 60, "refillPerSec": 0.5 },
     "chainBank": { "capacity": 120, "refillPerSec": 2 },
-    "pathMetrics": { "capacity": 120, "refillPerSec": 1 }
+    "pathMetrics": { "capacity": 120, "refillPerSec": 1 },
+    "static": { "capacity": 600, "refillPerSec": 50 }
   },
   "ladder": {
     "enabled": true,
@@ -77,7 +87,16 @@
     "activeTtlMs": 7200000,
     "maxSettleBodyBytes": 8388608,
     "maxSyncBodyBytes": 2097152,
-    "continueMinIdleMs": 15000
+    "continueMinIdleMs": 15000,
+    "sessionRetentionMs": 86400000,
+    "minerRewardDailyCap": 1000,
+    "welcomeDailyPerCid": 2,
+    "welcomeDailyPerIp": 10,
+    "sessionRetryCooldownMs": 5000,
+    "sessionRequestPerMinute": 12,
+    "maxVerifiedPrefixBytes": 67108864,
+    "walCompaction": false,
+    "walCompactionMinBytes": 16777216
   },
   "ice": {
     "stunUrls": [

@@ -393,8 +393,11 @@ test('identity UI wiring: api client, boot/ensure/import, home #tag + copy/switc
   assert.match(home, /btn-import-identity/);
   assert.match(home, /app\.identityCode\(\)/);
   assert.match(home, /await app\.importIdentity\(code\)/);
-  assert.match(home, /await app\.ensureIdentity\(\)/);
-  assert.match(home, /playerSecret: app\.me\.secret/);
+  assert.match(home, /app\.joinRoom\(code,/);
+  assert.match(home, /app\.createRoom\(/);
+  assert.match(main, /_withIdentity\(/);
+  assert.match(main, /IDENTITY_MISMATCH/);
+  assert.match(main, /playerSecret: me\.secret/);
   assert.match(home, /昵称可以重复/);
   assert.match(home, /#四位数字/);
 

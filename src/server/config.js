@@ -65,10 +65,26 @@ export const DEFAULT_CHAIN_BANK_CONFIG = Object.freeze({
   maxSettleBodyBytes: 8388608,
   maxSyncBodyBytes: 2097152,
   continueMinIdleMs: 15000,
+  // Terminal (settled / cancelled / continued) session retention before _sweep evicts them.
+  sessionRetentionMs: 86400000,
+  // Per playerId per UTC day cap on miner subsidy credited to the miner's own pubkey (0 = off).
+  minerRewardDailyCap: 1000,
+  // Per UTC day caps on new welcome grants (0 = off).
+  welcomeDailyPerCid: 2,
+  welcomeDailyPerIp: 10,
+  // Session-request pacing: cooldown after a pending room was cancelled + per-host requests/minute.
+  sessionRetryCooldownMs: 5000,
+  sessionRequestPerMinute: 12,
+  // Global memory budget for verifiedPrefixes (0 = unlimited).
+  maxVerifiedPrefixBytes: 67108864,
+  // Sidecar WAL snapshot compaction (opt-in; old WAL remains readable without it).
+  walCompaction: false,
+  walCompactionMinBytes: 16777216,
 });
 
 export const DEFAULT_CHAIN_BANK_RATE_LIMIT = Object.freeze({ capacity: 120, refillPerSec: 2 });
 export const DEFAULT_PATH_METRICS_RATE_LIMIT = Object.freeze({ capacity: 120, refillPerSec: 1 });
+export const DEFAULT_STATIC_RATE_LIMIT = Object.freeze({ capacity: 600, refillPerSec: 50 });
 
 /** Default NAT traversal path metrics config (docs/nat-traversal-flow.md §7); disabled by default. */
 export const DEFAULT_PATH_METRICS_CONFIG = Object.freeze({ path: Object.freeze({ enabled: false }) });
@@ -95,6 +111,7 @@ export function applyEnv(cfg, env) {
   out.metrics = deepMerge(DEFAULT_PATH_METRICS_CONFIG, out.metrics || {});
 
   if (has('P2P_HOST')) out.server.host = String(env.P2P_HOST);
+  if (has('P2P_API_BASE')) out.server.apiBase = String(env.P2P_API_BASE).trim().replace(/\/+$/, '');
   num('P2P_PORT', (v) => { out.server.port = v; }, { min: 0, max: 65535 });
   if (has('P2P_SECRET')) out.server.secret = String(env.P2P_SECRET);
   num('P2P_TOKEN_TTL_SEC', (v) => { out.server.tokenTtlSec = v; }, { min: 60, max: 31536000 });
@@ -142,6 +159,16 @@ export function applyEnv(cfg, env) {
   if (has('P2P_CHAIN_BANK')) out.chainBank.enabled = toBool(env.P2P_CHAIN_BANK);
   if (has('P2P_PATH_METRICS')) out.metrics.path.enabled = toBool(env.P2P_PATH_METRICS);
   if (has('P2P_CHAIN_BANK_WAL')) out.chainBank.walFile = String(env.P2P_CHAIN_BANK_WAL);
+  if (has('P2P_DATA_DIR')) {
+    // Rebase relative store files into one writable directory (e.g. /tmp on read-only app filesystems).
+    // Absolute paths stay untouched, so explicit *_FILE / *_WAL overrides still win.
+    const dir = path.resolve(String(env.P2P_DATA_DIR));
+    const rebase = (p) => (typeof p === 'string' && p && !path.isAbsolute(p) ? path.join(dir, path.basename(p)) : p);
+    out.identity.file = rebase(out.identity.file);
+    out.ladder.file = rebase(out.ladder.file);
+    out.chainBank.walFile = rebase(out.chainBank.walFile);
+    out.chainBank.treasuryKeyFile = rebase(out.chainBank.treasuryKeyFile);
+  }
   num('P2P_CHAIN_STAKE_PER_PLAYER', (v) => { out.chainBank.stakePerPlayer = v; }, { min: 1, max: 100000 });
   num('P2P_CHAIN_FEE_CREATE', (v) => { out.chainBank.feeCreate = v; }, { min: 0, max: 100000 });
   num('P2P_CHAIN_REWARD_PER_EPOCH', (v) => { out.chainBank.rewardPerEpoch = v; }, { min: 0, max: 1000 });
@@ -175,13 +202,33 @@ export function validateConfig(cfg) {
   toInt(cb.continueMinIdleMs, 'chainBank.continueMinIdleMs', { min: 1, max: 86400000 });
   toInt(cb.maxSettleBodyBytes, 'chainBank.maxSettleBodyBytes', { min: 65536, max: 33554432 });
   toInt(cb.maxSyncBodyBytes, 'chainBank.maxSyncBodyBytes', { min: 65536, max: 33554432 });
+  toInt(cb.sessionRetentionMs ?? 86400000, 'chainBank.sessionRetentionMs', { min: 60000, max: 2592000000 });
+  toInt(cb.minerRewardDailyCap ?? 1000, 'chainBank.minerRewardDailyCap', { min: 0, max: 1000000000000 });
+  toInt(cb.sessionRetryCooldownMs ?? 5000, 'chainBank.sessionRetryCooldownMs', { min: 0, max: 3600000 });
+  toInt(cb.sessionRequestPerMinute ?? 12, 'chainBank.sessionRequestPerMinute', { min: 0, max: 100000 });
+  toInt(cb.maxVerifiedPrefixBytes ?? 67108864, 'chainBank.maxVerifiedPrefixBytes', { min: 0, max: 4294967296 });
+  if (cb.walCompaction !== undefined && typeof cb.walCompaction !== 'boolean') fail('chainBank.walCompaction must be a boolean');
+  toInt(cb.walCompactionMinBytes ?? 16777216, 'chainBank.walCompactionMinBytes', { min: 65536, max: 4294967296 });
+  toInt(cb.welcomeDailyPerCid ?? 2, 'chainBank.welcomeDailyPerCid', { min: 0, max: 100000 });
+  toInt(cb.welcomeDailyPerIp ?? 10, 'chainBank.welcomeDailyPerIp', { min: 0, max: 1000000 });
   const s = cfg.server;
   if (!s || typeof s !== 'object') fail('server section missing');
   if (typeof s.secret !== 'string') fail('server.secret must be a string');
   toInt(s.port, 'server.port', { min: 0, max: 65535 });
   toInt(s.tokenTtlSec, 'server.tokenTtlSec', { min: 60, max: 31536000 });
   toInt(s.trustedProxyHops ?? 1, 'server.trustedProxyHops', { min: 1, max: 10 });
+  toInt(s.maxConnections ?? 4096, 'server.maxConnections', { min: 0, max: 10000000 });
+  toInt(s.maxConnectionsPerIp ?? 32, 'server.maxConnectionsPerIp', { min: 0, max: 100000 });
+  if (s.apiBase !== undefined && typeof s.apiBase !== 'string') fail('server.apiBase must be a string');
+  if (typeof s.apiBase === 'string' && s.apiBase) {
+    let parsed = null;
+    try { parsed = new URL(s.apiBase); } catch { parsed = null; }
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      fail('server.apiBase must be an absolute http(s) URL');
+    }
+  }
   if (!Array.isArray(s.cors?.allowedOrigins)) fail('server.cors.allowedOrigins must be an array');
+  if (s.cors.allowLocalhost !== undefined && typeof s.cors.allowLocalhost !== 'boolean') fail('server.cors.allowLocalhost must be a boolean');
   const l = cfg.limits;
   if (!l) fail('limits section missing');
   toInt(l.maxBodyBytes, 'limits.maxBodyBytes', { min: 256, max: 1048576 });
@@ -195,15 +242,23 @@ export function validateConfig(cfg) {
   toInt(l.defaultMaxPeers, 'limits.defaultMaxPeers', { min: 2, max: l.maxPeersPerRoom });
   toInt(l.maxSpectatorsPerRoom ?? 4, 'limits.maxSpectatorsPerRoom', { min: 0, max: 32 });
   toInt(l.maxRooms, 'limits.maxRooms', { min: 1, max: 100000 });
+  toInt(l.maxRoomsPerIp ?? 2, 'limits.maxRoomsPerIp', { min: 0, max: 100000 });
+  toInt(l.anonymousRoomQuota ?? 350, 'limits.anonymousRoomQuota', { min: 0, max: 100000 });
   toInt(l.maxHistory, 'limits.maxHistory', { min: 10, max: 10000 });
   toInt(l.maxWaitMs, 'limits.maxWaitMs', { min: 100, max: 60000 });
   toInt(l.peerStaleMs, 'limits.peerStaleMs', { min: 5000, max: 600000 });
   toInt(l.sweepIntervalMs, 'limits.sweepIntervalMs', { min: 500, max: 600000 });
   toInt(l.roomIdleMs, 'limits.roomIdleMs', { min: 1000, max: 86400000 });
+  toInt(l.passwordFailWindowMs ?? 10000, 'limits.passwordFailWindowMs', { min: 1000, max: 3600000 });
+  toInt(l.passwordFailThreshold ?? 5, 'limits.passwordFailThreshold', { min: 1, max: 1000 });
+  toInt(l.passwordBackoffMs ?? 30000, 'limits.passwordBackoffMs', { min: 1000, max: 3600000 });
+  toInt(l.passwordBackoffMaxMs ?? 300000, 'limits.passwordBackoffMaxMs', { min: 1000, max: 86400000 });
+  if ((l.passwordBackoffMaxMs ?? 300000) < (l.passwordBackoffMs ?? 30000)) fail('limits.passwordBackoffMaxMs must be >= limits.passwordBackoffMs');
   if (!cfg.rateLimit || typeof cfg.rateLimit !== 'object') fail('rateLimit section missing');
   if (!cfg.rateLimit.chainBank) cfg.rateLimit.chainBank = { ...DEFAULT_CHAIN_BANK_RATE_LIMIT };
   if (!cfg.rateLimit.pathMetrics) cfg.rateLimit.pathMetrics = { ...DEFAULT_PATH_METRICS_RATE_LIMIT };
-  for (const name of ['ip', 'identity', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder', 'chainBank', 'pathMetrics']) {
+  if (!cfg.rateLimit.static) cfg.rateLimit.static = { ...DEFAULT_STATIC_RATE_LIMIT };
+  for (const name of ['ip', 'identity', 'roomCreate', 'join', 'poll', 'signal', 'ice', 'checkpoint', 'ladder', 'chainBank', 'pathMetrics', 'static']) {
     const b = cfg.rateLimit[name];
     if (!b) fail(`rateLimit.${name} missing`);
     toInt(b.capacity, `rateLimit.${name}.capacity`, { min: 1 });

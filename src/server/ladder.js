@@ -90,6 +90,8 @@ export class LadderStore {
     this.players = new Map();
     this.matches = new Map();
     this.totalMatches = 0;
+    this._sortedCache = null;
+    this._ranksCache = null;
     this.persister = createJsonPersister({
       file: this.file,
       snapshot: () => this._serialize(),
@@ -170,6 +172,7 @@ export class LadderStore {
       this.players.clear();
       this.matches.clear();
       this.totalMatches = 0;
+      this._invalidateCaches();
     }
   }
 
@@ -187,14 +190,23 @@ export class LadderStore {
     this.persister.persist();
   }
 
+  _invalidateCaches() {
+    this._sortedCache = null;
+    this._ranksCache = null;
+  }
+
   _sorted() {
-    return [...this.players.values()].sort(compareLadderEntries);
+    if (!this._sortedCache) this._sortedCache = [...this.players.values()].sort(compareLadderEntries);
+    return this._sortedCache;
   }
 
   _ranks() {
-    const ranks = new Map();
-    this._sorted().forEach((e, i) => ranks.set(e.playerId, i + 1));
-    return ranks;
+    if (!this._ranksCache) {
+      const ranks = new Map();
+      this._sorted().forEach((e, i) => ranks.set(e.playerId, i + 1));
+      this._ranksCache = ranks;
+    }
+    return this._ranksCache;
   }
 
   _evictOne(protectedIds) {
@@ -277,6 +289,7 @@ export class LadderStore {
         e.streak = 0;
       }
     }
+    this._invalidateCaches();
     const ranks = this._ranks();
     const results = norm.map((p) => {
       const e = this.players.get(p.playerId);
@@ -313,6 +326,7 @@ export class LadderStore {
     if (e.name === clean) return false;
     e.name = clean;
     e.updatedAt = this.now();
+    this._invalidateCaches();
     this._persist();
     return true;
   }

@@ -87,8 +87,15 @@ export function applyVerifiedBlockToState(stateObj, record, verifyFn, engine) {
     });
     return { ok: false, mismatch: true, reason: 'prev root mismatch', anomaly: stateObj.anomaly };
   }
+  // O(1) length bound before hex regex / hashing: this function is shared by the party engine
+  // (canonical payloads ≤ max(13, k+1) bytes) and the duel engine (Merkle-proof actions), and the
+  // gossip layer never accepts a reveal payload larger than 16 KiB — anything above can never
+  // match revealRoot in any engine, so reject it before touching the bytes.
+  const maxPayloadBytes = 16384;
   if (!Array.isArray(record.payloads) || record.payloads.length !== playerCount
-    || !record.payloads.every((p) => (p instanceof Uint8Array) || (typeof p === 'string' && /^(?:[0-9a-fA-F]{2})*$/.test(p)))) {
+    || !record.payloads.every((p) => (p instanceof Uint8Array)
+      ? p.length <= maxPayloadBytes
+      : (typeof p === 'string' && (p.length & 1) === 0 && p.length / 2 <= maxPayloadBytes && /^(?:[0-9a-fA-F]{2})*$/.test(p)))) {
     recordMismatch(stateObj, header.epoch, 'reveal_root_mismatch', { expected: bytesToHex(header.revealRoot), actual: null });
     return { ok: false, mismatch: true, reason: 'reveal root mismatch', anomaly: stateObj.anomaly };
   }

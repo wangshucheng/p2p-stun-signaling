@@ -281,8 +281,12 @@ test('HTTP full chain-bank flow: register-key, faucet, session request, miner ke
   assert.equal(bank.ledger.events.length, evBefore);
   assert.equal(bank.ledger.sessions.get(sid).status, 'active');
 
-  // normal routes still enforce the 64KB global limit: 100KB playerSecret -> 413
-  const bigReg = await call('POST', '/api/chain/bank/register-key', { body: { playerId: h1.playerId, playerSecret: 'x'.repeat(100 * 1024), chainPubkey: chainKeys[0].publicKeyHex } });
+  // normal routes still enforce the 64KB global limit: an authenticated 100KB playerSecret -> 413
+  // (and an unauthenticated oversized body is refused 401 without being read at all)
+  const bigRegUnauth = await call('POST', '/api/chain/bank/register-key', { body: { playerId: h1.playerId, playerSecret: 'x'.repeat(100 * 1024), chainPubkey: chainKeys[0].publicKeyHex } });
+  assert.equal(bigRegUnauth.status, 401);
+  assert.equal(bigRegUnauth.data.error.code, 'UNAUTHORIZED');
+  const bigReg = await call('POST', '/api/chain/bank/register-key', { token: h1.token, body: { playerId: h1.playerId, playerSecret: 'x'.repeat(100 * 1024), chainPubkey: chainKeys[0].publicKeyHex } });
   assert.equal(bigReg.status, 413);
   assert.equal(bigReg.data.error.code, 'BODY_TOO_LARGE');
 

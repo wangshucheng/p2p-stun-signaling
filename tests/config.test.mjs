@@ -68,6 +68,33 @@ test('env overrides apply for ports, secrets, lists, TURN', () => {
   assert.equal(cfg.limits.maxPeersPerRoom, 4);
 });
 
+test('P2P_API_BASE sets server.apiBase and rejects non-http(s) values', () => {
+  const cfg = applyEnv(loadConfig({ env: {}, cwd: PROJECT_ROOT }), { P2P_API_BASE: 'https://game.example.com///' });
+  assert.equal(cfg.server.apiBase, 'https://game.example.com');
+  const bad = applyEnv(loadConfig({ env: {}, cwd: PROJECT_ROOT }), { P2P_API_BASE: 'javascript:alert(1)' });
+  assert.throws(() => validateConfig(bad), /server\.apiBase/);
+  const bad2 = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+  bad2.server.apiBase = 'not-a-url';
+  assert.throws(() => validateConfig(bad2), /server\.apiBase/);
+});
+
+test('P2P_DATA_DIR rebases relative store files and keeps absolute overrides', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-data-dir-'));
+  try {
+    const base = loadConfig({ env: {}, cwd: PROJECT_ROOT });
+    const cfg = applyEnv(base, { P2P_DATA_DIR: dir });
+    assert.equal(cfg.identity.file, path.join(dir, 'identities.json'));
+    assert.equal(cfg.ladder.file, path.join(dir, 'ladder.json'));
+    assert.equal(cfg.chainBank.walFile, path.join(dir, 'chain-bank.wal.jsonl'));
+    assert.equal(cfg.chainBank.treasuryKeyFile, path.join(dir, 'chain-bank-treasury.json'));
+    const absFile = path.join(dir, 'custom-identities.json');
+    const abs = applyEnv(loadConfig({ env: {}, cwd: PROJECT_ROOT }), { P2P_DATA_DIR: dir, P2P_IDENTITY_FILE: absFile });
+    assert.equal(abs.identity.file, absFile);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('P2P_CORS_ORIGINS unions with the configured origins and never drops them', () => {
   const base = loadConfig({ env: {}, cwd: PROJECT_ROOT });
   // A stale env var naming only one origin must not remove the other default.

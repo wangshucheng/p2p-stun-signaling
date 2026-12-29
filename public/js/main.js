@@ -217,6 +217,39 @@ class App {
     return this._applyIdentity(data.identity, data.playerSecret);
   }
 
+  /**
+   * Run a request that authenticates with the local player identity. If the server no longer
+   * recognizes it (redeploy / instance restart with ephemeral storage), re-issue an identity
+   * (claiming the stale id when still free) and retry the request once.
+   */
+  async _withIdentity(fn) {
+    await this.ensureIdentity();
+    try {
+      return await fn(this.me);
+    } catch (err) {
+      const stale = err instanceof ApiError && err.status === 401
+        && (err.code === 'IDENTITY_MISMATCH' || err.code === 'IDENTITY_INVALID');
+      if (!stale) throw err;
+      const staleId = this.me && this.me.playerId ? this.me.playerId : '';
+      this.toast('本地身份已失效，已重新分配新身份');
+      const data = await this.api.createIdentity({ name: this.me.name, claimPlayerId: staleId || undefined });
+      this._applyIdentity(data.identity, data.playerSecret);
+      return fn(this.me);
+    }
+  }
+
+  createRoom(body) {
+    return this._withIdentity((me) => this.api.createRoom({
+      ...body, name: me.name, playerId: me.playerId, playerSecret: me.secret,
+    }));
+  }
+
+  joinRoom(roomId, body) {
+    return this._withIdentity((me) => this.api.joinRoom(roomId, {
+      ...body, name: me.name, playerId: me.playerId, playerSecret: me.secret,
+    }));
+  }
+
   /** Switch devices: import an identity code (`p2p1.<playerId>.<secret>`) issued on another device. */
   async importIdentity(code) {
     const parsed = parseIdentityCode(String(code || ''));

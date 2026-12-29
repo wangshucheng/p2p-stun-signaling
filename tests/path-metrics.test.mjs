@@ -157,7 +157,11 @@ test('POST /api/metrics/path is opt-in, authenticated, per-peer rate limited, an
   assert.equal(r.status, 201);
   const roomId = r.data.room.id;
   const A = { peerId: r.data.peerId, token: r.data.token };
-  r = await call(srv.base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'B', playerId: 'player_guest_m4' } });
+  // Registered identity B gets its own heavy-bucket budget independent of A's shared anonymous IP bucket.
+  r = await call(srv.base, 'POST', '/api/identity', { body: { name: 'Bee' } });
+  assert.equal(r.status, 201);
+  const bIdentity = { playerId: r.data.identity.playerId, secret: r.data.playerSecret };
+  r = await call(srv.base, 'POST', `/api/rooms/${roomId}/join`, { body: { name: 'B', playerId: bIdentity.playerId, playerSecret: bIdentity.secret } });
   assert.equal(r.status, 200);
   const B = { peerId: r.data.peerId, token: r.data.token };
 
@@ -190,7 +194,7 @@ test('POST /api/metrics/path is opt-in, authenticated, per-peer rate limited, an
   assert.equal(r.data.error.code, 'RATE_LIMITED');
   assert.ok(Number(r.headers.get('retry-after')) >= 1);
 
-  // Peer B has its own bucket and can still submit a batch.
+  // Peer B is a registered identity with its own heavy bucket and can still submit a batch.
   r = await call(srv.base, 'POST', '/api/metrics/path', {
     token: B.token,
     body: { events: [
