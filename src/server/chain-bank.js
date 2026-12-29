@@ -30,7 +30,7 @@ import { BOARD_IDS } from '../shared/constants.js';
 const CACHED_VERIFY = makeCachedVerify(verifyBytes);
 
 const ONLINE_PROFILE = Object.freeze({
-  k: 24, wcMs: 180, wrMs: 180, maxView: 8, rewardPerEpoch: 2, proposeTimeoutMs: 300, voteTimeoutMs: 300,
+  k: 24, wcMs: 180, wrMs: 180, maxView: 3, rewardPerEpoch: 2, proposeTimeoutMs: 300, voteTimeoutMs: 300,
   heartbeatTimeoutMs: 1500, commitReveal: true, turnBased: false, tExecMs: 80, marginMs: 30,
 });
 const ONLINE_FAR_PROFILE = Object.freeze({

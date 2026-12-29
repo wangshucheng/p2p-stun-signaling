@@ -613,7 +613,7 @@ export class MinerNode extends ConsensusFinalityMixin {
 
   /** Count self plus miners with a verified heartbeat received since start() within the liveness window. */
   _liveMinerCountForQuorum() {
-    const winMs = Math.max(200, Math.min(Number(this.params.heartbeatTimeoutMs) || 1500, 500));
+    const winMs = Math.max(120, Math.min(Number(this.params.heartbeatTimeoutMs) || 1500, 240));
     let live = this.started ? 1 : 0;
     for (const mid of this.minerIds) {
       if (mid === this.id) continue;
@@ -627,7 +627,7 @@ export class MinerNode extends ConsensusFinalityMixin {
     // Fewer than QUORUM reachable miners cannot vote a view to finality anyway: hold the epoch
     // pipeline instead of closing half-populated windows or burning views. Keep signed heartbeats
     // fresh and share known commits/reveals/headers/votes so returning nodes converge immediately.
-    if (this.now - this.lastHeartbeatAt >= 120) {
+    if (this.now - this.lastHeartbeatAt >= 60) {
       this.lastHeartbeatAt = this.now;
       this._sendHeartbeat();
     }
@@ -690,7 +690,7 @@ export class MinerNode extends ConsensusFinalityMixin {
       return;
     }
     const hbIntervalMs = this.pauseViewTimeoutWithoutQuorum
-      ? Math.min(120, Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3)))
+      ? Math.min(60, Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3)))
       : Math.max(20, Math.floor(this.params.heartbeatTimeoutMs / 3));
     if (this.now - this.lastHeartbeatAt >= hbIntervalMs) {
       this.lastHeartbeatAt = this.now;
