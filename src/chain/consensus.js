@@ -613,7 +613,7 @@ export class MinerNode extends ConsensusFinalityMixin {
 
   /** Count self plus miners with a verified heartbeat received since start() within the liveness window. */
   _liveMinerCountForQuorum() {
-    const winMs = Math.max(800, Math.min(Number(this.params.heartbeatTimeoutMs) || 1500, 1500));
+    const winMs = Math.max(200, Math.min(Number(this.params.heartbeatTimeoutMs) || 1500, 500));
     let live = this.started ? 1 : 0;
     for (const mid of this.minerIds) {
       if (mid === this.id) continue;
