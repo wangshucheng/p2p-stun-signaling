@@ -52,13 +52,22 @@ export class ApiClient {
     }
     let data = null;
     const text = await res.text().catch(() => '');
-    if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+    let parsed = false;
+    if (text) { try { data = JSON.parse(text); parsed = true; } catch { data = null; } }
     if (!res.ok) {
       const e = (data && data.error) || {};
       const err = new ApiError(res.status, e.code || 'HTTP_' + res.status, e.message || res.statusText || '请求失败', data);
       const retryAfter = Number(res.headers.get('retry-after'));
       if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfterSec = retryAfter;
       throw err;
+    }
+    if (!parsed || data === null) {
+      // A 2xx body that is not a JSON object means we are not talking to the signaling API:
+      // a static host answers /api/* with its SPA fallback page (index.html) when apiBase is
+      // empty or points at the wrong origin. Fail with a readable error instead of handing
+      // callers a null payload they would dereference ("Cannot read properties of null").
+      throw new ApiError(res.status, 'INVALID_RESPONSE',
+        '服务器返回了非 JSON 响应（apiBase 配置可能不正确）');
     }
     return data;
   }

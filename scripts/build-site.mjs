@@ -133,6 +133,11 @@ window.__P2P_CONFIG__ = Object.assign(
   const total = pub.bytes + shared.bytes + chain.bytes + Buffer.byteLength(configJs);
   console.log(`[build-site] output: ${path.relative(ROOT, outDir)}`);
   console.log(`[build-site] apiBase: ${api || '(same origin)'}`);
+  if (!api) {
+    console.warn('[build-site] WARNING: apiBase is empty, so the bundle calls /api/* on whatever host serves it.');
+    console.warn('[build-site]          Publishing it to a static host makes those requests hit the SPA fallback page.');
+    console.warn('[build-site]          Pass --api https://<signaling-origin> for a static-host bundle.');
+  }
   console.log(`[build-site] asset paths: ${args.paths}`);
   console.log(`[build-site] chain modules: ${chain.files} browser-safe files, ${(chain.bytes / 1024).toFixed(1)} KB`);
   console.log(`[build-site] files: ${pub.files + shared.files + chain.files + 1}, total: ${(total / 1024).toFixed(1)} KB`);

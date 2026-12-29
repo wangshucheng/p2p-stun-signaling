@@ -50,6 +50,8 @@ jobs:
         run: npm run stun:self-test
       - name: Static site build
         run: node scripts/build-site.mjs
+      - name: Static bundle self-check
+        run: node scripts/check-site-bundle.mjs
       - name: Browser E2E (dual headless Chrome over CDP)
         run: npm run e2e:browser
       - name: Chain-native party E2E (3 default-mode pages + reload/hidden/local/subpath over CDP)

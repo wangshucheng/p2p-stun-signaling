@@ -440,7 +440,7 @@ HTTP 前端 `createLedgerHttpServer({ledger, adminToken, linearizableReads=false
 ## 运行命令
 
 ```bash
-# 全量测试（非链 228 项（含 PartyMesh NAT 路径流程/ICE 重探测与 guest→host 自动重连、`POST /api/metrics/path` 聚合与限流、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 533 项 = 774 项）
+# 全量测试（非链 251 项（含 PartyMesh NAT 路径流程/ICE 重探测与 guest→host 自动重连、`POST /api/metrics/path` 聚合与限流、浏览器共享面契约、天梯积分、玩家身份、Party 纯状态小游戏/负载/引擎/1000 局摘要等）+ 链测试 533 项 = 784 项）
 npm test
 npm run test:chain                 # 仅链测试：node --test "tests/chain-*.test.mjs"（533 项 / 56 个测试文件）
 
@@ -606,4 +606,4 @@ Raft 模式下 follower 返回 `421 NOT_LEADER`（`error.leaderId/leaderUrl`、`
 ### 23.6 共识边界与测试验收
 
 - 3-of-4 边界：任一矿工离线/作恶仍可确认；≥2 席离线或对同一块无法达成 3 票时链停止确认（不牺牲一致性出坏块），由 `ChainBank` 验证连续前缀后走 `continue` 续链（新委员会、新信任假设，不改变已确认历史）。房主本机若控制 ≥3 矿工槽位，理论上可审查/扣留玩家输入或拒绝出块（活性攻击），但 `ChainBank` 逐块重放 `PartyEngine` 会拒绝任何与输入不符的状态根/`winnerSeat`，且 `EndBlock` 需 ≥3 签名 + 服务端重放才派奖，无法伪造结果或盗取 `playerPool`。
-- 验收：`npm test` 774 项 / 80 个测试文件（链 56 个测试文件 533 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/162/117 断言）覆盖 EVM v4 合约与 relayer 链路（独立于 Party 默认账本后端）。
+- 验收：`npm test` 784 项 / 82 个测试文件（链 56 个测试文件 533 项）；`chain:party-determinism` + `chain:party-determinism:browser` 同 digest；`e2e:chain-party` 三无头浏览器链原生派对全链路（3 native 矿工 + 1 房主补位、绑钥/请求/激活/对局/结算/天梯）；Foundry 79 项与三条 anvil E2E（184/162/117 断言）覆盖 EVM v4 合约与 relayer 链路（独立于 Party 默认账本后端）。

@@ -31,6 +31,8 @@ jobs:
           node-version: 22
       - name: Build static bundle (relative asset paths)
         run: node scripts/build-site.mjs --api "${{ vars.P2P_API_BASE || 'https://37m9qaoacddhv2uo9b5.traesite.cn' }}"
+      - name: Static bundle self-check
+        run: node scripts/check-site-bundle.mjs --require-api
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

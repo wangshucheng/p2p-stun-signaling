@@ -13,7 +13,7 @@
 
 **“双硬标准”的准确含义（CI 验收门禁）**：
 
-1. **玩法/链原生侧**：链原生派对、刷新恢复、后台 Worker 节拍、`ChainBank` 派奖守恒与防冒领由 `node:test`（774 项）与真实浏览器 E2E（`e2e:chain-party`、`e2e:browser`、`e2e:multi`、`e2e:motion`、`e2e:chain-ticker`）验收。
+1. **玩法/链原生侧**：链原生派对、刷新恢复、后台 Worker 节拍、`ChainBank` 派奖守恒与防冒领由 `node:test`（784 项）与真实浏览器 E2E（`e2e:chain-party`、`e2e:browser`、`e2e:multi`、`e2e:motion`、`e2e:chain-ticker`）验收。
 2. **确定性/合约侧**：触及 `src/chain/**`、`PartyEngine`、小游戏纯状态化或 EVM 结算的改动，必须通过 Duel 与 Party 两套 1000 局跨运行时同 digest 门禁、4 浏览器 `e2e:chain`/`e2e:chain:cross-input`、Foundry 79 项（77 test + 2 invariant）与三条本地 anvil EVM E2E（`e2e:evm:admin-dispute`、`e2e:chain:evm:local`、`e2e:evm:presigned`）。
 3. **诚实表述规则**：不得把客户端 60fps 预测说成链已确认；不得把同机补位说成 4 个独立分布式节点；不得把内部积分、公开房间信息推导的 dev 密钥或演示账本说成生产级免信任托管；不得把测试门禁通过说成“已审计 / 已上线主网”。
 
@@ -21,7 +21,7 @@
 
 | 维度 | 能做什么 | 证据 |
 | --- | --- | --- |
-| 链原生派对（默认） | 2–8 座位派对（至少 1 名真人、其余 bot），4 矿工在浏览器 Chain Worker 内直接执行棋盘与 9 个小游戏；真人与 bot 输入经 `PartyEngine` 纯状态模拟，链上每 24 逻辑帧确认状态根 | `npm test` 774 项；`npm run e2e:chain-party`（3 页默认模式完整对局、刷新恢复、后台矿工、静态子路径 Worker） |
+| 链原生派对（默认） | 2–8 座位派对（至少 1 名真人、其余 bot），4 矿工在浏览器 Chain Worker 内直接执行棋盘与 9 个小游戏；真人与 bot 输入经 `PartyEngine` 纯状态模拟，链上每 24 逻辑帧确认状态根 | `npm test` 784 项；`npm run e2e:chain-party`（3 页默认模式完整对局、刷新恢复、后台矿工、静态子路径 Worker） |
 | 多矿工与混合拓扑 | 在线 peer 各任 1 独立矿工；不足 4 席由房主页面补位矿工补齐；`MinerBusRouter` 按 `endpointKey` 路由，每个矿工独立 `MinerRuntime`/`MeshChainTransport`/`VirtualMinerMesh`，私钥留在 Worker 内 | `tests/chain-party-router.test.mjs`、`chain-party-worker-core.test.mjs`、`e2e:chain-party` 非房主输入/补位断言 |
 | 确定性跨运行时 | Duel 与 Party 各一套 1000 局同 digest：Node 跨 OS 与无头 Chrome 同值；Party 固定 digest `ac8be4ed95bd185020edaa6f3cc30738187beedac59b2a0427a4d544f4e7fdff`（`maxEpochs=120,k=24`） | `npm run chain:determinism` / `chain:determinism:browser`、`npm run chain:party-determinism` / `chain:party-determinism:browser` |
 | `ChainBank` 账本与自动派奖 | 服务端 WAL 事件溯源：入金/欢迎金/每日水龙头、注册绑钥（双因子：身份 `playerId + playerSecret` 认证 + 房间 Bearer token 且 `peer.playerId` 与 `playerId` 一致）、激活时托管扣款（房主付 `stakePerPlayer + feeCreate`、其他真人付 `stakePerPlayer`；奖励预算由金库按 `rewardPerEpoch × maxEpochs` 出资）、`settle` 全链重放校验后自动派奖与天梯记录（真人冠军得 `playerPool`、bot 胜/平局退真人本金、`feeCreate` 计平台费、未用奖励预算退金库、`frozen` 不入账）、TTL 过期/取消退款、3-of-4 不足时 `continue` 托管责任结转续链（旧会话一次性 `continued`，单条复合 WAL 事件原子结转） | `tests/chain-bank-*.test.mjs`、`chain-ledger-party-*.test.mjs`、`e2e:chain-party` |

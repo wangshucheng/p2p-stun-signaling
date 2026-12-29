@@ -105,6 +105,7 @@ curl -s http://127.0.0.1:8000/api/health
 
 ```bash
 node scripts/build-site.mjs --api https://api.example.com
+node scripts/check-site-bundle.mjs --require-api   # 发布前自检：apiBase 必须是绝对 URL、不得残留根绝对路径
 # 生成 deploy-site/：index.html, styles.css, config.js(含 apiBase), js/**, shared/**
 # 将 deploy-site/ 上传到任意静态托管（对象存储/CDN/Pages）
 ```
@@ -158,13 +159,14 @@ STUN 无鉴权，请保持 per-IP 限流开启，并在安全组放行对应 UDP
 | 无法建立直连但能玩 | 检查 `GET /api/ice` 的 `hasTurn`；配置 coturn 并核对共享密钥与防火墙端口 |
 | 静态资源 404 | 仅 `public/` 下 `/js/*`、`/styles.css`、`/config.js`、`/shared/*` 可访问，其它路径需放到 `public/js/` 或调整 `server.publicDir` 结构 |
 | 反向代理后所有人共享一个限流桶 | 设置 `P2P_TRUST_PROXY=1` 且确认代理写入 `X-Forwarded-For` |
+| 页面报“无法获取房间列表：Cannot read properties of null (reading 'rooms')” | 静态站的 `config.js` 里 `apiBase` 为空，前端把 `/api/*` 发到了静态站自身，拿到的是 SPA 回退页（HTML）而非 JSON。重新用 `node scripts/build-site.mjs --api https://<信令域名>` 构建，并用 `node scripts/check-site-bundle.mjs --require-api` 自检后再发布 |
 | 前端页面空白 | 打开控制台看 CSP/模块加载错误；`/shared/*` 与 `/js/*` 必须可访问；跨域部署必须配置 `apiBase` 与 CORS |
 
 ## 9. 发布前验证清单
 
 ```bash
 npm run lint                  # 语法 + 导入解析 + 浏览器代码禁危险 DOM sink 静态检查（零依赖）
-npm test                      # 774 项自动化测试 / 80 个测试文件（链相关 533 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
+npm test                      # 784 项自动化测试 / 82 个测试文件（链相关 533 项 / 56 文件：含 4 矿工 3-of-4 链原生派对 PartyEngine 1000 局确定性摘要、N 玩家共识与 99B EndBlock、ChainBank 托管/续链/WAL、Raft 部署与 TLS/mTLS、Postgres 连接层、跨端输入、FrozenAudit 追平、PartyMesh 重连与多节点集群等）
 npm run signaling:test        # 15 项信令端到端检查
 npm run stun:self-test        # STUN 自测
 node scripts/build-site.mjs   # 静态打包冒烟
