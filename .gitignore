@@ -12,3 +12,5 @@ contracts/out/
 contracts/cache/
 # Ladder store (data/ladder.json)
 data/
+
+.mavis/
